@@ -1,9 +1,9 @@
-//! The Library walls ("Library walls and cover loading" in
+//! The Library collections ("Library walls and cover loading" in
 //! docs/internals/desktop.md).
 //!
 //! The wall keeps its own scroll position and draws only the lines of
-//! tiles in view, from scratch each frame (`layout.rs`). Rows are read a
-//! page of 100 at a time via stateless `artists.list` / `albums.list`
+//! tiles or songs in view, from scratch each frame (`layout.rs`). Rows are read a
+//! page of 100 at a time via stateless `artists.list`, `albums.list` or `tracks.list`
 //! calls; covers come through `covers.rs`.
 
 use std::cell::Cell;
@@ -21,15 +21,18 @@ use gpui::{
 };
 use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{
-    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats, Method,
+    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats, Method, TracksList,
+    TracksLocate,
 };
 use ritornel_contract::{
     AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
     ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, NoParams, Predicate,
-    RecordType, ServerRole, SortKey,
+    RecordType, ServerRole, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
+
+mod songs;
 
 use crate::blank::Blank;
 use crate::covers::{self, Cache, LoaderCounts, Wants};
@@ -146,11 +149,12 @@ pub(crate) enum Choice {
 }
 impl EventEmitter<Choice> for Wall {}
 
-/// What a tile is of.
+/// Stable identity of a tile or song, independent of its position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Subject {
     Album(AlbumRef),
     Artist(Id),
+    Song(TrackId),
 }
 
 /// Which wall the Library shows ("Library walls and cover loading" in
@@ -159,15 +163,25 @@ pub(crate) enum Subject {
 pub(crate) enum WallKind {
     Artists,
     Albums,
+    Songs,
 }
 
 impl WallKind {
-    const ALL: [Self; 2] = [Self::Artists, Self::Albums];
+    const ALL: [Self; 3] = [Self::Artists, Self::Albums, Self::Songs];
+
+    fn orders(self) -> &'static [Order] {
+        match self {
+            Self::Artists => &[BY_NAME],
+            Self::Albums => ALBUM_ORDERS,
+            Self::Songs => SONG_ORDERS,
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
             Self::Artists => "Artists",
             Self::Albums => "Albums",
+            Self::Songs => "Songs",
         }
     }
 
@@ -175,6 +189,7 @@ impl WallKind {
         match self {
             Self::Artists => "artists",
             Self::Albums => "albums",
+            Self::Songs => "songs",
         }
     }
 
@@ -185,6 +200,7 @@ impl WallKind {
             match self {
                 Self::Artists => "artist",
                 Self::Albums => "album",
+                Self::Songs => "song",
             },
         )
     }
@@ -215,14 +231,30 @@ const BY_ARTIST: Order = Order {
     dated: false,
     id: "artist",
 };
+const BY_TITLE: Order = Order {
+    key: SortKey::Title,
+    label: "By title",
+    dated: false,
+    id: "title",
+};
+const SONG_ORDERS: &[Order] = &[
+    BY_TITLE,
+    Order {
+        key: SortKey::Album,
+        label: "By album",
+        dated: false,
+        id: "album",
+    },
+    Order {
+        key: SortKey::Plays,
+        label: "By plays",
+        dated: false,
+        id: "plays",
+    },
+];
 const ALBUM_ORDERS: &[Order] = &[
     BY_ARTIST,
-    Order {
-        key: SortKey::Title,
-        label: "By title",
-        dated: false,
-        id: "title",
-    },
+    BY_TITLE,
     Order {
         key: SortKey::Year,
         label: "By year",
@@ -242,18 +274,35 @@ const ALBUM_ORDERS: &[Order] = &[
 pub(crate) fn order_named(id: &str) -> Option<Order> {
     ALBUM_ORDERS
         .iter()
+        .chain(SONG_ORDERS)
         .chain([&BY_NAME])
         .find(|order| order.id == id)
         .cloned()
 }
 
-/// Switching away from Albums leaves its last explicit order intact.
-fn saved_order(kind: WallKind, albums_sort: &str) -> Order {
+fn remembered_order(kind: WallKind, remembered: &crate::remember::Remembered) -> Order {
+    saved_order(
+        kind,
+        if kind == WallKind::Songs {
+            &remembered.songs_sort
+        } else {
+            &remembered.albums_sort
+        },
+    )
+}
+
+/// Switching collections leaves each last explicit order intact.
+fn saved_order(kind: WallKind, sort: &str) -> Order {
     match kind {
         WallKind::Artists => BY_NAME,
+        WallKind::Songs => SONG_ORDERS
+            .iter()
+            .find(|order| order.id == sort)
+            .cloned()
+            .unwrap_or(BY_TITLE),
         WallKind::Albums => ALBUM_ORDERS
             .iter()
-            .find(|order| order.id == albums_sort)
+            .find(|order| order.id == sort)
             .cloned()
             .unwrap_or(BY_ARTIST),
     }
@@ -313,12 +362,59 @@ impl TileRow {
     }
 }
 
+#[derive(Clone)]
+enum Row {
+    Tile(Arc<TileRow>),
+    Song(Arc<TrackRow>),
+}
+
+impl Row {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::Tile(t) => t.subject,
+            Self::Song(s) => Subject::Song(s.track_id),
+        }
+    }
+
+    fn id(&self) -> Id {
+        match self {
+            Self::Tile(t) => t.id,
+            Self::Song(s) => s.track_id.into(),
+        }
+    }
+
+    fn names(&self, sort: &SortKey) -> Vec<String> {
+        match self {
+            Self::Song(s) => {
+                if *sort == SortKey::Album {
+                    s.artist_credit
+                        .as_ref()
+                        .map(|credit| credit.text.clone())
+                        .into_iter()
+                        .collect()
+                } else {
+                    s.title.clone().into_iter().collect()
+                }
+            }
+            Self::Tile(t) if *sort == SortKey::Year => {
+                vec![t.year.map_or_else(|| "No year".into(), |y| y.to_string())]
+            }
+            Self::Tile(t) if t.round => [t.names.0.clone(), t.names.1.clone()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            Self::Tile(t) if *sort == SortKey::Title => t.names.1.clone().into_iter().collect(),
+            Self::Tile(t) => t.names.0.clone().into_iter().collect(),
+        }
+    }
+}
+
 enum Page {
     Loading,
     /// Could not be read: asked for again once the wait after it ends.
     Failed,
     Ready {
-        rows: Vec<Option<Arc<TileRow>>>,
+        rows: Vec<Option<Row>>,
         used: u64,
     },
 }
@@ -330,6 +426,11 @@ pub(crate) struct OpenAlbum {
 }
 
 impl EventEmitter<OpenAlbum> for Wall {}
+pub(crate) struct OpenSong {
+    pub row: Arc<TileRow>,
+    pub track: Id,
+}
+impl EventEmitter<OpenSong> for Wall {}
 
 /// Go to Artist, from a record's menu.
 pub(crate) struct OpenArtist {
@@ -343,20 +444,22 @@ struct WallPage {
     total: u64,
     offset: u64,
     catalog_revision: u64,
-    rows: Vec<Option<Arc<TileRow>>>,
+    library_revision: u64,
+    rows: Vec<Option<Row>>,
     sections: Vec<(String, usize)>,
 }
 
 async fn read_wall<M: Method<Params = ListParams, Result = ritornel_contract::Page<R>>, R>(
     client: &ritornel_client::Client,
     params: &ListParams,
-    map: impl FnOnce(Vec<R>) -> Vec<Option<Arc<TileRow>>>,
+    map: impl FnOnce(Vec<R>) -> Vec<Option<Row>>,
 ) -> Result<WallPage, ritornel_client::Error> {
     let p = client.call::<M>(params).await?;
     Ok(WallPage {
         total: p.total,
         offset: p.offset,
         catalog_revision: p.catalog_revision,
+        library_revision: p.library_revision,
         rows: map(p.items),
         sections: p
             .sections
@@ -393,16 +496,25 @@ impl Query {
             filter: self.filter.clone(),
             offset,
             limit: Some(limit),
-            include_sections: include_sections.then_some(true),
+            include_sections: (include_sections && self.kind != WallKind::Songs).then_some(true),
             ..ListParams::default()
         };
         match self.kind {
+            WallKind::Songs => {
+                read_wall::<TracksList, _>(client, &params, |songs| {
+                    songs
+                        .into_iter()
+                        .map(|song| Some(Row::Song(Arc::new(song))))
+                        .collect()
+                })
+                .await
+            }
             WallKind::Artists => read_wall::<ArtistsList, _>(client, &params, artist_rows).await,
             WallKind::Albums => {
                 read_wall::<AlbumsList, _>(client, &params, |items| {
                     items
                         .into_iter()
-                        .map(|t| Some(Arc::new(TileRow::of_album(t))))
+                        .map(|t| Some(Row::Tile(Arc::new(TileRow::of_album(t)))))
                         .collect()
                 })
                 .await
@@ -416,13 +528,28 @@ impl Query {
         what: Result<Subject, String>,
     ) -> Result<Option<Located>, ritornel_client::Error> {
         match self.kind {
+            WallKind::Songs => {
+                let target = match what {
+                    Ok(Subject::Song(track_id)) => TrackLocateTarget::Track { track_id },
+                    Err(text) => TrackLocateTarget::Prefix { text },
+                    Ok(_) => return Ok(None),
+                };
+                let params = TracksLocateParams {
+                    text: None,
+                    filter: self.filter.clone(),
+                    sort: Some(self.sort.clone()),
+                    as_of_at_ms: None,
+                    target,
+                };
+                Ok(Some(client.call::<TracksLocate>(&params).await?))
+            }
             WallKind::Artists => {
                 let target = match what {
                     Ok(Subject::Artist(id)) => ArtistLocateTarget::Artist {
                         artist_id: id.into(),
                     },
                     Err(text) => ArtistLocateTarget::Prefix { text },
-                    Ok(Subject::Album(_)) => return Ok(None),
+                    Ok(_) => return Ok(None),
                 };
                 let params = ArtistsLocateParams {
                     text: None,
@@ -437,7 +564,7 @@ impl Query {
                 let target = match what {
                     Ok(Subject::Album(album)) => AlbumLocateTarget::Album { album },
                     Err(text) => AlbumLocateTarget::Prefix { text },
-                    Ok(Subject::Artist(_)) => return Ok(None),
+                    Ok(_) => return Ok(None),
                 };
                 let params = AlbumsLocateParams {
                     text: None,
@@ -459,6 +586,7 @@ pub(crate) struct Wall {
     _link: gpui::Subscription,
     /// Settings › Appearance, followed.
     _looks: gpui::Subscription,
+    _playing: gpui::Subscription,
     /// The task that takes covers in for this session.
     arrivals: Option<gpui::Task<()>>,
     /// Whether the initial list read failed.
@@ -550,6 +678,9 @@ pub(crate) struct Wall {
     /// The newest catalog revision seen in a library event or page response:
     /// newer than `self.revision` triggers a wall refresh.
     heard_revision: u64,
+    heard_library_revision: u64,
+    library_revision: u64,
+    totals: HashMap<WallKind, u64>,
     /// Which wall, in which order, and whether the large letters stand beside it.
     pub kind: WallKind,
     release: Option<RecordType>,
@@ -588,17 +719,24 @@ impl Wall {
             LinkEvent::Connected(net) => wall.start(Arc::clone(net), cx),
             LinkEvent::Restated(net) => wall.restated(Arc::clone(net), cx),
             LinkEvent::Away => wall.end(cx),
-            LinkEvent::Server(ritornel_contract::Event::Library(event))
-                if event.changed.is_empty()
+            LinkEvent::Server(ritornel_contract::Event::Library(event)) => {
+                if wall.kind == WallKind::Songs && event.library_revision > wall.library_revision {
+                    wall.heard_library_revision =
+                        wall.heard_library_revision.max(event.library_revision);
+                    if wall.open {
+                        wall.schedule_replace(cx);
+                    }
+                } else if event.changed.is_empty()
                     || !event.changed.iter().all(|change| {
                         matches!(
                             change,
                             ritornel_contract::LibraryChange::Stats
                                 | ritornel_contract::LibraryChange::Ratings
                         )
-                    }) =>
-            {
-                wall.heard_library(event.catalog_revision, cx);
+                    })
+                {
+                    wall.heard_library(event.catalog_revision, cx);
+                }
             }
             LinkEvent::Server(_) => {}
         });
@@ -607,6 +745,11 @@ impl Wall {
             let letters = crate::remember::looks(cx).letters;
             if wall.letters != letters {
                 wall.letters = letters;
+                cx.notify();
+            }
+        });
+        let playing = cx.observe(&player, |wall: &mut Self, _, cx| {
+            if wall.kind == WallKind::Songs {
                 cx.notify();
             }
         });
@@ -624,6 +767,7 @@ impl Wall {
             net: None,
             _link: followed,
             _looks: looks,
+            _playing: playing,
             arrivals: None,
             failed: false,
             failed_for_hub: false,
@@ -675,18 +819,20 @@ impl Wall {
             pending_jump: false,
             opening: 0,
             heard_revision: 0,
+            heard_library_revision: 0,
+            library_revision: 0,
+            totals: HashMap::new(),
             kind: WallKind::Artists,
             order: BY_NAME,
             letters: true,
         };
         let remembered = crate::remember::load();
         wall.letters = crate::remember::looks(cx).letters;
-        wall.kind = if remembered.wall == "albums" {
-            WallKind::Albums
-        } else {
-            WallKind::Artists
-        };
-        wall.order = saved_order(wall.kind, &remembered.albums_sort);
+        wall.kind = WallKind::ALL
+            .into_iter()
+            .find(|k| k.name() == remembered.wall)
+            .unwrap_or(WallKind::Artists);
+        wall.order = remembered_order(wall.kind, &remembered);
         if let Some(net) = now {
             wall.start(net, cx);
         }
@@ -700,6 +846,7 @@ impl Wall {
     fn accept_revision(&mut self, revision: u64) {
         if self.revision != revision {
             self.revision = revision;
+            self.totals.clear();
             self.counts.clear();
             self.covers.retry_missing();
         }
@@ -743,6 +890,8 @@ impl Wall {
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
         self.heard_revision = 0;
+        self.heard_library_revision = 0;
+        self.totals.clear();
         self.visit_serial += 1;
         self.header_menu = None;
         self.forget_asks();
@@ -879,7 +1028,9 @@ impl Wall {
     /// under letters in their lane, or under small headings with the large
     /// letters turned off.
     fn shape(&self) -> Shape {
-        if self.order.dated {
+        if self.kind == WallKind::Songs {
+            Shape::List
+        } else if self.order.dated {
             Shape::Dated
         } else if self.letters {
             Shape::Lettered
@@ -900,24 +1051,25 @@ impl Wall {
     pub(crate) fn remember(&self) {
         let mut remembered = crate::remember::load();
         remembered.wall = self.kind.name().to_owned();
-        if self.kind == WallKind::Albums {
-            remembered.albums_sort = self.order.id.to_owned();
+        match self.kind {
+            WallKind::Albums => remembered.albums_sort = self.order.id.to_owned(),
+            WallKind::Songs => remembered.songs_sort = self.order.id.to_owned(),
+            WallKind::Artists => {}
         }
         crate::remember::save(&remembered);
     }
 
     pub(crate) fn collection(&mut self, kind: WallKind, cx: &mut Context<Self>) {
-        self.reset(
-            kind,
-            saved_order(kind, &crate::remember::load().albums_sort),
-        );
+        self.reset(kind, remembered_order(kind, &crate::remember::load()));
         self.open(cx);
         cx.notify();
     }
 
     pub(crate) fn edit(&mut self, choice: &Choice, cx: &mut Context<Self>) {
         let (order, release) = match choice {
-            Choice::Order(order) if *order != self.order => (order.clone(), self.release),
+            Choice::Order(order) if *order != self.order && self.kind.orders().contains(order) => {
+                (order.clone(), self.release)
+            }
             Choice::Filter(release) => (self.order.clone(), *release),
             _ => return,
         };
@@ -975,7 +1127,7 @@ impl Wall {
         let screen = layout.y_of(index) - top;
         Some(Anchor {
             index,
-            subject: self.row(index)?.subject,
+            subject: self.entry(index)?.subject(),
             screen,
             settled: true,
         })
@@ -1058,7 +1210,7 @@ impl Wall {
         let under = match layout.shape {
             Shape::Dated => layout::HEADING + layout::HEADING_GAP,
             Shape::Headed => layout::LETTER_HEADING,
-            Shape::Lettered => layout::GAP_Y,
+            Shape::Lettered | Shape::List => layout::GAP_Y,
         };
         self.top = if layout.y_of(index) == layout.y_of(0) {
             0.
@@ -1107,7 +1259,7 @@ impl Wall {
         self.pages.iter().find_map(|(page, held)| match held {
             Page::Ready { rows, .. } => rows
                 .iter()
-                .position(|row| row.as_ref().is_some_and(|row| row.subject == subject))
+                .position(|row| row.as_ref().is_some_and(|row| row.subject() == subject))
                 .map(|at| page * PAGE + at),
             Page::Loading | Page::Failed => None,
         })
@@ -1295,11 +1447,11 @@ impl Wall {
                 return true;
             }
             "down" if mods.secondary(cx) => {
-                self.open_selected(cx);
+                self.open_selected(window, cx);
                 return true;
             }
             "enter" if plain => {
-                self.open_selected(cx);
+                self.open_selected(window, cx);
                 return true;
             }
             "backspace" if plain && !self.typed.is_empty() => {
@@ -1339,7 +1491,7 @@ impl Wall {
             return false;
         }
         // Sorted by when added there is no name to find.
-        if self.order.key == SortKey::Added {
+        if matches!(self.order.key, SortKey::Added | SortKey::Plays) {
             return true;
         }
         self.typed.push_str(character);
@@ -1463,8 +1615,11 @@ impl Wall {
                     return Ok(None);
                 };
                 let page = query.list(&client, index, 1, false).await?;
-                if page.catalog_revision == found.catalog_revision {
-                    return Ok(Some((index as usize, page.rows, page.catalog_revision)));
+                if page.catalog_revision == found.catalog_revision
+                    && (query.kind != WallKind::Songs
+                        || page.library_revision == found.library_revision)
+                {
+                    return Ok(Some((index as usize, page)));
                 }
             }
             Ok::<_, ritornel_client::Error>(None)
@@ -1476,26 +1631,16 @@ impl Wall {
                     return;
                 }
                 let Ok(Ok(found)) = answer else { return };
-                let Some((index, rows, rev)) = found else {
+                let Some((index, page)) = found else {
                     wall.shown = Some((typed, None));
                     cx.notify();
                     return;
                 };
-                let Some(row) = rows.into_iter().flatten().next() else {
+                let rev = page.catalog_revision;
+                let Some(row) = page.rows.into_iter().flatten().next() else {
                     return;
                 };
-                let names: Vec<String> = if wall.order.key == SortKey::Year {
-                    vec![row.year.map_or_else(|| "No year".into(), |y| y.to_string())]
-                } else if row.round {
-                    [row.names.0.clone(), row.names.1.clone()]
-                        .into_iter()
-                        .flatten()
-                        .collect()
-                } else if wall.order.key == SortKey::Title {
-                    row.names.1.clone().into_iter().collect()
-                } else {
-                    row.names.0.clone().into_iter().collect()
-                };
+                let names = row.names(&wall.order.key);
                 let Some(found) = names.iter().find_map(|name| cut(name, &typed)) else {
                     wall.shown = Some((typed, None));
                     cx.notify();
@@ -1503,13 +1648,16 @@ impl Wall {
                 };
                 wall.shown = Some((typed, Some(found)));
                 wall.selected = Some(Selected {
-                    id: row.id,
-                    subject: row.subject,
+                    id: row.id(),
+                    subject: row.subject(),
                     index,
                     epoch: asked_epoch,
                     revision: rev,
                 });
-                if rev == wall.revision {
+                if wall.kind == WallKind::Songs && page.library_revision != wall.library_revision {
+                    wall.pending_jump = true;
+                    wall.schedule_replace(cx);
+                } else if rev == wall.revision {
                     wall.pending_jump = false;
                     wall.jump(index);
                 } else {
@@ -1550,11 +1698,11 @@ impl Wall {
         self.pending_jump = false;
         self.keep_in_view(index, viewport);
         if self.selected.as_ref().map(|selected| selected.index) != Some(index)
-            && let Some(row) = self.row(index)
+            && let Some(row) = self.entry(index)
         {
             self.selected = Some(Selected {
-                id: row.id,
-                subject: row.subject,
+                id: row.id(),
+                subject: row.subject(),
                 index,
                 epoch,
                 revision: self.revision,
@@ -1596,7 +1744,10 @@ impl Wall {
     }
 
     /// Opens the selection, as a click on it does, its cover travelling.
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == WallKind::Songs {
+            return self.song_selected(false, window, cx);
+        }
         let viewport = self.viewport;
         if let Some((row, _, art)) = self.reach(viewport) {
             cx.emit(OpenAlbum { row, art });
@@ -1605,6 +1756,9 @@ impl Wall {
 
     /// Opens the selection's context menu, under it.
     fn menu_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == WallKind::Songs {
+            return self.song_selected(true, window, cx);
+        }
         let viewport = viewport_of(window).1;
         if let Some((row, _, art)) = self.reach(viewport) {
             let at = gpui::point(art.origin.x + px(20.), art.origin.y + art.size.height);
@@ -1684,6 +1838,7 @@ impl Wall {
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
+        let library_at_start = self.heard_library_revision;
         let moved = self.moved;
         let selected = self.selected.clone();
         let selected_id = selected.as_ref().map(|selected| selected.id);
@@ -1692,13 +1847,19 @@ impl Wall {
             for attempt in 0..3 {
                 let page = query.list(&client, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
+                let matches = |catalog, library| {
+                    rev == catalog
+                        && (query.kind != WallKind::Songs || page.library_revision == library)
+                };
                 // A failed read is tried again after a wait, as the selection's is.
                 let anchor_loc = match anchor {
                     Some(subject) => query.locate(&client, Ok(subject)).await?,
                     None => None,
                 };
                 let anchor_at = match anchor_loc {
-                    Some(loc) if loc.catalog_revision != rev => Relocated::Unsettled,
+                    Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => {
+                        Relocated::Unsettled
+                    }
                     loc => loc
                         .and_then(|loc| loc.index)
                         .map_or(Relocated::Gone, Relocated::Found),
@@ -1720,22 +1881,22 @@ impl Wall {
                 let mut drifted = false;
                 if let Some(loc) = anchor_loc {
                     max_rev = max_rev.max(loc.catalog_revision);
-                    drifted |= loc.catalog_revision != rev;
+                    drifted |= !matches(loc.catalog_revision, loc.library_revision);
                 }
                 if let Some(ref near_page) = near {
                     max_rev = max_rev.max(near_page.catalog_revision);
-                    drifted |= near_page.catalog_revision != rev;
+                    drifted |= !matches(near_page.catalog_revision, near_page.library_revision);
                 }
                 if let Some(loc) = found_loc {
                     max_rev = max_rev.max(loc.catalog_revision);
-                    drifted |= loc.catalog_revision != rev;
+                    drifted |= !matches(loc.catalog_revision, loc.library_revision);
                 }
                 if drifted && attempt < 2 {
                     continue;
                 }
-                let near = near.filter(|n| n.catalog_revision == rev);
+                let near = near.filter(|n| matches(n.catalog_revision, n.library_revision));
                 let found = match found_loc {
-                    Some(loc) if loc.catalog_revision != rev => Err(()),
+                    Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => Err(()),
                     other => Ok(other.and_then(|loc| loc.index)),
                 };
                 let songs = if query.filter.is_none() {
@@ -1826,6 +1987,11 @@ impl Wall {
                     };
                     crate::debug(format_args!("list: refreshed, anchor {anchor_at:?}"));
                     wall.accept_revision(page.catalog_revision);
+                    wall.library_revision = page.library_revision;
+                    if wall.release.is_none() {
+                        wall.totals.insert(wall.kind, page.total);
+                    }
+                    wall.count_collections(cx);
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
                     wall.open = true;
@@ -1836,6 +2002,9 @@ impl Wall {
                     wall.layout = None;
                     // The library changed while it was refreshing.
                     if drifted
+                        || (wall.kind == WallKind::Songs
+                            && wall.heard_library_revision > library_at_start
+                            && wall.heard_library_revision > wall.library_revision)
                         || (wall.heard_revision > wall.revision
                             && wall.heard_revision > heard_at_start)
                     {
@@ -1908,6 +2077,13 @@ impl Wall {
     }
 
     pub(crate) fn row(&mut self, index: usize) -> Option<Arc<TileRow>> {
+        match self.entry(index)? {
+            Row::Tile(t) => Some(t),
+            Row::Song(_) => None,
+        }
+    }
+
+    fn entry(&mut self, index: usize) -> Option<Row> {
         match self.pages.get_mut(&(index / PAGE)) {
             Some(Page::Ready { rows, used }) => {
                 *used = self.frame;
@@ -1945,7 +2121,9 @@ impl Wall {
                 wall.pages_in_flight = wall.pages_in_flight.saturating_sub(1);
                 match answer {
                     Ok(Ok(fetched)) => {
-                        if fetched.catalog_revision != asked_revision
+                        if (wall.kind == WallKind::Songs
+                            && fetched.library_revision != wall.library_revision)
+                            || fetched.catalog_revision != asked_revision
                             || wall.revision > asked_revision
                         {
                             // Catalog moved to a newer revision: discard stale page
@@ -2104,6 +2282,9 @@ impl Wall {
                         pages.push(page);
                     }
                 }
+                if self.kind == WallKind::Songs {
+                    continue;
+                }
                 for index in line.first..line.first + line.count {
                     if !visible && wanted.len() >= capacity {
                         break;
@@ -2132,7 +2313,7 @@ impl Wall {
         // Then every other page, while there is nothing nearer to read:
         // rows are small (8,600 are about 2 MB), and a tile whose row is
         // read can show its colour the moment it is in view.
-        if self.pages.len() < KEEP_PAGES {
+        if self.kind != WallKind::Songs && self.pages.len() < KEEP_PAGES {
             let all = self.total.div_ceil(PAGE).min(KEEP_PAGES);
             pages.extend(
                 (0..all)
@@ -2184,7 +2365,7 @@ impl Wall {
     }
 }
 
-fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Arc<TileRow>>> {
+fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Row>> {
     artists
         .into_iter()
         .map(|artist| {
@@ -2208,7 +2389,7 @@ fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Arc<TileRow>>> {
                 .find(|c| c.is_alphanumeric())
                 .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
             let soft_name = format!("{name}{sub}");
-            Some(Arc::new(TileRow {
+            Some(Row::Tile(Arc::new(TileRow {
                 subject: Subject::Artist(artist.artist_id.into()),
                 id: artist.artist_id.into(),
                 title: name.clone().into(),
@@ -2221,7 +2402,7 @@ fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Arc<TileRow>>> {
                 no_cover: artist.image_id.is_none().then_some(soft_name),
                 artist_id: Some(artist.artist_id.into()),
                 year: None,
-            }))
+            })))
         })
         .collect()
 }
@@ -2455,6 +2636,7 @@ impl Wall {
                 let group_top = header + group.top - top;
                 let label = group.label.clone();
                 match layout.shape {
+                    Shape::List => {}
                     Shape::Lettered => {
                         let y = (group_top - 6.)
                             .max(strip + 16.)
@@ -2551,6 +2733,12 @@ impl Wall {
                 let y = header + line.y - top;
                 let visible = y + layout.row_height > strip && y < viewport;
                 for index in line.first..line.first + line.count {
+                    if layout.shape == Shape::List {
+                        if visible && let Some(Row::Song(song)) = self.entry(index) {
+                            children.push(self.song_row(song, index, layout.width, y, cx));
+                        }
+                        continue;
+                    }
                     let (x, _) = layout.tile_origin(line, index);
                     let row = self.row(index);
                     if visible {
@@ -2903,6 +3091,12 @@ impl Wall {
             return Some(blank);
         }
         if self.open && self.total == 0 {
+            if self.kind == WallKind::Songs {
+                return Some(Blank::new(
+                    "No songs yet.",
+                    "Songs appear here when a music folder is scanned.",
+                ));
+            }
             if self.release.is_some() {
                 return Some(Blank::new(
                     "No matching albums",
@@ -2934,7 +3128,7 @@ impl HeaderMenu {
                 }
             }
             Self::Order => {
-                if let Some(order) = ALBUM_ORDERS.get(index) {
+                if let Some(order) = wall.kind.orders().get(index) {
                     cx.emit(Choice::Order(order.clone()));
                 }
             }
@@ -2944,7 +3138,13 @@ impl HeaderMenu {
 
 impl Wall {
     fn panel_height(&self) -> f32 {
-        if self.filters_open { FILTER_ROW } else { 0. }
+        if self.kind == WallKind::Songs {
+            songs::HEAD
+        } else if self.filters_open {
+            FILTER_ROW
+        } else {
+            0.
+        }
     }
 
     pub(crate) fn strip(&self) -> f32 {
@@ -2960,6 +3160,47 @@ impl Wall {
             );
         }
         self.kind.count(self.total)
+    }
+
+    fn count_collections(&self, cx: &mut Context<Self>) {
+        let Some(net) = &self.net else { return };
+        let epoch = self.epoch;
+        for kind in WallKind::ALL {
+            if self.totals.contains_key(&kind) {
+                continue;
+            }
+            let client = net.client.clone();
+            let read = net.rt().spawn(async move {
+                let params = ListParams {
+                    limit: Some(0),
+                    ..Default::default()
+                };
+                match kind {
+                    WallKind::Artists => client
+                        .call::<ArtistsList>(&params)
+                        .await
+                        .map(|p| (p.catalog_revision, p.total)),
+                    WallKind::Albums => client
+                        .call::<AlbumsList>(&params)
+                        .await
+                        .map(|p| (p.catalog_revision, p.total)),
+                    WallKind::Songs => client
+                        .call::<TracksList>(&params)
+                        .await
+                        .map(|p| (p.catalog_revision, p.total)),
+                }
+            });
+            cx.spawn(async move |wall, cx| {
+                if let Ok(Ok((rev, total))) = read.await {
+                    let _ = wall.update(cx, |wall, _| {
+                        if wall.epoch == epoch && wall.revision == rev {
+                            wall.totals.insert(kind, total);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn toggle_filters(&mut self, cx: &mut Context<Self>) {
@@ -3056,10 +3297,14 @@ impl Wall {
             title: self.kind.title(),
             enabled,
             count: populated.then(|| self.count()),
-            order: (populated && albums).then_some(self.order.label),
+            order: (populated && self.kind.orders().len() > 1).then_some(self.order.label),
             filter: (populated && albums)
                 .then_some(self.release.map_or("Filters", words::release_type)),
-            panel: self.filters_open.then(|| self.filters(width, cx)),
+            panel: if self.kind == WallKind::Songs {
+                Some(self.columns(width, cx))
+            } else {
+                self.filters_open.then(|| self.filters(width, cx))
+            },
             gutter: gutter(width),
         }
         .render(width, rail, top, |menu, label| {
@@ -3076,12 +3321,23 @@ impl Wall {
                     let (labels, checked) = match menu {
                         HeaderMenu::Filters => return wall.toggle_filters(cx),
                         HeaderMenu::Collection => (
-                            WallKind::ALL.map(|kind| kind.title().to_owned()).to_vec(),
+                            WallKind::ALL
+                                .map(|kind| match wall.totals.get(&kind) {
+                                    Some(total) => {
+                                        format!("{}    {}", kind.title(), words::thousands(*total))
+                                    }
+                                    None => kind.title().to_owned(),
+                                })
+                                .to_vec(),
                             WallKind::ALL.iter().position(|kind| *kind == wall.kind),
                         ),
                         HeaderMenu::Order => (
-                            ALBUM_ORDERS.iter().map(|o| o.label.to_owned()).collect(),
-                            ALBUM_ORDERS.iter().position(|o| *o == wall.order),
+                            wall.kind
+                                .orders()
+                                .iter()
+                                .map(|o| o.label.to_owned())
+                                .collect(),
+                            wall.kind.orders().iter().position(|o| *o == wall.order),
                         ),
                     };
                     wall.header_menu = Some(menu);
@@ -3537,7 +3793,9 @@ mod tests {
             };
             let method = request.method.as_str();
             let params = request.params.clone().unwrap_or_default();
-            if method.starts_with("albums.") {
+            if method.starts_with("albums.")
+                || (method.starts_with("tracks.") && number("/limit") > 0)
+            {
                 self.queries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3546,6 +3804,40 @@ mod tests {
             let offset = number("/offset");
             let limit = number("/limit");
             let answer = match method {
+                "tracks.list" => {
+                    let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
+                    let items = (offset..(offset + limit).min(ROWS))
+                        .map(|n| {
+                            let id = Id::from_bytes(u128::from(n + 1).to_be_bytes());
+                            TrackRow {
+                                track_id: id.into(),
+                                recording_id: id.into(),
+                                release_id: Some(id.into()),
+                                title: Some(format!("Tune {n:04}")),
+                                artist_credit: None,
+                                album_title: Some("A Record".into()),
+                                disc: None,
+                                track: None,
+                                year: None,
+                                duration_ms: Some(124000),
+                                play_count: n,
+                                last_played_at_ms: None,
+                                added_at_ms: None,
+                                copies: vec![],
+                                rating: None,
+                                loved: false,
+                            }
+                        })
+                        .collect();
+                    serde_json::to_value(ritornel_contract::Page {
+                        items,
+                        total: ROWS,
+                        offset,
+                        catalog_revision: rev,
+                        library_revision: rev,
+                        sections: None,
+                    })
+                }
                 "artists.list" | "albums.list" => {
                     if offset == 0 && flag("/includeSections") {
                         *self
@@ -3554,7 +3846,7 @@ mod tests {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .entry(method.to_owned())
                             .or_default() += 1;
-                    } else {
+                    } else if limit > 0 {
                         *self
                             .pages
                             .lock()
@@ -3615,7 +3907,7 @@ mod tests {
                         })
                     }
                 }
-                "artists.locate" | "albums.locate" => {
+                "tracks.locate" | "artists.locate" | "albums.locate" => {
                     if self.fail_locate.load(Ordering::SeqCst) {
                         return Err(ritornel_contract::RpcError::new(
                             ritornel_contract::ErrorCode::Unavailable,
@@ -4218,6 +4510,59 @@ mod tests {
                 Some((500, 1))
             );
             assert!(wall.top > 0.);
+        });
+    }
+
+    #[gpui::test]
+    fn song_jump_reads_a_distant_page_and_opens_the_exact_track(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(500);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.collection(WallKind::Songs, cx));
+        until(&wall, &fake, cx, |w| w.open && w.totals.len() == 3);
+        draw(&wall, &fake, 1, cx);
+        let opened = Rc::new(Cell::new(None));
+        let observed = opened.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, e: &OpenSong, _| observed.set(Some(e.track)))
+        });
+        wall.update_in(cx, |w, window, cx| {
+            assert_eq!(w.shape(), Shape::List);
+            assert_eq!(w.loaded_rows(), PAGE);
+            w.typed = "Tune 0500".into();
+            w.ask(window, cx);
+        });
+        until(&wall, &fake, cx, |w| {
+            w.selected.is_some() && w.pages.contains_key(&5)
+        });
+        draw(&wall, &fake, 1, cx);
+        let before = wall.read_with(cx, |w, _| w.top);
+        assert!(before > 20000.);
+        assert!(cx.debug_bounds("song-500").is_some());
+        wall.update_in(cx, |w, window, cx| {
+            w.step(layout::Step::Down, window, cx);
+            w.open_selected(window, cx);
+            assert_eq!(before, w.top);
+        });
+        assert_eq!(opened.get(), Some(Id::from_bytes(502_u128.to_be_bytes())));
+        let visit = wall.update(cx, |w, cx| {
+            let v = w.leave();
+            w.collection(WallKind::Artists, cx);
+            v
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(501);
+        wall.update(cx, |w, cx| w.restore(&visit, cx));
+        until(&wall, &fake, cx, |w| w.open && w.selected.is_some());
+        wall.read_with(cx, |w, _| {
+            assert_eq!(w.kind, WallKind::Songs);
+            assert_eq!(w.selected.as_ref().map(|s| s.id), opened.get());
         });
     }
 
@@ -4889,7 +5234,7 @@ mod tests {
             draw(&wall, &fake, 1, cx);
             let anchor = wall.update(cx, |wall, _| match wall.anchor()?.subject {
                 Subject::Artist(id) => Some(ritornel_contract::ArtistId::from(id).to_string()),
-                Subject::Album(_) => None,
+                Subject::Album(_) | Subject::Song(_) => None,
             });
             let Some(anchor) = anchor else {
                 unreachable!("the row at the top is read");

@@ -21,10 +21,11 @@ use serde_json::{Value, json};
 /// What is remembered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Remembered {
-    /// "artists" or "albums".
+    /// "artists", "albums" or "songs".
     pub wall: String,
     /// The Albums wall's order: "artist", "title", "year" or "added".
     pub albums_sort: String,
+    pub songs_sort: String,
     /// Whether the large letters stand in their lane beside the walls.
     pub letters: bool,
     /// The section Settings was last left on: "library", "appearance",
@@ -44,6 +45,7 @@ impl Default for Remembered {
         Self {
             wall: "artists".to_owned(),
             albums_sort: "artist".to_owned(),
+            songs_sort: "title".to_owned(),
             letters: true,
             settings_section: "library".to_owned(),
             play_on: None,
@@ -76,8 +78,8 @@ pub(crate) fn load() -> Remembered {
 /// is the default.
 fn read_from(read: &Value) -> Remembered {
     let mut remembered = Remembered::default();
-    if read.get("wall").and_then(Value::as_str) == Some("albums") {
-        remembered.wall = "albums".to_owned();
+    if let Some(wall @ ("albums" | "songs")) = read.get("wall").and_then(Value::as_str) {
+        remembered.wall = wall.to_owned();
     }
     if let Some(sort) = read
         .get("albumsSort")
@@ -85,6 +87,11 @@ fn read_from(read: &Value) -> Remembered {
         .filter(|sort| ["artist", "title", "year", "added"].contains(sort))
     {
         remembered.albums_sort = sort.to_owned();
+    }
+    if let Some(sort @ ("album" | "title" | "plays")) =
+        read.get("songsSort").and_then(Value::as_str)
+    {
+        remembered.songs_sort = sort.to_owned();
     }
     if let Some(letters) = read.get("letters").and_then(Value::as_bool) {
         remembered.letters = letters;
@@ -131,6 +138,7 @@ fn written(remembered: &Remembered) -> Value {
     json!({
         "wall": remembered.wall,
         "albumsSort": remembered.albums_sort,
+        "songsSort": remembered.songs_sort,
         "letters": remembered.letters,
         "settingsSection": remembered.settings_section,
         "playOn": remembered.play_on,
