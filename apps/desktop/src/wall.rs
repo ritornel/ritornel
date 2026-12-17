@@ -131,6 +131,10 @@ pub(crate) struct Visit {
 }
 
 impl Visit {
+    pub(crate) fn all_artists(&self) -> bool {
+        self.kind == WallKind::Artists && self.rules.active().next().is_none()
+    }
+
     pub(crate) fn same_view(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.order == other.order
@@ -2228,7 +2232,10 @@ impl Wall {
             cx.notify();
             return;
         }
-        if self.kind == WallKind::Artists && !self.listening_supported() {
+        if self.kind == WallKind::Artists
+            && !self.listening_supported()
+            && net.client.descriptor().is_some()
+        {
             self.order = BY_NAME;
             self.filters_open = false;
             self.filter_search = None;
@@ -3739,7 +3746,7 @@ fn tile(
             })
             .child(
                 div()
-                    .when(!row.round, |col| col.w(px(76.)))
+                    .w(px(if row.round { 108. } else { 76. }))
                     .text_right()
                     .text_size(px(13.))
                     .text_color(theme::dim())
@@ -5048,6 +5055,7 @@ mod tests {
         until(&wall, &fake, cx, |w| w.open);
         wall.read_with(cx, |w, _| {
             assert_eq!(w.kind, WallKind::Artists);
+            assert!(!visit.all_artists());
             assert!(w.filters_open && w.tile_plays());
             assert_eq!(w.query().sort, SortKey::Plays);
             assert!(matches!(
@@ -5060,6 +5068,8 @@ mod tests {
             ));
         });
         wall.update(cx, |w, cx| {
+            w.reveal(Id::from_bytes([12; 16]), cx);
+            assert!(w.visit().all_artists());
             w.panel.artist_listening = false;
             w.collection(WallKind::Artists, cx);
             w.edit(&Choice::Order(BY_PLAYS), cx);

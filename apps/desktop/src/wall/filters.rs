@@ -491,11 +491,13 @@ impl Wall {
                     .when(self.tile_plays(), |h| {
                         h.child(div().w(px(96.)).text_right().child("Plays"))
                     })
-                    .child(div().w(px(76.)).pr(px(12.)).text_right().child(if artists {
-                        "Albums"
-                    } else {
-                        "Released"
-                    }))
+                    .child(
+                        div()
+                            .w(px(if artists { 108. } else { 76. }))
+                            .pr(px(12.))
+                            .text_right()
+                            .child(if artists { "Albums" } else { "Released" }),
+                    )
                     .into_any_element()
             });
         }
