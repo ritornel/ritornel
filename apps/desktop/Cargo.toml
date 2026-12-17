@@ -45,7 +45,7 @@ unicode-normalization = "=0.1.25"
 unicode-segmentation = "=1.14.0"
 # Dates and times in the system's zone, and the zones a person may choose,
 # for Settings (`settings/words.rs`), as the engine reads them.
-jiff = "=0.2.46"
+jiff = "=1.1.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The system's own context menu: an NSMenu popped up over GPUI's view.

@@ -73,7 +73,7 @@ impl Clock {
         Some(
             Timestamp::from_millisecond(ms)
                 .ok()?
-                .to_zoned(self.zone.clone())
+                .to_zoned_datetime(self.zone.clone())
                 .date(),
         )
     }
@@ -107,7 +107,7 @@ pub(crate) fn when(ms: i64, clock: &Clock) -> String {
     let Ok(at) = Timestamp::from_millisecond(ms) else {
         return String::new();
     };
-    let at = at.to_zoned(clock.zone.clone());
+    let at = at.to_zoned_datetime(clock.zone.clone());
     let time = if clock.style.hour12 {
         let hour = match at.hour() % 12 {
             0 => 12,
@@ -500,7 +500,7 @@ mod tests {
     fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> i64 {
         jiff::civil::date(year, month, day)
             .at(hour, minute, 0, 0)
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .map_or(0, |zoned| zoned.timestamp().as_millisecond())
     }
 

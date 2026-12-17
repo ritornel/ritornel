@@ -24,7 +24,7 @@ test-helpers = []
 # The zone this server is in, by its IANA name, captured on every listen.
 # The domain reads local dates with the same crate; this side only asks the
 # system for its zone.
-jiff = { version = "=0.2.46", default-features = false, features = ["std", "tz-system"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system"] }
 ritornel-audio = { workspace = true, features = ["confinement"] }
 ritornel-contract.workspace = true
 ritornel-domain.workspace = true

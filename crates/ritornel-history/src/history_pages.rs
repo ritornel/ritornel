@@ -171,7 +171,7 @@ pub(crate) fn month_of((at_ms, date): (i64, Option<i64>)) -> String {
     month(date.unwrap_or_else(|| {
         let day = jiff::Timestamp::from_millisecond(at_ms)
             .unwrap_or(jiff::Timestamp::MAX)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .date();
         i64::from(day.year()) * 10_000 + i64::from(day.month()) * 100 + i64::from(day.day())
     }))
