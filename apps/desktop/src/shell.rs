@@ -1373,12 +1373,12 @@ impl Shell {
     ) {
         match event {
             ArtistEvent::Open(row, lift) => self.open_lifted(row, lift.as_ref(), window, cx),
-            // Up to all the artists: back, when the wall is the page before,
-            // the artist marked there; otherwise the Artists wall at them.
+            // Up always reveals the artist. Back can return to a filtered wall
+            // that excludes an artist opened through Search.
             ArtistEvent::Up(artist) => {
                 if matches!(
                     self.pages.previous(),
-                    Some(Page::Library { visit, .. }) if visit.kind == WallKind::Artists
+                    Some(Page::Library { visit, .. }) if visit.all_artists()
                 ) {
                     self.back(window, cx);
                 } else {
