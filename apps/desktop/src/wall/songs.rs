@@ -197,6 +197,7 @@ impl Wall {
             )
             .child(
                 icon_button(("song-play", index), "play", format!("Play {title}"))
+                    .enabled(self.open)
                     .on_click(move |_, _, cx| play(track, cx)),
             )
             .child(
@@ -204,7 +205,9 @@ impl Wall {
                     .id(("song-name", index))
                     .flex_1()
                     .min_w_0()
-                    .keyboard_button(format!("Open {title} by {artist}"), theme::focus_ring())
+                    .when(self.open, |b| {
+                        b.keyboard_button(format!("Open {title} by {artist}"), theme::focus_ring())
+                    })
                     .child(
                         div()
                             .truncate()
@@ -256,9 +259,11 @@ impl Wall {
                     .child(time),
             )
             .child(
-                icon_button(("song-more", index), "dots", "Song actions").on_click(
-                    move |event, window, cx| actions(&more, event.position(), window, cx),
-                ),
+                icon_button(("song-more", index), "dots", "Song actions")
+                    .enabled(self.open)
+                    .on_click(move |event, window, cx| {
+                        actions(&more, event.position(), window, cx)
+                    }),
             );
         row.into_any_element()
     }

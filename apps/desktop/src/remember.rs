@@ -88,7 +88,7 @@ fn read_from(read: &Value) -> Remembered {
     if let Some(sort) = read
         .get("albumsSort")
         .and_then(Value::as_str)
-        .filter(|sort| ["artist", "title", "year", "added"].contains(sort))
+        .filter(|sort| ["artist", "title", "year", "added", "plays"].contains(sort))
     {
         remembered.albums_sort = sort.to_owned();
     }

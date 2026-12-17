@@ -108,7 +108,7 @@ pub(crate) struct Takeoff {
 /// A page of the window, kept whole in the way back.
 pub(crate) enum Page {
     /// The Library: its wall is one entity for the app's life.
-    Library { visit: Visit, detour: bool },
+    Library { visit: Rc<Visit>, detour: bool },
     /// An album's page.
     Album {
         album: Entity<Album>,
@@ -284,8 +284,8 @@ pub(crate) struct Shell {
     search: Entity<SearchBox>,
     pages: History<Page>,
     /// Last explicit Library choice, independent of links and history traversal.
-    library: Visit,
-    collections: std::collections::HashMap<WallKind, Visit>,
+    library: Rc<Visit>,
+    collections: std::collections::HashMap<WallKind, Rc<Visit>>,
     _choice: Subscription,
     _song: Subscription,
     /// Whether the pointer is on the title bar's connection, which then

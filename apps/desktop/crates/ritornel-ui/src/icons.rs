@@ -6,6 +6,8 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, SharedString};
 
+const STAR: &str = "M8 1.1l2 4.4 4.9.55-3.6 3.32.96 4.9L8 11.8l-4.26 2.47.96-4.9L1.1 6.05l4.9-.55z";
+
 const ICONS: &[(&str, &str, bool)] = &[
     (
         "back",
@@ -22,6 +24,64 @@ const ICONS: &[(&str, &str, bool)] = &[
         "M7 2a5 5 0 0 1 4 8l3 3-1.1 1.1-3-3A5 5 0 1 1 7 2zm0 1.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z",
         false,
     ),
+    // The Library: inline filters, their groups and the two collection layouts.
+    (
+        "filters",
+        concat!(
+            "M1.5 4.5h3m3 0h7M1.5 11.5h7m3 0h3",
+            "M7.5 4.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0",
+            "M11.5 11.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0"
+        ),
+        true,
+    ),
+    (
+        "grid",
+        concat!(
+            "M2 2h4.4v4.4H2zM9.6 2H14v4.4H9.6z",
+            "M2 9.6h4.4V14H2zM9.6 9.6H14V14H9.6z"
+        ),
+        true,
+    ),
+    (
+        "rows",
+        "M2 3.5h.6M2 8h.6M2 12.5h.6M6 3.5h8M6 8h8M6 12.5h8",
+        true,
+    ),
+    (
+        "disc",
+        concat!(
+            "M14.4 8a6.4 6.4 0 1 1-12.8 0 6.4 6.4 0 1 1 12.8 0",
+            "M9.5 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0M4 8a4 4 0 0 1 4-4"
+        ),
+        true,
+    ),
+    (
+        "calendar",
+        concat!(
+            "M3 3h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+            "M5 1.5v3M11 1.5v3M2 6.7h12M6 10.3h4M8 8.3v4"
+        ),
+        true,
+    ),
+    (
+        "recent",
+        "M2 2v4h4M2 6a6.1 6.1 0 1 1 .4 5M8 4.8V8l2.4 1.6",
+        true,
+    ),
+    (
+        "person",
+        "M11 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M2.5 14a5.7 4.2 0 0 1 11 0",
+        true,
+    ),
+    ("rating", STAR, true),
+    (
+        "release",
+        "M2 2h12v12H2zM11.5 8a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M8 8h.1",
+        true,
+    ),
+    ("sort-down", "M2.5 5.5h11L8 11.5z", false),
+    ("plays", "M2 6v4M5 3v10M8 1.5v13M11 4v8M14 6v4", true),
+    ("added", "M2.5 8h11M8 2.5v11", true),
     ("play", "M4 2.2v11.6L13.5 8z", false),
     ("pause", "M3.5 2.5h3.2v11H3.5zM9.3 2.5h3.2v11H9.3z", false),
     ("previous", "M2.5 3h1.8v10H2.5zM13.5 3v10L5.5 8z", false),
