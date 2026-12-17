@@ -1617,8 +1617,8 @@ impl Core {
                     } else {
                         (method, params, None)
                     };
-                let answer = self.call_player(target, routed_method, routed_params).await;
-                Self::finish_player_call(answer, fallback_err)
+                self.call_player(target, routed_method, routed_params, fallback_err)
+                    .await
             }
             Routed::Local(MethodId::CurationLookup, _, params) => {
                 run_async::<methods::CurationLookup, _>(params, |p| {
@@ -1756,19 +1756,6 @@ impl Core {
         Ok(Routed::Local(method_id, external, params))
     }
 
-    fn finish_player_call(
-        answer: Result<Value, RpcError>,
-        fallback_err: Option<RpcError>,
-    ) -> Result<Value, RpcError> {
-        if let Err(ref err) = answer
-            && routed_source::is_query_session_closed_fallback(err)
-            && let Some(hub_err) = fallback_err
-        {
-            return Err(hub_err);
-        }
-        answer
-    }
-
     fn check_call(
         &self,
         session: &Session,
@@ -1892,8 +1879,7 @@ impl Core {
                 let rt = rt()?;
                 let (routed_method, routed_params, fallback_err) =
                     self.prepare_player_call(target, method, params)?;
-                let answer = rt.block_on(self.call_player(target, routed_method, routed_params));
-                Self::finish_player_call(answer, fallback_err)
+                rt.block_on(self.call_player(target, routed_method, routed_params, fallback_err))
             }
             Routed::Local(method_id, external, params) => {
                 self.dispatch_local(session, method_id, external, params)

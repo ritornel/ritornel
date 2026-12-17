@@ -62,7 +62,7 @@ impl SavedQuery {
             .query
             .filter
             .as_ref()
-            .is_some_and(|f| f.predicate.requires_v19())
+            .is_some_and(|f| f.predicate.list_only())
         {
             return Err(Error::Invalid(
                 "this filter cannot be saved in device rules",
@@ -2127,7 +2127,7 @@ mod saved_filter_tests {
     use super::*;
     use ritornel_contract::{FILTER_VERSION, Filter, Predicate};
     #[test]
-    fn a_list_only_filter_cannot_be_saved_even_inside_all() {
+    fn stored_rules_reject_nested_list_only_filters() {
         for predicate in [
             Predicate::Plays {
                 at_least: Some(1),

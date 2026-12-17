@@ -426,6 +426,8 @@ impl Descriptor {
         {
             return;
         }
+        let previous = self.server.role;
+        let old_hub = self.hub_contract_version;
         self.server.revision = event.server.revision;
         self.server.name.clone_from(&event.server.name);
         self.server.role = event.server.role;
@@ -434,6 +436,16 @@ impl Descriptor {
         self.hub_contract_version = event.hub_contract_version;
         self.hub_min_contract_version = event.hub_min_contract_version;
         self.hub_capabilities.clone_from(&event.hub_capabilities);
+        if self.server.contract_version == crate::CONTRACT_VERSION
+            && (previous != self.server.role || old_hub != self.hub_contract_version)
+        {
+            self.server.lists =
+                ListSupport::for_version(if self.server.role == ServerRole::Satellite {
+                    self.hub_contract_version.unwrap_or_default()
+                } else {
+                    self.server.contract_version
+                });
+        }
     }
 }
 

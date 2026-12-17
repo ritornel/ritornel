@@ -383,11 +383,10 @@ pub(crate) fn strict_filter_opt<'de, D: serde::Deserializer<'de>>(
 
 impl Predicate {
     /// New list conditions are read-only. Do not put them in persisted device rules.
-    pub fn requires_v19(&self) -> bool {
+    pub fn list_only(&self) -> bool {
         match self {
-            Self::Plays { .. } | Self::PlayedDuring { .. } | Self::Released { .. } => true,
-            Self::All { of } => of.iter().any(Self::requires_v19),
-            _ => false,
+            Self::All { of } => of.iter().any(Self::list_only),
+            _ => self.name().since() >= 19,
         }
     }
 
@@ -466,6 +465,17 @@ open_enum! {
         Tracks = "tracks",
         /// [`Predicate::All`].
         All = "all",
+    }
+}
+
+impl PredicateName {
+    /// The first contract that accepts this condition in a list.
+    pub const fn since(&self) -> u32 {
+        match self {
+            Self::PlayedDuring | Self::Plays | Self::Released => 19,
+            Self::Unrecognized(_) => u32::MAX,
+            _ => 18,
+        }
     }
 }
 
@@ -1099,15 +1109,7 @@ impl ListSupport {
                 predicates: kind
                     .predicates()
                     .iter()
-                    .filter(|p| {
-                        version >= 19
-                            || !matches!(
-                                p,
-                                PredicateName::PlayedDuring
-                                    | PredicateName::Plays
-                                    | PredicateName::Released
-                            )
-                    })
+                    .filter(|p| p.since() <= version)
                     .cloned()
                     .collect(),
             })

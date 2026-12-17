@@ -100,13 +100,20 @@ pub(super) fn needs_prepare(method: &str) -> bool {
     matches!(method, PlaybackPlay::NAME | QueueEdit::NAME)
 }
 
+/// The resolution error to return when a player cannot replay an old receipt.
+#[derive(Debug)]
+pub(super) struct Fallback {
+    pub error: RpcError,
+    pub needs_v19: bool,
+}
+
 impl Core {
     pub(super) fn prepare_player_call(
         &self,
         target: Id,
         method: &'static str,
         params: Option<Value>,
-    ) -> Result<(&'static str, Option<Value>, Option<RpcError>), RpcError> {
+    ) -> Result<(&'static str, Option<Value>, Option<Fallback>), RpcError> {
         let (key, source, context, action, original) = match method {
             PlaybackPlay::NAME => {
                 self.require_online_player(target)?;
@@ -183,13 +190,17 @@ impl Core {
                     text.as_deref(),
                     start_track_id,
                 );
+                let fallback = |error| Fallback {
+                    error,
+                    needs_v19: filter.as_ref().is_some_and(|f| f.predicate.list_only()),
+                };
                 match resolved {
                     Ok((tracks, _)) if tracks.len() > MAX_QUERY_FROM_HUB => {
                         let too_many = RpcError::new(
                             ErrorCode::Invalid,
                             format!("a remote player accepts at most {MAX_QUERY_FROM_HUB} tracks"),
                         );
-                        return Ok((method, params, Some(too_many)));
+                        return Ok((method, params, Some(fallback(too_many))));
                     }
                     Ok((tracks, query_start)) => make_load(
                         tracks.into_iter().map(Into::into).collect(),
@@ -207,7 +218,7 @@ impl Core {
                     Err(
                         err @ (ListError::NotFound(_)
                         | ListError::Engine(ritornel_engine::Error::HistoryRebuilding)),
-                    ) => return Ok((method, params, Some(list_error(err)))),
+                    ) => return Ok((method, params, Some(fallback(list_error(err))))),
                     Err(error) => return Err(list_error(error)),
                 }
             }

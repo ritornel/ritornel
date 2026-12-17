@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tracing::error;
 
+use super::routed_source::{Fallback, is_query_session_closed_fallback};
 use super::{Core, Stores, link::untrusted_name, lock};
 use crate::session::Session;
 
@@ -40,6 +41,7 @@ struct PeerPlayer {
     #[cfg(feature = "lastfm")]
     sends_now_playing: bool,
     online: Option<Arc<Session>>,
+    contract: u32,
     summary: Option<PlayerSummary>,
 }
 
@@ -91,6 +93,7 @@ impl PeerPlayer {
             #[cfg(feature = "lastfm")]
             sends_now_playing: false,
             online: None,
+            contract: 0,
             summary: None,
         }
     }
@@ -159,7 +162,7 @@ fn server_unreachable(name: &str, since: i64, problem: &str) -> RpcError {
 fn online_player(
     peers: &BTreeMap<Id, PeerPlayer>,
     target: Id,
-) -> Result<(&str, &Arc<Session>), RpcError> {
+) -> Result<(&str, &Arc<Session>, u32), RpcError> {
     let peer = peers.get(&target).filter(|p| p.has_player).ok_or_else(|| {
         RpcError::new(
             ErrorCode::Unsupported,
@@ -171,7 +174,7 @@ fn online_player(
         .online
         .as_ref()
         .ok_or_else(|| unreachable(&peer.name, peer.since_ms, "cannot be reached"))?;
-    Ok((&peer.name, session))
+    Ok((&peer.name, session, peer.contract))
 }
 
 fn online_satellite(
@@ -300,9 +303,16 @@ impl Core {
         target: Id,
         method: &str,
         params: Option<Value>,
+        fallback: Option<Fallback>,
     ) -> Result<Value, RpcError> {
-        self.call_player_within(target, method, params, crate::bounds::PLAYER_CALL_WAIT)
-            .await
+        self.call_player_within(
+            target,
+            method,
+            params,
+            crate::bounds::PLAYER_CALL_WAIT,
+            fallback,
+        )
+        .await
     }
 
     pub(super) async fn call_player_within(
@@ -311,24 +321,41 @@ impl Core {
         method: &str,
         params: Option<Value>,
         within: std::time::Duration,
+        fallback: Option<Fallback>,
     ) -> Result<Value, RpcError> {
         let sent_at = self.clock.now_ms();
         let (name, call) = {
             let peers = lock(&self.players.peers);
-            let (name, session) = online_player(&peers, target)?;
+            let (name, session, version) = online_player(&peers, target)?;
+            // A v18 player cannot parse the original request to check its receipt.
+            // Check the actual session being sent to, including after a reconnect.
+            if version < 19
+                && let Some(Fallback {
+                    error,
+                    needs_v19: true,
+                }) = fallback
+            {
+                return Err(error);
+            }
             let call = session
                 .queue_player_call(method, params)
                 .ok_or_else(|| unreachable(name, sent_at, "cannot be reached"))?;
             (name.to_owned(), call)
         };
-        call.answer_within(within).await.unwrap_or_else(|| {
+        let answer = call.answer_within(within).await.unwrap_or_else(|| {
             let peers = lock(&self.players.peers);
             if let Some(away) = peers.get(&target).filter(|p| p.online.is_none()) {
                 Err(unreachable(&away.name, away.since_ms, "cannot be reached"))
             } else {
                 Err(unreachable(&name, sent_at, "did not answer the call"))
             }
-        })
+        });
+        match (answer, fallback) {
+            (Err(error), Some(fallback)) if is_query_session_closed_fallback(&error) => {
+                Err(fallback.error)
+            }
+            (answer, _) => answer,
+        }
     }
 
     /// Answers a request received on this satellite's verified hub connection.
@@ -605,6 +632,7 @@ impl Core {
             }
         }
         p.newest_session = session.id();
+        p.contract = hello.contract_version;
         p.name = name;
         p.has_player = presence.has_player;
         p.last_seen_at_ms = Some(now);
@@ -1176,6 +1204,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn older_player_does_not_receive_an_unreadable_fallback() {
+        let (core, _scratch) = crate::testing::core();
+        let peer = Id::from_bytes([8; 16]);
+        let session = peer_session(&core, peer);
+        let mut old = hello("Older player");
+        old.contract_version = 18;
+        core.with_stores(|stores| core.hello(stores, &session, &old))
+            .unwrap()
+            .unwrap();
+        let fallback = Fallback {
+            error: RpcError::new(ErrorCode::NotFound, "missing track"),
+            needs_v19: true,
+        };
+        let error = core
+            .call_player(peer, "playback.play", None, Some(fallback))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorCode::NotFound);
+        assert!(session.drain().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_player_has_four_seconds_to_answer_and_only_on_its_own_session() {
         use ritornel_contract::{Frame, Response};
         use serde_json::json;
@@ -1188,7 +1238,7 @@ mod tests {
         announce(&core, &desk, "Desk");
         let start = tokio::time::Instant::now();
         let earliest = core.clock.now_ms();
-        let call = core.call_player(peer, "queue.window", Some(json!({})));
+        let call = core.call_player(peer, "queue.window", Some(json!({})), None);
         let read = async {
             let Some(Frame::Request(request)) = desk.next().await else {
                 panic!("expected a request")

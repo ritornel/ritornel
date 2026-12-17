@@ -1640,7 +1640,7 @@ fn the_most_played_come_first_and_every_order_by_plays_is_total() {
 }
 
 #[test]
-fn lifetime_play_bounds_partition_albums_and_songs() {
+fn lifetime_play_bounds_partition_both_lists() {
     let lib = played_and_rated();
     let never = narrowed(Predicate::Plays {
         at_least: None,
@@ -1674,6 +1674,10 @@ fn lifetime_play_bounds_partition_albums_and_songs() {
     for a in album_rows(&lib, &played) {
         assert!(a.play_count.unwrap() > 0);
     }
+}
+#[test]
+fn release_ranges_match_the_year_on_each_row() {
+    let lib = library(45);
     let releases = narrowed(Predicate::Released {
         from_year: 1990,
         through_year: 1999,
@@ -1686,11 +1690,17 @@ fn lifetime_play_bounds_partition_albums_and_songs() {
             .filter(|a| in_range(a.year))
             .collect::<Vec<_>>()
     );
-    assert!(song_rows(&lib, &releases).iter().all(|t| in_range(t.year)));
+    assert_eq!(
+        song_rows(&lib, &releases),
+        song_rows(&lib, &params(None))
+            .into_iter()
+            .filter(|t| in_range(t.year))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
-fn local_period_counts_survive_paging_and_locate() {
+fn local_period_counts_determine_positions() {
     let lib = played_and_rated();
     let period = |month, at_least| ListParams {
         sort: Some(SortKey::Plays),
@@ -1723,6 +1733,39 @@ fn local_period_counts_survive_paging_and_locate() {
     for album in &albums {
         assert_eq!(months.get(&album.album.id()).copied(), album.play_count);
     }
+    let (queued, start) = lib
+        .store
+        .resolve_playback_query(
+            ritornel_contract::QueryCollection::Tracks,
+            year.sort.clone(),
+            year.filter.as_ref(),
+            None,
+            Some(tracks[1].track_id),
+        )
+        .unwrap();
+    assert_eq!(start, Some(1));
+    assert_eq!(
+        queued,
+        tracks
+            .iter()
+            .map(|s| Id::from(s.track_id))
+            .collect::<Vec<_>>()
+    );
+    let mut by_title = year.clone();
+    by_title.sort = Some(SortKey::Title);
+    for album in album_rows(&lib, &by_title) {
+        assert_eq!(album.play_count, months.get(&album.album.id()).copied());
+    }
+    let mut only_counts = year.clone();
+    only_counts.limit = Some(0);
+    let count = albums_page(&lib, &only_counts);
+    assert_eq!(count.total, albums.len() as u64);
+    assert!(count.items.is_empty());
+    let first = year.filter.clone().unwrap().predicate;
+    let duplicate = narrowed(Predicate::All {
+        of: vec![first.clone(), first],
+    });
+    assert!(lib.store.list_tracks(&duplicate).is_err());
     let twice = period(None, Some(2));
     assert_eq!(
         song_rows(&lib, &twice),

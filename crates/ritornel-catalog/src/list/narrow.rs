@@ -237,7 +237,8 @@ pub(super) fn members(
             if albums {
                 "SELECT tile_key FROM release WHERE listed=1 AND sort_year BETWEEN ?1 AND ?2"
             } else {
-                "SELECT id FROM track WHERE listed=1 AND album_year BETWEEN ?1 AND ?2"
+                "SELECT t.id FROM track t JOIN release r ON r.id=t.release_id
+                 WHERE t.listed=1 AND r.display_year BETWEEN ?1 AND ?2"
             },
             &[from_year, through_year],
         ),
@@ -390,6 +391,48 @@ const ALBUM_ADDED_WITHIN: &str = "SELECT tile_key FROM release
 mod tests {
     use super::ALBUM_ADDED_WITHIN;
     use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn period_counts_each_recording_once_per_tile() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE listener(id);
+             CREATE TABLE entity_successor(entity_id,successor_id,kind);
+             CREATE TABLE release(id,tile_key,listed,display_year,sort_year);
+             CREATE TABLE track(id,release_id,recording_id,filed_title,listed,album_year);
+             CREATE TABLE play_event(recording_id,listener_id,counts,excluded,local_date_ymd);
+             INSERT INTO listener VALUES(1);
+             INSERT INTO release VALUES (1,10,0,1975,1975),(2,10,1,2011,1975),(3,-3,1,2020,2020);
+             INSERT INTO entity_successor VALUES (11,12,'recording');
+             INSERT INTO track VALUES (1,1,11,'first',0,1975),(2,2,12,'next',1,1975),
+                (3,3,12,'also',1,2020),(4,3,13,'another',1,2020);
+             INSERT INTO play_event VALUES (12,1,1,0,20241101),(12,1,1,0,20241130),
+                 (12,1,1,0,20241201),(12,1,1,0,NULL),(12,1,1,1,20241102),
+                 (12,1,0,0,20241105),(12,2,1,0,20241105),(13,1,1,0,20241115);",
+        )
+        .unwrap();
+        let counts = super::period_plays(&conn, true, 2024, Some(11), 1).unwrap();
+        assert_eq!(counts, [(10, 2), (-3, 3)].into());
+        assert_eq!(
+            super::period_plays(&conn, false, 2024, Some(11), 2).unwrap(),
+            [(2, 2), (3, 2)].into()
+        );
+        let released = |kind, year| {
+            super::members(
+                &conn,
+                &kind,
+                &super::Predicate::Released {
+                    from_year: year,
+                    through_year: year,
+                },
+                0,
+            )
+            .unwrap()
+        };
+        assert_eq!(released(super::ListKind::Albums, 1975), [10].into());
+        assert_eq!(released(super::ListKind::Tracks, 2011), [2].into());
+        assert!(released(super::ListKind::Tracks, 1975).is_empty());
+    }
 
     #[test]
     fn album_added_within_uses_covering_index() {

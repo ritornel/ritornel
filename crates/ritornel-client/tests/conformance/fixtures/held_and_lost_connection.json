@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 18,
+  "contractVersion": 19,
   "name": "held_and_lost_connection",
   "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 18,
+              "contractVersion": 19,
               "kind": "cli",
               "minContractVersion": 18,
               "name": "conformance-client",
@@ -32,7 +32,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 18,
+              "contractVersion": 19,
               "imageSizes": [
                 64,
                 96,
@@ -64,6 +64,9 @@
                     "rated_at_least",
                     "added_within",
                     "played_within",
+                    "plays",
+                    "played_during",
+                    "released",
                     "of_kind",
                     "artists",
                     "albums",
@@ -86,6 +89,9 @@
                     "rated_at_least",
                     "added_within",
                     "played_within",
+                    "plays",
+                    "played_during",
+                    "released",
                     "of_kind",
                     "artists",
                     "albums",
@@ -235,7 +241,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 18,
+              "contractVersion": 19,
               "kind": "cli",
               "minContractVersion": 18,
               "name": "conformance-client",
@@ -254,7 +260,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 18,
+              "contractVersion": 19,
               "imageSizes": [
                 64,
                 96,
@@ -286,6 +292,9 @@
                     "rated_at_least",
                     "added_within",
                     "played_within",
+                    "plays",
+                    "played_during",
+                    "released",
                     "of_kind",
                     "artists",
                     "albums",
@@ -308,6 +317,9 @@
                     "rated_at_least",
                     "added_within",
                     "played_within",
+                    "plays",
+                    "played_during",
+                    "released",
                     "of_kind",
                     "artists",
                     "albums",
