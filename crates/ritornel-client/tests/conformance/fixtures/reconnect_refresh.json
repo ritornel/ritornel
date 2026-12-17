@@ -54,9 +54,14 @@
               "lists": [
                 {
                   "kind": "artists",
-                  "predicates": [],
+                  "predicates": [
+                    "plays",
+                    "played_during",
+                    "all"
+                  ],
                   "sorts": [
-                    "name"
+                    "name",
+                    "plays"
                   ]
                 },
                 {
@@ -286,9 +291,14 @@
               "lists": [
                 {
                   "kind": "artists",
-                  "predicates": [],
+                  "predicates": [
+                    "plays",
+                    "played_during",
+                    "all"
+                  ],
                   "sorts": [
-                    "name"
+                    "name",
+                    "plays"
                   ]
                 },
                 {

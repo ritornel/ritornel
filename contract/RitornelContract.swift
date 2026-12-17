@@ -3778,10 +3778,11 @@ public struct ArtistPage: Codable, Hashable, Sendable {
     public var imageId: RitornelID<IDKinds.image>?
     public var libraryRevision: Int64
     public var name: String?
+    public var playCount: Int64?
     public var portrait: Bool
     public var sortName: String?
     public var trackCount: Int64
-    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, portrait: Bool, sortName: String? = nil, trackCount: Int64) {
+    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, playCount: Int64? = nil, portrait: Bool, sortName: String? = nil, trackCount: Int64) {
         self.albumCount = albumCount
         self.artistId = artistId
         self.catalogRevision = catalogRevision
@@ -3789,6 +3790,7 @@ public struct ArtistPage: Codable, Hashable, Sendable {
         self.imageId = imageId
         self.libraryRevision = libraryRevision
         self.name = name
+        self.playCount = playCount
         self.portrait = portrait
         self.sortName = sortName
         self.trackCount = trackCount
@@ -3800,14 +3802,16 @@ public struct ArtistRow: Codable, Hashable, Sendable {
     public var artistId: RitornelID<IDKinds.artist>
     public var imageId: RitornelID<IDKinds.image>?
     public var name: String?
+    public var playCount: Int64?
     public var portrait: Bool
     public var sortName: String?
     public var trackCount: Int64
-    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, imageId: RitornelID<IDKinds.image>? = nil, name: String? = nil, portrait: Bool, sortName: String? = nil, trackCount: Int64) {
+    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, imageId: RitornelID<IDKinds.image>? = nil, name: String? = nil, playCount: Int64? = nil, portrait: Bool, sortName: String? = nil, trackCount: Int64) {
         self.albumCount = albumCount
         self.artistId = artistId
         self.imageId = imageId
         self.name = name
+        self.playCount = playCount
         self.portrait = portrait
         self.sortName = sortName
         self.trackCount = trackCount

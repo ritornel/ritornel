@@ -1098,6 +1098,11 @@ export type ArtistPage = {
    */
   albumCount: number,
   /**
+   * Plays matched to this artist’s credits when filtering or ordering by plays.
+   * A listening period restricts the count to plays dated in that period.
+   */
+  playCount?: number,
+  /**
    * How many songs on those records there are, and loose songs of
    * theirs.
    */
@@ -1135,6 +1140,11 @@ export type ArtistRow = {
    * list shows them.
    */
   albumCount: number,
+  /**
+   * Plays matched to this artist’s credits when filtering or ordering by plays.
+   * A listening period restricts the count to plays dated in that period.
+   */
+  playCount?: number,
   /**
    * How many songs on those records there are, and loose songs of
    * theirs.
@@ -11942,7 +11952,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listPredicates: Record<string, [PredicateName, number][]> = {"albums":[["by_artist",18],["with_artist",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["all",18]],"artists":[],"tracks":[["by_artist",18],["no_record",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["tracks",18],["all",18]]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 
@@ -12120,10 +12130,8 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
     const version = next.role === "satellite"
       ? Math.min(next.contractVersion, next.hubContractVersion ?? MIN_CONTRACT_VERSION)
       : next.contractVersion;
-    next.lists = next.lists.map(list => ({
-      ...list,
-      predicates: listPredicates[list.kind]?.filter(([, since]) => since <= version)
-        .map(([name]) => name) ?? list.predicates,
+    next.lists = (listsByVersion[version] ?? next.lists).map(list => ({
+      kind: list.kind, sorts: [...list.sorts], predicates: [...list.predicates],
     }));
   }
   return next;

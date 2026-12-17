@@ -258,25 +258,51 @@ impl Ordered {
             )?);
         }
         let mut counts = None;
+        let mut lifetime = None;
         for predicate in &plan.narrow {
-            if let Predicate::PlayedDuring {
-                year,
-                month,
-                at_least,
-            } = predicate
-            {
-                let plays = narrow::period_plays(
-                    connection,
-                    plan.kind == ListKind::Albums,
-                    *year,
-                    *month,
-                    at_least.unwrap_or(1),
-                )?;
-                intersect(plays.keys().copied().collect());
-                counts = Some(plays);
-            } else {
-                intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?);
+            match predicate {
+                Predicate::Plays { at_least, at_most } if plan.kind == ListKind::Artists => {
+                    let mut plays = match lifetime.take() {
+                        Some(found) => found,
+                        None => narrow::artist_plays(connection, None)?,
+                    };
+                    let min = u64::from(at_least.unwrap_or(0));
+                    let max = at_most.map_or(u64::MAX, u64::from);
+                    plays.retain(|_, n| (min..=max).contains(n));
+                    lifetime = Some(plays);
+                }
+                Predicate::PlayedDuring {
+                    year,
+                    month,
+                    at_least,
+                } => {
+                    let min = at_least.unwrap_or(1);
+                    let plays = if plan.kind == ListKind::Artists {
+                        let dates = narrow::period_bounds(*year, *month);
+                        let mut plays = narrow::artist_plays(connection, Some(dates))?;
+                        plays.retain(|_, n| *n >= u64::from(min));
+                        plays
+                    } else {
+                        narrow::period_plays(
+                            connection,
+                            plan.kind == ListKind::Albums,
+                            *year,
+                            *month,
+                            min,
+                        )?
+                    };
+                    intersect(plays.keys().copied().collect());
+                    counts = Some(plays);
+                }
+                _ => intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?),
             }
+        }
+        if let Some(plays) = lifetime {
+            intersect(plays.keys().copied().collect());
+            counts.get_or_insert(plays);
+        } else if plan.kind == ListKind::Artists && counts.is_none() && plan.sort == SortKey::Plays
+        {
+            counts = Some(narrow::artist_plays(connection, None)?);
         }
         if let Some(needle) = &plan.text {
             intersect(narrow::text_members(connection, &plan.kind, needle)?);
@@ -289,7 +315,9 @@ impl Ordered {
             if let Some(keys) = members {
                 plays.retain(|key, _| keys.contains(key));
             }
-            let (table, key, ties) = if plan.kind == ListKind::Albums {
+            let (table, key, ties) = if plan.kind == ListKind::Artists {
+                ("artist", "id", "filed_name,id")
+            } else if plan.kind == ListKind::Albums {
                 (
                     "release",
                     "tile_key",

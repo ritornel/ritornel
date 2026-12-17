@@ -33,7 +33,7 @@ impl ListKind {
     pub const fn sorts(&self) -> &'static [SortKey] {
         match self {
             Self::Unrecognized(_) => &[],
-            Self::Artists => &[SortKey::Name],
+            Self::Artists => &[SortKey::Name, SortKey::Plays],
             Self::Albums => &[
                 SortKey::Artist,
                 SortKey::Title,
@@ -49,7 +49,12 @@ impl ListKind {
     /// The predicates a filter on a list of this kind may use.
     pub const fn predicates(&self) -> &'static [PredicateName] {
         match self {
-            Self::Artists | Self::Unrecognized(_) => &[],
+            Self::Unrecognized(_) => &[],
+            Self::Artists => &[
+                PredicateName::Plays,
+                PredicateName::PlayedDuring,
+                PredicateName::All,
+            ],
             Self::Albums => &[
                 PredicateName::ByArtist,
                 PredicateName::WithArtist,
@@ -115,8 +120,8 @@ open_enum! { in_params
         /// [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it
         /// is refused as `invalid`.
         Discography = "discography",
-        /// Records and tracks: by plays that count, most first. A track has its
-        /// recording's, and a record all its tracks'.
+        /// By counted plays, most first. A track has its recording's plays, a
+        /// record those of its recordings, an artist those of their credited songs.
         Plays = "plays",
     }
 }
@@ -197,6 +202,7 @@ pub enum Predicate {
     },
     /// Lifetime counted plays, including those with no date. Zero means never played.
     /// On records, count a play once per tile containing its recording.
+    /// On artists, count it once for each credited library artist.
     #[cfg_attr(test, schemars(extend("x-ritornel-since" = 19)))]
     Plays {
         /// Inclusive lower bound. Supply at least one bound.
@@ -892,6 +898,10 @@ pub struct ArtistRow {
     /// How many records name them in their credit, counted as the Albums
     /// list shows them.
     pub album_count: u64,
+    /// Plays matched to this artist’s credits when filtering or ordering by plays.
+    /// A listening period restricts the count to plays dated in that period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
     /// How many songs on those records there are, and loose songs of
     /// theirs.
     pub track_count: u64,
@@ -1131,11 +1141,17 @@ impl ListSupport {
             .iter()
             .map(|kind| Self {
                 kind: kind.clone(),
-                sorts: kind.sorts().to_vec(),
+                sorts: if *kind == ListKind::Artists && version < 19 {
+                    vec![SortKey::Name]
+                } else {
+                    kind.sorts().to_vec()
+                },
                 predicates: kind
                     .predicates()
                     .iter()
-                    .filter(|p| p.since() <= version)
+                    .filter(|p| {
+                        p.since() <= version && (*kind != ListKind::Artists || version >= 19)
+                    })
                     .cloned()
                     .collect(),
             })
@@ -1254,7 +1270,11 @@ mod tests {
     fn every_kind_names_its_sorts_and_the_first_is_its_default() {
         let support = ListSupport::all();
         assert_eq!(support.len(), 3);
-        assert_eq!(support[0].sorts, [SortKey::Name]);
+        assert_eq!(support[0].sorts, [SortKey::Name, SortKey::Plays]);
+        assert!(support[0].predicates.contains(&PredicateName::PlayedDuring));
+        let old = ListSupport::for_version(18);
+        assert_eq!(old[0].sorts, [SortKey::Name]);
+        assert!(old[0].predicates.is_empty());
         assert_eq!(support[1].sorts[0], SortKey::Artist);
         assert_eq!(
             support[2].predicates,

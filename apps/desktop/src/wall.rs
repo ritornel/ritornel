@@ -3880,6 +3880,7 @@ mod tests {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
                 ArtistRow {
+                    play_count: None,
                     artist_id: Id::from_bytes(id).into(),
                     name: Some(format!("Invented Artist {index:04}")),
                     sort_name: None,

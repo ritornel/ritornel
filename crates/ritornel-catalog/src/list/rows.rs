@@ -176,6 +176,7 @@ pub(super) fn artists(
                 })
             };
             Some(ArtistRow {
+                play_count: None,
                 artist_id: (*artist_id).into(),
                 name: name.clone(),
                 sort_name: sort_name.clone(),

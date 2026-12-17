@@ -862,6 +862,12 @@
               "description": "Their name, as displayed. Omitted until the library has one.",
               "type": "string"
             },
+            "playCount": {
+              "description": "Plays matched to this artist’s credits when filtering or ordering by plays. A listening period restricts the count to plays dated in that period.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "portrait": {
               "description": "Whether `imageId` is their portrait, not a cover.",
               "type": "boolean"
@@ -911,6 +917,12 @@
             "name": {
               "description": "Their name, as displayed. Omitted until the library has one.",
               "type": "string"
+            },
+            "playCount": {
+              "description": "Plays matched to this artist’s credits when filtering or ordering by plays. A listening period restricts the count to plays dated in that period.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "portrait": {
               "description": "Whether `imageId` is their portrait, not a cover.",
@@ -11056,7 +11068,7 @@
               "type": "object"
             },
             {
-              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording.",
+              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording. On artists, count it once for each credited library artist.",
               "properties": {
                 "atLeast": {
                   "description": "Inclusive lower bound. Supply at least one bound.",
@@ -13479,7 +13491,7 @@
                 },
                 {
                   "const": "plays",
-                  "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
+                  "description": "By counted plays, most first. A track has its recording's plays, a record those of its recordings, an artist those of their credited songs.",
                   "type": "string"
                 }
               ]
@@ -20087,7 +20099,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording.",
+              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording. On artists, count it once for each credited library artist.",
               "properties": {
                 "atLeast": {
                   "description": "Inclusive lower bound. Supply at least one bound.",
@@ -21414,7 +21426,7 @@
             },
             {
               "const": "plays",
-              "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
+              "description": "By counted plays, most first. A track has its recording's plays, a record those of its recordings, an artist those of their credited songs.",
               "type": "string"
             }
           ]

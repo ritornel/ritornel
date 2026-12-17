@@ -38,7 +38,8 @@
 # Filter transitions, linked hub support and count layout add 16 desktop lines and 7 icon lines.
 # Size-specific artwork misses and the grid fallback add 24 desktop lines.
 # Filter strip spacing and responsive artwork add 27 desktop lines.
-max_shipped_loc = 185597
+# Artist listening queries and version-aware list support add 72 lines.
+max_shipped_loc = 185669
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

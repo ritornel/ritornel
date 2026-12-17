@@ -153,7 +153,9 @@ impl Catalog {
 
     /// Reads one stateless page of artists matching `params`.
     pub fn list_artists(&self, params: &ListParams) -> Result<Page<ArtistRow>, ListError> {
-        self.list_page(ListKind::Artists, params, rows::artists, |_, _| {})
+        self.list_page(ListKind::Artists, params, rows::artists, |artist, n| {
+            artist.play_count = Some(n)
+        })
     }
 
     /// Reads one stateless page of albums matching `params`.
