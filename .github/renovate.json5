@@ -30,6 +30,11 @@
       registryUrls: ["https://prefix.dev/conda-forge/"],
     },
     { matchManagers: ["github-actions"], groupName: "actions" },
+    // NFKC folding keeps identity keys and history matching, under
+    // NORMALIZER_VERSION and GROUPER_VERSION, and a release with newer
+    // Unicode data, patch or not, folds some characters differently: its
+    // move raises those versions and rebuilds what they derive.
+    { matchPackageNames: ["unicode-normalization"], dependencyDashboardApproval: true },
     // Breaking releases held until something else moves, on the dashboard
     // until then. Patch releases still come.
     {
