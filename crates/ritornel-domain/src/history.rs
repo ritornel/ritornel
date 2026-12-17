@@ -870,7 +870,7 @@ pub fn start_of_day_ms(date: i64, name: &str) -> Option<i64> {
         i8::try_from(date % 100).ok()?,
     );
     let day = jiff::civil::Date::new(year, month, day).ok()?;
-    let start = day.to_zoned(zone).ok()?.start_of_day().ok()?;
+    let start = day.to_zoned_datetime(zone).ok()?.start_of_day().ok()?;
     Some(start.timestamp().as_millisecond())
 }
 
@@ -900,7 +900,7 @@ pub fn says_nothing(name: &str) -> bool {
 pub fn local_time(utc_ms: i64, name: &str) -> Option<LocalTime> {
     let zone = zone(name)?;
     let instant = Timestamp::from_millisecond(utc_ms).ok()?;
-    let zoned = instant.to_zoned(zone);
+    let zoned = instant.to_zoned_datetime(zone);
     let date = zoned.date();
     let (year, month, day) = (
         i64::from(date.year()),
@@ -1059,9 +1059,9 @@ const MAX_DEVICE_ELAPSED_MS: i64 = 24 * 60 * 60 * 1000;
 pub fn wall_instant(wall_s: i64, name: &str) -> Option<i64> {
     let civil = Timestamp::from_second(wall_s)
         .ok()?
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .datetime();
-    let zoned = civil.to_zoned(zone(name)?).ok()?;
+    let zoned = civil.to_zoned_datetime(zone(name)?).ok()?;
     Some(zoned.timestamp().as_millisecond())
 }
 
@@ -1071,9 +1071,9 @@ pub fn wall_instant(wall_s: i64, name: &str) -> Option<i64> {
 fn wall_instants(wall_s: i64, name: &str) -> Option<(i64, Option<i64>)> {
     let civil = Timestamp::from_second(wall_s)
         .ok()?
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .datetime();
-    let ambiguous = zone(name)?.to_ambiguous_zoned(civil);
+    let ambiguous = zone(name)?.to_ambiguous_zoned_datetime(civil);
     match ambiguous.offset() {
         jiff::tz::AmbiguousOffset::Fold { .. } => {
             let earlier = ambiguous
@@ -1174,9 +1174,9 @@ pub fn device_clock_skew_ms(
             let wall_s = device_ms.div_euclid(1000);
             let civil = Timestamp::from_second(wall_s)
                 .ok()?
-                .to_zoned(TimeZone::UTC)
+                .to_zoned_datetime(TimeZone::UTC)
                 .datetime();
-            let ambiguous = tz.to_ambiguous_zoned(civil);
+            let ambiguous = tz.to_ambiguous_zoned_datetime(civil);
             match ambiguous.offset() {
                 jiff::tz::AmbiguousOffset::Fold { .. } => {
                     let near = host_ms.saturating_sub(sub_ms);

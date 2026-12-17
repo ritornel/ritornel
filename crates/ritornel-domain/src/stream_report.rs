@@ -90,7 +90,7 @@ fn row(years: &mut BTreeMap<i32, ImportYear>, year: i32) -> &mut ImportYear {
 /// The year an instant falls in, in UTC.
 fn year(ms: i64) -> i32 {
     Timestamp::from_millisecond(ms)
-        .map(|at| i32::from(at.to_zoned(TimeZone::UTC).year()))
+        .map(|at| i32::from(at.to_zoned_datetime(TimeZone::UTC).year()))
         .unwrap_or(0)
 }
 
