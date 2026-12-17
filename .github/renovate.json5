@@ -13,8 +13,22 @@
   rangeStrategy: "replace",
 
   packageRules: [
-    // The Linux patch in apps/desktop/Cargo.toml follows these releases.
-    { matchPackageNames: ["gpui-pre", "gpui-pre-platform"], groupName: "GPUI" },
+    // The Linux patch in apps/desktop/Cargo.toml follows these releases, so a
+    // bump also moves its `[patch.crates-io]` rev to a new patched tag of
+    // ritornel/gpui. A pull request from Renovate cannot, and would fail
+    // `scripts/desktop.sh check`: the update waits on the dashboard instead.
+    {
+      matchPackageNames: ["gpui-pre", "gpui-pre-platform"],
+      groupName: "GPUI",
+      dependencyDashboardApproval: true,
+    },
+    // mise takes a conda tool from conda-forge unless told otherwise, and
+    // Renovate needs that channel to find it.
+    {
+      matchManagers: ["mise"],
+      matchDatasources: ["conda"],
+      registryUrls: ["https://prefix.dev/conda-forge/"],
+    },
     { matchManagers: ["github-actions"], groupName: "actions" },
   ],
 }
