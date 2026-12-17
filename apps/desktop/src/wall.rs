@@ -185,7 +185,7 @@ impl WallKind {
                 preferences
                     .layouts
                     .get(self.name())
-                    .is_some_and(|label| label == s.label())
+                    .is_some_and(|label| label == s.id())
             })
             .unwrap_or(if self == Self::Songs {
                 Style::List
@@ -1074,7 +1074,7 @@ impl Wall {
         remembered.wall = self.kind.name().to_owned();
         remembered
             .layouts
-            .insert(self.kind.name().into(), self.style.label().into());
+            .insert(self.kind.name().into(), self.style.id().into());
         match self.kind {
             WallKind::Albums => remembered.albums_sort = self.order.id.to_owned(),
             WallKind::Songs => remembered.songs_sort = self.order.id.to_owned(),
@@ -1095,6 +1095,7 @@ impl Wall {
         if let Choice::Display(style) = choice {
             if self.kind.styles().contains(style) && self.style != *style {
                 self.style = *style;
+                self.visit_serial += 1;
                 self.elastic.reset();
                 cx.notify();
             }
@@ -1214,6 +1215,15 @@ impl Wall {
         // The wall behind this page already follows catalog changes.
         if self.visit_serial == visit.serial {
             return;
+        }
+        // A grid line can hold several list rows. Apply the anchor in its
+        // original layout rather than rounding it to the start of this line.
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.style != visit.style)
+        {
+            self.layout = None;
         }
         self.style = visit.style;
         if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
@@ -2604,7 +2614,9 @@ impl Wall {
         theme::flush_soft(window, cx);
         // Three seconds at rest, the covers held come down to about two screens.
         if !self.motion.moving(started, Duration::from_secs(3)) && self.fling.is_none() {
-            let screen = (viewport / 219. + 1.) * (width / 168.);
+            let screen = self.layout.as_ref().map_or(1., |layout| {
+                (viewport / layout.pitch + 1.) * layout.columns as f32
+            });
             let keep = (screen * 2.) as usize * (px_size as usize).pow(2) * 4;
             let frame = self.frame;
             self.covers.trim(frame, keep, window, cx);
@@ -2818,7 +2830,7 @@ impl Wall {
                                         .absolute()
                                         .top(px(y))
                                         .left(px(gutter))
-                                        .child(songs::unread(index, layout.width))
+                                        .child(songs::unread(index, layout.width, self.style))
                                         .into_any_element(),
                                 ),
                             }
@@ -2834,7 +2846,7 @@ impl Wall {
                     let entered = visible && !self.seen.contains(&index);
                     let mut shown = false;
                     let element = match &row {
-                        None if self.style.list() => songs::unread(index, layout.width),
+                        None if self.style.list() => songs::unread(index, layout.width, self.style),
                         None => placeholder(index, side).into_any_element(),
                         Some(row) => {
                             let cover = row.art.and_then(|art| {
@@ -3357,7 +3369,14 @@ impl Wall {
                     let handle = window.window_handle();
                     let at = event.position();
                     cx.spawn(async move |wall, cx| {
-                        let index = crate::platform::pop_up_menu(handle, items, None, at, cx).await;
+                        let checked = items.iter().position(|item| {
+                            matches!(
+                                item,
+                                crate::platform::MenuItem::Action { checked: true, .. }
+                            )
+                        });
+                        let index =
+                            crate::platform::pop_up_menu(handle, items, checked, at, cx).await;
                         let _ = wall.update(cx, |wall, cx| {
                             if serial != wall.visit_serial {
                                 return;
@@ -4557,7 +4576,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn song_jump_opens_the_exact_track_on_a_distant_page(cx: &mut gpui::TestAppContext) {
+    fn song_jump_reads_a_distant_page_and_opens_the_exact_track(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         *fake
             .locate_index
@@ -4697,6 +4716,34 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         assert!(cx.debug_bounds("library-filters").is_none());
         assert!(cx.debug_bounds("filter-done").is_none());
+    }
+
+    #[gpui::test]
+    fn returning_from_grid_preserves_a_list_anchor_inside_a_grid_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        wall.update(cx, |w, cx| w.edit(&Choice::Display(Style::List), cx));
+        draw(&wall, &fake, 1, cx);
+        let original = wall.update(cx, |w, cx| {
+            w.jump(503);
+            let saved = w.leave();
+            w.edit(&Choice::Display(Style::CompactGrid), cx);
+            saved
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| w.restore(&original, cx));
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, _| {
+            assert_eq!(w.style, Style::List);
+            assert_eq!(w.top, original.top);
+            assert_eq!(
+                w.anchor().map(|a| a.subject),
+                original.anchor.map(|a| a.subject)
+            );
+        });
     }
 
     #[gpui::test]

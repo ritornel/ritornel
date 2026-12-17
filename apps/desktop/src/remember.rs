@@ -27,6 +27,7 @@ pub(crate) struct Remembered {
     pub albums_sort: String,
     /// Songs keep a separate order by title, album or play count.
     pub songs_sort: String,
+    /// Layout IDs keyed by collection, independent of menu labels.
     pub layouts: std::collections::BTreeMap<String, String>,
     /// Whether the large letters stand in their lane beside the walls.
     pub letters: bool,
@@ -149,7 +150,7 @@ fn written(remembered: &Remembered) -> Value {
         "wall": remembered.wall,
         "albumsSort": remembered.albums_sort,
         "songsSort": remembered.songs_sort,
-        "layouts":remembered.layouts,
+        "layouts": remembered.layouts,
         "letters": remembered.letters,
         "settingsSection": remembered.settings_section,
         "playOn": remembered.play_on,
@@ -291,8 +292,8 @@ mod tests {
         let mut remembered = Remembered::default();
         remembered
             .layouts
-            .insert("artists".into(), "Compact grid".into());
-        remembered.layouts.insert("albums".into(), "List".into());
+            .insert("artists".into(), "compactGrid".into());
+        remembered.layouts.insert("albums".into(), "list".into());
         assert_eq!(read_from(&written(&remembered)), remembered);
     }
 

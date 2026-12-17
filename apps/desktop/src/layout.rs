@@ -16,6 +16,15 @@ pub(crate) enum Style {
 }
 
 impl Style {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::CompactGrid => "compactGrid",
+            Self::List => "list",
+            Self::CompactList => "compactList",
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Grid => "Grid",

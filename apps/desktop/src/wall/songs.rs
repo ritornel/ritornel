@@ -264,10 +264,10 @@ impl Wall {
     }
 }
 
-pub(super) fn unread(index: usize, width: f32) -> AnyElement {
+pub(super) fn unread(index: usize, width: f32, style: Style) -> AnyElement {
     div()
         .w(px(width))
-        .h(px(42.))
+        .h(px(style.row_height()))
         .flex()
         .items_center()
         .gap(px(12.))
