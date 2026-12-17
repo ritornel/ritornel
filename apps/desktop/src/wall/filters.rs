@@ -77,6 +77,13 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    /// One upper bound per result set. Replaying a track can move its last play
+    /// past the previous bound, so a fresh result set needs a fresh clock.
+    pub(super) fn refreshed(mut self, now: i64) -> Self {
+        self.at = self.at.map(|_| now);
+        self
+    }
+
     pub(super) fn instant(self) -> Option<i64> {
         self.at
     }
@@ -135,23 +142,44 @@ impl Rules {
 #[derive(Default)]
 pub(super) struct Counts {
     pub(super) values: HashMap<Rules, u64>,
-    pending: HashSet<Rules>,
+    pending: HashSet<(u64, Rules)>,
+    queued: Vec<Rules>,
+    wanted: HashSet<Rules>,
     generation: u64,
 }
 impl Counts {
     pub(super) fn clear(&mut self) {
         self.generation += 1;
-        self.pending.clear();
+        self.queued.clear();
+        self.wanted.clear();
         self.values.clear();
     }
 }
 
 impl Wall {
+    pub(crate) fn filter_typing(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.filter_search
+            .as_ref()
+            .is_some_and(|(field, _)| field.read(cx).focused(window))
+    }
+
+    pub(crate) fn close_filters(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.filters_open {
+            return false;
+        }
+        self.toggle_filters(cx);
+        true
+    }
+
+    pub(super) fn available(&self) -> bool {
+        !self.failed && self.net.as_ref().is_some_and(|n| n.holds)
+    }
+
     pub(super) fn tracks_changes(&self) -> bool {
         self.kind == WallKind::Songs || self.rules.live() || self.filters_open
     }
     pub(super) fn panel_height(&self) -> f32 {
-        if self.failed {
+        if !self.available() {
             return 0.;
         }
         let mut height = if self.kind == WallKind::Songs && self.total > 0 {
@@ -177,6 +205,7 @@ impl Wall {
                 self.count_types(cx);
             }
         } else {
+            self.counts.queued.clear();
             self.filter_search = None;
             cx.emit(Choice::Focus);
         }
@@ -189,68 +218,71 @@ impl Wall {
         if !self.filters_open || !self.open {
             return;
         }
-        let Some(net) = &self.net else { return };
-        let wanted: HashSet<_> = GROUPS
+        let counts = &mut self.counts;
+        counts.wanted = GROUPS
             .iter()
             .flat_map(|(_, choices)| choices.iter())
             .map(|&rule| self.rules.change(rule, true, self.panel_time))
             .collect();
-        self.counts.values.retain(|rules, _| wanted.contains(rules));
-        let missing: Vec<_> = wanted
-            .into_iter()
-            .filter(|rules| {
-                !self.counts.values.contains_key(rules) && self.counts.pending.insert(*rules)
+        counts
+            .values
+            .retain(|rules, _| counts.wanted.contains(rules));
+        counts.queued = counts
+            .wanted
+            .iter()
+            .filter(|rule| {
+                !counts.values.contains_key(rule)
+                    && !counts.pending.contains(&(counts.generation, **rule))
             })
+            .copied()
             .collect();
-        if missing.is_empty() {
-            return;
-        }
+        self.pump_counts(cx);
+    }
+
+    fn pump_counts(&mut self, cx: &mut Context<Self>) {
+        let Some(net) = &self.net else { return };
         let kind = self.kind;
-        let generation = self.counts.generation;
-        let client = net.client.clone();
-        let read = net.rt().spawn(async move {
-            futures::stream::iter(missing)
-                .map(|rules| {
-                    let client = client.clone();
-                    async move {
-                        let sort = if kind == WallKind::Songs {
-                            SortKey::Title
-                        } else {
-                            SortKey::Artist
-                        };
-                        (
-                            rules,
-                            rules.query(kind, sort).list(&client, 0, 0, false).await,
-                        )
-                    }
-                })
-                .buffer_unordered(3)
-                .collect::<Vec<_>>()
-                .await
-        });
-        cx.spawn(async move |this, cx| {
-            let rows = read.await;
-            let _ = this.update(cx, |wall, cx| {
-                if wall.counts.generation != generation {
-                    return;
-                }
-                let Ok(rows) = rows else {
-                    wall.counts.pending.clear();
-                    return;
-                };
-                for (rules, result) in rows {
-                    wall.counts.pending.remove(&rules);
-                    if let Ok(page) = result
-                        && page.catalog_revision == wall.revision
-                        && (!rules.live() || page.library_revision == wall.library_revision)
+        while self.filters_open && self.open && self.counts.pending.len() < 3 {
+            let Some(rules) = self.counts.queued.pop() else {
+                break;
+            };
+            let key = (self.counts.generation, rules);
+            self.counts.pending.insert(key);
+            let client = net.client.clone();
+            let sort = if kind == WallKind::Songs {
+                SortKey::Title
+            } else {
+                SortKey::Artist
+            };
+            let read = net
+                .rt()
+                .spawn(async move { rules.query(kind, sort).list(&client, 0, 0, false).await });
+            cx.spawn(async move |this, cx| {
+                let result = read.await;
+                let _ = this.update(cx, |wall, cx| {
+                    wall.counts.pending.remove(&key);
+                    if key.0 == wall.counts.generation
+                        && wall.counts.wanted.contains(&rules)
+                        && let Ok(Ok(page)) = result
                     {
-                        wall.counts.values.insert(rules, page.total);
+                        if page.catalog_revision == wall.revision
+                            && (!rules.live() || page.library_revision == wall.library_revision)
+                        {
+                            wall.counts.values.insert(rules, page.total);
+                            cx.notify();
+                        } else if wall.open
+                            && wall.replacing.is_none()
+                            && (page.catalog_revision > wall.revision
+                                || page.library_revision > wall.library_revision)
+                        {
+                            wall.schedule_replace(cx);
+                        }
                     }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    wall.pump_counts(cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn search_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -278,29 +310,36 @@ impl Wall {
         let edge = gutter(width);
         let mut panel = div();
         if self.rules.active().next().is_some() {
-            panel = panel.child(div().h(px(TERMS)).px(px(edge)).flex().gap(px(6.)).children(
-                self.rules.active().map(|rule| {
-                    let text = rule.term();
-                    div()
-                        .id(SharedString::from(format!("remove-{text}")))
-                        .keyboard_button(format!("Remove {text}"), theme::focus_ring())
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .px(px(8.))
-                        .h(px(26.))
-                        .bg(theme::fill())
-                        .rounded(px(6.))
-                        .text_size(px(13.))
-                        .hover(theme::hovered_on_fill)
-                        .active(theme::pressed)
-                        .child(text)
-                        .child(crate::icons::icon("close", 11., theme::dim()))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
-                        )
-                }),
-            ));
+            panel = panel.child(
+                div()
+                    .h(px(TERMS))
+                    .px(px(edge))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .gap(px(6.))
+                    .children(self.rules.active().map(|rule| {
+                        let text = rule.term();
+                        div()
+                            .id(SharedString::from(format!("remove-{text}")))
+                            .keyboard_button(format!("Remove {text}"), theme::focus_ring())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .px(px(8.))
+                            .h(px(26.))
+                            .bg(theme::fill())
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .hover(theme::hovered_on_fill)
+                            .active(theme::pressed)
+                            .child(text)
+                            .child(crate::icons::icon("close", 11., theme::dim()))
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
+                            )
+                    })),
+            );
         }
         if self.filters_open {
             panel = panel.child(self.filters(edge, cx));
@@ -320,6 +359,15 @@ impl Wall {
         let mut groups = div().flex().gap(px(22.)).h(px(156.));
         let mut results = false;
         for (name, choices) in GROUPS {
+            let matches = |label: &str| {
+                format!("{name} {label}")
+                    .to_lowercase()
+                    .contains(needle.trim())
+            };
+            if !choices.iter().any(|rule| matches(&rule.label())) {
+                groups = groups.child(div().flex_1());
+                continue;
+            }
             let mut group = div().flex_1().min_w_0().child(
                 div()
                     .pl(px(8.))
@@ -330,7 +378,7 @@ impl Wall {
             for &rule in choices {
                 let label = rule.label();
                 let description = format!("{name} {label}");
-                if !description.to_lowercase().contains(needle.trim()) {
+                if !matches(&label) {
                     continue;
                 }
                 results = true;
@@ -365,7 +413,14 @@ impl Wall {
                         .when(active, |b| {
                             b.child(crate::icons::icon("check", 12., theme::ink()))
                         })
-                        .children(count.map(|n| div().text_color(theme::dim()).child(n)))
+                        .children(count.map(|n| {
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_features(crate::bar::tabular())
+                                .text_color(theme::dim())
+                                .child(n)
+                        }))
                         .on_click(
                             cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
                         ),
@@ -374,7 +429,11 @@ impl Wall {
             groups = groups.child(group);
         }
         if !results {
-            groups = div().h(px(156.)).child("No matching filters");
+            groups = div()
+                .h(px(156.))
+                .pl(px(8.))
+                .text_color(theme::dim())
+                .child("No matching filters");
         }
         let search = if let Some((field, _)) = &self.filter_search {
             div()
@@ -383,7 +442,21 @@ impl Wall {
                 .px(px(8.))
                 .bg(theme::fill())
                 .rounded(px(6.))
-                .child(field.clone())
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(field.clone()))
+                .child(
+                    crate::button::icon_button(
+                        "clear-filter-search",
+                        "close",
+                        "Close filter search",
+                    )
+                    .on_click(cx.listener(|wall, _, _, cx| {
+                        wall.filter_search = None;
+                        cx.emit(Choice::Focus);
+                        cx.notify();
+                    })),
+                )
                 .into_any_element()
         } else {
             Button::new("find-filter", "Find a filter", Role::Quiet)
@@ -396,7 +469,7 @@ impl Wall {
             .h(px(PANEL))
             .mx(px(edge))
             .pt(px(6.))
-            .border_y_1()
+            .border_t_1()
             .border_color(theme::line())
             .text_size(px(13.))
             .child(groups)
@@ -428,6 +501,19 @@ impl Wall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_after_a_query_uses_a_new_upper_bound() {
+        let old = Rules::default().toggle(Played(30), 123);
+        assert_eq!(old.instant(), Some(123));
+        let fresh = old.refreshed(999);
+        assert_eq!(fresh.instant(), Some(999));
+        assert_eq!(old.filter(), fresh.filter());
+        assert_eq!(
+            fresh.toggle(Played(30), 999).refreshed(1000).instant(),
+            None
+        );
+    }
+
     #[test]
     fn a_choice_replaces_only_its_group() {
         let ep = Type(RecordType::Ep);

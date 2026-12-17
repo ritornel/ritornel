@@ -131,7 +131,9 @@ pub(crate) struct Visit {
 
 impl Visit {
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.order == other.order && self.rules == other.rules
+        self.kind == other.kind
+            && self.order == other.order
+            && self.rules.active().eq(other.rules.active())
     }
 }
 
@@ -1077,7 +1079,9 @@ impl Wall {
             _ => return,
         };
         let panel = self.filters_open;
+        let search = self.filter_search.take();
         self.leave();
+        self.filter_search = search;
         self.reset(self.kind, order);
         self.rules = rules;
         self.filters_open = panel;
@@ -1842,7 +1846,9 @@ impl Wall {
             .anchor()
             .map_or((0, None, 0.), |a| (a.index, Some(a.subject), a.screen));
         let client = Arc::clone(&net.client);
-        let query = self.query();
+        let now = crate::away::now_ms();
+        let rules = self.rules.refreshed(now);
+        let query = rules.query(self.kind, self.order.key.clone());
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
@@ -1929,6 +1935,8 @@ impl Wall {
                 if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
                     wall.epoch += 1;
                     let epoch = wall.epoch;
+                    wall.panel_time = now;
+                    wall.rules = rules;
                     wall.total = page.total as usize;
                     wall.songs = songs;
                     wall.sections = page.sections;
@@ -3196,9 +3204,10 @@ impl Wall {
             });
             cx.spawn(async move |wall, cx| {
                 if let Ok(Ok((rev, total))) = read.await {
-                    let _ = wall.update(cx, |wall, _| {
+                    let _ = wall.update(cx, |wall, cx| {
                         if wall.epoch == epoch && wall.revision == rev {
                             wall.totals.insert(kind, total);
+                            cx.notify();
                         }
                     });
                 }
@@ -3216,7 +3225,8 @@ impl Wall {
             enabled,
             count: populated.then(|| self.count()),
             order: (populated && self.kind.orders().len() > 1).then_some(self.order.label),
-            filter: (self.kind != WallKind::Artists
+            filter: (self.available()
+                && self.kind != WallKind::Artists
                 && (populated || active > 0 || self.filters_open))
                 .then_some((active, self.filters_open)),
             panel: self.controls(width, cx),
@@ -4483,9 +4493,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn combined_filters_pin_one_clock_across_reads_and_rating_changes(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn combined_filters_pin_one_clock_per_read(cx: &mut gpui::TestAppContext) {
         use ritornel_contract::{Event, LibraryChange, LibraryEvent};
         let fake = Fake::default();
         let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
@@ -4500,6 +4508,13 @@ mod tests {
         });
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
         draw(&wall, &fake, 1, cx);
+        let first = wall.read_with(cx, |w, _| w.rules.instant());
+        assert!(first.is_some_and(|t| t > 123));
+        let initial_calls = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
         wall.update(cx, |w, _| w.jump(200));
         fake.library_revision.store(2, Ordering::SeqCst);
         link.update(cx, |_, cx| {
@@ -4518,11 +4533,14 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(calls.iter().any(|(name, _)| name == "albums.locate"));
-        for (name, params) in calls
-            .iter()
-            .filter(|(n, p)| n.starts_with("albums.") && p.get("limit") != Some(&json!(0)))
-        {
-            assert_eq!(params.get("asOfAtMs"), Some(&json!(123)), "{name}");
+        let next = wall.read_with(cx, |w, _| w.rules.instant());
+        assert!(next >= first);
+        for (i, (name, params)) in calls.iter().enumerate() {
+            if !name.starts_with("albums.") || params.get("limit") == Some(&json!(0)) {
+                continue;
+            }
+            let cutoff = if i < initial_calls { first } else { next };
+            assert_eq!(params.get("asOfAtMs"), Some(&json!(cutoff)), "{name}");
             assert_eq!(
                 params
                     .pointer("/filter/where/of")
@@ -4531,6 +4549,37 @@ mod tests {
                 Some(3)
             );
         }
+    }
+
+    #[gpui::test]
+    fn filter_search_survives_edits_and_disappears_offline(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let at = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!())
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        wall.update_in(cx, |w, window, cx| {
+            assert!(w.filter_typing(window, cx));
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| f.fill("30", cx));
+            w.edit(&Choice::Filter(Some(Rule::Added(30))), cx);
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            assert_eq!(field.read(cx).text().as_ref(), "30");
+            w.end(cx);
+            assert_eq!(w.panel_height(), 0.);
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(cx.debug_bounds("library-filters").is_none());
+        assert!(cx.debug_bounds("filter-done").is_none());
     }
 
     #[gpui::test]
