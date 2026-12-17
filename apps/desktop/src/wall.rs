@@ -477,7 +477,7 @@ pub(crate) struct Wall {
     /// its page.
     pub selected: Option<Selected>,
     /// The tile whose context menu is open, which wears the ring meanwhile.
-    pub menu_open: Option<usize>,
+    pub menu_open: Option<Subject>,
     /// What has been typed to find a name, and when the last key was.
     typed: String,
     /// What the lozenge says: what was typed, and the name found cut where
@@ -1540,11 +1540,9 @@ impl Wall {
     /// Opens the selection's context menu, under it.
     fn menu_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = viewport_of(window).1;
-        if let Some((row, index, art)) = self.reach(viewport) {
-            self.menu_open = Some(index);
-            cx.notify();
+        if let Some((row, _, art)) = self.reach(viewport) {
             let at = gpui::point(art.origin.x + px(20.), art.origin.y + art.size.height);
-            crate::menu::record_menu(row, at, window, cx);
+            crate::menu::record_menu(self, row, at, window, cx);
         }
     }
 
@@ -2370,11 +2368,6 @@ impl Wall {
                 }
                 None => None,
             };
-            // If Up reveals a different artist, keep the keyboard target unmistakable.
-            let here_ring = here_ring.map(|(id, alpha)| {
-                let other = self.selected.as_ref().is_some_and(|s| s.id != id);
-                (id, if other { alpha * 0.5 } else { alpha })
-            });
             let settling = match self.settling {
                 Some((id, at)) => {
                     let t = (started.saturating_duration_since(at).as_secs_f32() / 0.6).min(1.);
@@ -2539,20 +2532,25 @@ impl Wall {
                                 .art
                                 .and_then(|art| self.covers.colors.get(&art).copied())
                                 .map_or(row.soft, theme::ground);
-                            // The menu temporarily takes the ring from the keyboard.
-                            let selected = match self.menu_open {
-                                Some(at) => at == index,
-                                None => self.selected.as_ref().is_some_and(|s| s.id == row.id),
-                            };
+                            let selected = self.selected.as_ref().map(|s| s.subject);
+                            let ring =
+                                ring_opacity(row.subject, self.menu_open, selected, here_ring);
                             let away = self.away == Some(row.subject);
-                            let here = here_ring
-                                .filter(|(id, _)| *id == row.id && self.menu_open.is_none())
-                                .map_or(0., |(_, alpha)| alpha);
                             let grow = settling
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(1., |(_, scale)| scale);
-                            tile(index, row, ground, cover, selected, here, grow, away, cx)
-                                .into_any_element()
+                            tile(
+                                index,
+                                row,
+                                ground,
+                                cover,
+                                selected == Some(row.subject),
+                                ring,
+                                grow,
+                                away,
+                                cx,
+                            )
+                            .into_any_element()
                         }
                     };
                     if visible && shown {
@@ -3009,6 +3007,21 @@ fn placeholder(index: usize) -> impl IntoElement {
         )
 }
 
+/// Only the menu or keyboard target gets the full ring. Going up to an
+/// artist marks a location briefly without moving keyboard focus there.
+fn ring_opacity(
+    tile: Subject,
+    menu: Option<Subject>,
+    selected: Option<Subject>,
+    here: Option<(Id, f32)>,
+) -> f32 {
+    if menu.or(selected) == Some(tile) {
+        return 1.;
+    }
+    here.filter(|(id, _)| menu.is_none() && tile == Subject::Artist(*id))
+        .map_or(0., |(_, opacity)| opacity * 0.5)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tile(
     index: usize,
@@ -3016,7 +3029,7 @@ fn tile(
     ground: (Hsla, Hsla),
     cover: Option<(Arc<gpui::RenderImage>, f32)>,
     selected: bool,
-    here: f32,
+    ring: f32,
     grow: f32,
     away: bool,
     cx: &mut Context<Wall>,
@@ -3087,8 +3100,6 @@ fn tile(
                 .border_color(gpui::rgba(0x80808024)),
         )
     });
-    // A persistent selection takes over the brief highlight on return.
-    let ring = if selected { 1. } else { here };
     if ring > 0. && !away {
         art = art.child(crate::marks::artwork_ring(radius, ring));
     }
@@ -3145,9 +3156,7 @@ fn tile(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |wall, event: &gpui::MouseDownEvent, window, cx| {
-                wall.menu_open = Some(index);
-                cx.notify();
-                crate::menu::record_menu(Arc::clone(&menu_row), event.position, window, cx);
+                crate::menu::record_menu(wall, Arc::clone(&menu_row), event.position, window, cx);
             }),
         )
 }
@@ -3227,6 +3236,19 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn menu_temporarily_owns_the_focus_ring() {
+        let id = Id::from_bytes([1; 16]);
+        let marked = Subject::Artist(id);
+        let focus = Subject::Artist(Id::from_bytes([2; 16]));
+        let here = Some((id, 1.));
+        assert_eq!(ring_opacity(marked, None, None, here), 0.5);
+        assert_eq!(ring_opacity(focus, None, Some(focus), here), 1.);
+        assert_eq!(ring_opacity(marked, Some(marked), Some(focus), here), 1.);
+        assert_eq!(ring_opacity(focus, Some(marked), Some(focus), here), 0.);
+        assert_eq!(ring_opacity(marked, Some(focus), None, here), 0.);
+    }
 
     #[test]
     fn a_wall_says_the_library_is_empty_only_when_it_has_no_songs() {
