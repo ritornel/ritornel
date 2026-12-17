@@ -32,7 +32,10 @@ use ritornel_contract::{
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
 
+mod filters;
 mod songs;
+pub(crate) use filters::Rule;
+use filters::{Counts, Rules};
 
 use crate::blank::Blank;
 use crate::covers::{self, Cache, LoaderCounts, Wants};
@@ -48,14 +51,6 @@ use crate::net::Net;
 use crate::theme;
 use crate::words;
 
-const FILTER_ROW: f32 = 44.;
-const RELEASES: [RecordType; 5] = [
-    RecordType::Album,
-    RecordType::Ep,
-    RecordType::Single,
-    RecordType::Broadcast,
-    RecordType::Other,
-];
 const FOOT: f32 = 48.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
@@ -123,7 +118,7 @@ enum Relocated {
 pub(crate) struct Visit {
     serial: u64,
     pub kind: WallKind,
-    pub release: Option<RecordType>,
+    pub rules: Rules,
     filters_open: bool,
     order: Order,
     top: f32,
@@ -136,7 +131,9 @@ pub(crate) struct Visit {
 
 impl Visit {
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.order == other.order && self.release == other.release
+        self.kind == other.kind
+            && self.order == other.order
+            && self.rules.active().eq(other.rules.active())
     }
 }
 
@@ -144,7 +141,7 @@ impl Visit {
 pub(crate) enum Choice {
     Collection(WallKind),
     Order(Order),
-    Filter(Option<RecordType>),
+    Filter(Option<Rule>),
     Focus,
 }
 impl EventEmitter<Choice> for Wall {}
@@ -474,16 +471,18 @@ struct Query {
     kind: WallKind,
     sort: SortKey,
     filter: Option<Filter>,
-}
-
-fn of_kind(kind: RecordType) -> Filter {
-    Filter {
-        version: FILTER_VERSION,
-        predicate: Predicate::OfKind { kind },
-    }
+    at: Option<i64>,
 }
 
 impl Query {
+    fn live(&self) -> bool {
+        self.kind == WallKind::Songs
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(Filter::reads_mutable_state)
+    }
+
     async fn list(
         &self,
         client: &ritornel_client::Client,
@@ -494,6 +493,7 @@ impl Query {
         let params = ListParams {
             sort: Some(self.sort.clone()),
             filter: self.filter.clone(),
+            as_of_at_ms: self.at,
             offset,
             limit: Some(limit),
             include_sections: (include_sections && self.kind != WallKind::Songs).then_some(true),
@@ -538,7 +538,7 @@ impl Query {
                     text: None,
                     filter: self.filter.clone(),
                     sort: Some(self.sort.clone()),
-                    as_of_at_ms: None,
+                    as_of_at_ms: self.at,
                     target,
                 };
                 Ok(Some(client.call::<TracksLocate>(&params).await?))
@@ -555,7 +555,7 @@ impl Query {
                     text: None,
                     filter: self.filter.clone(),
                     sort: Some(self.sort.clone()),
-                    as_of_at_ms: None,
+                    as_of_at_ms: self.at,
                     target,
                 };
                 Ok(Some(client.call::<ArtistsLocate>(&params).await?))
@@ -570,7 +570,7 @@ impl Query {
                     text: None,
                     filter: self.filter.clone(),
                     sort: Some(self.sort.clone()),
-                    as_of_at_ms: None,
+                    as_of_at_ms: self.at,
                     target,
                 };
                 Ok(Some(client.call::<AlbumsLocate>(&params).await?))
@@ -632,7 +632,9 @@ pub(crate) struct Wall {
     /// The tile whose context menu is open, which wears the ring meanwhile.
     pub menu_open: Option<Subject>,
     header_menu: Option<HeaderMenu>,
-    counts: HashMap<Option<RecordType>, u64>,
+    counts: Counts,
+    panel_time: i64,
+    filter_search: Option<(gpui::Entity<crate::input::Field>, gpui::Subscription)>,
     /// What has been typed to find a name, and when the last key was.
     typed: String,
     /// What the lozenge says: what was typed, and the name found cut where
@@ -683,7 +685,7 @@ pub(crate) struct Wall {
     totals: HashMap<WallKind, u64>,
     /// Which wall, in which order, and whether the large letters stand beside it.
     pub kind: WallKind,
-    release: Option<RecordType>,
+    rules: Rules,
     filters_open: bool,
     pub order: Order,
     letters: bool,
@@ -720,9 +722,9 @@ impl Wall {
             LinkEvent::Restated(net) => wall.restated(Arc::clone(net), cx),
             LinkEvent::Away => wall.end(cx),
             LinkEvent::Server(ritornel_contract::Event::Library(event)) => {
-                if wall.kind == WallKind::Songs && event.library_revision > wall.library_revision {
-                    wall.heard_library_revision =
-                        wall.heard_library_revision.max(event.library_revision);
+                wall.heard_library_revision =
+                    wall.heard_library_revision.max(event.library_revision);
+                if wall.tracks_changes() && event.library_revision > wall.library_revision {
                     if wall.open {
                         wall.schedule_replace(cx);
                     }
@@ -794,8 +796,10 @@ impl Wall {
             selected: None,
             menu_open: None,
             header_menu: None,
-            counts: HashMap::new(),
-            release: None,
+            counts: Counts::default(),
+            panel_time: crate::away::now_ms(),
+            filter_search: None,
+            rules: Rules::default(),
             filters_open: false,
             typed: String::new(),
             shown: None,
@@ -1040,11 +1044,7 @@ impl Wall {
     }
 
     fn query(&self) -> Query {
-        Query {
-            kind: self.kind,
-            sort: self.order.key.clone(),
-            filter: self.release.map(of_kind),
-        }
+        self.rules.query(self.kind, self.order.key.clone())
     }
 
     /// The shell remembers only an explicit choice on an ordinary visit.
@@ -1066,17 +1066,24 @@ impl Wall {
     }
 
     pub(crate) fn edit(&mut self, choice: &Choice, cx: &mut Context<Self>) {
-        let (order, release) = match choice {
+        let (order, rules) = match choice {
             Choice::Order(order) if *order != self.order && self.kind.orders().contains(order) => {
-                (order.clone(), self.release)
+                (order.clone(), self.rules)
             }
-            Choice::Filter(release) => (self.order.clone(), *release),
+            Choice::Filter(rule) => (
+                self.order.clone(),
+                rule.map_or_else(Rules::default, |rule| {
+                    self.rules.toggle(rule, self.panel_time)
+                }),
+            ),
             _ => return,
         };
         let panel = self.filters_open;
+        let search = self.filter_search.take();
         self.leave();
+        self.filter_search = search;
         self.reset(self.kind, order);
-        self.release = release;
+        self.rules = rules;
         self.filters_open = panel;
         self.open(cx);
         cx.notify();
@@ -1088,7 +1095,10 @@ impl Wall {
         self.epoch += 1;
         self.reveal = None;
         self.forget_asks();
-        self.release = None;
+        if self.kind != kind {
+            self.counts.clear();
+        }
+        self.rules = Rules::default();
         self.filters_open = false;
         self.kind = kind;
         self.order = order;
@@ -1107,7 +1117,8 @@ impl Wall {
             WallKind::Albums,
             saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
         );
-        self.release = Some(release);
+        self.panel_time = crate::away::now_ms();
+        self.rules.release = Some(release);
         self.filters_open = true;
         self.open(cx);
         cx.notify();
@@ -1138,7 +1149,7 @@ impl Wall {
         Visit {
             serial: self.visit_serial,
             kind: self.kind,
-            release: self.release,
+            rules: self.rules,
             filters_open: self.filters_open,
             order: self.order.clone(),
             top: self.top,
@@ -1155,6 +1166,7 @@ impl Wall {
         self.index_at = None;
         self.menu_open = None;
         self.header_menu = None;
+        self.filter_search = None;
         self.here = None;
         self.settling = None;
         self.elastic.reset();
@@ -1188,7 +1200,8 @@ impl Wall {
             }
         } else {
             self.reset(visit.kind, visit.order.clone());
-            self.release = visit.release;
+            self.rules = visit.rules;
+            self.panel_time = self.rules.instant().unwrap_or_else(crate::away::now_ms);
             self.filters_open = visit.filters_open;
             self.top = visit.top;
             self.pending_anchor = visit.anchor.map(|a| Anchor {
@@ -1616,8 +1629,7 @@ impl Wall {
                 };
                 let page = query.list(&client, index, 1, false).await?;
                 if page.catalog_revision == found.catalog_revision
-                    && (query.kind != WallKind::Songs
-                        || page.library_revision == found.library_revision)
+                    && (!query.live() || page.library_revision == found.library_revision)
                 {
                     return Ok(Some((index as usize, page)));
                 }
@@ -1654,7 +1666,7 @@ impl Wall {
                     epoch: asked_epoch,
                     revision: rev,
                 });
-                if wall.kind == WallKind::Songs && page.library_revision != wall.library_revision {
+                if wall.tracks_changes() && page.library_revision != wall.library_revision {
                     wall.pending_jump = true;
                     wall.schedule_replace(cx);
                 } else if rev == wall.revision {
@@ -1834,7 +1846,9 @@ impl Wall {
             .anchor()
             .map_or((0, None, 0.), |a| (a.index, Some(a.subject), a.screen));
         let client = Arc::clone(&net.client);
-        let query = self.query();
+        let now = crate::away::now_ms();
+        let rules = self.rules.refreshed(now);
+        let query = rules.query(self.kind, self.order.key.clone());
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
@@ -1848,8 +1862,7 @@ impl Wall {
                 let page = query.list(&client, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
                 let matches = |catalog, library| {
-                    rev == catalog
-                        && (query.kind != WallKind::Songs || page.library_revision == library)
+                    rev == catalog && (!query.live() || page.library_revision == library)
                 };
                 // A failed read is tried again after a wait, as the selection's is.
                 let anchor_loc = match anchor {
@@ -1922,6 +1935,8 @@ impl Wall {
                 if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
                     wall.epoch += 1;
                     let epoch = wall.epoch;
+                    wall.panel_time = now;
+                    wall.rules = rules;
                     wall.total = page.total as usize;
                     wall.songs = songs;
                     wall.sections = page.sections;
@@ -1987,22 +2002,23 @@ impl Wall {
                     };
                     crate::debug(format_args!("list: refreshed, anchor {anchor_at:?}"));
                     wall.accept_revision(page.catalog_revision);
+                    if wall.library_revision != page.library_revision {
+                        wall.counts.clear();
+                    }
                     wall.library_revision = page.library_revision;
-                    if wall.release.is_none() {
+                    if wall.rules.active().next().is_none() {
                         wall.totals.insert(wall.kind, page.total);
                     }
                     wall.count_collections(cx);
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
                     wall.open = true;
-                    if wall.kind == WallKind::Albums {
-                        wall.counts.insert(wall.release, page.total);
-                        wall.count_types(cx);
-                    }
+                    wall.counts.values.insert(wall.rules, page.total);
+                    wall.count_types(cx);
                     wall.layout = None;
                     // The library changed while it was refreshing.
                     if drifted
-                        || (wall.kind == WallKind::Songs
+                        || (wall.tracks_changes()
                             && wall.heard_library_revision > library_at_start
                             && wall.heard_library_revision > wall.library_revision)
                         || (wall.heard_revision > wall.revision
@@ -2121,7 +2137,7 @@ impl Wall {
                 wall.pages_in_flight = wall.pages_in_flight.saturating_sub(1);
                 match answer {
                     Ok(Ok(fetched)) => {
-                        if (wall.kind == WallKind::Songs
+                        if (wall.tracks_changes()
                             && fetched.library_revision != wall.library_revision)
                             || fetched.catalog_revision != asked_revision
                             || wall.revision > asked_revision
@@ -2463,7 +2479,7 @@ impl Wall {
                         .top(px(header))
                         .left_0()
                         .right_0()
-                        .child(blank.render(viewport)),
+                        .child(blank.render((viewport - header).max(0.))),
                 )
                 .into_any_element();
         }
@@ -3078,7 +3094,10 @@ impl Wall {
         if self.failed {
             let mut blank = Blank::new(
                 "The library could not be read.",
-                "The server is there, but it did not answer with the albums.",
+                format!(
+                    "The server is there, but it did not answer with the {}.",
+                    self.kind.name()
+                ),
             );
             blank.failed = true;
             let wall = cx.entity().downgrade();
@@ -3091,16 +3110,16 @@ impl Wall {
             return Some(blank);
         }
         if self.open && self.total == 0 {
+            if self.rules.active().next().is_some() {
+                return Some(Blank::new(
+                    format!("No matching {}", self.kind.name()),
+                    "Change or clear your filters.",
+                ));
+            }
             if self.kind == WallKind::Songs {
                 return Some(Blank::new(
                     "No songs yet.",
                     "Songs appear here when a music folder is scanned.",
-                ));
-            }
-            if self.release.is_some() {
-                return Some(Blank::new(
-                    "No matching albums",
-                    "Change the release type or clear the filter.",
                 ));
             }
             let (title, then) = empty_words(self.songs);
@@ -3121,7 +3140,7 @@ impl Wall {
 impl HeaderMenu {
     fn select(self, index: usize, wall: &mut Wall, cx: &mut Context<Wall>) {
         match self {
-            Self::Filters => wall.toggle_filters(cx),
+            Self::Filters => {}
             Self::Collection => {
                 if let Some(&kind) = WallKind::ALL.get(index) {
                     cx.emit(Choice::Collection(kind));
@@ -3137,22 +3156,15 @@ impl HeaderMenu {
 }
 
 impl Wall {
-    fn panel_height(&self) -> f32 {
-        if self.kind == WallKind::Songs {
-            songs::HEAD
-        } else if self.filters_open {
-            FILTER_ROW
-        } else {
-            0.
-        }
-    }
-
     pub(crate) fn strip(&self) -> f32 {
         STRIP + self.panel_height()
     }
 
     fn count(&self) -> String {
-        if let (Some(_), Some(&total)) = (self.release, self.counts.get(&None)) {
+        if self.rules.active().next().is_some() {
+            let Some(&total) = self.totals.get(&self.kind) else {
+                return format!("{} matching", words::thousands(self.total as u64));
+            };
             return format!(
                 "{} of {}",
                 words::thousands(self.total as u64),
@@ -3192,50 +3204,9 @@ impl Wall {
             });
             cx.spawn(async move |wall, cx| {
                 if let Ok(Ok((rev, total))) = read.await {
-                    let _ = wall.update(cx, |wall, _| {
+                    let _ = wall.update(cx, |wall, cx| {
                         if wall.epoch == epoch && wall.revision == rev {
                             wall.totals.insert(kind, total);
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
-    }
-
-    fn toggle_filters(&mut self, cx: &mut Context<Self>) {
-        self.filters_open = !self.filters_open;
-        self.count_types(cx);
-        cx.emit(Choice::Focus);
-        cx.notify();
-    }
-
-    /// Counts share the installed list's revision. A late reply never labels a new list.
-    fn count_types(&self, cx: &mut Context<Self>) {
-        let Some(net) = &self.net else { return };
-        if !self.filters_open && self.release.is_none() {
-            return;
-        }
-        let epoch = self.epoch;
-        for release in RELEASES.map(Some).into_iter().chain([None]) {
-            if self.counts.contains_key(&release) || (release.is_some() && !self.filters_open) {
-                continue;
-            }
-            let client = net.client.clone();
-            let read = net.rt().spawn(async move {
-                client
-                    .call::<AlbumsList>(&ListParams {
-                        filter: release.map(of_kind),
-                        limit: Some(0),
-                        ..ListParams::default()
-                    })
-                    .await
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Ok(page)) = read.await {
-                    let _ = this.update(cx, |wall, cx| {
-                        if epoch == wall.epoch && page.catalog_revision == wall.revision {
-                            wall.counts.insert(release, page.total);
                             cx.notify();
                         }
                     });
@@ -3245,66 +3216,20 @@ impl Wall {
         }
     }
 
-    fn filters(&self, width: f32, cx: &Context<Self>) -> AnyElement {
-        let choice = |release: Option<RecordType>| {
-            let label = release.map_or("Clear", words::release_type);
-            let active = release.is_some() && self.release == release;
-            let count = release
-                .and_then(|_| self.counts.get(&release))
-                .map(|n| words::thousands(*n));
-            div()
-                .id(label)
-                .debug_selector(move || format!("filter-{label}"))
-                .keyboard_button(label, theme::focus_ring())
-                .when(release.is_some(), |b| b.aria_toggled(active.into()))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(8.))
-                .when(active, |b| b.bg(theme::fill2()))
-                .hover(theme::hovered)
-                .child(label)
-                .children(count.map(|n| div().text_color(theme::dim()).child(n)))
-                .on_click(cx.listener(move |wall, _, _, cx| {
-                    let next = release.filter(|kind| Some(*kind) != wall.release);
-                    cx.emit(Choice::Filter(next));
-                }))
-        };
-        div()
-            .flex()
-            .items_center()
-            .px(px(gutter(width)))
-            .h(px(FILTER_ROW))
-            .pb(px(10.))
-            .gap(px(8.))
-            .text_size(px(13.))
-            .whitespace_nowrap()
-            .child(div().text_color(theme::dim()).child("Release type"))
-            .children(RELEASES.map(|kind| choice(Some(kind))))
-            .when(self.release.is_some(), |row| {
-                row.child(div().flex_1()).child(choice(None))
-            })
-            .into_any_element()
-    }
-
     fn header(&self, width: f32, rail: f32, top: f32, cx: &Context<Self>) -> AnyElement {
-        let albums = self.kind == WallKind::Albums;
+        let active = self.rules.active().count();
         let enabled = self.open && !self.failed;
-        let populated = enabled && (self.total > 0 || self.release.is_some() || self.filters_open);
+        let populated = enabled && (self.total > 0 || active > 0 || self.filters_open);
         Header {
             title: self.kind.title(),
             enabled,
             count: populated.then(|| self.count()),
             order: (populated && self.kind.orders().len() > 1).then_some(self.order.label),
-            filter: (populated && albums)
-                .then_some(self.release.map_or("Filters", words::release_type)),
-            panel: if self.kind == WallKind::Songs {
-                Some(self.columns(width, cx))
-            } else {
-                self.filters_open.then(|| self.filters(width, cx))
-            },
+            filter: (self.available()
+                && self.kind != WallKind::Artists
+                && (populated || active > 0 || self.filters_open))
+                .then_some((active, self.filters_open)),
+            panel: self.controls(width, cx),
             gutter: gutter(width),
         }
         .render(width, rail, top, |menu, label| {
@@ -3660,6 +3585,7 @@ mod tests {
         unanswered: Arc<std::sync::atomic::AtomicUsize>,
         failing: Arc<std::sync::atomic::AtomicBool>,
         catalog_revision: Arc<std::sync::atomic::AtomicU64>,
+        library_revision: Arc<std::sync::atomic::AtomicU64>,
         locate_index: Arc<Mutex<Option<u64>>>,
         locate_for: Arc<Mutex<HashMap<String, Option<u64>>>>,
         hold_locate: LocateGate,
@@ -3834,7 +3760,7 @@ mod tests {
                         total: ROWS,
                         offset,
                         catalog_revision: rev,
-                        library_revision: rev,
+                        library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
                         sections: None,
                     })
                 }
@@ -3874,7 +3800,7 @@ mod tests {
                             total: ROWS,
                             offset,
                             catalog_revision: rev,
-                            library_revision: rev,
+                            library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
                             sections,
                         })
                     } else {
@@ -3902,7 +3828,7 @@ mod tests {
                             total,
                             offset,
                             catalog_revision: rev,
-                            library_revision: rev,
+                            library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
                             sections,
                         })
                     }
@@ -3937,7 +3863,7 @@ mod tests {
                         "index": index,
                         "total": ROWS,
                         "catalogRevision": rev,
-                        "libraryRevision": rev,
+                        "libraryRevision": self.library_revision.load(Ordering::SeqCst).max(rev),
                     }))
                 }
                 _ => {
@@ -4567,17 +4493,115 @@ mod tests {
     }
 
     #[gpui::test]
+    fn combined_filters_pin_one_clock_per_read(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+        let fake = Fake::default();
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open);
+        wall.update(cx, |w, cx| {
+            w.reset(WallKind::Albums, BY_ARTIST);
+            w.rules = Rules::default()
+                .toggle(Rule::Added(30), 123)
+                .toggle(Rule::Played(7), 999)
+                .toggle(Rule::Stars(80), 1000);
+            w.open(cx);
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let first = wall.read_with(cx, |w, _| w.rules.instant());
+        assert!(first.is_some_and(|t| t > 123));
+        let initial_calls = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        wall.update(cx, |w, _| w.jump(200));
+        fake.library_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                catalog_revision: 1,
+                library_revision: 2,
+                changed: vec![LibraryChange::Ratings],
+            })))
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| {
+            w.library_revision == 2 && read(w) == PAGES
+        });
+        let calls = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(calls.iter().any(|(name, _)| name == "albums.locate"));
+        let next = wall.read_with(cx, |w, _| w.rules.instant());
+        assert!(next >= first);
+        for (i, (name, params)) in calls.iter().enumerate() {
+            if !name.starts_with("albums.") || params.get("limit") == Some(&json!(0)) {
+                continue;
+            }
+            let cutoff = if i < initial_calls { first } else { next };
+            assert_eq!(params.get("asOfAtMs"), Some(&json!(cutoff)), "{name}");
+            assert_eq!(
+                params
+                    .pointer("/filter/where/of")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                Some(3)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn filter_search_survives_edits_and_disappears_offline(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let at = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!())
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        wall.update_in(cx, |w, window, cx| {
+            assert!(w.filter_typing(window, cx));
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| f.fill("30", cx));
+            w.edit(&Choice::Filter(Some(Rule::Added(30))), cx);
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            assert_eq!(field.read(cx).text().as_ref(), "30");
+            w.end(cx);
+            assert_eq!(w.panel_height(), 0.);
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(cx.debug_bounds("library-filters").is_none());
+        assert!(cx.debug_bounds("filter-done").is_none());
+    }
+
+    #[gpui::test]
     fn filtered_pages_and_positions_share_one_query(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
         until(&wall, &fake, cx, |w| {
-            w.open && w.loaded_rows() == 600 && w.counts.len() == 6
+            w.open
+                && w.loaded_rows() == 600
+                && w.counts.values.len() == 20
+                && w.totals.contains_key(&WallKind::Albums)
         });
         draw(&wall, &fake, 1, cx);
         wall.update_in(cx, |w, window, cx| {
             assert_eq!(w.count(), "600 of 1,000 albums");
-            assert_eq!(w.counts.get(&Some(RecordType::Other)), Some(&0));
+            assert_eq!(
+                w.counts
+                    .values
+                    .get(&Rules::default().toggle(Rule::Type(RecordType::Other), 1)),
+                Some(&0)
+            );
             w.jump(200);
             w.step(layout::Step::Right, window, cx);
             let top = w.top;
@@ -4598,7 +4622,7 @@ mod tests {
             }
         }
         wall.update(cx, |w, cx| {
-            w.edit(&Choice::Filter(Some(RecordType::Other)), cx)
+            w.edit(&Choice::Filter(Some(Rule::Type(RecordType::Other))), cx)
         });
         until(&wall, &fake, cx, |w| w.open && w.total == 0);
         draw(&wall, &fake, 1, cx);
@@ -4790,8 +4814,17 @@ mod tests {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         wall.update(cx, |_, _| {
-            for menu in [HeaderMenu::Collection, HeaderMenu::Order] {
-                for open in [None, Some(HeaderMenu::Collection), Some(HeaderMenu::Order)] {
+            for menu in [
+                HeaderMenu::Collection,
+                HeaderMenu::Order,
+                HeaderMenu::Filters,
+            ] {
+                for open in [
+                    None,
+                    Some(HeaderMenu::Collection),
+                    Some(HeaderMenu::Order),
+                    Some(HeaderMenu::Filters),
+                ] {
                     let button = menu.button("Menu", open);
                     let mut node = Default::default();
                     button.write_a11y_info(&mut node);

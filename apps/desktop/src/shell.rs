@@ -529,6 +529,8 @@ impl Shell {
 
     fn in_text_field(&self, window: &Window, cx: &gpui::App) -> bool {
         self.search.read(cx).focused(window, cx)
+            || (matches!(self.pages.current(), Page::Library { .. })
+                && self.wall.read(cx).filter_typing(window, cx))
             || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
     }
 
@@ -621,6 +623,9 @@ impl Shell {
         // Esc puts the letter index or Up next away, or returns focus to root.
         if keys.key == "escape" && bare && !mods.alt && !mods.shift {
             let closed = self.wall.update(cx, |w, cx| w.close_index(cx))
+                || (self.lean.is_none()
+                    && matches!(self.pages.current(), Page::Library { .. })
+                    && self.wall.update(cx, |w, cx| w.close_filters(cx)))
                 || (self.player.read(cx).open && {
                     self.toggle_card(Some(false), cx);
                     true
@@ -857,7 +862,9 @@ impl Shell {
         let Page::Library { visit, detour } = self.pages.current_mut() else {
             return;
         };
-        window.focus(&self.focus, cx);
+        if !matches!(choice, Choice::Filter(Some(_))) {
+            window.focus(&self.focus, cx);
+        }
         let Choice::Collection(kind) = choice else {
             if matches!(choice, Choice::Focus) {
                 return;
@@ -2898,12 +2905,12 @@ mod scrub_isolation_tests {
                 let Page::Library { visit, detour } = s.pages.current() else {
                     unreachable!("in Library")
                 };
-                (visit.kind, visit.release, *detour)
+                (visit.kind, visit.rules.release, *detour)
             })
         };
         let albums = Choice::Collection(WallKind::Albums);
         choose(albums, cx);
-        choose(Choice::Filter(Some(Single)), cx);
+        choose(Choice::Filter(Some(crate::wall::Rule::Type(Single))), cx);
         wall.update(cx, |w, _| w.top = 400.);
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         shell.update(cx, |s, cx| s.go(Tab::Library, cx));

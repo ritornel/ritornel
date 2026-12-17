@@ -1227,7 +1227,8 @@ impl Render for Album {
                                 format!("Filter by release type: {label}"),
                                 gpui::white().into(),
                             )
-                            .hover(|style| style.underline())
+                            .hover(theme::hovered_ink)
+                            .active(theme::pressed)
                             .child(label)
                             .on_click(
                                 cx.listener(move |_, _, _, cx| cx.emit(AlbumEvent::Release(kind))),
