@@ -21,13 +21,12 @@ use gpui::{
 };
 use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{
-    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats, Method, TracksList,
-    TracksLocate,
+    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, Method, TracksList, TracksLocate,
 };
 use ritornel_contract::{
     AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
-    ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, NoParams, Predicate,
-    RecordType, ServerRole, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
+    ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, Predicate, RecordType,
+    ServerRole, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
@@ -204,6 +203,10 @@ impl WallKind {
             Self::Albums => ALBUM_ORDERS,
             Self::Songs => SONG_ORDERS,
         }
+    }
+
+    fn default_order(self) -> Order {
+        self.orders().first().cloned().unwrap_or(BY_NAME)
     }
 
     fn title(self) -> &'static str {
@@ -631,7 +634,6 @@ pub(crate) struct Wall {
     total: usize,
     /// How many songs the library has, read when the wall opens empty:
     /// whether the library is empty, or only the wall.
-    songs: Option<u64>,
     sections: Vec<(String, usize)>,
     pages: HashMap<usize, Page>,
     pages_in_flight: usize,
@@ -805,7 +807,6 @@ impl Wall {
             epoch: 0,
             visit_serial: 0,
             total: 0,
-            songs: None,
             sections: Vec::new(),
             pages: HashMap::new(),
             pages_in_flight: 0,
@@ -2046,13 +2047,8 @@ impl Wall {
                     Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => Err(()),
                     other => Ok(other.and_then(|loc| loc.index)),
                 };
-                let songs = if query.kind != WallKind::Songs && query.filter.is_none() {
-                    songs_if_empty(&client, page.total).await
-                } else {
-                    None
-                };
                 return Ok::<_, ritornel_client::Error>((
-                    page, anchor_at, near, found, songs, max_rev, drifted,
+                    page, anchor_at, near, found, max_rev, drifted,
                 ));
             }
             unreachable!("bounded loop always returns on attempt == 2")
@@ -2066,7 +2062,7 @@ impl Wall {
                     return;
                 }
                 wall.replacing = None;
-                if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
+                if let Ok(Ok((page, anchor_at, near, found, max_rev, drifted))) = answer {
                     if wall.panel.pending.take().is_some() {
                         wall.top = 0.;
                     }
@@ -2075,7 +2071,6 @@ impl Wall {
                     wall.panel_time = now;
                     wall.rules = rules;
                     wall.total = page.total as usize;
-                    wall.songs = songs;
                     wall.sections = page.sections;
                     wall.pages.clear();
                     wall.pages_in_flight = 0;
@@ -3336,7 +3331,7 @@ impl Wall {
                     "Songs appear here when a music folder is scanned.",
                 ));
             }
-            let (title, then) = empty_words(self.songs);
+            let (title, then) = empty_words(self.totals.get(&WallKind::Songs).copied());
             let mut blank = Blank::new(
                 title,
                 format!(
@@ -3424,43 +3419,28 @@ impl Wall {
 
     fn count_collections(&self, cx: &mut Context<Self>) {
         let Some(net) = &self.net else { return };
-        let session = net.client.clone();
         for kind in WallKind::ALL {
             if self.totals.contains_key(&kind) {
                 continue;
             }
-            let sent_on = session.clone();
-            let client = net.client.clone();
+            let sent_on = net.client.clone();
+            let client = sent_on.clone();
             let read = net.rt().spawn(async move {
-                let params = ListParams {
-                    limit: Some(0),
-                    ..Default::default()
-                };
-                match kind {
-                    WallKind::Artists => client
-                        .call::<ArtistsList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                    WallKind::Albums => client
-                        .call::<AlbumsList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                    WallKind::Songs => client
-                        .call::<TracksList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                }
+                Rules::default()
+                    .query(kind, kind.default_order().key)
+                    .list(&client, 0, 0, false)
+                    .await
             });
             cx.spawn(async move |wall, cx| {
-                if let Ok(Ok((rev, total))) = read.await {
+                if let Ok(Ok(page)) = read.await {
                     let _ = wall.update(cx, |wall, cx| {
-                        if wall.revision == rev
+                        if wall.revision == page.catalog_revision
                             && wall
                                 .net
                                 .as_ref()
                                 .is_some_and(|net| Arc::ptr_eq(&net.client, &sent_on))
                         {
-                            wall.totals.insert(kind, total);
+                            wall.totals.insert(kind, page.total);
                             cx.notify();
                         }
                     });
@@ -3797,23 +3777,12 @@ impl Wall {
     }
 }
 
-/// How many songs the library has, asked only when a wall opens empty:
-/// whether the library is empty too.
-async fn songs_if_empty(client: &ritornel_client::Client, total: u64) -> Option<u64> {
-    if total > 0 {
-        return None;
-    }
-    let stats = client.call::<LibraryStats>(&NoParams {}).await;
-    stats.ok().map(|stats| stats.recordings)
-}
-
-/// What an empty wall says, by how many songs the library has: that the
-/// library is empty, or that its songs name no album and so are on no wall.
+/// A collection can be empty while Songs still has loose tracks.
 fn empty_words(songs: Option<u64>) -> (&'static str, &'static str) {
     if songs.is_some_and(|songs| songs > 0) {
         (
             "No albums yet.",
-            "Its songs name no album, so there are no artists or albums to show. Search finds them.",
+            "Browse Songs to find tracks without an album.",
         )
     } else {
         (

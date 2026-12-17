@@ -399,11 +399,7 @@ impl Wall {
             let key = (self.counts.generation, rules);
             self.counts.pending.insert(key);
             let client = net.client.clone();
-            let sort = match kind {
-                WallKind::Artists => SortKey::Name,
-                WallKind::Albums => SortKey::Artist,
-                WallKind::Songs => SortKey::Title,
-            };
+            let sort = kind.default_order().key;
             let read = net
                 .rt()
                 .spawn(async move { rules.query(kind, sort).list(&client, 0, 0, false).await });
