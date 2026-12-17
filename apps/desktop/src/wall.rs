@@ -262,6 +262,12 @@ const BY_TITLE: Order = Order {
     dated: false,
     id: "title",
 };
+const BY_PLAYS: Order = Order {
+    key: SortKey::Plays,
+    label: "By plays",
+    dated: false,
+    id: "plays",
+};
 const SONG_ORDERS: &[Order] = &[
     BY_TITLE,
     Order {
@@ -270,15 +276,11 @@ const SONG_ORDERS: &[Order] = &[
         dated: false,
         id: "album",
     },
-    Order {
-        key: SortKey::Plays,
-        label: "By plays",
-        dated: false,
-        id: "plays",
-    },
+    BY_PLAYS,
 ];
 const ALBUM_ORDERS: &[Order] = &[
     BY_ARTIST,
+    BY_PLAYS,
     BY_TITLE,
     Order {
         key: SortKey::Year,
@@ -354,6 +356,7 @@ pub(crate) struct TileRow {
     pub artist_id: Option<Id>,
     /// A record's release year, for type-to-find in Year order.
     pub year: Option<i64>,
+    pub plays: Option<u64>,
 }
 
 impl TileRow {
@@ -383,6 +386,7 @@ impl TileRow {
             no_cover,
             artist_id: artist_id.map(Into::into),
             year: tile.year,
+            plays: tile.play_count,
         }
     }
 }
@@ -651,6 +655,7 @@ pub(crate) struct Wall {
     pub menu_open: Option<Subject>,
     header_menu: Option<HeaderMenu>,
     counts: Counts,
+    panel: filters::Panel,
     panel_time: i64,
     filter_search: Option<(gpui::Entity<crate::input::Field>, gpui::Subscription)>,
     /// What has been typed to find a name, and when the last key was.
@@ -816,6 +821,7 @@ impl Wall {
             menu_open: None,
             header_menu: None,
             counts: Counts::default(),
+            panel: Default::default(),
             panel_time: crate::away::now_ms(),
             filter_search: None,
             rules: Rules::default(),
@@ -914,6 +920,8 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
+        self.panel.listening = false;
+        self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
         self.totals.clear();
@@ -922,6 +930,7 @@ impl Wall {
         self.forget_asks();
         self.open = false;
         self.epoch += 1;
+        self.panel.pending = None;
         self.pages.clear();
         self.pages_in_flight = 0;
         self.failed = false;
@@ -939,15 +948,23 @@ impl Wall {
         // The hub is back: what its absence kept from being read is read.
         let back = crate::away::away(&net).is_none()
             && (self.hub_away() || (self.failed && self.failed_for_hub));
-        if back {
-            self.net = Some(net);
-            self.resume(cx);
-            return;
-        }
         if opens {
             self.start(net, cx);
+            return;
+        }
+        let previous = self.panel.listening;
+        self.net = Some(net);
+        self.update_support();
+        if previous != self.panel.listening && self.rules.needs_v19() {
+            self.forget_asks();
+            self.open = false;
+            self.try_again(cx);
+        } else if back {
+            self.resume(cx);
         } else {
-            self.net = Some(net);
+            if previous != self.panel.listening {
+                self.count_options(cx);
+            }
             cx.notify();
         }
     }
@@ -1027,6 +1044,7 @@ impl Wall {
         self.arrivals = None;
         self.open = false;
         self.epoch += 1;
+        self.panel.pending = None;
         self.pages.clear();
         self.pages_in_flight = 0;
         cx.notify();
@@ -1055,6 +1073,8 @@ impl Wall {
     fn shape(&self) -> Shape {
         if self.style.list() {
             Shape::List
+        } else if self.order.key == SortKey::Plays {
+            Shape::Plain
         } else if self.order.dated {
             Shape::Dated
         } else if self.letters {
@@ -1062,6 +1082,23 @@ impl Wall {
         } else {
             Shape::Headed
         }
+    }
+
+    fn update_support(&mut self) {
+        let Some(desc) = self.net.as_ref().and_then(|net| net.client.descriptor()) else {
+            return;
+        };
+        self.panel.note_version(
+            desc.server.role,
+            desc.server.contract_version,
+            desc.hub_contract_version,
+        );
+    }
+
+    fn album_plays(&self) -> bool {
+        self.panel.listening
+            && self.kind == WallKind::Albums
+            && (self.order.key == SortKey::Plays || self.rules.shows_plays())
     }
 
     fn query(&self) -> Query {
@@ -1114,10 +1151,22 @@ impl Wall {
             _ => return,
         };
         let panel = self.filters_open;
-        let search = self.filter_search.take();
-        self.leave();
-        self.filter_search = search;
-        self.reset(self.kind, order);
+        self.clear_typed();
+        self.index_at = None;
+        self.menu_open = None;
+        self.header_menu = None;
+        self.here = None;
+        self.settling = None;
+        if matches!(choice, Choice::Filter(_)) && self.layout.is_some() && !self.failed {
+            // The old pages stay painted but inert until the first new page arrives.
+            self.forget_asks();
+            self.epoch += 1;
+            self.open = false;
+            self.panel.pending.get_or_insert_with(Instant::now);
+            self.elastic.reset();
+        } else {
+            self.reset(self.kind, order);
+        }
         self.rules = rules;
         self.filters_open = panel;
         self.open(cx);
@@ -1133,6 +1182,8 @@ impl Wall {
         if self.kind != kind {
             self.counts.clear();
         }
+        self.panel.pending = None;
+        self.panel.snap = true;
         self.rules = Rules::default();
         self.filters_open = false;
         self.kind = kind;
@@ -1147,7 +1198,7 @@ impl Wall {
         self.failed = false;
     }
 
-    pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Visit {
+    pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Rc<Visit> {
         self.reset(
             WallKind::Albums,
             saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
@@ -1156,12 +1207,16 @@ impl Wall {
         self.panel_time = crate::away::now_ms();
         self.rules.release = Some(release);
         self.filters_open = true;
+        self.prepare_filters();
         self.open(cx);
         cx.notify();
         self.visit()
     }
 
     fn anchor(&mut self) -> Option<Anchor> {
+        if self.panel.pending.is_some() {
+            return None;
+        }
         if let Some(anchor) = self.pending_anchor {
             return Some(anchor);
         }
@@ -1180,30 +1235,35 @@ impl Wall {
         })
     }
 
-    pub(crate) fn visit(&mut self) -> Visit {
+    pub(crate) fn visit(&mut self) -> Rc<Visit> {
         self.visit_serial += 1;
-        Visit {
+        Rc::new(Visit {
             serial: self.visit_serial,
             kind: self.kind,
             style: self.style,
             rules: self.rules,
             filters_open: self.filters_open,
             order: self.order.clone(),
-            top: self.top,
+            top: if self.panel.pending.is_some() {
+                0.
+            } else {
+                self.top
+            },
             anchor: self.anchor(),
             selected: self.selected.clone(),
             reveal: self.reveal,
             pending_jump: self.pending_jump,
             epoch: self.epoch,
-        }
+        })
     }
 
-    pub(crate) fn leave(&mut self) -> Visit {
+    pub(crate) fn leave(&mut self) -> Rc<Visit> {
         self.clear_typed();
         self.index_at = None;
         self.menu_open = None;
         self.header_menu = None;
         self.filter_search = None;
+        self.panel.artist_request = None;
         self.here = None;
         self.settling = None;
         self.elastic.reset();
@@ -1225,6 +1285,7 @@ impl Wall {
         {
             self.layout = None;
         }
+        self.panel.snap = true;
         self.style = visit.style;
         if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
             self.filters_open = visit.filters_open;
@@ -1248,6 +1309,7 @@ impl Wall {
         } else {
             self.reset(visit.kind, visit.order.clone());
             self.rules = visit.rules;
+            self.prepare_filters();
             self.panel_time = self.rules.instant().unwrap_or_else(crate::away::now_ms);
             self.filters_open = visit.filters_open;
             self.top = visit.top;
@@ -1270,7 +1332,7 @@ impl Wall {
         let under = match layout.shape {
             Shape::Dated => layout::HEADING + layout::HEADING_GAP,
             Shape::Headed => layout::LETTER_HEADING,
-            Shape::Lettered | Shape::List => layout::GAP_Y,
+            Shape::Lettered | Shape::List | Shape::Plain => layout::GAP_Y,
         };
         self.top = if layout.y_of(index) == layout.y_of(0) {
             0.
@@ -1984,6 +2046,9 @@ impl Wall {
                 }
                 wall.replacing = None;
                 if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
+                    if wall.panel.pending.take().is_some() {
+                        wall.top = 0.;
+                    }
                     wall.epoch += 1;
                     let epoch = wall.epoch;
                     wall.panel_time = now;
@@ -2065,7 +2130,7 @@ impl Wall {
                     wall.reveal_at = None;
                     wall.open = true;
                     wall.counts.values.insert(wall.rules, page.total);
-                    wall.count_types(cx);
+                    wall.count_options(cx);
                     wall.layout = None;
                     // The library changed while it was refreshing.
                     if drifted
@@ -2137,6 +2202,12 @@ impl Wall {
         if self.hub_away() {
             self.failed = true;
             self.failed_for_hub = true;
+            cx.notify();
+            return;
+        }
+        if !self.panel.listening && self.rules.needs_v19() && net.client.descriptor().is_some() {
+            self.failed = true;
+            self.failed_for_hub = false;
             cx.notify();
             return;
         }
@@ -2414,7 +2485,7 @@ impl Wall {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fling.is_some() {
+        if self.fling.is_some() || self.panel.pending.is_some() {
             return;
         }
         let viewport = viewport_of(window).1;
@@ -2468,6 +2539,7 @@ fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Row>> {
                 soft: theme::soft(&soft_name),
                 no_cover: artist.image_id.is_none().then_some(soft_name),
                 artist_id: Some(artist.artist_id.into()),
+                plays: None,
                 year: None,
             })))
         })
@@ -2501,6 +2573,7 @@ impl Wall {
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let started = Instant::now();
         self.frame += 1;
+        self.animate_panel(started, window, cx);
         crate::waits::frame("wall");
         let (window_width, viewport) = viewport_of(window);
         // With Up next moving the page over, the wall is laid out in the
@@ -2559,6 +2632,7 @@ impl Wall {
                 layout.width != wall_width
                     || layout.shape != self.shape()
                     || layout.style != self.style
+                    || layout.plays != self.album_plays()
             }
         };
         if relayout && self.total > 0 {
@@ -2568,6 +2642,7 @@ impl Wall {
                 &self.sections,
                 self.shape(),
                 self.style,
+                self.album_plays(),
             );
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
@@ -2610,7 +2685,9 @@ impl Wall {
             self.top = self.top.clamp(0., max);
         }
 
-        self.plan(viewport, px_size, started, cx);
+        if self.open {
+            self.plan(viewport, px_size, started, cx);
+        }
         theme::flush_soft(window, cx);
         // Three seconds at rest, the covers held come down to about two screens.
         if !self.motion.moving(started, Duration::from_secs(3)) && self.fling.is_none() {
@@ -2717,7 +2794,7 @@ impl Wall {
                 let group_top = header + group.top - top;
                 let label = group.label.clone();
                 match layout.shape {
-                    Shape::List => {}
+                    Shape::List | Shape::Plain => {}
                     Shape::Lettered => {
                         let y = (group_top - 6.)
                             .max(strip + 16.)
@@ -2734,7 +2811,7 @@ impl Wall {
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .tab_index(1)
-                                .tab_stop(y >= strip)
+                                .tab_stop(self.open && y >= strip)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(y))
@@ -2763,7 +2840,7 @@ impl Wall {
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .tab_index(1)
-                                .tab_stop(group_top + 6. >= strip)
+                                .tab_stop(self.open && group_top + 6. >= strip)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(group_top + 6.))
@@ -2886,7 +2963,7 @@ impl Wall {
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(1., |(_, scale)| scale);
                             tile(
-                                self.style,
+                                &layout,
                                 index,
                                 row,
                                 ground,
@@ -2943,6 +3020,9 @@ impl Wall {
                         .into_any_element(),
                 );
             }
+        }
+        if let Some(veil) = self.result_transition() {
+            children.push(veil);
         }
         children.push(self.header(width, rail, top, cx));
         if let Some(lozenge) = self.lozenge(viewport, rail) {
@@ -3179,6 +3259,20 @@ impl Wall {
             let (title, text) = away.blank();
             return Some(Blank::new(title, text));
         }
+        if self.failed && !self.panel.listening && self.rules.needs_v19() {
+            let mut blank = Blank::new(
+                "A newer hub is needed for these filters.",
+                "Clear the filters to browse this collection.",
+            );
+            let wall = cx.entity().downgrade();
+            blank.button = Some((
+                "Clear filters".into(),
+                Box::new(move |_, _, cx| {
+                    let _ = wall.update(cx, |_, cx| cx.emit(Choice::Filter(None)));
+                }),
+            ));
+            return Some(blank);
+        }
         if self.failed {
             let mut blank = Blank::new(
                 "The library could not be read.",
@@ -3346,12 +3440,21 @@ impl Wall {
 
     fn header(&self, width: f32, rail: f32, top: f32, cx: &Context<Self>) -> AnyElement {
         let active = self.rules.active().count();
-        let enabled = self.open && !self.failed;
+        let enabled = (self.open || self.panel.pending.is_some()) && !self.failed;
         let populated = enabled && (self.total > 0 || active > 0 || self.filters_open);
         Header {
             title: self.kind.title(),
             enabled,
-            count: populated.then(|| self.count()),
+            count: populated.then(|| {
+                if self.panel.pending.is_some() {
+                    self.counts
+                        .values
+                        .get(&self.rules)
+                        .map_or_else(|| "Updating…".into(), |n| self.kind.count(*n as usize))
+                } else {
+                    self.count()
+                }
+            }),
             order: populated.then_some(self.order.label),
             filter: (self.available()
                 && self.kind != WallKind::Artists
@@ -3447,7 +3550,7 @@ fn ring_opacity(
 
 #[allow(clippy::too_many_arguments)]
 fn tile(
-    style: Style,
+    layout: &Layout,
     index: usize,
     row: &Arc<TileRow>,
     ground: (Hsla, Hsla),
@@ -3458,6 +3561,8 @@ fn tile(
     away: bool,
     cx: &mut Context<Wall>,
 ) -> impl IntoElement {
+    let style = layout.style;
+    let plays = row.plays.filter(|_| layout.plays);
     // An artist is drawn round, a record with corners of 10.
     // Settling, the art is drawn larger about its centre, its place the same.
     let side = style.side() * grow;
@@ -3568,6 +3673,15 @@ fn tile(
                             .truncate()
                             .child(row.artist.clone()),
                     )
+                })
+                .when_some(plays.filter(|_| !style.list()), |d, n| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::dim())
+                            .child(words::plural(n, "play")),
+                    )
                 }),
         )
         .when(style.list(), |tile| {
@@ -3579,8 +3693,21 @@ fn tile(
                     .unwrap_or_else(|| "—".into())
                     .into()
             };
-            tile.child(
+            tile.when_some(plays, |d, n| {
+                d.child(
+                    div()
+                        .w(px(96.))
+                        .text_right()
+                        .font_features(crate::bar::tabular())
+                        .text_size(px(13.))
+                        .text_color(theme::dim())
+                        .child(words::thousands(n)),
+                )
+            })
+            .child(
                 div()
+                    .when(!row.round, |col| col.w(px(76.)))
+                    .text_right()
                     .text_size(px(13.))
                     .text_color(theme::dim())
                     .pr(px(12.))
@@ -3863,7 +3990,8 @@ mod tests {
             };
             let method = request.method.as_str();
             let params = request.params.clone().unwrap_or_default();
-            if method.starts_with("albums.")
+            if (method == "artists.list" && number("/limit") == 9)
+                || method.starts_with("albums.")
                 || (method.starts_with("tracks.") && number("/limit") > 0)
             {
                 self.queries
@@ -4696,6 +4824,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn artist_search_keeps_text_found_in_the_heading(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let search = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(search.center(), gpui::Modifiers::none());
+        wall.update(cx, |w, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.fill("art", cx);
+                cx.emit(crate::input::FieldEvent::Changed("art".into()));
+            });
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        until(&wall, &fake, cx, |w| w.panel.artist_request.is_none());
+        let queries = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(queries.iter().any(|(method, params)| {
+            method == "artists.list" && params.get("text").and_then(Value::as_str) == Some("art")
+        }));
+    }
+
+    #[gpui::test]
     fn filter_search_survives_edits_and_disappears_offline(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -4820,6 +4977,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn new_hub_quick_filters_are_listening_first(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            w.collection(WallKind::Albums, cx);
+            w.panel.note_version(ServerRole::Satellite, 19, Some(19));
+            w.toggle_filters(cx);
+        });
+        until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 12);
+        draw(&wall, &fake, 1, cx);
+        for label in ["Listening · Never played", "Total plays · 10 or more"] {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        assert!(cx.debug_bounds("Song rating · 5 stars").is_none());
+        wall.update(cx, |w, cx| {
+            let old = w.loaded_rows();
+            w.edit(&Choice::Filter(Some(Rule::Heard(false))), cx);
+            assert_eq!(old, w.loaded_rows());
+            assert!(w.panel.pending.is_some());
+            assert!(w.anchor().is_none());
+            assert!(w.reach(w.viewport).is_none());
+            let pending = w.panel.pending;
+            w.edit(&Choice::Filter(Some(Rule::Heard(true))), cx);
+            assert_eq!(pending, w.panel.pending);
+        });
+        until(&wall, &fake, cx, |w| w.open && w.panel.pending.is_none());
+        assert!(wall.read_with(cx, |w, _| w.rules.active().eq([Rule::Heard(true)])));
+    }
+
+    #[gpui::test]
     fn filtered_pages_and_positions_share_one_query(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -4827,7 +5014,7 @@ mod tests {
         until(&wall, &fake, cx, |w| {
             w.open
                 && w.loaded_rows() == 600
-                && w.counts.values.len() == 20
+                && w.counts.values.len() == 12
                 && w.totals.contains_key(&WallKind::Albums)
         });
         draw(&wall, &fake, 1, cx);
@@ -4836,8 +5023,8 @@ mod tests {
             assert_eq!(
                 w.counts
                     .values
-                    .get(&Rules::default().toggle(Rule::Type(RecordType::Other), 1)),
-                Some(&0)
+                    .get(&Rules::default().toggle(Rule::Type(RecordType::Ep), 1)),
+                Some(&600)
             );
             w.jump(200);
             w.step(layout::Step::Right, window, cx);
@@ -4864,6 +5051,7 @@ mod tests {
         until(&wall, &fake, cx, |w| w.open && w.total == 0);
         draw(&wall, &fake, 1, cx);
         assert!(cx.debug_bounds("filter-Clear").is_some());
+        assert_eq!(wall.read_with(cx, |w, _| w.total), 0);
         wall.update(cx, |w, cx| w.edit(&Choice::Filter(None), cx));
         until(&wall, &fake, cx, |w| w.open && w.total == ROWS as usize);
     }

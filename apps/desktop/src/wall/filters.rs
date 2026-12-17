@@ -1,65 +1,108 @@
 //! One choice per group. Counts replace just that group's choice in the current query.
 use super::*;
-use crate::button::{Button, Role};
+use crate::icons::icon;
+use crate::library_header::{tint, tinted_text};
+use ritornel_contract::ArtistId;
+mod motion;
+mod panel;
+use self::panel::Group;
 use crate::input::{Field, FieldEvent};
 use gpui::AppContext as _;
 
 const TERMS: f32 = 38.;
-const PANEL: f32 = 202.;
+const QUICK: f32 = 204.;
+const DETAIL: f32 = 300.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Rule {
+    Heard(bool),
+    Plays(u32),
+    During(u16, Option<u8>),
+    Released(u16, u16),
     Type(RecordType),
+    Loose,
+    Artist(ArtistId),
     Stars(u8),
     Added(u32),
     Played(u32),
 }
 use Rule::*;
-
-const GROUPS: [(&str, &[Rule]); 4] = [
-    (
-        "Release type",
-        &[
-            Type(RecordType::Album),
-            Type(RecordType::Ep),
-            Type(RecordType::Single),
-            Type(RecordType::Broadcast),
-            Type(RecordType::Other),
-        ],
-    ),
-    (
-        "Rating",
-        &[Stars(100), Stars(80), Stars(60), Stars(40), Stars(20)],
-    ),
-    (
-        "Added within",
-        &[Added(7), Added(30), Added(90), Added(180), Added(365)],
-    ),
-    (
-        "Played within",
-        &[Played(7), Played(30), Played(90), Played(180), Played(365)],
-    ),
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 impl Rule {
     fn label(self) -> String {
         match self {
+            Heard(true) => "Played".into(),
+            Heard(false) => "Never played".into(),
+            Plays(n) => format!("{} or more", words::thousands(n as u64)),
+            During(y, month) => month
+                .and_then(|m| MONTHS.get(usize::from(m.saturating_sub(1))))
+                .map_or_else(|| y.to_string(), |name| format!("{name} {y}")),
+            Released(a, b) if a == b => a.to_string(),
+            Released(a, b) if b == a + 9 && a % 10 == 0 => format!("{a}s"),
+            Released(a, b) => format!("{a}–{b}"),
             Type(kind) => words::release_type(kind).to_owned(),
+            Loose => "No album".into(),
+            Artist(_) => "Artist".into(),
             Stars(100) => "5 stars".into(),
             Stars(20) => "1 star or more".into(),
             Stars(n) => format!("{} stars or more", n / 20),
-            Added(days) | Played(days) => format!("{days} days"),
+            Added(days) | Played(days) => format!("Last {days} days"),
         }
     }
-    fn term(self) -> String {
+    fn term(self, wall: &Wall) -> String {
+        let album = wall.kind == WallKind::Albums;
         match self {
-            Added(n) => format!("Added in last {n} days"),
+            Plays(n) => format!("{n}+ plays"),
+            During(..) => format!("Played in {}", self.label()),
+            Released(..) => format!("Released in {}", self.label()),
+            Artist(id) => wall
+                .panel
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "Artist".into()),
+            Stars(n) if album => format!("Song rated {}★ or more", n / 20),
+            Played(n) if album => format!("Song played in last {n} days"),
             Played(n) => format!("Played in last {n} days"),
+            Added(n) => format!("Added in last {n} days"),
             _ => self.label(),
         }
     }
-    fn predicate(self) -> Predicate {
+    fn predicate(self, threshold: Option<u32>) -> Predicate {
         match self {
+            Heard(yes) => Predicate::Plays {
+                at_least: yes.then_some(1),
+                at_most: (!yes).then_some(0),
+            },
+            Plays(n) => Predicate::Plays {
+                at_least: Some(n),
+                at_most: None,
+            },
+            During(year, month) => Predicate::PlayedDuring {
+                year,
+                month,
+                at_least: threshold,
+            },
+            Released(from_year, through_year) => Predicate::Released {
+                from_year,
+                through_year,
+            },
             Type(kind) => Predicate::OfKind { kind },
+            Loose => Predicate::NoRecord,
+            Artist(artist_id) => Predicate::ByArtist { artist_id },
             Stars(rating) => Predicate::RatedAtLeast { rating },
             Added(days) => Predicate::AddedWithin { days },
             Played(days) => Predicate::PlayedWithin { days },
@@ -69,7 +112,13 @@ impl Rule {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Rules {
+    heard: Option<bool>,
+    plays: Option<u32>,
+    period: Option<(u16, Option<u8>)>,
+    released: Option<(u16, u16)>,
     pub release: Option<RecordType>,
+    loose: bool,
+    artist: Option<ArtistId>,
     stars: Option<u8>,
     added: Option<u32>,
     played: Option<u32>,
@@ -89,23 +138,60 @@ impl Rules {
     }
     pub(super) fn active(self) -> impl Iterator<Item = Rule> {
         [
+            self.heard.map(Heard),
+            self.played.map(Played),
+            self.plays.map(Plays),
+            self.period.map(|(year, month)| During(year, month)),
+            self.released.map(|(from, to)| Released(from, to)),
             self.release.map(Type),
+            self.loose.then_some(Loose),
+            self.artist.map(Artist),
             self.stars.map(Stars),
             self.added.map(Added),
-            self.played.map(Played),
         ]
         .into_iter()
         .flatten()
     }
+    pub(super) fn shows_plays(self) -> bool {
+        self.plays.is_some() || self.period.is_some() || self.heard.is_some()
+    }
+    pub(super) fn needs_v19(self) -> bool {
+        self.shows_plays() || self.released.is_some()
+    }
     pub(super) fn live(self) -> bool {
-        self.stars.is_some() || self.played.is_some()
+        self.stars.is_some() || self.played.is_some() || self.shows_plays()
+    }
+    fn conflicts(self, rule: Rule) -> bool {
+        match rule {
+            Heard(false) => self.plays.is_some() || self.period.is_some(),
+            Plays(_) | During(..) => self.heard == Some(false),
+            _ => false,
+        }
     }
     fn change(mut self, rule: Rule, on: bool, now: i64) -> Self {
         match rule {
-            Type(kind) => self.release = on.then_some(kind),
+            Heard(yes) => {
+                self.heard = on.then_some(yes);
+                self.played = None;
+            }
+            Plays(n) => self.plays = on.then_some(n),
+            During(y, m) => self.period = on.then_some((y, m)),
+            Released(a, b) => self.released = on.then_some((a, b)),
+            Type(kind) => {
+                self.loose = false;
+                self.release = on.then_some(kind);
+            }
+            Loose => {
+                self.release = None;
+                self.loose = on;
+            }
+            Artist(id) => self.artist = on.then_some(id),
             Stars(n) => self.stars = on.then_some(n),
             Added(n) => self.added = on.then_some(n),
-            Played(n) => self.played = on.then_some(n),
+            Played(n) => {
+                self.heard = None;
+                self.played = on.then_some(n);
+            }
         }
         self.at = if self.added.is_some() || self.played.is_some() {
             Some(self.at.unwrap_or(now))
@@ -115,10 +201,17 @@ impl Rules {
         self
     }
     pub(super) fn toggle(self, rule: Rule, now: i64) -> Self {
+        if self.conflicts(rule) {
+            return self;
+        }
         self.change(rule, !self.active().any(|r| r == rule), now)
     }
     pub(super) fn filter(self) -> Option<Filter> {
-        let mut of: Vec<_> = self.active().map(Rule::predicate).collect();
+        let mut of: Vec<_> = self
+            .active()
+            .filter(|r| !matches!(r, Plays(_) if self.period.is_some()))
+            .map(|r| r.predicate(self.plays))
+            .collect();
         let predicate = match of.len() {
             0 => return None,
             1 => of.pop()?,
@@ -167,7 +260,11 @@ impl Wall {
         if !self.available() || !self.filters_open {
             return false;
         }
-        self.toggle_filters(cx);
+        if self.filter_search.is_some() {
+            self.quick(cx);
+        } else {
+            self.toggle_filters(cx);
+        }
         true
     }
 
@@ -176,7 +273,10 @@ impl Wall {
     }
 
     pub(super) fn tracks_changes(&self) -> bool {
-        self.kind == WallKind::Songs || self.rules.live() || self.filters_open
+        self.kind == WallKind::Songs
+            || self.rules.live()
+            || self.order.key == SortKey::Plays
+            || self.filters_open
     }
     pub(super) fn panel_height(&self) -> f32 {
         if !self.available() {
@@ -187,26 +287,79 @@ impl Wall {
         } else {
             0.
         };
-        if self.rules.active().next().is_some() {
-            height += TERMS;
-        }
-        if self.filters_open {
-            height += PANEL;
-        }
+        height += self.panel.terms.value + self.panel.body.value;
         height
     }
+
+    pub(super) fn result_transition(&self) -> Option<AnyElement> {
+        let alpha = self.panel.veil.value;
+        if self.panel.pending.is_none() && alpha == 0. {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(gpui::Rgba {
+                    a: alpha,
+                    ..theme::bg()
+                })
+                .when(self.panel.pending.is_some(), |layer| layer.occlude())
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn animate_panel(&mut self, now: Instant, window: &mut Window, cx: &Context<Self>) {
+        let terms = self.rules.active().next().is_some();
+        let target = if !self.filters_open {
+            0.
+        } else if self.filter_search.is_some() {
+            DETAIL
+        } else {
+            QUICK
+        };
+        let instant = std::mem::take(&mut self.panel.snap)
+            || cx.reduce_motion()
+            || !self.available()
+            || self.kind == WallKind::Artists;
+        let a = self
+            .panel
+            .terms
+            .advance(if terms { TERMS } else { 0. }, now, instant);
+        let b = self.panel.body.advance(target, now, instant);
+        if !self.filters_open && self.panel.body.value == 0. {
+            self.filter_search = None;
+        }
+        let dim = self.panel.veil.dim(self.panel.pending, now, instant);
+        self.panel.opacity = 1.;
+        if let Some(at) = self.panel.mode_at {
+            if instant || crate::moves::since(at, now) >= 160. {
+                self.panel.mode_at = None;
+            } else {
+                self.panel.opacity = crate::moves::ease_out(crate::moves::since(at, now) / 160.);
+                window.request_animation_frame();
+            }
+        }
+        if a || b || dim {
+            window.request_animation_frame();
+        }
+    }
+
     pub(super) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
         self.filters_open = !self.filters_open;
         if self.filters_open {
+            self.filter_search = None;
+            self.prepare_filters();
             self.panel_time = self.rules.at.unwrap_or_else(crate::away::now_ms);
             if self.heard_library_revision > self.library_revision {
                 self.schedule_replace(cx);
             } else {
-                self.count_types(cx);
+                self.count_options(cx);
             }
         } else {
+            // Keep the outgoing view intact until the drawer has closed.
             self.counts.queued.clear();
-            self.filter_search = None;
+            self.panel.artist_request = None;
             cx.emit(Choice::Focus);
         }
         cx.notify();
@@ -214,15 +367,17 @@ impl Wall {
 
     /// Discard queued work when a different collection, session or revision takes over.
     /// An edit in one group can reuse the requests already running for that group.
-    pub(super) fn count_types(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn count_options(&mut self, cx: &mut Context<Self>) {
         if !self.filters_open || !self.open {
             return;
         }
+        let visible = self.shown_groups(cx);
         let counts = &mut self.counts;
-        counts.wanted = GROUPS
-            .iter()
-            .flat_map(|(_, choices)| choices.iter())
-            .map(|&rule| self.rules.change(rule, true, self.panel_time))
+        counts.wanted = visible
+            .into_iter()
+            .flat_map(|(_, choices)| choices)
+            .filter(|r| !matches!(r, Artist(_)) && !self.rules.conflicts(*r))
+            .map(|rule| self.rules.change(rule, true, self.panel_time))
             .collect();
         counts
             .values
@@ -285,64 +440,28 @@ impl Wall {
         }
     }
 
-    fn search_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((field, _)) = &self.filter_search {
-            field.update(cx, |f, cx| f.focus_all(window, cx));
-            return;
-        }
-        let field = cx.new(|cx| Field::new("Find a filter", cx));
-        let subscription = cx.subscribe(&field, |wall, _, event: &FieldEvent, cx| {
-            if matches!(event, FieldEvent::Escaped) {
-                wall.filter_search = None;
-                cx.emit(Choice::Focus);
-            }
-            cx.notify();
-        });
-        field.update(cx, |f, cx| f.focus_all(window, cx));
-        self.filter_search = Some((field, subscription));
-        cx.notify();
-    }
-
     pub(super) fn controls(&self, width: f32, cx: &Context<Self>) -> Option<AnyElement> {
         if self.panel_height() == 0. {
             return None;
         }
         let edge = gutter(width);
         let mut panel = div();
-        if self.rules.active().next().is_some() {
+        if self.panel.terms.value > 0. {
             panel = panel.child(
-                div()
-                    .h(px(TERMS))
-                    .px(px(edge))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .gap(px(6.))
-                    .children(self.rules.active().map(|rule| {
-                        let text = rule.term();
-                        div()
-                            .id(SharedString::from(format!("remove-{text}")))
-                            .keyboard_button(format!("Remove {text}"), theme::focus_ring())
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .px(px(8.))
-                            .h(px(26.))
-                            .bg(theme::fill())
-                            .rounded(px(6.))
-                            .text_size(px(13.))
-                            .hover(theme::hovered_on_fill)
-                            .active(theme::pressed)
-                            .child(text)
-                            .child(crate::icons::icon("close", 11., theme::dim()))
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
-                            )
-                    })),
+                div().h(px(self.panel.terms.value)).overflow_hidden().child(
+                    self.chips(width, cx)
+                        .opacity((self.panel.terms.value / TERMS).min(1.)),
+                ),
             );
         }
-        if self.filters_open {
-            panel = panel.child(self.filters(edge, cx));
+        if self.panel.body.value > 0. {
+            let h = self.panel.body.value;
+            let mut drawer = div().relative().h(px(h)).overflow_hidden();
+            drawer = drawer.child(self.filters(width, cx).opacity((h / QUICK).clamp(0., 1.)));
+            if !self.filters_open {
+                drawer = drawer.child(div().absolute().inset_0().block_mouse_except_scroll());
+            }
+            panel = panel.child(drawer);
         }
         if self.style.list() && self.total > 0 {
             panel = panel.child(if self.kind == WallKind::Songs {
@@ -354,208 +473,137 @@ impl Wall {
                     .px(px(edge))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(16.))
                     .text_size(px(12.))
                     .text_color(theme::dim())
-                    .child(div().ml(px(self.style.side() + 16.)).child(if artists {
-                        "Artist"
-                    } else {
-                        "Album"
-                    }))
                     .child(
                         div()
-                            .mr(px(12.))
-                            .child(if artists { "Albums" } else { "Released" }),
+                            .flex_1()
+                            .ml(px(self.style.side() + 16.))
+                            .child(if artists { "Artist" } else { "Album" }),
                     )
+                    .when(self.album_plays(), |h| {
+                        h.child(div().w(px(96.)).text_right().child("Plays"))
+                    })
+                    .child(div().w(px(76.)).pr(px(12.)).text_right().child(if artists {
+                        "Albums"
+                    } else {
+                        "Released"
+                    }))
                     .into_any_element()
             });
         }
         Some(panel.into_any_element())
     }
+}
+#[derive(Default)]
+pub(super) struct Panel {
+    body: motion::Slide,
+    terms: motion::Slide,
+    group: Group,
+    names: HashMap<ArtistId, String>,
+    artists: Vec<(ArtistId, String)>,
+    offset: usize,
+    total: usize,
+    pub(super) artist_request: Option<gpui::Task<()>>,
+    failed: bool,
+    year: u16,
+    decade: u16,
+    mode_at: Option<Instant>,
+    opacity: f32,
+    pub(super) pending: Option<Instant>,
+    pub(super) snap: bool,
+    veil: motion::Slide,
+    pub(super) listening: bool,
+}
 
-    fn filters(&self, edge: f32, cx: &Context<Self>) -> AnyElement {
-        let needle = self
-            .filter_search
-            .as_ref()
-            .map(|(field, _)| field.read(cx).text().to_lowercase())
-            .unwrap_or_default();
-        let mut groups = div().flex().gap(px(22.)).h(px(156.));
-        let mut results = false;
-        for (name, choices) in GROUPS {
-            let matches = |label: &str| {
-                format!("{name} {label}")
-                    .to_lowercase()
-                    .contains(needle.trim())
-            };
-            if !choices.iter().any(|rule| matches(&rule.label())) {
-                groups = groups.child(div().flex_1());
-                continue;
-            }
-            let mut group = div().flex_1().min_w_0().child(
-                div()
-                    .pl(px(8.))
-                    .h(px(25.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            );
-            for &rule in choices {
-                let label = rule.label();
-                let description = format!("{name} {label}");
-                if !matches(&label) {
-                    continue;
-                }
-                results = true;
-                let candidate = self.rules.change(rule, true, self.panel_time);
-                let active = candidate == self.rules;
-                let count = self
-                    .counts
-                    .values
-                    .get(&candidate)
-                    .map(|n| words::thousands(*n));
-                let accessible = count.as_ref().map_or_else(
-                    || description.clone(),
-                    |n| format!("{description}, {n} matches"),
-                );
-                group = group.child(
-                    div()
-                        .id(SharedString::from(description))
-                        .keyboard_button(accessible, theme::focus_ring())
-                        .aria_toggled(active.into())
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .px(px(8.))
-                        .gap(px(5.))
-                        .rounded(px(6.))
-                        .when(active, |b| {
-                            b.bg(theme::mix(theme::bg(), theme::focus_ring(), 0.15))
-                        })
-                        .hover(theme::hovered)
-                        .active(theme::pressed)
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .when(active, |b| {
-                            b.child(crate::icons::icon("check", 12., theme::ink()))
-                        })
-                        .children(count.map(|n| {
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_features(crate::bar::tabular())
-                                .text_color(theme::dim())
-                                .child(n)
-                        }))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
-                        ),
-                );
-            }
-            groups = groups.child(group);
+impl Panel {
+    /// A missing hub version during a disconnect says nothing about its filters.
+    pub(super) fn note_version(&mut self, role: ServerRole, version: u32, hub: Option<u32>) {
+        if version < 19 || role != ServerRole::Satellite {
+            self.listening = version >= 19;
+        } else if let Some(hub) = hub {
+            self.listening = hub >= 19;
         }
-        if !results {
-            groups = div()
-                .h(px(156.))
-                .pl(px(8.))
-                .text_color(theme::dim())
-                .child("No matching filters");
-        }
-        let search = if let Some((field, _)) = &self.filter_search {
-            div()
-                .w(px(210.))
-                .h(px(28.))
-                .pl(px(8.))
-                .pr(px(3.))
-                .bg(theme::fill())
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .child(div().flex_1().min_w_0().h_full().child(field.clone()))
-                .child(
-                    crate::button::icon_button(
-                        "clear-filter-search",
-                        "close",
-                        "Close filter search",
-                    )
-                    .size(22.)
-                    .on_click(cx.listener(|wall, _, _, cx| {
-                        wall.filter_search = None;
-                        cx.emit(Choice::Focus);
-                        cx.notify();
-                    })),
-                )
-                .into_any_element()
-        } else {
-            Button::new("find-filter", "Find a filter", Role::Quiet)
-                .compact()
-                .icon("search")
-                .on_click(cx.listener(|wall, _, window, cx| wall.search_filters(window, cx)))
-                .into_any_element()
-        };
-        div()
-            .h(px(PANEL))
-            .mx(px(edge))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(theme::line())
-            .text_size(px(13.))
-            .child(groups)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(36.))
-                    .child(search)
-                    .when(self.rules.active().next().is_some(), |row| {
-                        row.child(
-                            Button::new("filter-Clear", "Clear all", Role::Quiet)
-                                .compact()
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Choice::Filter(None)))),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(self.kind != WallKind::Songs, |bar| {
-                        bar.children([("Grid", Style::Grid), ("List", Style::List)].map(
-                            |(name, style)| {
-                                let current = self.style.list() == style.list();
-                                let next = match (self.style, style) {
-                                    (Style::CompactGrid, Style::List) => Style::CompactList,
-                                    (Style::CompactList, Style::Grid) => Style::CompactGrid,
-                                    _ => style,
-                                };
-                                div()
-                                    .id(name)
-                                    .keyboard_button(name, theme::focus_ring())
-                                    .aria_toggled(current.into())
-                                    .rounded(px(6.))
-                                    .px(px(10.))
-                                    .h(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .when(current, |b| b.bg(theme::fill2()))
-                                    .hover(theme::hovered)
-                                    .active(theme::pressed)
-                                    .child(name)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        if !current {
-                                            cx.emit(Choice::Display(next))
-                                        }
-                                    }))
-                            },
-                        ))
-                    })
-                    .child(
-                        Button::new("filter-done", "Done", Role::Primary)
-                            .compact()
-                            .on_click(cx.listener(|wall, _, _, cx| wall.toggle_filters(cx))),
-                    ),
-            )
-            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_does_not_downgrade_the_filter_panel() {
+        let mut panel = Panel::default();
+        for (satellite, hub, enabled) in [
+            (19, None, false),
+            (19, Some(19), true),
+            (19, None, true),
+            (19, Some(18), false),
+            (18, Some(19), false),
+        ] {
+            panel.note_version(ServerRole::Satellite, satellite, hub);
+            assert_eq!(panel.listening, enabled);
+        }
+    }
+
+    #[test]
+    fn thresholds_follow_the_period_without_changing_lifetime_status() {
+        let all = Rules::default().toggle(Heard(true), 1).toggle(Plays(10), 2);
+        let month = During(2024, Some(2));
+        let scoped = all.toggle(month, 3);
+        let predicate = scoped.filter().unwrap_or_else(|| unreachable!()).predicate;
+        assert_eq!(
+            predicate,
+            Predicate::All {
+                of: vec![
+                    Predicate::Plays {
+                        at_least: Some(1),
+                        at_most: None
+                    },
+                    Predicate::PlayedDuring {
+                        year: 2024,
+                        month: Some(2),
+                        at_least: Some(10)
+                    }
+                ]
+            }
+        );
+        assert_eq!(scoped.toggle(month, 4), all);
+        assert_eq!(
+            Rules::default()
+                .toggle(Heard(false), 1)
+                .filter()
+                .map(|f| f.predicate),
+            Some(Predicate::Plays {
+                at_least: None,
+                at_most: Some(0)
+            })
+        );
+    }
+
+    #[test]
+    fn never_played_excludes_positive_counts_in_either_order() {
+        let unheard = Rules::default().toggle(Heard(false), 1);
+        for rule in [Plays(2), During(2020, None)] {
+            assert_eq!(unheard.toggle(rule, 2), unheard);
+            let heard = Rules::default().toggle(rule, 1);
+            assert_eq!(heard.toggle(Heard(false), 2), heard);
+        }
+    }
+
+    #[test]
+    fn loose_tracks_replace_the_release_type() {
+        let rules = Rules::default()
+            .toggle(Type(RecordType::Single), 0)
+            .toggle(Loose, 1);
+        assert_eq!(
+            rules.filter().map(|f| f.predicate),
+            Some(Predicate::NoRecord)
+        );
+        assert!(!rules.toggle(Type(RecordType::Album), 2).loose);
+    }
+
     #[test]
     fn replay_after_a_query_uses_a_new_upper_bound() {
         let old = Rules::default().toggle(Played(30), 123);
@@ -578,7 +626,7 @@ mod tests {
         assert_eq!(edited.at, Some(3));
         assert_eq!(
             edited.active().collect::<Vec<_>>(),
-            vec![ep, Stars(80), Played(90)]
+            vec![Played(90), ep, Stars(80)]
         );
         assert_eq!(edited.toggle(Played(90), 5), base);
         assert!(base.toggle(ep, 6).toggle(Stars(80), 7).filter().is_none());

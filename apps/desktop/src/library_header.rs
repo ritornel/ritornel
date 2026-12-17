@@ -1,10 +1,24 @@
 //! The Library title, controls and inline panel above a scrolling collection.
+use crate::icons::icon;
 use crate::theme;
+
 use gpui::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use ritornel_ui::InteractiveExt as _;
+
+pub(super) fn tint() -> gpui::Rgba {
+    theme::mix(
+        theme::bg(),
+        theme::acc(),
+        if theme::dark() { 0.155 } else { 0.105 },
+    )
+}
+
+pub(super) fn tinted_text() -> gpui::Rgba {
+    theme::mix(theme::acc(), theme::ink(), 0.28)
+}
 
 /// First row at rest, and the strip that remains above the scrolling rows.
 pub(crate) const HEADER: f32 = 104.;
@@ -98,6 +112,8 @@ impl Header {
                 bar.child(
                     div()
                         .opacity(1. - compact)
+                        .mr(px(8.))
+                        .font_features(crate::bar::tabular())
                         .text_size(px(13.))
                         .text_color(theme::dim())
                         .child(count),
@@ -106,16 +122,16 @@ impl Header {
             .when_some(self.order, |bar, order| {
                 bar.child(
                     button(HeaderMenu::Order, order)
-                        .min_w(px(124.))
+                        .px(px(9.))
                         .whitespace_nowrap()
                         .justify_end()
-                        .ml(px(12.))
+                        .ml(px(4.))
                         .h(px(32.))
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink())
+                        .text_color(theme::mix(theme::ink(), theme::dim(), 0.36))
                         .child(order)
-                        .child(crate::icons::icon("chevron", 12., theme::dim())),
+                        .child(icon("sort-down", 10., theme::dim())),
                 )
             })
             .when_some(self.filter, |bar, (count, open)| {
@@ -124,15 +140,21 @@ impl Header {
                 } else {
                     format!("Filters {count}")
                 };
+                let active = open || count > 0;
+                let ink = if active { tinted_text() } else { theme::ink() };
                 bar.child(
                     button(HeaderMenu::Filters, "Filters")
                         .aria_label(label.clone())
                         .h(px(32.))
-                        .ml(px(8.))
-                        .mr(px(-8.))
+                        .ml(px(9.))
+                        .px(px(11.))
                         .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(open || count > 0, |b| b.bg(theme::fill()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink)
+                        .border_1()
+                        .border_color(if active { tint() } else { theme::line() })
+                        .when(active, |b| b.bg(tint()))
+                        .child(icon("filters", 16., ink))
                         .child(label),
                 )
             });

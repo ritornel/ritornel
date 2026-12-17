@@ -1456,6 +1456,7 @@ mod tests {
             soft: theme::soft("Invented Album"),
             no_cover: None,
             artist_id: None,
+            plays: None,
             year: None,
         };
         cx.add_window_view(|window, cx| {

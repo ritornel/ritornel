@@ -9,7 +9,7 @@
 //! - `pull <points>`: pull the wall with a touchpad, held; `lift`: let go
 //! - `open <index>`: click the tile of that row (it must be drawn)
 //! - `type <text>`: each character a key; `key <name>`: one key, as `down` or `cmd-down`
-//! - `wall artists`, `wall albums <artist|title|year|added>` or
+//! - `wall artists`, `wall albums <artist|title|year|added|plays>` or
 //!   `wall songs <title|album|plays>`: as the controls choose
 //! - `display <grid|compact grid|list|compact list>`: choose the collection layout
 //! - `tab <name>`: go to a tab, as clicking it does
