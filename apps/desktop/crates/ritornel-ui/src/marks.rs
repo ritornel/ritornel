@@ -1,6 +1,6 @@
 //! Small marks: a status's dot, ring or turning arc, alone or before its
 //! words, and, wherever a song appears, its five stars and the three bars of
-//! the song playing.
+//! the song playing. Artwork has a ring outside its edge.
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,25 @@ static REDUCE_MOTION: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::n
 /// The first reader stays installed. Without a reader the working arc animates.
 pub fn follow_motion(read: fn() -> bool) {
     let _ = REDUCE_MOTION.set(read);
+}
+
+/// Outline a portrait or cover without changing its layout. Attach it to
+/// the artwork itself so the gap follows the picture as it moves.
+pub fn artwork_ring(radius: f32, opacity: f32) -> Div {
+    let width = 2.;
+    let outset = 3. + width;
+    div()
+        .absolute()
+        .top(px(-outset))
+        .left(px(-outset))
+        .right(px(-outset))
+        .bottom(px(-outset))
+        .rounded(px(radius + outset))
+        .border(px(width))
+        .border_color(gpui::Rgba {
+            a: opacity,
+            ..theme::focus_ring()
+        })
 }
 
 /// A status's mark ("Status" in docs/internals/desktop.md). What is being

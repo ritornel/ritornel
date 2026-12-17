@@ -989,14 +989,14 @@ impl Wall {
         cx.notify();
     }
 
-    /// Jumps to the first row at `index`, its line at the top: under a
-    /// heading, of time or a letter's small one, leaving room for it.
+    /// Leave room above a jump for the heading or, with letters alongside,
+    /// the same gap that keyboard navigation keeps around the focused tile.
     pub(crate) fn jump(&mut self, index: usize) {
         let Some(layout) = &self.layout else { return };
         let under = match layout.shape {
             Shape::Dated => 56.,
             Shape::Headed => 36.,
-            Shape::Lettered => 0.,
+            Shape::Lettered => layout::GAP_Y,
         };
         self.top = (HEADER + layout.y_of(index) - under).max(0.);
         self.elastic.reset();
@@ -2370,6 +2370,11 @@ impl Wall {
                 }
                 None => None,
             };
+            // If Up reveals a different artist, keep the keyboard target unmistakable.
+            let here_ring = here_ring.map(|(id, alpha)| {
+                let other = self.selected.as_ref().is_some_and(|s| s.id != id);
+                (id, if other { alpha * 0.5 } else { alpha })
+            });
             let settling = match self.settling {
                 Some((id, at)) => {
                     let t = (started.saturating_duration_since(at).as_secs_f32() / 0.6).min(1.);
@@ -2534,14 +2539,14 @@ impl Wall {
                                 .art
                                 .and_then(|art| self.covers.colors.get(&art).copied())
                                 .map_or(row.soft, theme::ground);
-                            let selected = self.menu_open == Some(index)
-                                || self
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|selected| selected.id == row.id);
+                            // The menu temporarily takes the ring from the keyboard.
+                            let selected = match self.menu_open {
+                                Some(at) => at == index,
+                                None => self.selected.as_ref().is_some_and(|s| s.id == row.id),
+                            };
                             let away = self.away == Some(row.subject);
                             let here = here_ring
-                                .filter(|(id, _)| *id == row.id)
+                                .filter(|(id, _)| *id == row.id && self.menu_open.is_none())
                                 .map_or(0., |(_, alpha)| alpha);
                             let grow = settling
                                 .filter(|(id, _)| *id == row.id)
@@ -3082,35 +3087,10 @@ fn tile(
                 .border_color(gpui::rgba(0x80808024)),
         )
     });
-    // The rings are the cover's: while it travels, they are not left behind.
-    if selected && !away {
-        art = art.child(
-            div()
-                .absolute()
-                .top(px(-3.5))
-                .left(px(-3.5))
-                .size(px(side + 7.))
-                .rounded(px(radius + 3.5))
-                .border(px(1.5))
-                .border_color(theme::mix(theme::acc(), theme::bg(), 0.45)),
-        );
-    }
-    // Coming up from an artist's page, the one you came from is marked:
-    // a ring of the accent, 3 points out and 2 wide.
-    if here > 0. && !away {
-        art = art.child(
-            div()
-                .absolute()
-                .top(px(-5.))
-                .left(px(-5.))
-                .size(px(side + 10.))
-                .rounded(px(radius + 5.))
-                .border(px(2.))
-                .border_color(gpui::Rgba {
-                    a: here,
-                    ..theme::acc()
-                }),
-        );
+    // A persistent selection takes over the brief highlight on return.
+    let ring = if selected { 1. } else { here };
+    if ring > 0. && !away {
+        art = art.child(crate::marks::artwork_ring(radius, ring));
     }
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
@@ -4009,7 +3989,12 @@ mod tests {
             );
         });
         wall.update(cx, |wall, _| {
+            let top = wall.top;
             assert_eq!(wall.reach(600.).map(|(_, index, _)| index), Some(500));
+            assert_eq!(
+                wall.top, top,
+                "opening a typed match should not nudge the wall"
+            );
         });
         wall.update_in(cx, |wall, window, cx| {
             wall.step(layout::Step::Right, window, cx);
