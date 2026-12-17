@@ -59,7 +59,7 @@ const ICONS: &[(&str, &str, bool)] = &[
         "calendar",
         concat!(
             "M3 3h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
-            "M5 1.5v3M11 1.5v3M2 6.7h12M6 10.3h4M8 8.3v4"
+            "M5 1.5v3M11 1.5v3M2 6.7h12"
         ),
         true,
     ),
@@ -81,7 +81,14 @@ const ICONS: &[(&str, &str, bool)] = &[
     ),
     ("sort-down", "M2.5 5.5h11L8 11.5z", false),
     ("plays", "M2 6v4M5 3v10M8 1.5v13M11 4v8M14 6v4", true),
-    ("added", "M2.5 8h11M8 2.5v11", true),
+    (
+        "added",
+        concat!(
+            "M3 3h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+            "M5 1.5v3M11 1.5v3M2 6.7h12M6 10.3h4M8 8.3v4"
+        ),
+        true,
+    ),
     ("play", "M4 2.2v11.6L13.5 8z", false),
     ("pause", "M3.5 2.5h3.2v11H3.5zM9.3 2.5h3.2v11H9.3z", false),
     ("previous", "M2.5 3h1.8v10H2.5zM13.5 3v10L5.5 8z", false),

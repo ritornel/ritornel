@@ -10,6 +10,13 @@ pub(super) struct Slide {
 }
 
 impl Slide {
+    /// Keep intercepting input, but let local reads finish without flashing a veil.
+    pub(super) fn dim(&mut self, pending: Option<Instant>, now: Instant, reduced: bool) -> bool {
+        let waiting = pending.is_some_and(|start| reduced || since(start, now) >= 80.);
+        let target = if waiting { 0.38 } else { 0. };
+        self.advance(target, now, reduced) || (pending.is_some() && !waiting)
+    }
+
     pub(super) fn advance(&mut self, target: f32, now: Instant, reduced: bool) -> bool {
         if self.target != target {
             self.start = Some((now, self.value));
@@ -38,6 +45,24 @@ impl Slide {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn only_slow_replies_dim_the_old_results() {
+        let mut veil = Slide::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(veil.dim(Some(start), at(30), false));
+        assert!(!veil.dim(None, at(60), false));
+        assert_eq!(veil.value, 0.);
+        veil.dim(Some(start), at(80), false);
+        veil.dim(Some(start), at(120), false);
+        let dimmed = veil.value;
+        assert!(dimmed > 0. && dimmed < 0.38);
+        veil.dim(None, at(120), false);
+        assert_eq!(veil.value, dimmed);
+        veil.dim(None, at(320), false);
+        assert_eq!(veil.value, 0.);
+    }
+
     #[test]
     fn reversing_uses_the_current_position() {
         let t = Instant::now();

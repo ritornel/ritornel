@@ -920,6 +920,7 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
+        self.panel.listening = false;
         self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
@@ -947,23 +948,21 @@ impl Wall {
         // The hub is back: what its absence kept from being read is read.
         let back = crate::away::away(&net).is_none()
             && (self.hub_away() || (self.failed && self.failed_for_hub));
-        if back {
-            self.net = Some(net);
-            self.update_support();
-            self.resume(cx);
-            return;
-        }
         if opens {
             self.start(net, cx);
+            return;
+        }
+        let previous = self.panel.listening;
+        self.net = Some(net);
+        self.update_support();
+        if previous != self.panel.listening && self.rules.needs_v19() {
+            self.forget_asks();
+            self.open = false;
+            self.try_again(cx);
+        } else if back {
+            self.resume(cx);
         } else {
-            let supported = self.panel.listening;
-            self.net = Some(net);
-            self.update_support();
-            if supported != self.panel.listening && self.rules.needs_v19() {
-                self.forget_asks();
-                self.open = false;
-                self.try_again(cx);
-            } else if supported != self.panel.listening {
+            if previous != self.panel.listening {
                 self.count_options(cx);
             }
             cx.notify();
@@ -1086,15 +1085,20 @@ impl Wall {
     }
 
     fn update_support(&mut self) {
-        self.panel.listening = self
-            .net
-            .as_ref()
-            .and_then(|net| net.client.descriptor())
-            .is_some_and(|desc| {
-                desc.server.contract_version >= 19
-                    && (desc.server.role != ServerRole::Satellite
-                        || desc.hub_contract_version.is_some_and(|v| v >= 19))
-            });
+        let Some(desc) = self.net.as_ref().and_then(|net| net.client.descriptor()) else {
+            return;
+        };
+        self.panel.note_version(
+            desc.server.role,
+            desc.server.contract_version,
+            desc.hub_contract_version,
+        );
+    }
+
+    fn album_plays(&self) -> bool {
+        self.panel.listening
+            && self.kind == WallKind::Albums
+            && (self.order.key == SortKey::Plays || self.rules.shows_plays())
     }
 
     fn query(&self) -> Query {
@@ -1158,7 +1162,7 @@ impl Wall {
             self.forget_asks();
             self.epoch += 1;
             self.open = false;
-            self.panel.pending = Some(Instant::now());
+            self.panel.pending.get_or_insert_with(Instant::now);
             self.elastic.reset();
         } else {
             self.reset(self.kind, order);
@@ -1179,7 +1183,6 @@ impl Wall {
             self.counts.clear();
         }
         self.panel.pending = None;
-        self.panel.arrived = None;
         self.panel.snap = true;
         self.rules = Rules::default();
         self.filters_open = false;
@@ -2045,7 +2048,6 @@ impl Wall {
                 if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
                     if wall.panel.pending.take().is_some() {
                         wall.top = 0.;
-                        wall.panel.arrived = Some(Instant::now());
                     }
                     wall.epoch += 1;
                     let epoch = wall.epoch;
@@ -2630,6 +2632,7 @@ impl Wall {
                 layout.width != wall_width
                     || layout.shape != self.shape()
                     || layout.style != self.style
+                    || layout.plays != self.album_plays()
             }
         };
         if relayout && self.total > 0 {
@@ -2639,8 +2642,7 @@ impl Wall {
                 &self.sections,
                 self.shape(),
                 self.style,
-                self.kind == WallKind::Albums
-                    && (self.order.key == SortKey::Plays || self.rules.shows_plays()),
+                self.album_plays(),
             );
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
@@ -3019,7 +3021,7 @@ impl Wall {
                 );
             }
         }
-        if let Some(veil) = self.result_transition(started, window, cx) {
+        if let Some(veil) = self.result_transition() {
             children.push(veil);
         }
         children.push(self.header(width, rail, top, cx));
@@ -3692,14 +3694,17 @@ fn tile(
             tile.when_some(row.plays, |d, n| {
                 d.child(
                     div()
+                        .w(px(96.))
+                        .text_right()
+                        .font_features(crate::bar::tabular())
                         .text_size(px(13.))
                         .text_color(theme::dim())
-                        .child(words::plural(n, "play")),
+                        .child(words::thousands(n)),
                 )
             })
             .child(
                 div()
-                    .min_w(px(56.))
+                    .when(!row.round, |col| col.w(px(76.)))
                     .text_right()
                     .text_size(px(13.))
                     .text_color(theme::dim())
@@ -3983,7 +3988,8 @@ mod tests {
             };
             let method = request.method.as_str();
             let params = request.params.clone().unwrap_or_default();
-            if method.starts_with("albums.")
+            if (method == "artists.list" && number("/limit") == 9)
+                || method.starts_with("albums.")
                 || (method.starts_with("tracks.") && number("/limit") > 0)
             {
                 self.queries
@@ -4816,6 +4822,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn artist_search_keeps_text_found_in_the_heading(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let search = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(search.center(), gpui::Modifiers::none());
+        wall.update(cx, |w, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.fill("art", cx);
+                cx.emit(crate::input::FieldEvent::Changed("art".into()));
+            });
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        until(&wall, &fake, cx, |w| w.panel.artist_request.is_none());
+        let queries = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(queries.iter().any(|(method, params)| {
+            method == "artists.list" && params.get("text").and_then(Value::as_str) == Some("art")
+        }));
+    }
+
+    #[gpui::test]
     fn filter_search_survives_edits_and_disappears_offline(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -4945,7 +4980,7 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         wall.update(cx, |w, cx| {
             w.collection(WallKind::Albums, cx);
-            w.panel.listening = true;
+            w.panel.note_version(ServerRole::Satellite, 19, Some(19));
             w.toggle_filters(cx);
         });
         until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 12);
@@ -4961,7 +4996,9 @@ mod tests {
             assert!(w.panel.pending.is_some());
             assert!(w.anchor().is_none());
             assert!(w.reach(w.viewport).is_none());
+            let pending = w.panel.pending;
             w.edit(&Choice::Filter(Some(Rule::Heard(true))), cx);
+            assert_eq!(pending, w.panel.pending);
         });
         until(&wall, &fake, cx, |w| w.open && w.panel.pending.is_none());
         assert!(wall.read_with(cx, |w, _| w.rules.active().eq([Rule::Heard(true)])));

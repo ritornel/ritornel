@@ -159,11 +159,14 @@ impl Rules {
         self.shows_plays() || self.released.is_some()
     }
     pub(super) fn live(self) -> bool {
-        self.stars.is_some()
-            || self.played.is_some()
-            || self.period.is_some()
-            || self.plays.is_some()
-            || self.heard.is_some()
+        self.stars.is_some() || self.played.is_some() || self.shows_plays()
+    }
+    fn conflicts(self, rule: Rule) -> bool {
+        match rule {
+            Heard(false) => self.plays.is_some() || self.period.is_some(),
+            Plays(_) | During(..) => self.heard == Some(false),
+            _ => false,
+        }
     }
     fn change(mut self, rule: Rule, on: bool, now: i64) -> Self {
         match rule {
@@ -198,6 +201,9 @@ impl Rules {
         self
     }
     pub(super) fn toggle(self, rule: Rule, now: i64) -> Self {
+        if self.conflicts(rule) {
+            return self;
+        }
         self.change(rule, !self.active().any(|r| r == rule), now)
     }
     pub(super) fn filter(self) -> Option<Filter> {
@@ -285,27 +291,11 @@ impl Wall {
         height
     }
 
-    pub(super) fn result_transition(
-        &self,
-        now: Instant,
-        window: &mut Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        use crate::moves::{ease_out, progress, since};
-        let alpha = if let Some(start) = self.panel.pending {
-            let t = progress(since(start, now), 130.);
-            if t < 1. && !cx.reduce_motion() {
-                window.request_animation_frame();
-            }
-            if cx.reduce_motion() {
-                0.25
-            } else {
-                0.42 * ease_out(t)
-            }
-        } else {
-            let start = self.panel.arrived?;
-            0.38 * (1. - ease_out(progress(since(start, now), 160.)))
-        };
+    pub(super) fn result_transition(&self) -> Option<AnyElement> {
+        let alpha = self.panel.veil.value;
+        if self.panel.pending.is_none() && alpha == 0. {
+            return None;
+        }
         Some(
             div()
                 .absolute()
@@ -340,21 +330,18 @@ impl Wall {
         if !self.filters_open && self.panel.body.value == 0. {
             self.filter_search = None;
         }
-        if a || b {
-            window.request_animation_frame();
-        }
-        if instant {
-            self.panel.mode_at = None;
-            self.panel.arrived = None;
-        }
-        for start in [&mut self.panel.mode_at, &mut self.panel.arrived] {
-            if let Some(at) = *start {
-                if crate::moves::since(at, now) < 170. {
-                    window.request_animation_frame();
-                } else {
-                    *start = None;
-                }
+        let dim = self.panel.veil.dim(self.panel.pending, now, instant);
+        self.panel.opacity = 1.;
+        if let Some(at) = self.panel.mode_at {
+            if instant || crate::moves::since(at, now) >= 160. {
+                self.panel.mode_at = None;
+            } else {
+                self.panel.opacity = crate::moves::ease_out(crate::moves::since(at, now) / 160.);
+                window.request_animation_frame();
             }
+        }
+        if a || b || dim {
+            window.request_animation_frame();
         }
     }
 
@@ -389,7 +376,7 @@ impl Wall {
         counts.wanted = visible
             .into_iter()
             .flat_map(|(_, choices)| choices)
-            .filter(|r| !matches!(r, Artist(_)))
+            .filter(|r| !matches!(r, Artist(_)) && !self.rules.conflicts(*r))
             .map(|rule| self.rules.change(rule, true, self.panel_time))
             .collect();
         counts
@@ -486,19 +473,23 @@ impl Wall {
                     .px(px(edge))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(16.))
                     .text_size(px(12.))
                     .text_color(theme::dim())
-                    .child(div().ml(px(self.style.side() + 16.)).child(if artists {
-                        "Artist"
-                    } else {
-                        "Album"
-                    }))
                     .child(
                         div()
-                            .mr(px(12.))
-                            .child(if artists { "Albums" } else { "Released" }),
+                            .flex_1()
+                            .ml(px(self.style.side() + 16.))
+                            .child(if artists { "Artist" } else { "Album" }),
                     )
+                    .when(self.album_plays(), |h| {
+                        h.child(div().w(px(96.)).text_right().child("Plays"))
+                    })
+                    .child(div().w(px(76.)).pr(px(12.)).text_right().child(if artists {
+                        "Albums"
+                    } else {
+                        "Released"
+                    }))
                     .into_any_element()
             });
         }
@@ -519,13 +510,41 @@ pub(super) struct Panel {
     year: u16,
     decade: u16,
     mode_at: Option<Instant>,
+    opacity: f32,
     pub(super) pending: Option<Instant>,
     pub(super) snap: bool,
-    pub(super) arrived: Option<Instant>,
+    veil: motion::Slide,
     pub(super) listening: bool,
 }
+
+impl Panel {
+    /// A missing hub version during a disconnect says nothing about its filters.
+    pub(super) fn note_version(&mut self, role: ServerRole, version: u32, hub: Option<u32>) {
+        if version < 19 || role != ServerRole::Satellite {
+            self.listening = version >= 19;
+        } else if let Some(hub) = hub {
+            self.listening = hub >= 19;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disconnect_does_not_downgrade_the_filter_panel() {
+        let mut panel = Panel::default();
+        for (satellite, hub, enabled) in [
+            (19, None, false),
+            (19, Some(19), true),
+            (19, None, true),
+            (19, Some(18), false),
+            (18, Some(19), false),
+        ] {
+            panel.note_version(ServerRole::Satellite, satellite, hub);
+            assert_eq!(panel.listening, enabled);
+        }
+    }
+
     use super::*;
     #[test]
     fn thresholds_follow_the_period_without_changing_lifetime_status() {
@@ -560,6 +579,16 @@ mod tests {
                 at_most: Some(0)
             })
         );
+    }
+
+    #[test]
+    fn never_played_excludes_positive_counts_in_either_order() {
+        let unheard = Rules::default().toggle(Heard(false), 1);
+        for rule in [Plays(2), During(2020, None)] {
+            assert_eq!(unheard.toggle(rule, 2), unheard);
+            let heard = Rules::default().toggle(rule, 1);
+            assert_eq!(heard.toggle(Heard(false), 2), heard);
+        }
     }
 
     #[test]

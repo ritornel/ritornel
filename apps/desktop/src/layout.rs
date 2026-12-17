@@ -123,6 +123,7 @@ pub(crate) struct Layout {
     pub style: Style,
     pub width: f32,
     pub columns: usize,
+    pub plays: bool,
     pub row_height: f32,
     pub pitch: f32,
     /// Where the tiles start across: after the lane, or at the edge.
@@ -206,6 +207,7 @@ pub(crate) fn layout(
         style,
         width,
         columns,
+        plays,
         row_height,
         pitch,
         left,

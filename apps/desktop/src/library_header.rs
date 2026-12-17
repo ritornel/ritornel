@@ -2,6 +2,12 @@
 use crate::icons::icon;
 use crate::theme;
 
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+use ritornel_ui::InteractiveExt as _;
+
 pub(super) fn tint() -> gpui::Rgba {
     theme::mix(
         theme::bg(),
@@ -13,12 +19,6 @@ pub(super) fn tint() -> gpui::Rgba {
 pub(super) fn tinted_text() -> gpui::Rgba {
     theme::mix(theme::acc(), theme::ink(), 0.28)
 }
-
-use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
-};
-use ritornel_ui::InteractiveExt as _;
 
 /// First row at rest, and the strip that remains above the scrolling rows.
 pub(crate) const HEADER: f32 = 104.;

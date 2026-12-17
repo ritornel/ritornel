@@ -76,7 +76,15 @@ impl Group {
                 Played(180),
                 Played(365),
             ],
-            Count => [10, 50, 100, 2, 5, 25, 250, 500, 1000].map(Plays).to_vec(),
+            Count
+                if quick
+                    && (wall.kind == WallKind::Songs
+                        || matches!(wall.rules.period, Some((_, Some(_))))) =>
+            {
+                vec![Plays(2), Plays(5), Plays(10)]
+            }
+            Count if quick => vec![Plays(10), Plays(50), Plays(100)],
+            Count => [2, 5, 10, 25, 50, 100, 250, 500, 1000].map(Plays).to_vec(),
             Period if quick => {
                 let now = jiff::Zoned::now();
                 let year = now.year() as u16;
@@ -128,8 +136,6 @@ impl Group {
                 choices.pop();
                 choices.push(active);
             }
-        } else if self == Count {
-            choices.sort_by_key(|r| if let Plays(n) = r { *n } else { 0 });
         }
         choices
     }
@@ -270,12 +276,7 @@ impl Wall {
         if needle.is_empty() && self.panel.group != Performer {
             return;
         }
-        let text = (!needle.is_empty()
-            && !Performer
-                .name(self)
-                .to_lowercase()
-                .contains(&needle.to_lowercase()))
-        .then_some(needle);
+        let text = (!needle.is_empty()).then_some(needle);
         let net = net.clone();
         self.panel.artist_request = Some(cx.spawn(async move |this, cx| {
             if text.is_some() {
@@ -430,7 +431,12 @@ impl Wall {
         };
         let candidate = self.rules.change(rule, true, self.panel_time);
         let active = candidate == self.rules;
-        let count = self.counts.values.get(&candidate).copied();
+        let count = if self.rules.conflicts(rule) {
+            Some(0)
+        } else {
+            self.counts.values.get(&candidate).copied()
+        };
+        let enabled = active || count != Some(0);
         let ink = if count == Some(0) && !active {
             theme::faint()
         } else if active {
@@ -449,8 +455,12 @@ impl Wall {
         div()
             .id(SharedString::from(format!("rule-{rule:?}")))
             .debug_selector(move || name.clone())
-            .keyboard_button(accessible, theme::focus_ring())
-            .aria_toggled(active.into())
+            .when(enabled, |b| {
+                b.keyboard_button(accessible, theme::focus_ring())
+                    .aria_toggled(active.into())
+                    .hover(theme::hovered)
+                    .active(theme::pressed)
+            })
             .flex()
             .items_center()
             .h(px(31.))
@@ -461,8 +471,6 @@ impl Wall {
             .text_size(px(13.5))
             .text_color(ink)
             .when(active, |b| b.bg(tint()).font_weight(FontWeight::MEDIUM))
-            .hover(theme::hovered)
-            .active(theme::pressed)
             .child(div().min_w_0().flex_1().truncate().child(label))
             .when(active, |b| b.child(icon("check", 13., tinted_text())))
             .when(!matches!(rule, Artist(_)), |b| {
@@ -476,7 +484,7 @@ impl Wall {
                 )
             })
             .on_click(cx.listener(move |wall, _, _, cx| {
-                if !wall.filters_open {
+                if !enabled || !wall.filters_open {
                     return;
                 }
                 if let Artist(id) = rule {
@@ -783,12 +791,6 @@ impl Wall {
         } else {
             self.quick_columns(width, cx)
         };
-        let fade = self.panel.mode_at.map_or(1., |at| {
-            crate::moves::ease_out(crate::moves::progress(
-                crate::moves::since(at, Instant::now()),
-                160.,
-            ))
-        });
         let neutral = theme::mix(theme::ink(), theme::dim(), 0.32);
         let quiet = |id: &'static str, label: &'static str| {
             div()
@@ -866,7 +868,7 @@ impl Wall {
             .text_color(theme::ink())
             .border_y_1()
             .border_color(theme::line())
-            .child(body.opacity(fade))
+            .child(body.opacity(self.panel.opacity))
             .child(footer)
     }
 }
