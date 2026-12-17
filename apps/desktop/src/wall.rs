@@ -2963,7 +2963,7 @@ impl Wall {
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(1., |(_, scale)| scale);
                             tile(
-                                self.style,
+                                &layout,
                                 index,
                                 row,
                                 ground,
@@ -3550,7 +3550,7 @@ fn ring_opacity(
 
 #[allow(clippy::too_many_arguments)]
 fn tile(
-    style: Style,
+    layout: &Layout,
     index: usize,
     row: &Arc<TileRow>,
     ground: (Hsla, Hsla),
@@ -3561,6 +3561,8 @@ fn tile(
     away: bool,
     cx: &mut Context<Wall>,
 ) -> impl IntoElement {
+    let style = layout.style;
+    let plays = row.plays.filter(|_| layout.plays);
     // An artist is drawn round, a record with corners of 10.
     // Settling, the art is drawn larger about its centre, its place the same.
     let side = style.side() * grow;
@@ -3672,7 +3674,7 @@ fn tile(
                             .child(row.artist.clone()),
                     )
                 })
-                .when_some(row.plays.filter(|_| !style.list()), |d, n| {
+                .when_some(plays.filter(|_| !style.list()), |d, n| {
                     d.child(
                         div()
                             .text_size(px(12.))
@@ -3691,7 +3693,7 @@ fn tile(
                     .unwrap_or_else(|| "—".into())
                     .into()
             };
-            tile.when_some(row.plays, |d, n| {
+            tile.when_some(plays, |d, n| {
                 d.child(
                     div()
                         .w(px(96.))

@@ -530,6 +530,8 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn disconnect_does_not_downgrade_the_filter_panel() {
         let mut panel = Panel::default();
@@ -545,7 +547,6 @@ mod tests {
         }
     }
 
-    use super::*;
     #[test]
     fn thresholds_follow_the_period_without_changing_lifetime_status() {
         let all = Rules::default().toggle(Heard(true), 1).toggle(Plays(10), 2);

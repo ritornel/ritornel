@@ -12,7 +12,7 @@ pub(super) struct Slide {
 impl Slide {
     /// Keep intercepting input, but let local reads finish without flashing a veil.
     pub(super) fn dim(&mut self, pending: Option<Instant>, now: Instant, reduced: bool) -> bool {
-        let waiting = pending.is_some_and(|start| reduced || since(start, now) >= 80.);
+        let waiting = pending.is_some_and(|start| since(start, now) >= 80.);
         let target = if waiting { 0.38 } else { 0. };
         self.advance(target, now, reduced) || (pending.is_some() && !waiting)
     }
@@ -60,6 +60,19 @@ mod tests {
         veil.dim(None, at(120), false);
         assert_eq!(veil.value, dimmed);
         veil.dim(None, at(320), false);
+        assert_eq!(veil.value, 0.);
+    }
+
+    #[test]
+    fn reduced_motion_still_waits_before_dimming() {
+        let mut veil = Slide::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(veil.dim(Some(start), at(79), true));
+        assert_eq!(veil.value, 0.);
+        assert!(!veil.dim(Some(start), at(80), true));
+        assert_eq!(veil.value, 0.38);
+        assert!(!veil.dim(None, at(81), true));
         assert_eq!(veil.value, 0.);
     }
 
