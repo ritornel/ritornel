@@ -277,8 +277,19 @@ impl Gallery {
             }
             choices = choices.child(menu);
         }
+        let mut artwork = group().p(px(6.));
+        for radius in [10., 20.] {
+            let sample = div()
+                .relative()
+                .size(px(40.))
+                .rounded(px(radius))
+                .bg(theme::fill())
+                .child(marks::artwork_ring(radius, 1.));
+            artwork = artwork.child(sample);
+        }
         section("Selection")
             .child(row("View & order", choices))
+            .child(row("Artwork focus", artwork))
             .child(row(
                 "Switches",
                 group()

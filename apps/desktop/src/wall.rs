@@ -477,7 +477,7 @@ pub(crate) struct Wall {
     /// its page.
     pub selected: Option<Selected>,
     /// The tile whose context menu is open, which wears the ring meanwhile.
-    pub menu_open: Option<usize>,
+    pub menu_open: Option<Subject>,
     /// What has been typed to find a name, and when the last key was.
     typed: String,
     /// What the lozenge says: what was typed, and the name found cut where
@@ -989,14 +989,14 @@ impl Wall {
         cx.notify();
     }
 
-    /// Jumps to the first row at `index`, its line at the top: under a
-    /// heading, of time or a letter's small one, leaving room for it.
+    /// Leave room above a jump for the heading or, with letters alongside,
+    /// the same gap that keyboard navigation keeps around the focused tile.
     pub(crate) fn jump(&mut self, index: usize) {
         let Some(layout) = &self.layout else { return };
         let under = match layout.shape {
             Shape::Dated => 56.,
             Shape::Headed => 36.,
-            Shape::Lettered => 0.,
+            Shape::Lettered => layout::GAP_Y,
         };
         self.top = (HEADER + layout.y_of(index) - under).max(0.);
         self.elastic.reset();
@@ -1540,11 +1540,9 @@ impl Wall {
     /// Opens the selection's context menu, under it.
     fn menu_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = viewport_of(window).1;
-        if let Some((row, index, art)) = self.reach(viewport) {
-            self.menu_open = Some(index);
-            cx.notify();
+        if let Some((row, _, art)) = self.reach(viewport) {
             let at = gpui::point(art.origin.x + px(20.), art.origin.y + art.size.height);
-            crate::menu::record_menu(row, at, window, cx);
+            crate::menu::record_menu(self, row, at, window, cx);
         }
     }
 
@@ -2534,20 +2532,25 @@ impl Wall {
                                 .art
                                 .and_then(|art| self.covers.colors.get(&art).copied())
                                 .map_or(row.soft, theme::ground);
-                            let selected = self.menu_open == Some(index)
-                                || self
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|selected| selected.id == row.id);
+                            let selected = self.selected.as_ref().map(|s| s.subject);
+                            let ring =
+                                ring_opacity(row.subject, self.menu_open, selected, here_ring);
                             let away = self.away == Some(row.subject);
-                            let here = here_ring
-                                .filter(|(id, _)| *id == row.id)
-                                .map_or(0., |(_, alpha)| alpha);
                             let grow = settling
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(1., |(_, scale)| scale);
-                            tile(index, row, ground, cover, selected, here, grow, away, cx)
-                                .into_any_element()
+                            tile(
+                                index,
+                                row,
+                                ground,
+                                cover,
+                                selected == Some(row.subject),
+                                ring,
+                                grow,
+                                away,
+                                cx,
+                            )
+                            .into_any_element()
                         }
                     };
                     if visible && shown {
@@ -3004,6 +3007,21 @@ fn placeholder(index: usize) -> impl IntoElement {
         )
 }
 
+/// Only the menu or keyboard target gets the full ring. Going up to an
+/// artist marks a location briefly without moving keyboard focus there.
+fn ring_opacity(
+    tile: Subject,
+    menu: Option<Subject>,
+    selected: Option<Subject>,
+    here: Option<(Id, f32)>,
+) -> f32 {
+    if menu.or(selected) == Some(tile) {
+        return 1.;
+    }
+    here.filter(|(id, _)| menu.is_none() && tile == Subject::Artist(*id))
+        .map_or(0., |(_, opacity)| opacity * 0.5)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tile(
     index: usize,
@@ -3011,7 +3029,7 @@ fn tile(
     ground: (Hsla, Hsla),
     cover: Option<(Arc<gpui::RenderImage>, f32)>,
     selected: bool,
-    here: f32,
+    ring: f32,
     grow: f32,
     away: bool,
     cx: &mut Context<Wall>,
@@ -3082,35 +3100,8 @@ fn tile(
                 .border_color(gpui::rgba(0x80808024)),
         )
     });
-    // The rings are the cover's: while it travels, they are not left behind.
-    if selected && !away {
-        art = art.child(
-            div()
-                .absolute()
-                .top(px(-3.5))
-                .left(px(-3.5))
-                .size(px(side + 7.))
-                .rounded(px(radius + 3.5))
-                .border(px(1.5))
-                .border_color(theme::mix(theme::acc(), theme::bg(), 0.45)),
-        );
-    }
-    // Coming up from an artist's page, the one you came from is marked:
-    // a ring of the accent, 3 points out and 2 wide.
-    if here > 0. && !away {
-        art = art.child(
-            div()
-                .absolute()
-                .top(px(-5.))
-                .left(px(-5.))
-                .size(px(side + 10.))
-                .rounded(px(radius + 5.))
-                .border(px(2.))
-                .border_color(gpui::Rgba {
-                    a: here,
-                    ..theme::acc()
-                }),
-        );
+    if ring > 0. && !away {
+        art = art.child(crate::marks::artwork_ring(radius, ring));
     }
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
@@ -3165,9 +3156,7 @@ fn tile(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |wall, event: &gpui::MouseDownEvent, window, cx| {
-                wall.menu_open = Some(index);
-                cx.notify();
-                crate::menu::record_menu(Arc::clone(&menu_row), event.position, window, cx);
+                crate::menu::record_menu(wall, Arc::clone(&menu_row), event.position, window, cx);
             }),
         )
 }
@@ -3247,6 +3236,19 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn menu_temporarily_owns_the_focus_ring() {
+        let id = Id::from_bytes([1; 16]);
+        let marked = Subject::Artist(id);
+        let focus = Subject::Artist(Id::from_bytes([2; 16]));
+        let here = Some((id, 1.));
+        assert_eq!(ring_opacity(marked, None, None, here), 0.5);
+        assert_eq!(ring_opacity(focus, None, Some(focus), here), 1.);
+        assert_eq!(ring_opacity(marked, Some(marked), Some(focus), here), 1.);
+        assert_eq!(ring_opacity(focus, Some(marked), Some(focus), here), 0.);
+        assert_eq!(ring_opacity(marked, Some(focus), None, here), 0.);
+    }
 
     #[test]
     fn a_wall_says_the_library_is_empty_only_when_it_has_no_songs() {
@@ -4009,7 +4011,12 @@ mod tests {
             );
         });
         wall.update(cx, |wall, _| {
+            let top = wall.top;
             assert_eq!(wall.reach(600.).map(|(_, index, _)| index), Some(500));
+            assert_eq!(
+                wall.top, top,
+                "opening a typed match should not nudge the wall"
+            );
         });
         wall.update_in(cx, |wall, window, cx| {
             wall.step(layout::Step::Right, window, cx);

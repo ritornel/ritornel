@@ -365,11 +365,9 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                                 if let (Some(row), Some(art)) =
                                     (wall.row(index), wall.art_bounds(index))
                                 {
-                                    wall.menu_open = Some(index);
-                                    cx.notify();
                                     let at =
                                         gpui::point(art.origin.x + px(60.), art.origin.y + px(60.));
-                                    crate::menu::record_menu(row, at, window, cx);
+                                    crate::menu::record_menu(wall, row, at, window, cx);
                                 }
                             });
                         }

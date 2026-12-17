@@ -68,11 +68,14 @@ pub(crate) fn act(wall: &mut Wall, row: &TileRow, item: &str, cx: &mut Context<W
 }
 
 pub(crate) fn record_menu(
+    wall: &mut Wall,
     row: Arc<TileRow>,
     at: Point<Pixels>,
     window: &mut Window,
     cx: &mut Context<Wall>,
 ) {
+    wall.menu_open = Some(row.subject);
+    cx.notify();
     let wall = cx.entity().downgrade();
     let handle = window.window_handle();
     let items = if row.round { ARTIST } else { RECORD };
