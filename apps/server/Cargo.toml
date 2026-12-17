@@ -120,7 +120,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # standard library cannot list a machine's addresses.
 if-addrs = "0.15.0"
 # LAN discovery and renderer control. Plain HTTP goes directly to the device.
-mdns-sd = { version = "0.22", default-features = false, features = ["async"], optional = true }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"], optional = true }
 socket2 = "0.6.5"
 roxmltree = { version = "0.21.2", default-features = false, features = ["std"], optional = true }
 url = "2.5.9"
