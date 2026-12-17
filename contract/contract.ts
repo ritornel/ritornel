@@ -4507,10 +4507,12 @@ export type HistoryRecentParams = {
  * each artist was first heard ("History tab and Lean back" in
  * docs/internals/desktop.md).
  *
- * Includes every counted, non-excluded play with a local date. A bound
- * play uses the recording credit. An unbound listen uses the queued
- * track credit when available, and an import uses its reported artist.
- * Artist names are compared without regard to case.
+ * Each month shown includes all counted, non-excluded plays dated in
+ * that month. The chart runs through the server's current month or the
+ * first month of listening if later. A bound play uses the track credit
+ * when available, falling back to the recording. Unbound listens use the
+ * queued track credit when available. Unbound imports use the reported
+ * artist. Artist names are compared without regard to case.
  */
 export type HistoryStream = {
   /**
@@ -4518,7 +4520,7 @@ export type HistoryStream = {
    */
   fromMonth?: string,
   /**
-   * How many months there are, from the first to this one.
+   * Number of months shown, starting at `fromMonth`.
    */
   months: number,
   /**

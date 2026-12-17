@@ -647,10 +647,12 @@ pub struct StreamLayer {
 /// each artist was first heard ("History tab and Lean back" in
 /// docs/internals/desktop.md).
 ///
-/// Includes every counted, non-excluded play with a local date. A bound
-/// play uses the recording credit. An unbound listen uses the queued
-/// track credit when available, and an import uses its reported artist.
-/// Artist names are compared without regard to case.
+/// Each month shown includes all counted, non-excluded plays dated in
+/// that month. The chart runs through the server's current month or the
+/// first month of listening if later. A bound play uses the track credit
+/// when available, falling back to the recording. Unbound listens use the
+/// queued track credit when available. Unbound imports use the reported
+/// artist. Artist names are compared without regard to case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -659,7 +661,7 @@ pub struct HistoryStream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub from_month: Option<String>,
-    /// How many months there are, from the first to this one.
+    /// Number of months shown, starting at `fromMonth`.
     pub months: u32,
     /// All the plays in each month.
     pub total: Vec<u64>,

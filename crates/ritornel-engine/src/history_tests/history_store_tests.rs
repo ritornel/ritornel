@@ -598,12 +598,15 @@ fn capture_id_held_at_another_endpoint_is_a_command_mismatch() {
 #[test]
 fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds_later() {
     let at = library();
-    // Give the queued track a different credit from the eventual binding.
+    // The queued track, bound track and recording all have different credits.
     crate::invent::testing::tamper(
         &at.library,
         "INSERT INTO artist_credit (display_text, rev) VALUES ('Low Lanterns', 1);
          UPDATE track SET display_artist_credit_id = last_insert_rowid()
-         WHERE display_title = 'Paper Kites';",
+         WHERE display_title = 'Paper Kites';
+         INSERT INTO artist_credit (display_text, rev) VALUES ('Amber Window', 1);
+         UPDATE track SET display_artist_credit_id = last_insert_rowid()
+         WHERE display_title = 'Salt Road';",
     );
     let check_artist = |play: &PlayRow, artist: &str| {
         assert_eq!(play.artist.as_deref(), Some(artist));
@@ -663,7 +666,7 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
         .unwrap();
     assert_eq!(play.appearance, Some(appearance));
     assert_eq!(play.title.as_deref(), Some("Salt Road"));
-    check_artist(&play, "Moss Arcade");
+    check_artist(&play, "Amber Window");
     // And a rebuild agrees.
     let incremental = derived_history(&at.library.history()).unwrap();
     assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
@@ -739,6 +742,36 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
         0
     );
     assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+}
+
+#[test]
+fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
+    let at = library();
+    at.send(&at.listen(1, 0, T0, 200_000), PlayRule::CURRENT);
+    // November 30 at 23:30 UTC is already December in Berlin.
+    let start = T0 + (15 * 24 * 60 + 150) * MINUTE;
+    let mut late = at.listen(2, 1, start, 200_000);
+    late.zone_name = Some("Europe/Berlin".into());
+    at.send(&late, PlayRule::CURRENT);
+    let history = at.library.history();
+    assert_eq!(
+        history.plays_on_this_day(at.listener, 1201).unwrap().len(),
+        1
+    );
+    let november = crate::Today {
+        now_ms: start + 10 * MINUTE,
+        date: 20261130,
+        ..TODAY
+    };
+    let december = crate::Today {
+        now_ms: start + 31 * MINUTE,
+        month: 12,
+        date: 20261201,
+        ..TODAY
+    };
+    let totals = |day| history.history_stream(at.listener, day).unwrap().total;
+    assert_eq!(totals(november), [1]);
+    assert_eq!(totals(december), [1, 1]);
 }
 
 #[test]

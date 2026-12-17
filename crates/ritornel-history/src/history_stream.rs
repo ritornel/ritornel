@@ -2,10 +2,10 @@
 //! each month, in layers by the year each artist was first heard ("History
 //! tab and Lean back" in docs/internals/desktop.md).
 //!
-//! It counts every dated play that counts and is not excluded, bound or
-//! not, as History is the record of all of it. A play is its artist's as
-//! the library credits the song, or, unbound, as its source named them; an
-//! artist is known by their name whatever its case.
+//! Each displayed month includes all counted, non-excluded plays dated
+//! in that month. A bound play uses the track credit when available,
+//! falling back to the recording. Unbound captures use the queued track
+//! and unbound imports use their reported artist. Names ignore case.
 //!
 //! It reads every counted play once, so it is the heaviest read of
 //! history: about a fifth of a second at 250,000 plays (`history_size.rs`).
@@ -28,8 +28,10 @@ const NAMED: usize = 3;
 /// song when it is bound, and otherwise its first observation's kind and
 /// record: the track a listen queued, or the artist an import named.
 const PLAYS: &str = "
-SELECT pe.local_date_ymd, r.display_artist_credit_id, po.kind, po.record
+SELECT pe.local_date_ymd, coalesce(t.display_artist_credit_id, r.display_artist_credit_id),
+       po.kind, po.record
 FROM play_event pe
+LEFT JOIN track t ON t.id = pe.track_id
 LEFT JOIN recording r ON r.id = pe.recording_id
 LEFT JOIN play_event_observation peo
   ON pe.recording_id IS NULL AND peo.play_event_id = pe.id AND peo.role = 'primary'
@@ -153,8 +155,8 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let mut played: HashMap<(usize, i64), u64> = HashMap::new();
     let mut first: Vec<i64> = Vec::new();
     let mut days: Vec<_> = counted.into_iter().collect();
-    // In order, so that who is seen first, and so how a name is spelled,
-    // is the same at every reading.
+    // Keep the earliest day's spelling when a name changes case within
+    // a month. The first occurrence also fixes the artist's first month.
     days.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for ((day, credit), plays) in days {
         let month = month_of(day);
@@ -168,12 +170,9 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             first.push(month);
             names.len() - 1
         });
-        if let Some(found) = first.get_mut(artist) {
-            *found = (*found).min(month);
-        }
         *played.entry((artist, month)).or_default() += plays;
     }
-    let Some(&start) = first.iter().min() else {
+    let Some(&start) = first.first() else {
         return Ok(HistoryStream {
             from_month: None,
             months: 0,
