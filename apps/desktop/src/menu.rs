@@ -162,7 +162,7 @@ pub(crate) fn item(text: &str, run: impl FnOnce(&mut Window, &mut App) + 'static
     })
 }
 
-const SEPARATOR: Option<Entry> = Some(Entry::Separator);
+pub(crate) const SEPARATOR: Option<Entry> = Some(Entry::Separator);
 
 /// The entries that apply, with no separator at either end or two together
 /// (`tidy`).
@@ -226,6 +226,11 @@ pub(crate) struct Marked {
 }
 
 impl Global for Marked {}
+
+pub(crate) fn is_open(key: &str, cx: &App) -> bool {
+    cx.try_global::<Marked>()
+        .is_some_and(|m| m.open && m.key.as_deref() == Some(key))
+}
 
 const MARK_IN_MS: f32 = 200.;
 const MARK_OUT_MS: f32 = 250.;

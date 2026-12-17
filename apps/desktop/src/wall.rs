@@ -3225,6 +3225,18 @@ impl Wall {
     }
 }
 
+/// Platform menus number actions only, even across a separator.
+fn checked_action(items: &[crate::platform::MenuItem]) -> Option<usize> {
+    use crate::platform::MenuItem;
+    items
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action { checked, .. } => Some(*checked),
+            _ => None,
+        })
+        .position(|checked| checked)
+}
+
 impl Wall {
     fn header_items(&self, menu: HeaderMenu) -> (Vec<crate::platform::MenuItem>, Vec<Choice>) {
         use crate::platform::MenuItem;
@@ -3369,15 +3381,7 @@ impl Wall {
                     let handle = window.window_handle();
                     let at = event.position();
                     cx.spawn(async move |wall, cx| {
-                        let checked = items
-                            .iter()
-                            .filter(|item| matches!(item, crate::platform::MenuItem::Action { .. }))
-                            .position(|item| {
-                                matches!(
-                                    item,
-                                    crate::platform::MenuItem::Action { checked: true, .. }
-                                )
-                            });
+                        let checked = checked_action(&items);
                         let index =
                             crate::platform::pop_up_menu(handle, items, checked, at, cx).await;
                         let _ = wall.update(cx, |wall, cx| {
@@ -5038,6 +5042,25 @@ mod tests {
             saved_order(WallKind::Albums, "unknown").key,
             SortKey::Artist
         );
+    }
+
+    #[test]
+    fn separators_are_not_menu_choices() {
+        use crate::platform::MenuItem::{Action, Separator};
+        let items = [
+            Action {
+                title: "Grid".into(),
+                enabled: true,
+                checked: false,
+            },
+            Separator,
+            Action {
+                title: "List".into(),
+                enabled: true,
+                checked: true,
+            },
+        ];
+        assert_eq!(checked_action(&items), Some(1));
     }
 
     #[gpui::test]

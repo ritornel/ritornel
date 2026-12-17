@@ -207,6 +207,11 @@ impl Gallery {
                     Button::new(format!("{state}-{icon}"), label, role)
                         .icon(icon)
                         .collapse(closed)
+                        .joined(if role == Role::MediaPrimary && closed < 1. {
+                            1.
+                        } else {
+                            0.
+                        })
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.last = format!("Artwork · {label}");
                             cx.notify();

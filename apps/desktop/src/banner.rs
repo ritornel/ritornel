@@ -78,6 +78,7 @@ struct Layout {
     buttons: f32,
     collapse: f32,
     detail: f32,
+    year_space: f32,
     progress: f32,
 }
 
@@ -107,6 +108,7 @@ impl Layout {
             buttons: offset + between(148., 10.),
             collapse: stage(0.08, 0.34),
             detail: 1. - stage(0.13, 0.33),
+            year_space: 56. * (1. - stage(0.33, 0.75)),
         }
     }
 
@@ -328,7 +330,12 @@ impl Banner {
         let room = (words_right - left).max(0.);
         let up = Rc::clone(&actions.up);
         let year = self.year.filter(|_| layout.detail > 0.);
-        let reserve = if year.is_some() { 84. } else { 28. };
+        let reserve = 28.
+            + if self.year.is_some() {
+                layout.year_space
+            } else {
+                0.
+            };
         let credit = fit(&self.up_label, room - reserve, window, |name| {
             tracked(
                 name,
@@ -382,7 +389,7 @@ impl Banner {
                     .child(format!("·  {year}")),
             );
         }
-        let play = actions.play.clone();
+        let play = Rc::clone(&actions.play);
         let mut controls = div()
             .absolute()
             .left(px(gutter))
@@ -395,15 +402,17 @@ impl Banner {
                     .icon("play")
                     .disabled(!self.playable)
                     .collapse(layout.collapse)
+                    .joined(layout.detail)
                     .on_click(cx.listener(move |view, _, _, cx| play(view, Doing::Play, cx))),
             );
         if layout.detail > 0. {
-            let actions = actions.play.clone();
+            let run = Rc::clone(&actions.play);
             let options = Button::new("banner-options", "Playback options", Role::MediaOptions)
                 .icon("chevron")
+                .menu_open(crate::menu::is_open("playback-options", cx))
                 .disabled(!self.playable)
                 .on_click(cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
-                    let entries = playback_entries(cx.entity().downgrade(), actions.clone());
+                    let entries = playback_entries(cx.entity().downgrade(), Rc::clone(&run));
                     crate::menu::popup(
                         "playback-options".into(),
                         entries,
@@ -444,20 +453,19 @@ fn playback_entries<V: 'static>(
     view: gpui::WeakEntity<V>,
     run: Play<V>,
 ) -> Vec<Option<crate::menu::Entry>> {
-    [
-        ("Play Next", Doing::Next),
-        ("Play Last", Doing::Last),
-        ("Shuffle", Doing::Shuffle),
-    ]
-    .into_iter()
-    .map(|(label, action)| {
-        let run = run.clone();
+    let item = |label, action| {
+        let run = Rc::clone(&run);
         let view = view.clone();
         crate::menu::item(label, move |_, cx| {
             let _ = view.update(cx, |view, cx| run(view, action, cx));
         })
-    })
-    .collect()
+    };
+    vec![
+        item("Play Next", Doing::Next),
+        item("Play Last", Doing::Last),
+        crate::menu::SEPARATOR,
+        item("Shuffle", Doing::Shuffle),
+    ]
 }
 
 /// How much of the portrait's width, from its left edge, melts into the
@@ -584,6 +592,7 @@ mod tests {
                 assert!(layout.title + layout.line <= layout.up);
                 let bottom = layout.up + layout.up_height;
                 if layout.detail > 0. {
+                    assert_eq!(layout.year_space, 56.);
                     assert!(bottom <= layout.buttons);
                 }
                 if reduced {
@@ -650,6 +659,7 @@ mod tests {
                         .unwrap_or_else(|| unreachable!("missing {id}"))
                 };
                 let facts = bounds("banner-facts");
+                assert!(facts.size.width >= px(180.), "room for the counts");
                 assert!(facts.left() >= bounds("banner-options").right() + px(15.));
                 assert!(facts.top() >= bounds("banner-up").bottom());
                 assert!(facts.right() <= px(width - 40.));
@@ -661,14 +671,23 @@ mod tests {
     fn options_dispatch_the_chosen_action(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
         let actions = playback_entries(view.downgrade(), Rc::new(|v, a, _| v.played.push(a)));
+        let mut seen = Vec::new();
         for action in actions.into_iter().flatten() {
-            if let crate::menu::Entry::Action { run, .. } = action {
+            if let crate::menu::Entry::Action { text, run, .. } = action {
                 cx.update(|window, cx| run(window, cx));
+                let played = view
+                    .update(cx, |view, _| view.played.pop())
+                    .unwrap_or_else(|| unreachable!("action did not run"));
+                seen.push((text, played));
             }
         }
         assert_eq!(
-            view.read_with(cx, |v, _| v.played.clone()),
-            [Doing::Next, Doing::Last, Doing::Shuffle]
+            seen,
+            [
+                ("Play Next".into(), Doing::Next),
+                ("Play Last".into(), Doing::Last),
+                ("Shuffle".into(), Doing::Shuffle)
+            ]
         );
     }
 

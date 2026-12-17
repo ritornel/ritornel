@@ -616,27 +616,11 @@ impl Album {
         let source = PlaySource::Tracks {
             track_ids: page.tracks.iter().map(|t| t.track_id).collect(),
         };
-        let name = format!("“{}”", self.row.title);
+        let name = page.tile.title.as_deref().unwrap_or(&self.row.title);
         let context = self.context();
         self.player
-            .update(cx, |player, cx| match doing {
-                Doing::Play | Doing::Shuffle => {
-                    player.play(source, None, context, doing == Doing::Shuffle, cx)
-                }
-                Doing::Next => player.add(
-                    source,
-                    ritornel_contract::QueuePlace::Next,
-                    name,
-                    context,
-                    cx,
-                ),
-                Doing::Last => player.add(
-                    source,
-                    ritornel_contract::QueuePlace::End,
-                    name,
-                    context,
-                    cx,
-                ),
+            .update(cx, |player, cx| {
+                player.play_or_queue(source, context, name, doing, cx)
             })
             .detach();
     }

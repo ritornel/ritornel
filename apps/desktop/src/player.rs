@@ -1617,6 +1617,24 @@ impl Player {
         )
     }
 
+    /// Apply a page or menu action to the tracks resolved for it.
+    pub(crate) fn play_or_queue(
+        &mut self,
+        source: PlaySource,
+        context: Option<PlayContext>,
+        name: &str,
+        doing: Doing,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        match doing {
+            Doing::Next => self.add(source, QueuePlace::Next, format!("“{name}”"), context, cx),
+            Doing::Last => self.add(source, QueuePlace::End, format!("“{name}”"), context, cx),
+            Doing::Play | Doing::Shuffle => {
+                self.play(source, None, context, doing == Doing::Shuffle, cx)
+            }
+        }
+    }
+
     /// What a record's or an artist's menu does: queue it, play it or shuffle it.
     pub(crate) fn many(&mut self, many: Many, doing: Doing, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -1628,13 +1646,9 @@ impl Player {
                 }
                 Many::Artist { id, .. } => Self::artist_songs(*id),
             };
-            let name = format!("“{}”", many.name());
             let done = this
-                .update(cx, |player, cx| match doing {
-                    Doing::Next => player.add(source, QueuePlace::Next, name, Some(context), cx),
-                    Doing::Last => player.add(source, QueuePlace::End, name, Some(context), cx),
-                    Doing::Play => player.play(source, None, Some(context), false, cx),
-                    Doing::Shuffle => player.play(source, None, Some(context), true, cx),
+                .update(cx, |player, cx| {
+                    player.play_or_queue(source, Some(context), many.name(), doing, cx)
                 })
                 .ok()?;
             done.await;

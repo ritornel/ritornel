@@ -390,7 +390,7 @@ pub fn set_accent(system: Option<Rgba>) -> bool {
 /// faintest words at 3:1 on the palette's grounds (WCAG 2's for what is not
 /// text). A control on a tint of its own, as a lit toggle, dips a little
 /// below that for as long as the press lasts.
-const PRESSED: f32 = 0.8;
+pub(crate) const PRESSED: f32 = 0.8;
 /// How much a control solid with the ink keeps of itself under the pointer.
 const SOLID_HOVER: f32 = 0.88;
 /// How much a control that cannot be used now keeps of itself, its ground

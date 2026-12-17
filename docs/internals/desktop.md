@@ -77,7 +77,7 @@ Under the pointer, `Secondary` takes `fill2` and `Quiet` takes `fill`. `Primary`
 A button's other states are the builder's:
 
 - **`icon`:** An icon, 14 points, in the words' colour before the label.
-- **`collapse`:** An icon-bearing button fades the whole label in the first quarter of its travel, then contracts to a circle. The same element keeps its accessible name and keyboard focus. Play starts joined to its menu button. Its trailing edge rounds into a circle as the menu fades.
+- **`collapse`:** An icon-bearing button fades the whole label in the first quarter of its travel, then contracts to a circle. The same element keeps its accessible name and keyboard focus. The `joined` setting fills the corners where Play meets its menu. The fill fades with the menu button to reveal the round end of Play.
 - **`busy`:** What it does is being done. The working arc stands in for the icon, or for a label with no icon, which stays laid out unseen, so the button keeps its width. The arc is `working`, but takes the words' colour on `Primary` and both media roles for contrast. The button takes no click, hover or press.
 - **`disabled`:** It drops to `theme::DISABLED`, and takes no click, hover or press.
 - **`compact`:** 28 points tall, its label at 13, for a button in a row or a box.

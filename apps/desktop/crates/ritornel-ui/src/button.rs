@@ -103,6 +103,8 @@ pub struct Button {
     disabled: bool,
     compact: bool,
     collapse: f32,
+    joined: f32,
+    menu_open: bool,
     on_click: Option<OnClick>,
 }
 
@@ -125,6 +127,8 @@ impl Button {
             disabled: false,
             compact: false,
             collapse: 0.,
+            joined: 0.,
+            menu_open: false,
             on_click: None,
         }
     }
@@ -140,6 +144,18 @@ impl Button {
     /// Buttons without an icon keep their label at every position.
     pub fn collapse(mut self, fraction: f32) -> Self {
         self.collapse = fraction.clamp(0., 1.);
+        self
+    }
+
+    /// At 1 the trailing edge is square against a neighbouring menu button.
+    pub fn joined(mut self, fraction: f32) -> Self {
+        self.joined = fraction.clamp(0., 1.);
+        self
+    }
+
+    /// Keeps the playback menu control marked while its menu is open.
+    pub fn menu_open(mut self, open: bool) -> Self {
+        self.menu_open = open;
         self
     }
 
@@ -256,11 +272,10 @@ impl RenderOnce for Button {
             .pl(px(pad))
             .pr(px(right))
             .rounded(px(radius))
-            .when(role == Role::MediaPrimary, |b| {
-                b.rounded_r(px(radius * closed))
-            })
             .when(role == Role::MediaOptions, |b| {
-                b.rounded_l(px(0.))
+                b.aria_expanded(self.menu_open)
+                    .when(self.menu_open, |b| b.opacity(theme::PRESSED))
+                    .rounded_l(px(0.))
                     .border_l_1()
                     .border_color(gpui::rgba(0x17181b30))
             })
@@ -272,7 +287,22 @@ impl RenderOnce for Button {
             .text_size(px(text))
             .font_weight(FontWeight(600.))
             .text_color(words)
-            .when_some(ground, |button, ground| button.bg(ground))
+            .when_some(ground, |button, ground| {
+                // Fade the fill outside the trailing curve with the adjoining
+                // control. The round end underneath stays intact throughout.
+                button.bg(ground).when(self.joined > 0., |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(radius))
+                            .h_full()
+                            .bg(ground)
+                            .opacity(self.joined),
+                    )
+                })
+            })
             .when_some(edge, |button, edge| button.border_1().border_color(edge))
             .when(self.disabled, |button| button.opacity(theme::DISABLED))
             .role(A11yRole::Button)
