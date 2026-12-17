@@ -2468,7 +2468,7 @@ impl Wall {
             }
         }
         let wants = Wants {
-            grid_px: (Style::Grid.side() * scale).ceil() as u32,
+            grid_px: (Style::Grid.max_side() * scale).ceil() as u32,
             ids,
             px,
             missing_epoch: self.covers.missing_epoch,
@@ -2585,8 +2585,7 @@ impl Wall {
         let strip = self.strip();
         self.viewport = viewport;
         let scale = window.scale_factor();
-        let side = self.style.side();
-        let px_size = (side * scale).ceil() as u32;
+        let px_size = (self.style.max_side() * scale).ceil() as u32;
 
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
@@ -2718,6 +2717,7 @@ impl Wall {
         let mut in_view = HashSet::new();
         let mut seen = HashSet::new();
         if let Some(layout) = self.layout.clone() {
+            let side = layout.side;
             let wall_top = top - header;
             let lines = layout.lines_between(wall_top - layout.pitch * 0.5, wall_top + viewport);
             let moving = self.motion.moving(started, SCROLL_HOLD);
@@ -3566,8 +3566,8 @@ fn tile(
     let plays = row.plays.filter(|_| layout.plays);
     // An artist is drawn round, a record with corners of 10.
     // Settling, the art is drawn larger about its centre, its place the same.
-    let side = style.side() * grow;
-    let spill = (side - style.side()) / 2.;
+    let side = layout.side * grow;
+    let spill = (side - layout.side) / 2.;
     let radius = if row.round { side / 2. } else { 10. };
     let group: SharedString = format!("tile-{index}").into();
     let mut art = div()
@@ -3660,7 +3660,7 @@ fn tile(
                     div()
                         .text_size(px(14.))
                         .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight(540.))
                         .text_color(theme::ink())
                         .truncate()
                         .child(row.title.clone()),
@@ -3681,6 +3681,7 @@ fn tile(
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(theme::dim())
+                            .font_features(crate::bar::tabular())
                             .child(words::plural(n, "play")),
                     )
                 }),
@@ -3747,7 +3748,8 @@ impl Wall {
 
     /// Where row `index`'s art is in the window now.
     pub(crate) fn art_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
-        let (x, y) = self.layout.as_ref()?.origin_of(index)?;
+        let layout = self.layout.as_ref()?;
+        let (x, y) = layout.origin_of(index)?;
         Some(Bounds::new(
             point(
                 px(self.gutter + x),
@@ -3759,7 +3761,7 @@ impl Wall {
                     - self.top
                     - self.elastic.shown()),
             ),
-            size(px(self.style.side()), px(self.style.side())),
+            size(px(layout.side), px(layout.side)),
         ))
     }
 }
@@ -4948,7 +4950,8 @@ mod tests {
                 assert_eq!(layout.style, style);
                 assert_eq!(HEADER + layout.y_of(i) - w.top, screen);
                 let art = w.art_bounds(i).unwrap_or_else(|| unreachable!());
-                assert_eq!(art.size.width, px(style.side()));
+                assert_eq!(art.size.width, px(layout.side));
+                assert!(layout.side >= style.side() && layout.side <= style.max_side());
             });
         }
         assert_eq!(fake.asked_opens("artists.list"), 1);

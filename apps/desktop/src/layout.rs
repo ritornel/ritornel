@@ -44,6 +44,14 @@ impl Style {
             Self::CompactList => 32.,
         }
     }
+    /// Decode once per density even while resizing the window.
+    pub(crate) fn max_side(self) -> f32 {
+        match self {
+            Self::Grid => 192.,
+            Self::CompactGrid => 128.,
+            _ => self.side(),
+        }
+    }
     pub(crate) fn row_height(self) -> f32 {
         if self.list() {
             self.side() + 12.
@@ -123,6 +131,7 @@ pub(crate) struct Layout {
     pub style: Style,
     pub width: f32,
     pub columns: usize,
+    pub side: f32,
     pub plays: bool,
     pub row_height: f32,
     pub pitch: f32,
@@ -160,10 +169,22 @@ pub(crate) fn layout(
         columns_for(width, shape, side)
     };
     let left = if shape == Shape::Lettered { LANE } else { 0. };
-    let row_height = style.row_height() + if plays && !list { 18. } else { 0. };
+    // Share spare width between the pictures before widening the gutters.
+    let room = width - left;
+    let side = if list {
+        side
+    } else {
+        // Aim for the same gap as between rows, leaving at least GAP_X.
+        let fit = (room + GAP_Y) / columns as f32 - GAP_Y;
+        fit.floor().clamp(side, style.max_side())
+    };
+    let row_height = if list {
+        style.row_height()
+    } else {
+        side + TEXT_HEIGHT + if plays { 18. } else { 0. }
+    };
     let sections = if list { &[][..] } else { sections };
     let pitch = if list { row_height } else { row_height + GAP_Y };
-    let room = width - left;
     let gap = if columns > 1 {
         ((room - columns as f32 * side) / (columns - 1) as f32).max(GAP_X)
     } else {
@@ -207,6 +228,7 @@ pub(crate) fn layout(
         style,
         width,
         columns,
+        side,
         plays,
         row_height,
         pitch,
@@ -266,10 +288,7 @@ impl Layout {
     /// Where a tile is on the wall: its left, from the wall's left edge, and its top.
     pub(crate) fn tile_origin(&self, line: &Line, index: usize) -> (f32, f32) {
         let column = index - line.first;
-        (
-            self.left + column as f32 * (self.style.side() + self.gap),
-            line.y,
-        )
+        (self.left + column as f32 * (self.side + self.gap), line.y)
     }
 
     pub(crate) fn group_of(&self, index: usize) -> Option<&Group> {
@@ -293,7 +312,7 @@ impl Layout {
         let group = self.group_of(index)?;
         let column = (index - group.start) % self.columns;
         Some((
-            self.left + column as f32 * (self.style.side() + self.gap),
+            self.left + column as f32 * (self.side + self.gap),
             self.y_of(index),
         ))
     }
@@ -419,6 +438,28 @@ mod tests {
         assert_eq!(columns_for(2000., Shape::Dated, TILE), 12);
         assert_eq!(columns_for(300., Shape::Lettered, TILE), 3);
         assert_eq!(columns_for(9000., Shape::Dated, TILE), 16);
+    }
+
+    #[test]
+    fn spare_grid_space_goes_to_the_artwork() {
+        for (width, shape, style) in [
+            (760., Shape::Plain, Style::Grid),
+            (1040., Shape::Lettered, Style::CompactGrid),
+            (1320., Shape::Plain, Style::Grid),
+            (1580., Shape::Lettered, Style::Grid),
+            (3500., Shape::Plain, Style::Grid),
+        ] {
+            let wall = layout(width, 24, &[], shape, style, true);
+            assert!(wall.side >= style.side() && wall.side <= style.max_side());
+            assert!(wall.gap >= GAP_X);
+            if wall.side < style.max_side() {
+                assert!(wall.gap < GAP_Y + 2.);
+            }
+            let last = wall
+                .origin_of(wall.columns - 1)
+                .unwrap_or_else(|| unreachable!());
+            assert!((last.0 + wall.side - width).abs() < 0.01);
+        }
     }
 
     #[test]

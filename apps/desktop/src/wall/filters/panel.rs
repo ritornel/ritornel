@@ -498,7 +498,7 @@ impl Wall {
         let gap = if width < 960. {
             14.
         } else {
-            (width * 0.033).clamp(16., 60.)
+            (width * 0.023).clamp(16., 46.)
         };
         let mut body = div().pt(px(10.)).h(px(146.)).flex().gap(px(gap));
         for (group, values) in self.shown_groups(cx) {
@@ -511,21 +511,20 @@ impl Wall {
                 .px(px(8.))
                 .h(px(32.))
                 .mb(px(4.))
-                .gap(px(8.))
+                .gap(px(7.))
                 .rounded(px(7.))
                 .hover(theme::hovered)
                 .active(theme::pressed)
-                .child(icon(group.symbol(), 16., theme::dim()))
+                .child(icon(group.symbol(), 15., theme::dim()))
                 .child(crate::tracked::tracked(
                     name,
-                    if width < 960. { 14.5 } else { 16. },
+                    if width < 960. { 14. } else { 15.5 },
                     22.,
                     FontWeight(620.),
                     theme::ink(),
                     -0.012,
                 ))
-                .child(div().flex_1())
-                .child(icon("chevronRight", 12., theme::faint()))
+                .child(icon("chevronRight", 11., theme::dim()))
                 .on_click(cx.listener(move |wall, _, window, cx| {
                     wall.reveal_group(group, false, window, cx)
                 }));
@@ -811,7 +810,10 @@ impl Wall {
         let footer = div()
             .flex()
             .gap(px(10.))
-            .h(px(48.))
+            .h(px(51.))
+            .mt(px(3.))
+            .border_t_1()
+            .border_color(theme::line())
             .items_center()
             .when(!detail, |bar| {
                 bar.child(
@@ -851,7 +853,7 @@ impl Wall {
                     .rounded(px(7.))
                     .bg(theme::ink())
                     .text_color(theme::bg())
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -866,7 +868,7 @@ impl Wall {
             .mx(px(gutter(width)))
             .text_size(px(13.))
             .text_color(theme::ink())
-            .border_y_1()
+            .border_t_1()
             .border_color(theme::line())
             .child(body.opacity(self.panel.opacity))
             .child(footer)

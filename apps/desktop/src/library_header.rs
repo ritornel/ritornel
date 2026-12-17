@@ -12,7 +12,7 @@ pub(super) fn tint() -> gpui::Rgba {
     theme::mix(
         theme::bg(),
         theme::acc(),
-        if theme::dark() { 0.155 } else { 0.105 },
+        if theme::dark() { 0.125 } else { 0.10 },
     )
 }
 
@@ -25,7 +25,7 @@ pub(crate) const HEADER: f32 = 104.;
 pub(crate) const STRIP: f32 = 56.;
 const HEADER_GAP: f32 = 16.;
 pub(crate) const COLLAPSE: f32 = HEADER - HEADER_GAP - STRIP;
-const TITLE_WIDTH_FRACTION: f32 = 0.036;
+const TITLE_WIDTH_FRACTION: f32 = 0.033;
 
 pub(crate) fn header_height(top: f32) -> f32 {
     STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
@@ -85,24 +85,24 @@ impl Header {
         let compact = (top / COLLAPSE).clamp(0., 1.);
         let edge = self.gutter;
         let title = self.title;
-        let size = (width * TITLE_WIDTH_FRACTION).clamp(35., 46.);
+        let size = (width * TITLE_WIDTH_FRACTION).clamp(34., 41.);
         let heading =
             crate::tracked::tracked(title, size, 48., FontWeight(650.), theme::ink(), -0.034)
-                .toward(24., -0.024, compact);
+                .toward(22., -0.024, compact);
         let enabled = self.enabled;
         let line = theme::line();
         let row = div()
             .h(px(header_height(top)))
             .flex()
             .items_center()
-            .pt(px(8. * (1. - compact)))
+            .pt(px(4. * (1. - compact)))
             .px(px(edge))
             .child(if enabled {
                 button(HeaderMenu::Collection, title)
                     .ml(px(-8.))
                     .h(px(48.))
                     .child(heading)
-                    .child(crate::icons::icon("chevron", 16., theme::dim()))
+                    .child(crate::icons::icon("chevron", 14., theme::dim()))
                     .into_any_element()
             } else {
                 heading.into_any_element()
@@ -112,7 +112,12 @@ impl Header {
                 bar.child(
                     div()
                         .opacity(1. - compact)
-                        .mr(px(8.))
+                        .mr(px(9.))
+                        .pr(px(16.))
+                        .h(px(16.))
+                        .line_height(px(16.))
+                        .border_r_1()
+                        .border_color(line)
                         .font_features(crate::bar::tabular())
                         .text_size(px(13.))
                         .text_color(theme::dim())
@@ -151,9 +156,7 @@ impl Header {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink)
-                        .border_1()
-                        .border_color(if active { tint() } else { theme::line() })
-                        .when(active, |b| b.bg(tint()))
+                        .bg(if active { tint() } else { theme::fill() })
                         .child(icon("filters", 16., ink))
                         .child(label),
                 )
