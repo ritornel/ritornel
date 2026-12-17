@@ -233,7 +233,12 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     let _ = window.update(cx, |root, _, cx| {
                         if let Some(shell) = shell_of(root, cx) {
                             let wall = shell.read(cx).wall.clone();
-                            wall.update(cx, |wall, cx| wall.choose(kind, order, cx));
+                            wall.update(cx, |_, cx| {
+                                cx.emit(crate::wall::Choice::Collection(kind));
+                                if let Some(order) = order {
+                                    cx.emit(crate::wall::Choice::Order(order));
+                                }
+                            });
                         }
                     });
                 }

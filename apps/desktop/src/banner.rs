@@ -34,6 +34,7 @@ pub(crate) const BELOW: f32 = 36.;
 pub(crate) struct Banner {
     pub title: SharedString,
     pub facts: String,
+    pub release: Option<AnyElement>,
     /// The way out: to all the artists, or to the record's artist.
     pub up_label: SharedString,
     /// Whether there is anything to play yet.
@@ -396,7 +397,10 @@ impl Banner {
                 .line_height(px(17.))
                 .text_color(dim)
                 .font_features(crate::bar::tabular())
-                .child(self.facts);
+                .flex()
+                .items_center()
+                .children(self.release)
+                .child(div().min_w_0().truncate().child(self.facts));
             if words_right - gutter < 540. {
                 // In a narrow column, the counts have a line of their own.
                 let shown = (1. - layout.progress / 0.18).max(0.);
@@ -509,6 +513,7 @@ mod tests {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let banner = Banner {
                 title: "Invented Album".into(),
+                release: None,
                 facts: "31 albums and 9 other records · 413 songs".into(),
                 up_label: "Invented Artist".into(),
                 playable: !self.disabled,

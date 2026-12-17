@@ -25,7 +25,8 @@ use ritornel_contract::methods::{
 };
 use ritornel_contract::{
     AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
-    ArtistsLocateParams, Id, ListParams, Located, NoParams, ServerRole, SortKey,
+    ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, NoParams, Predicate,
+    RecordType, ServerRole, SortKey,
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
@@ -34,19 +35,24 @@ use crate::blank::Blank;
 use crate::covers::{self, Cache, LoaderCounts, Wants};
 use crate::find::{Cut, cut};
 use crate::layout::{self, Layout, Shape, TILE};
+#[cfg(test)]
+use crate::library_header::COLLAPSE;
+use crate::library_header::{HEADER, Header, HeaderMenu, STRIP, header_height};
 use crate::link::{Link, LinkEvent, State};
 use crate::measure::{Fling, Stats};
 use crate::motion::Motion;
 use crate::net::Net;
 use crate::theme;
+use crate::words;
 
-/// First row at rest, and the strip that remains above the scrolling rows.
-const HEADER: f32 = 104.;
-pub(crate) const STRIP: f32 = 56.;
-const HEADER_GAP: f32 = 16.;
-const COLLAPSE: f32 = HEADER - HEADER_GAP - STRIP;
-const TITLE_WIDTH_FRACTION: f32 = 0.036;
-
+const FILTER_ROW: f32 = 44.;
+const RELEASES: [RecordType; 5] = [
+    RecordType::Album,
+    RecordType::Ep,
+    RecordType::Single,
+    RecordType::Broadcast,
+    RecordType::Other,
+];
 const FOOT: f32 = 48.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
@@ -57,10 +63,6 @@ const PAGES_IN_FLIGHT: usize = 4;
 /// an error is asked a few times a minute, not once a frame.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
-
-fn header_height(top: f32) -> f32 {
-    STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
-}
 
 /// Decoded covers kept, in bytes of pixels. GPUI's sprite atlas holds a
 /// second copy of each on the GPU. `RITORNEL_GPUI_COVER_MB` overrides it,
@@ -118,6 +120,8 @@ enum Relocated {
 pub(crate) struct Visit {
     serial: u64,
     pub kind: WallKind,
+    pub release: Option<RecordType>,
+    filters_open: bool,
     order: Order,
     top: f32,
     anchor: Option<Anchor>,
@@ -129,12 +133,17 @@ pub(crate) struct Visit {
 
 impl Visit {
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.order == other.order
+        self.kind == other.kind && self.order == other.order && self.release == other.release
     }
 }
 
 /// A choice returns the keys to the wall, even if the item was already checked.
-pub(crate) struct Choice(pub Option<Visit>);
+pub(crate) enum Choice {
+    Collection(WallKind),
+    Order(Order),
+    Filter(Option<RecordType>),
+    Focus,
+}
 impl EventEmitter<Choice> for Wall {}
 
 /// What a tile is of.
@@ -146,7 +155,7 @@ pub(crate) enum Subject {
 
 /// Which wall the Library shows ("Library walls and cover loading" in
 /// docs/internals/desktop.md).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum WallKind {
     Artists,
     Albums,
@@ -171,14 +180,12 @@ impl WallKind {
 
     /// A count of it: "1 album", "8,653 albums".
     fn count(self, total: usize) -> String {
-        let (one, many) = match self {
-            Self::Artists => ("artist", "artists"),
-            Self::Albums => ("album", "albums"),
-        };
-        format!(
-            "{} {}",
-            thousands(total),
-            if total == 1 { one } else { many }
+        words::plural(
+            total as u64,
+            match self {
+                Self::Artists => "artist",
+                Self::Albums => "album",
+            },
         )
     }
 }
@@ -231,7 +238,7 @@ const ALBUM_ORDERS: &[Order] = &[
 ];
 
 /// An order by the name the remembered choice gives it.
-#[cfg(feature = "dev-tools")]
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) fn order_named(id: &str) -> Option<Order> {
     ALBUM_ORDERS
         .iter()
@@ -360,73 +367,87 @@ async fn read_wall<M: Method<Params = ListParams, Result = ritornel_contract::Pa
     })
 }
 
-async fn list_wall(
-    client: &ritornel_client::Client,
+struct Query {
     kind: WallKind,
-    sort: &SortKey,
-    offset: u64,
-    limit: u64,
-    include_sections: bool,
-) -> Result<WallPage, ritornel_client::Error> {
-    let params = ListParams {
-        sort: Some(sort.clone()),
-        offset,
-        limit: Some(limit),
-        include_sections: include_sections.then_some(true),
-        ..ListParams::default()
-    };
-    match kind {
-        WallKind::Artists => read_wall::<ArtistsList, _>(client, &params, artist_rows).await,
-        WallKind::Albums => {
-            read_wall::<AlbumsList, _>(client, &params, |items| {
-                items
-                    .into_iter()
-                    .map(|t| Some(Arc::new(TileRow::of_album(t))))
-                    .collect()
-            })
-            .await
-        }
+    sort: SortKey,
+    filter: Option<Filter>,
+}
+
+fn of_kind(kind: RecordType) -> Filter {
+    Filter {
+        version: FILTER_VERSION,
+        predicate: Predicate::OfKind { kind },
     }
 }
 
-async fn locate_wall(
-    client: &ritornel_client::Client,
-    kind: WallKind,
-    sort: &SortKey,
-    what: Result<Subject, String>,
-) -> Result<Option<Located>, ritornel_client::Error> {
-    match kind {
-        WallKind::Artists => {
-            let target = match what {
-                Ok(Subject::Artist(id)) => ArtistLocateTarget::Artist {
-                    artist_id: id.into(),
-                },
-                Err(text) => ArtistLocateTarget::Prefix { text },
-                Ok(Subject::Album(_)) => return Ok(None),
-            };
-            let params = ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(sort.clone()),
-                as_of_at_ms: None,
-                target,
-            };
-            Ok(Some(client.call::<ArtistsLocate>(&params).await?))
+impl Query {
+    async fn list(
+        &self,
+        client: &ritornel_client::Client,
+        offset: u64,
+        limit: u64,
+        include_sections: bool,
+    ) -> Result<WallPage, ritornel_client::Error> {
+        let params = ListParams {
+            sort: Some(self.sort.clone()),
+            filter: self.filter.clone(),
+            offset,
+            limit: Some(limit),
+            include_sections: include_sections.then_some(true),
+            ..ListParams::default()
+        };
+        match self.kind {
+            WallKind::Artists => read_wall::<ArtistsList, _>(client, &params, artist_rows).await,
+            WallKind::Albums => {
+                read_wall::<AlbumsList, _>(client, &params, |items| {
+                    items
+                        .into_iter()
+                        .map(|t| Some(Arc::new(TileRow::of_album(t))))
+                        .collect()
+                })
+                .await
+            }
         }
-        WallKind::Albums => {
-            let target = match what {
-                Ok(Subject::Album(album)) => AlbumLocateTarget::Album { album },
-                Err(text) => AlbumLocateTarget::Prefix { text },
-                Ok(Subject::Artist(_)) => return Ok(None),
-            };
-            let params = AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(sort.clone()),
-                as_of_at_ms: None,
-                target,
-            };
-            Ok(Some(client.call::<AlbumsLocate>(&params).await?))
+    }
+
+    async fn locate(
+        &self,
+        client: &ritornel_client::Client,
+        what: Result<Subject, String>,
+    ) -> Result<Option<Located>, ritornel_client::Error> {
+        match self.kind {
+            WallKind::Artists => {
+                let target = match what {
+                    Ok(Subject::Artist(id)) => ArtistLocateTarget::Artist {
+                        artist_id: id.into(),
+                    },
+                    Err(text) => ArtistLocateTarget::Prefix { text },
+                    Ok(Subject::Album(_)) => return Ok(None),
+                };
+                let params = ArtistsLocateParams {
+                    text: None,
+                    filter: self.filter.clone(),
+                    sort: Some(self.sort.clone()),
+                    as_of_at_ms: None,
+                    target,
+                };
+                Ok(Some(client.call::<ArtistsLocate>(&params).await?))
+            }
+            WallKind::Albums => {
+                let target = match what {
+                    Ok(Subject::Album(album)) => AlbumLocateTarget::Album { album },
+                    Err(text) => AlbumLocateTarget::Prefix { text },
+                    Ok(Subject::Artist(_)) => return Ok(None),
+                };
+                let params = AlbumsLocateParams {
+                    text: None,
+                    filter: self.filter.clone(),
+                    sort: Some(self.sort.clone()),
+                    as_of_at_ms: None,
+                    target,
+                };
+                Ok(Some(client.call::<AlbumsLocate>(&params).await?))
+            }
         }
     }
 }
@@ -483,6 +504,7 @@ pub(crate) struct Wall {
     /// The tile whose context menu is open, which wears the ring meanwhile.
     pub menu_open: Option<Subject>,
     header_menu: Option<HeaderMenu>,
+    counts: HashMap<Option<RecordType>, u64>,
     /// What has been typed to find a name, and when the last key was.
     typed: String,
     /// What the lozenge says: what was typed, and the name found cut where
@@ -530,6 +552,8 @@ pub(crate) struct Wall {
     heard_revision: u64,
     /// Which wall, in which order, and whether the large letters stand beside it.
     pub kind: WallKind,
+    release: Option<RecordType>,
+    filters_open: bool,
     pub order: Order,
     letters: bool,
     /// The stretch past either end.
@@ -626,6 +650,9 @@ impl Wall {
             selected: None,
             menu_open: None,
             header_menu: None,
+            counts: HashMap::new(),
+            release: None,
+            filters_open: false,
             typed: String::new(),
             shown: None,
             typing_ends: None,
@@ -673,6 +700,7 @@ impl Wall {
     fn accept_revision(&mut self, revision: u64) {
         if self.revision != revision {
             self.revision = revision;
+            self.counts.clear();
             self.covers.retry_missing();
         }
     }
@@ -713,6 +741,7 @@ impl Wall {
         self.loader = loader;
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
+        self.counts.clear();
         self.heard_revision = 0;
         self.visit_serial += 1;
         self.header_menu = None;
@@ -859,35 +888,44 @@ impl Wall {
         }
     }
 
-    /// Shows another wall or sort order from its top; the choice is
-    /// remembered.
-    pub(crate) fn choose(&mut self, kind: WallKind, order: Option<Order>, cx: &mut Context<Self>) {
-        let mut remembered = crate::remember::load();
-        let order = order.unwrap_or_else(|| {
-            if kind == self.kind {
-                self.order.clone()
-            } else {
-                saved_order(kind, &remembered.albums_sort)
-            }
-        });
-        let order = if kind == WallKind::Albums && order == BY_NAME {
-            BY_ARTIST
-        } else {
-            order
-        };
-        if kind == self.kind && order == self.order {
-            cx.emit(Choice(None));
-            return;
+    fn query(&self) -> Query {
+        Query {
+            kind: self.kind,
+            sort: self.order.key.clone(),
+            filter: self.release.map(of_kind),
         }
-        let previous = self.leave();
-        let id = order.id;
-        self.reset(kind, order);
-        cx.emit(Choice(Some(previous)));
-        remembered.wall = kind.name().to_owned();
-        if kind == WallKind::Albums {
-            remembered.albums_sort = id.to_owned();
+    }
+
+    /// The shell remembers only an explicit choice on an ordinary visit.
+    pub(crate) fn remember(&self) {
+        let mut remembered = crate::remember::load();
+        remembered.wall = self.kind.name().to_owned();
+        if self.kind == WallKind::Albums {
+            remembered.albums_sort = self.order.id.to_owned();
         }
         crate::remember::save(&remembered);
+    }
+
+    pub(crate) fn collection(&mut self, kind: WallKind, cx: &mut Context<Self>) {
+        self.reset(
+            kind,
+            saved_order(kind, &crate::remember::load().albums_sort),
+        );
+        self.open(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn edit(&mut self, choice: &Choice, cx: &mut Context<Self>) {
+        let (order, release) = match choice {
+            Choice::Order(order) if *order != self.order => (order.clone(), self.release),
+            Choice::Filter(release) => (self.order.clone(), *release),
+            _ => return,
+        };
+        let panel = self.filters_open;
+        self.leave();
+        self.reset(self.kind, order);
+        self.release = release;
+        self.filters_open = panel;
         self.open(cx);
         cx.notify();
     }
@@ -898,6 +936,8 @@ impl Wall {
         self.epoch += 1;
         self.reveal = None;
         self.forget_asks();
+        self.release = None;
+        self.filters_open = false;
         self.kind = kind;
         self.order = order;
         self.pages.clear();
@@ -908,6 +948,18 @@ impl Wall {
         self.top = 0.;
         self.elastic.reset();
         self.failed = false;
+    }
+
+    pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Visit {
+        self.reset(
+            WallKind::Albums,
+            saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
+        );
+        self.release = Some(release);
+        self.filters_open = true;
+        self.open(cx);
+        cx.notify();
+        self.visit()
     }
 
     fn anchor(&mut self) -> Option<Anchor> {
@@ -934,6 +986,8 @@ impl Wall {
         Visit {
             serial: self.visit_serial,
             kind: self.kind,
+            release: self.release,
+            filters_open: self.filters_open,
             order: self.order.clone(),
             top: self.top,
             anchor: self.anchor(),
@@ -962,6 +1016,7 @@ impl Wall {
             return;
         }
         if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
+            self.filters_open = visit.filters_open;
             self.locating = None;
             self.reveal = None;
             self.reveal_at = None;
@@ -981,6 +1036,8 @@ impl Wall {
             }
         } else {
             self.reset(visit.kind, visit.order.clone());
+            self.release = visit.release;
+            self.filters_open = visit.filters_open;
             self.top = visit.top;
             self.pending_anchor = visit.anchor.map(|a| Anchor {
                 settled: false,
@@ -1079,11 +1136,10 @@ impl Wall {
         }
         let client = Arc::clone(&net.client);
         let asked_epoch = self.epoch;
-        let sort = self.order.key.clone();
-        let kind = self.kind;
-        let located = net.rt().spawn(async move {
-            locate_wall(&client, kind, &sort, Ok(Subject::Artist(artist))).await
-        });
+        let query = self.query();
+        let located = net
+            .rt()
+            .spawn(async move { query.locate(&client, Ok(Subject::Artist(artist))).await });
         self.reveal_at = None;
         self.locating = Some(cx.spawn(async move |wall, cx| {
             let located = located.await;
@@ -1396,19 +1452,17 @@ impl Wall {
         let typed = self.typed.clone();
         let client = Arc::clone(&net.client);
         let asked_epoch = self.epoch;
-        let kind = self.kind;
-        let sort = self.order.key.clone();
+        let query = self.query();
         let prefix = typed.clone();
         let located = net.rt().spawn(async move {
             for _ in 0..3 {
-                let Some(found) = locate_wall(&client, kind, &sort, Err(prefix.clone())).await?
-                else {
+                let Some(found) = query.locate(&client, Err(prefix.clone())).await? else {
                     return Ok(None);
                 };
                 let Some(index) = found.index else {
                     return Ok(None);
                 };
-                let page = list_wall(&client, kind, &sort, index, 1, false).await?;
+                let page = query.list(&client, index, 1, false).await?;
                 if page.catalog_revision == found.catalog_revision {
                     return Ok(Some((index as usize, page.rows, page.catalog_revision)));
                 }
@@ -1486,7 +1540,9 @@ impl Wall {
                 return;
             }
             Some(selected) => layout.step_from(selected.index, step),
-            None => match layout.first_in_view(wall_top + STRIP, wall_top + viewport) {
+            None => match layout
+                .first_in_view(wall_top + STRIP, wall_top + viewport - self.panel_height())
+            {
                 Some(index) => index,
                 None => return,
             },
@@ -1511,6 +1567,7 @@ impl Wall {
     /// gap clear of the edges; up to the wall's first line brings the page's
     /// top with it.
     fn keep_in_view(&mut self, index: usize, viewport: f32) {
+        let viewport = viewport - self.panel_height();
         let Some(layout) = &self.layout else { return };
         let wall_top = self.top - HEADER;
         if let Some(next) = layout.scroll_to_show(index, wall_top, viewport, STRIP, layout::GAP_Y) {
@@ -1623,8 +1680,7 @@ impl Wall {
             .anchor()
             .map_or((0, None, 0.), |a| (a.index, Some(a.subject), a.screen));
         let client = Arc::clone(&net.client);
-        let kind = self.kind;
-        let key = self.order.key.clone();
+        let query = self.query();
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
@@ -1634,11 +1690,11 @@ impl Wall {
         let offset = (index / PAGE * PAGE) as u64;
         let replaced = net.rt().spawn(async move {
             for attempt in 0..3 {
-                let page = list_wall(&client, kind, &key, offset, PAGE as u64, true).await?;
+                let page = query.list(&client, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
                 // A failed read is tried again after a wait, as the selection's is.
                 let anchor_loc = match anchor {
-                    Some(subject) => locate_wall(&client, kind, &key, Ok(subject)).await?,
+                    Some(subject) => query.locate(&client, Ok(subject)).await?,
                     None => None,
                 };
                 let anchor_at = match anchor_loc {
@@ -1651,15 +1707,13 @@ impl Wall {
                 let near = match anchor_at {
                     Relocated::Found(at) if at / PAGE as u64 * PAGE as u64 != offset => {
                         let near_offset = at / PAGE as u64 * PAGE as u64;
-                        Some(list_wall(&client, kind, &key, near_offset, PAGE as u64, false).await?)
+                        Some(query.list(&client, near_offset, PAGE as u64, false).await?)
                     }
                     _ => None,
                 };
                 // The selection, found again in the refreshed list.
                 let found_loc = match &selected {
-                    Some(selected) => {
-                        locate_wall(&client, kind, &key, Ok(selected.subject)).await?
-                    }
+                    Some(selected) => query.locate(&client, Ok(selected.subject)).await?,
                     None => None,
                 };
                 let mut max_rev = rev;
@@ -1684,7 +1738,11 @@ impl Wall {
                     Some(loc) if loc.catalog_revision != rev => Err(()),
                     other => Ok(other.and_then(|loc| loc.index)),
                 };
-                let songs = songs_if_empty(&client, page.total).await;
+                let songs = if query.filter.is_none() {
+                    songs_if_empty(&client, page.total).await
+                } else {
+                    None
+                };
                 return Ok::<_, ritornel_client::Error>((
                     page, anchor_at, near, found, songs, max_rev, drifted,
                 ));
@@ -1771,6 +1829,10 @@ impl Wall {
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
                     wall.open = true;
+                    if wall.kind == WallKind::Albums {
+                        wall.counts.insert(wall.release, page.total);
+                        wall.count_types(cx);
+                    }
                     wall.layout = None;
                     // The library changed while it was refreshing.
                     if drifted
@@ -1866,19 +1928,12 @@ impl Wall {
         self.pages_in_flight += 1;
         let asked_epoch = self.epoch;
         let asked_revision = self.revision;
-        let kind = self.kind;
-        let key = self.order.key.clone();
+        let query = self.query();
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            list_wall(
-                &client,
-                kind,
-                &key,
-                (page * PAGE) as u64,
-                PAGE as u64,
-                false,
-            )
-            .await
+            query
+                .list(&client, (page * PAGE) as u64, PAGE as u64, false)
+                .await
         });
         cx.spawn(async move |this, cx| {
             let answer = read.await;
@@ -1948,7 +2003,10 @@ impl Wall {
 
     /// The height of the page: header, wall and foot.
     fn content_height(&self) -> f32 {
-        HEADER + self.layout.as_ref().map_or(0., |layout| layout.height) + FOOT
+        self.panel_height()
+            + HEADER
+            + self.layout.as_ref().map_or(0., |layout| layout.height)
+            + FOOT
     }
 
     /// Moves the page `dy` points down, as a scroll event or the measure's fling does.
@@ -2031,13 +2089,14 @@ impl Wall {
             return;
         };
         let regions = self.regions(viewport, now);
+        let header = HEADER + self.panel_height();
         let moving = self.motion.moving(now, Duration::from_secs(3)) || self.fling.is_some();
         let capacity = (self.covers_capacity(px) * 4 / 5).max(32);
         let mut ids = Vec::new();
         let mut wanted = HashSet::new();
         let mut pages = Vec::new();
         for (from, to, visible) in regions {
-            let lines = layout.lines_between(from - HEADER, to - HEADER);
+            let lines = layout.lines_between(from - header, to - header);
             // Nearest the start of the region first, in the direction it is read.
             for line in &lines {
                 for page in [line.first / PAGE, (line.first + line.count - 1) / PAGE] {
@@ -2200,6 +2259,8 @@ impl Wall {
         // room left of the card.
         let rail = crate::upnext::rail(cx);
         let width = window_width - rail;
+        let header = HEADER + self.panel_height();
+        let strip = self.strip();
         self.viewport = viewport;
         let scale = window.scale_factor();
         let px_size = (TILE * scale).ceil() as u32;
@@ -2218,7 +2279,7 @@ impl Wall {
                 .child(
                     div()
                         .absolute()
-                        .top(px(HEADER))
+                        .top(px(header))
                         .left_0()
                         .right_0()
                         .child(blank.render(viewport)),
@@ -2280,8 +2341,8 @@ impl Wall {
             self.reveal_at = None;
             self.reveal = None;
             crate::debug(format_args!("wall: revealing row {index}"));
-            let under = STRIP + ((viewport - STRIP - layout.pitch) / 2.).max(0.);
-            self.top = HEADER + layout.y_of(index) - under;
+            let under = strip + ((viewport - strip - layout.pitch) / 2.).max(0.);
+            self.top = header + layout.y_of(index) - under;
             self.elastic.reset();
             self.note_move();
         }
@@ -2317,7 +2378,7 @@ impl Wall {
         let mut in_view = HashSet::new();
         let mut seen = HashSet::new();
         if let Some(layout) = self.layout.clone() {
-            let wall_top = top - HEADER;
+            let wall_top = top - header;
             let lines = layout.lines_between(wall_top - layout.pitch * 0.5, wall_top + viewport);
             let moving = self.motion.moving(started, SCROLL_HOLD);
             let ink = match letter_ink(&self.motion, started, layout.shape) {
@@ -2384,19 +2445,19 @@ impl Wall {
             // letter's or a stretch of time's, that scrolls away with them.
             let shown_from = layout
                 .groups
-                .partition_point(|group| group.top + group.height < wall_top + STRIP);
+                .partition_point(|group| group.top + group.height < wall_top + strip);
             for group in layout
                 .groups
                 .iter()
                 .skip(shown_from)
                 .take_while(|group| group.top <= wall_top + viewport)
             {
-                let group_top = HEADER + group.top - top;
+                let group_top = header + group.top - top;
                 let label = group.label.clone();
                 match layout.shape {
                     Shape::Lettered => {
                         let y = (group_top - 6.)
-                            .max(STRIP + 16.)
+                            .max(strip + 16.)
                             .min(group_top + group.height - 46.);
                         let color = theme::mix(
                             theme::mix(theme::ink(), theme::bg(), 0.62),
@@ -2410,7 +2471,7 @@ impl Wall {
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .tab_index(1)
-                                .tab_stop(y >= STRIP)
+                                .tab_stop(y >= strip)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(y))
@@ -2439,7 +2500,7 @@ impl Wall {
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .tab_index(1)
-                                .tab_stop(group_top + 6. >= STRIP)
+                                .tab_stop(group_top + 6. >= strip)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(group_top + 6.))
@@ -2487,8 +2548,8 @@ impl Wall {
             }
             let _ = moving;
             for line in &lines {
-                let y = HEADER + line.y - top;
-                let visible = y + layout.row_height > STRIP && y < viewport;
+                let y = header + line.y - top;
+                let visible = y + layout.row_height > strip && y < viewport;
                 for index in line.first..line.first + line.count {
                     let (x, _) = layout.tile_origin(line, index);
                     let row = self.row(index);
@@ -2574,7 +2635,7 @@ impl Wall {
             // A thin bar while the wall moves, as the system's overlay scroller has it.
             if moving || self.fling.is_some() {
                 let total = self.content_height();
-                let start = header_height(top) + 4.;
+                let start = header_height(top) + self.panel_height() + 4.;
                 let track = (viewport - start - 4.).max(0.);
                 let length = (viewport / total * track).max(36.);
                 let at = start + top / (total - viewport).max(1.) * (track - length);
@@ -2842,6 +2903,12 @@ impl Wall {
             return Some(blank);
         }
         if self.open && self.total == 0 {
+            if self.release.is_some() {
+                return Some(Blank::new(
+                    "No matching albums",
+                    "Change the release type or clear the filter.",
+                ));
+            }
             let (title, then) = empty_words(self.songs);
             let mut blank = Blank::new(
                 title,
@@ -2857,63 +2924,167 @@ impl Wall {
     }
 }
 
-/// One menu per control, with the same targets throughout the scroll.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeaderMenu {
-    Collection,
-    Order,
-}
-
 impl HeaderMenu {
     fn select(self, index: usize, wall: &mut Wall, cx: &mut Context<Wall>) {
         match self {
+            Self::Filters => wall.toggle_filters(cx),
             Self::Collection => {
                 if let Some(&kind) = WallKind::ALL.get(index) {
-                    wall.choose(kind, None, cx);
+                    cx.emit(Choice::Collection(kind));
                 }
             }
             Self::Order => {
                 if let Some(order) = ALBUM_ORDERS.get(index) {
-                    wall.choose(WallKind::Albums, Some(order.clone()), cx);
+                    cx.emit(Choice::Order(order.clone()));
                 }
             }
         }
     }
+}
 
-    fn button(
-        self,
-        label: &'static str,
-        open: Option<Self>,
-        cx: &Context<Wall>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let id = match self {
-            Self::Collection => "library-collection",
-            Self::Order => "library-order",
+impl Wall {
+    fn panel_height(&self) -> f32 {
+        if self.filters_open { FILTER_ROW } else { 0. }
+    }
+
+    pub(crate) fn strip(&self) -> f32 {
+        STRIP + self.panel_height()
+    }
+
+    fn count(&self) -> String {
+        if let (Some(_), Some(&total)) = (self.release, self.counts.get(&None)) {
+            return format!(
+                "{} of {}",
+                words::thousands(self.total as u64),
+                self.kind.count(total as usize)
+            );
+        }
+        self.kind.count(self.total)
+    }
+
+    fn toggle_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters_open = !self.filters_open;
+        self.count_types(cx);
+        cx.emit(Choice::Focus);
+        cx.notify();
+    }
+
+    /// Counts share the installed list's revision. A late reply never labels a new list.
+    fn count_types(&self, cx: &mut Context<Self>) {
+        let Some(net) = &self.net else { return };
+        if !self.filters_open && self.release.is_none() {
+            return;
+        }
+        let epoch = self.epoch;
+        for release in RELEASES.map(Some).into_iter().chain([None]) {
+            if self.counts.contains_key(&release) || (release.is_some() && !self.filters_open) {
+                continue;
+            }
+            let client = net.client.clone();
+            let read = net.rt().spawn(async move {
+                client
+                    .call::<AlbumsList>(&ListParams {
+                        filter: release.map(of_kind),
+                        limit: Some(0),
+                        ..ListParams::default()
+                    })
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(page)) = read.await {
+                    let _ = this.update(cx, |wall, cx| {
+                        if epoch == wall.epoch && page.catalog_revision == wall.revision {
+                            wall.counts.insert(release, page.total);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn filters(&self, width: f32, cx: &Context<Self>) -> AnyElement {
+        let choice = |release: Option<RecordType>| {
+            let label = release.map_or("Clear", words::release_type);
+            let active = release.is_some() && self.release == release;
+            let count = release
+                .and_then(|_| self.counts.get(&release))
+                .map(|n| words::thousands(*n));
+            div()
+                .id(label)
+                .debug_selector(move || format!("filter-{label}"))
+                .keyboard_button(label, theme::focus_ring())
+                .when(release.is_some(), |b| b.aria_toggled(active.into()))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .when(active, |b| b.bg(theme::fill2()))
+                .hover(theme::hovered)
+                .child(label)
+                .children(count.map(|n| div().text_color(theme::dim()).child(n)))
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    let next = release.filter(|kind| Some(*kind) != wall.release);
+                    cx.emit(Choice::Filter(next));
+                }))
         };
         div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .keyboard_disclosure(label, open == Some(self), theme::focus_ring())
             .flex()
             .items_center()
+            .px(px(gutter(width)))
+            .h(px(FILTER_ROW))
+            .pb(px(10.))
             .gap(px(8.))
-            .rounded(px(8.))
-            .px(px(8.))
-            .hover(theme::hovered)
-            .active(theme::pressed)
-            .on_click(
-                cx.listener(move |wall, event: &gpui::ClickEvent, window, cx| {
-                    let (labels, checked) = match self {
-                        Self::Collection => (
+            .text_size(px(13.))
+            .whitespace_nowrap()
+            .child(div().text_color(theme::dim()).child("Release type"))
+            .children(RELEASES.map(|kind| choice(Some(kind))))
+            .when(self.release.is_some(), |row| {
+                row.child(div().flex_1()).child(choice(None))
+            })
+            .into_any_element()
+    }
+
+    fn header(&self, width: f32, rail: f32, top: f32, cx: &Context<Self>) -> AnyElement {
+        let albums = self.kind == WallKind::Albums;
+        let enabled = self.open && !self.failed;
+        let populated = enabled && (self.total > 0 || self.release.is_some() || self.filters_open);
+        Header {
+            title: self.kind.title(),
+            enabled,
+            count: populated.then(|| self.count()),
+            order: (populated && albums).then_some(self.order.label),
+            filter: (populated && albums)
+                .then_some(self.release.map_or("Filters", words::release_type)),
+            panel: self.filters_open.then(|| self.filters(width, cx)),
+            gutter: gutter(width),
+        }
+        .render(width, rail, top, |menu, label| {
+            menu.button(
+                label,
+                if menu == HeaderMenu::Filters {
+                    self.filters_open.then_some(menu)
+                } else {
+                    self.header_menu
+                },
+            )
+            .on_click(cx.listener(
+                move |wall, event: &gpui::ClickEvent, window, cx| {
+                    let (labels, checked) = match menu {
+                        HeaderMenu::Filters => return wall.toggle_filters(cx),
+                        HeaderMenu::Collection => (
                             WallKind::ALL.map(|kind| kind.title().to_owned()).to_vec(),
                             WallKind::ALL.iter().position(|kind| *kind == wall.kind),
                         ),
-                        Self::Order => (
+                        HeaderMenu::Order => (
                             ALBUM_ORDERS.iter().map(|o| o.label.to_owned()).collect(),
                             ALBUM_ORDERS.iter().position(|o| *o == wall.order),
                         ),
                     };
-                    wall.header_menu = Some(self);
+                    wall.header_menu = Some(menu);
                     cx.notify();
                     let serial = wall.visit_serial;
                     let handle = window.window_handle();
@@ -2927,98 +3098,15 @@ impl HeaderMenu {
                             wall.header_menu = None;
                             cx.notify();
                             if let Some(index) = index {
-                                self.select(index, wall, cx);
+                                menu.select(index, wall, cx);
                             }
                         });
                     })
                     .detach();
-                }),
-            )
+                },
+            ))
+        })
     }
-}
-
-impl Wall {
-    fn header(&self, width: f32, rail: f32, top: f32, cx: &Context<Self>) -> AnyElement {
-        let compact = (top / COLLAPSE).clamp(0., 1.);
-        let edge = gutter(width);
-        let title = self.kind.title();
-        let size = (width * TITLE_WIDTH_FRACTION).clamp(35., 46.);
-        let heading =
-            crate::tracked::tracked(title, size, 48., FontWeight(650.), theme::ink(), -0.034)
-                .toward(24., -0.024, compact);
-        let enabled = self.open && !self.failed;
-        let populated = enabled && self.total > 0;
-        let line = theme::line();
-        div()
-            .id("library-header")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right(px(rail))
-            .h(px(header_height(top)))
-            .bg(theme::bg())
-            .block_mouse_except_scroll()
-            .border_b_1()
-            .border_color(gpui::Rgba {
-                a: line.a * compact,
-                ..line
-            })
-            .flex()
-            .items_center()
-            .pt(px(8. * (1. - compact)))
-            .px(px(edge))
-            .child(if enabled {
-                HeaderMenu::Collection
-                    .button(title, self.header_menu, cx)
-                    .ml(px(-8.))
-                    .h(px(48.))
-                    .child(heading)
-                    .child(crate::icons::icon("chevron", 16., theme::dim()))
-                    .into_any_element()
-            } else {
-                heading.into_any_element()
-            })
-            .child(div().flex_1())
-            .when(populated && compact < 1., |bar| {
-                bar.child(
-                    div()
-                        .opacity(1. - compact)
-                        .text_size(px(13.))
-                        .text_color(theme::dim())
-                        .child(self.kind.count(self.total)),
-                )
-            })
-            .when(populated && self.kind == WallKind::Albums, |bar| {
-                bar.child(
-                    HeaderMenu::Order
-                        .button(self.order.label, self.header_menu, cx)
-                        .min_w(px(124.))
-                        .whitespace_nowrap()
-                        .justify_end()
-                        .ml(px(12.))
-                        .mr(px(-8.))
-                        .h(px(32.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink())
-                        .child(self.order.label)
-                        .child(crate::icons::icon("chevron", 12., theme::dim())),
-                )
-            })
-            .into_any_element()
-    }
-}
-
-pub(crate) fn thousands(value: usize) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// A tile whose row has not been read: the same size, quiet bars for its words.
@@ -3215,7 +3303,9 @@ impl Wall {
         Some(Bounds::new(
             point(
                 px(self.gutter + x),
-                px(self.origin_y + HEADER + y - self.top - self.elastic.shown()),
+                px(self.origin_y + self.panel_height() + HEADER + y
+                    - self.top
+                    - self.elastic.shown()),
             ),
             size(px(TILE), px(TILE)),
         ))
@@ -3320,6 +3410,7 @@ mod tests {
         drift_locate: Arc<std::sync::atomic::AtomicBool>,
         fail_locate: Arc<std::sync::atomic::AtomicBool>,
         album_year: Arc<std::sync::atomic::AtomicI64>,
+        queries: Arc<Mutex<Vec<(String, Value)>>>,
         rotate_albums: Arc<std::sync::atomic::AtomicBool>,
         artist_shift: Arc<std::sync::atomic::AtomicU64>,
     }
@@ -3445,6 +3536,13 @@ mod tests {
                     .unwrap_or(false)
             };
             let method = request.method.as_str();
+            let params = request.params.clone().unwrap_or_default();
+            if method.starts_with("albums.") {
+                self.queries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((method.to_owned(), params.clone()));
+            }
             let offset = number("/offset");
             let limit = number("/limit");
             let answer = match method {
@@ -3488,7 +3586,13 @@ mod tests {
                             sections,
                         })
                     } else {
-                        let mut items = albums(offset, limit);
+                        let total =
+                            match params.pointer("/filter/where/kind").and_then(Value::as_str) {
+                                Some("ep") => 600,
+                                Some("other") => 0,
+                                _ => ROWS,
+                            };
+                        let mut items = albums(offset, limit.min(total.saturating_sub(offset)));
                         if self.rotate_albums.load(Ordering::SeqCst) {
                             for (i, item) in items.iter_mut().enumerate() {
                                 let original = (offset + i as u64 + ROWS - 300) % ROWS;
@@ -3503,7 +3607,7 @@ mod tests {
                         }
                         serde_json::to_value(ritornel_contract::Page {
                             items,
-                            total: ROWS,
+                            total,
                             offset,
                             catalog_revision: rev,
                             library_revision: rev,
@@ -3742,7 +3846,7 @@ mod tests {
         let visit = wall.update(cx, |w, cx| {
             w.jump(500);
             let visit = w.leave();
-            w.choose(WallKind::Albums, None, cx);
+            w.collection(WallKind::Albums, cx);
             visit
         });
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
@@ -3772,7 +3876,7 @@ mod tests {
         until(&wall, &fake, cx, |wall| wall.failures > 0);
         // The server answers again; the wait is the old wall's, not the new one's.
         fake.failing.store(false, Ordering::SeqCst);
-        wall.update(cx, |wall, cx| wall.choose(WallKind::Albums, None, cx));
+        wall.update(cx, |wall, cx| wall.collection(WallKind::Albums, cx));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         assert_eq!(fake.asked_opens("artists.list"), 1);
         assert_eq!(fake.asked_opens("albums.list"), 1);
@@ -4095,7 +4199,8 @@ mod tests {
                 .iter()
                 .find(|o| o.key == SortKey::Year)
                 .cloned();
-            wall.choose(WallKind::Albums, by_year, cx);
+            wall.reset(WallKind::Albums, by_year.unwrap_or(BY_ARTIST));
+            wall.open(cx);
         });
         until(&wall, &fake, cx, |wall| wall.open && read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
@@ -4117,6 +4222,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn filtered_pages_and_positions_share_one_query(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| {
+            w.open && w.loaded_rows() == 600 && w.counts.len() == 6
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update_in(cx, |w, window, cx| {
+            assert_eq!(w.count(), "600 of 1,000 albums");
+            assert_eq!(w.counts.get(&Some(RecordType::Other)), Some(&0));
+            w.jump(200);
+            w.step(layout::Step::Right, window, cx);
+            let top = w.top;
+            w.reach(w.viewport).unwrap_or_else(|| unreachable!());
+            assert_eq!(w.top, top);
+            w.replace(cx);
+        });
+        until(&wall, &fake, cx, |w| w.replacing.is_none());
+        let calls = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(calls.iter().any(|(m, _)| m == "albums.locate"));
+        for (_, params) in calls {
+            if params.get("limit") != Some(&json!(0)) {
+                assert_eq!(params.pointer("/filter/where/kind"), Some(&json!("ep")));
+            }
+        }
+        wall.update(cx, |w, cx| {
+            w.edit(&Choice::Filter(Some(RecordType::Other)), cx)
+        });
+        until(&wall, &fake, cx, |w| w.open && w.total == 0);
+        draw(&wall, &fake, 1, cx);
+        assert!(cx.debug_bounds("filter-Clear").is_some());
+        wall.update(cx, |w, cx| w.edit(&Choice::Filter(None), cx));
+        until(&wall, &fake, cx, |w| w.open && w.total == ROWS as usize);
+    }
+
+    #[gpui::test]
     fn visit_follows_both_rows_after_reordering(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -4124,7 +4270,10 @@ mod tests {
             .iter()
             .find(|o| o.key == SortKey::Year)
             .cloned();
-        wall.update(cx, |w, cx| w.choose(WallKind::Albums, year, cx));
+        wall.update(cx, |w, cx| {
+            w.reset(WallKind::Albums, year.unwrap_or(BY_ARTIST));
+            w.open(cx);
+        });
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
         draw(&wall, &fake, 1, cx);
         let visit = wall.update_in(cx, |w, window, cx| {
@@ -4132,7 +4281,7 @@ mod tests {
             w.step(layout::Step::Right, window, cx);
             w.step(layout::Step::Right, window, cx);
             let visit = w.leave();
-            w.choose(WallKind::Artists, None, cx);
+            w.collection(WallKind::Artists, cx);
             visit
         });
         let anchor = visit
@@ -4295,10 +4444,10 @@ mod tests {
         use gpui::Element as _;
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        wall.update(cx, |_, cx| {
+        wall.update(cx, |_, _| {
             for menu in [HeaderMenu::Collection, HeaderMenu::Order] {
                 for open in [None, Some(HeaderMenu::Collection), Some(HeaderMenu::Order)] {
-                    let button = menu.button("Menu", open, cx);
+                    let button = menu.button("Menu", open);
                     let mut node = Default::default();
                     button.write_a11y_info(&mut node);
                     assert_eq!(node.is_expanded(), Some(open == Some(menu)));
@@ -4403,8 +4552,8 @@ mod tests {
         for shape in [Shape::Lettered, Shape::Headed, Shape::Dated] {
             wall.update(cx, |w, cx| {
                 if shape == Shape::Dated {
-                    HeaderMenu::Collection.select(1, w, cx);
-                    HeaderMenu::Order.select(2, w, cx);
+                    w.reset(WallKind::Albums, saved_order(WallKind::Albums, "year"));
+                    w.open(cx);
                 }
                 w.letters = shape == Shape::Lettered;
                 cx.notify();

@@ -54,6 +54,7 @@ const MORE_GAP: f32 = 16.;
 
 /// What the page asks of the window.
 pub(crate) enum AlbumEvent {
+    Release(ritornel_contract::RecordType),
     /// Open a record's page: another version, or one of the artist's, its
     /// cover lifted from here when it is shown.
     Open(Arc<TileRow>, Option<record::Lift>),
@@ -1213,6 +1214,28 @@ impl Render for Album {
         let banner = Banner {
             title,
             facts: page.as_ref().map(words::album_facts).unwrap_or_default(),
+            release: page.as_ref().and_then(|p| p.record_type).map(|kind| {
+                let label = words::release_type(kind);
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("album-release")
+                            .debug_selector(|| "album-release".into())
+                            .keyboard_button(
+                                format!("Filter by release type: {label}"),
+                                gpui::white().into(),
+                            )
+                            .hover(|style| style.underline())
+                            .child(label)
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(AlbumEvent::Release(kind))),
+                            ),
+                    )
+                    .child(" · ")
+                    .into_any_element()
+            }),
             up_label,
             playable: page.as_ref().is_some_and(|page| !page.tracks.is_empty()),
             backdrop: self.banner_blur.clone(),

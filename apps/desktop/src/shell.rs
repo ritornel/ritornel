@@ -37,7 +37,9 @@ use crate::search::{SearchBox, SearchEvent};
 use crate::stage::{History, Place, Tab};
 use crate::theme;
 use crate::upnext::{self, UpNextCard};
-use crate::wall::{OpenAlbum, PLAYER_BAR, Subject, TITLE_BAR, TileRow, Visit, Wall, WallKind};
+use crate::wall::{
+    Choice, OpenAlbum, PLAYER_BAR, Subject, TITLE_BAR, TileRow, Visit, Wall, WallKind,
+};
 use ritornel_contract::{Id, SkipDirection};
 
 /// Where a cover is going, known once the page it goes to is ready.
@@ -145,7 +147,7 @@ impl Place for Page {
                     visit: other,
                     detour: linked,
                 },
-            ) => visit.kind == other.kind && detour == linked,
+            ) => visit.same_view(other) && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
             (Self::History(_), Self::History(_)) | (Self::Devices(_), Self::Devices(_)) => true,
@@ -283,6 +285,7 @@ pub(crate) struct Shell {
     pages: History<Page>,
     /// Last explicit Library choice, independent of links and history traversal.
     library: Visit,
+    collections: std::collections::HashMap<WallKind, Visit>,
     _choice: Subscription,
     /// Whether the pointer is on the title bar's connection, which then
     /// says how the library is reached.
@@ -470,6 +473,7 @@ impl Shell {
                 detour: false,
             }),
             library,
+            collections: Default::default(),
             _choice: choice,
             connection_hovered: false,
             arrival,
@@ -834,23 +838,44 @@ impl Shell {
     fn chosen(
         &mut self,
         wall: &Entity<Wall>,
-        choice: &crate::wall::Choice,
+        choice: &Choice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Page::Library { visit, .. } = self.pages.current_mut() else {
+        let Page::Library { visit, detour } = self.pages.current_mut() else {
             return;
         };
         window.focus(&self.focus, cx);
-        let Some(previous) = &choice.0 else { return };
-        self.library = wall.update(cx, |wall, _| wall.visit());
-        // A collection opens a visit. Sorting edits the current visit.
-        if previous.kind == self.library.kind {
-            *visit = self.library.clone();
+        let Choice::Collection(kind) = choice else {
+            if matches!(choice, Choice::Focus) {
+                return;
+            }
+            *visit = wall.update(cx, |wall, cx| {
+                wall.edit(choice, cx);
+                wall.visit()
+            });
+            if !*detour {
+                self.library = visit.clone();
+                if matches!(choice, Choice::Order(_)) {
+                    wall.read(cx).remember();
+                }
+            }
+            return;
+        };
+        if !*detour && visit.kind == *kind {
             return;
         }
-        *visit = previous.clone();
         self.finish_carry(cx);
+        self.leave(cx);
+        self.library = wall.update(cx, |wall, cx| {
+            if let Some(saved) = self.collections.get(kind) {
+                wall.restore(saved, cx);
+            } else {
+                wall.collection(*kind, cx);
+            }
+            wall.remember();
+            wall.visit()
+        });
         self.pages.go(Page::Library {
             visit: self.library.clone(),
             detour: false,
@@ -861,8 +886,11 @@ impl Shell {
     fn leave(&mut self, cx: &mut Context<Self>) -> Shown {
         if let Page::Library { visit, detour } = self.pages.current_mut() {
             *visit = self.wall.update(cx, |wall, _| wall.leave());
-            if !*detour && self.library.same_view(visit) {
-                self.library = visit.clone();
+            if !*detour {
+                self.collections.insert(visit.kind, visit.clone());
+                if self.library.same_view(visit) {
+                    self.library = visit.clone();
+                }
             }
         }
         self.shown()
@@ -1037,6 +1065,24 @@ impl Shell {
         self.moved(left, left_top, cx);
     }
 
+    fn open_release(
+        &mut self,
+        kind: ritornel_contract::RecordType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.finish_carry(cx);
+        let left = self.leave(cx);
+        let top = left.top(cx);
+        let visit = self.wall.update(cx, |wall, cx| wall.by_release(kind, cx));
+        self.pages.go(Page::Library {
+            visit,
+            detour: true,
+        });
+        self.moved(left, top, cx);
+    }
+
     fn on_album(
         &mut self,
         _album: &Entity<Album>,
@@ -1045,6 +1091,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            AlbumEvent::Release(kind) => {
+                self.open_release(*kind, window, cx);
+            }
             AlbumEvent::Open(row, lift) => self.open_lifted(row, lift.as_ref(), window, cx),
             AlbumEvent::Artist(artist, name) => {
                 self.up_to_artist(*artist, name.clone(), window, cx)
@@ -1241,7 +1290,7 @@ impl Shell {
         let found = self.wall.update(cx, |wall, _| {
             let index = wall.index_of(Subject::Artist(artist))?;
             let tile = wall.art_bounds(index)?;
-            if !moves::seen(tile, TITLE_BAR + crate::wall::STRIP, bottom) {
+            if !moves::seen(tile, TITLE_BAR + wall.strip(), bottom) {
                 return None;
             }
             let row = wall.row(index)?;
@@ -1593,7 +1642,7 @@ impl Shell {
         let now = Instant::now();
         let Some(carry) = &mut self.carry else { return };
         let top = match carry.target {
-            Target::Wall(_) => TITLE_BAR + crate::wall::STRIP,
+            Target::Wall(_) => TITLE_BAR + self.wall.read(cx).strip(),
             _ => TITLE_BAR,
         };
         carry.phase = match to.filter(|to| moves::seen(*to, top, height - PLAYER_BAR)) {
@@ -2819,9 +2868,55 @@ mod scrub_isolation_tests {
         for kind in [WallKind::Albums, WallKind::Albums, WallKind::Artists] {
             cx.update(|window, cx| window.focus_next(cx));
             assert!(!cx.update(|window, cx| shell.read(cx).focus.is_focused(window)));
-            wall.update(cx, |w, cx| w.choose(kind, None, cx));
+            wall.update(cx, |_, cx| cx.emit(Choice::Collection(kind)));
             assert!(cx.update(|window, cx| shell.read(cx).focus.is_focused(window)));
         }
+    }
+
+    #[gpui::test]
+    fn release_links_leave_each_collection_intact(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::RecordType::{Ep, Single};
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        let choose =
+            |choice, cx: &mut gpui::VisualTestContext| wall.update(cx, |_, cx| cx.emit(choice));
+        let view = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| {
+                let Page::Library { visit, detour } = s.pages.current() else {
+                    unreachable!("in Library")
+                };
+                (visit.kind, visit.release, *detour)
+            })
+        };
+        let albums = Choice::Collection(WallKind::Albums);
+        choose(albums, cx);
+        choose(Choice::Filter(Some(Single)), cx);
+        wall.update(cx, |w, _| w.top = 400.);
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        assert_eq!(view(cx), (WallKind::Albums, Some(Single), false));
+        choose(Choice::Collection(WallKind::Artists), cx);
+        choose(Choice::Collection(WallKind::Albums), cx);
+        assert_eq!(view(cx), (WallKind::Albums, Some(Single), false));
+        assert_eq!(wall.read_with(cx, |w, _| w.top), 400.);
+        shell.update_in(cx, |s, window, cx| s.open_release(Ep, window, cx));
+        assert_eq!(view(cx), (WallKind::Albums, Some(Ep), true));
+        choose(
+            Choice::Order(crate::wall::order_named("year").unwrap_or_else(|| unreachable!())),
+            cx,
+        );
+        choose(Choice::Filter(None), cx);
+        assert_eq!(view(cx), (WallKind::Albums, None, true));
+        choose(Choice::Collection(WallKind::Albums), cx);
+        assert_eq!(view(cx), (WallKind::Albums, Some(Single), false));
+        assert_eq!(wall.read_with(cx, |w, _| w.order.id), "artist");
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(view(cx), (WallKind::Albums, None, true));
+        assert_eq!(wall.read_with(cx, |w, _| w.order.id), "year");
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        assert_eq!(view(cx), (WallKind::Albums, Some(Single), false));
+        choose(Choice::Filter(None), cx);
+        assert_eq!(view(cx), (WallKind::Albums, None, false));
     }
 
     #[gpui::test]
@@ -2829,12 +2924,12 @@ mod scrub_isolation_tests {
         let (Mounted { shell, link, .. }, cx) = mount_main(cx);
         let wall = shell.read_with(cx, |s, _| s.wall.clone());
         let player = shell.read_with(cx, |s, _| s.player.clone());
-        wall.update(cx, |w, cx| w.choose(WallKind::Albums, None, cx));
+        wall.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Albums)));
         wall.update(cx, |w, _| w.top = 320.);
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         shell.update(cx, |s, cx| s.go(Tab::Library, cx));
         wall.update(cx, |w, _| w.top = 800.);
-        wall.update(cx, |w, cx| w.choose(WallKind::Artists, None, cx));
+        wall.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Artists)));
         let travel = |cx: &mut gpui::VisualTestContext, direction| {
             shell.update_in(cx, |s, window, cx| s.travel(direction, window, cx));
             wall.read_with(cx, |w, _| (w.kind, w.top))

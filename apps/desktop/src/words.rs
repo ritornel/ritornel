@@ -49,26 +49,23 @@ pub(crate) fn length(ms: u64) -> String {
     }
 }
 
-/// What kind of record an album's page says it is, where that is known.
-pub(crate) fn kind_of(record_type: Option<RecordType>, shelf: &Shelf) -> Option<&'static str> {
-    if *shelf == Shelf::Live {
-        return Some("Live");
-    }
-    match record_type? {
-        RecordType::Album => Some("Album"),
-        RecordType::Ep => Some("EP"),
-        RecordType::Single => Some("Single"),
-        RecordType::Broadcast => Some("Broadcast"),
-        RecordType::Other => None,
+/// The primary type on the album link and in the release type filter.
+pub(crate) fn release_type(kind: RecordType) -> &'static str {
+    match kind {
+        RecordType::Album => "Album",
+        RecordType::Ep => "EP",
+        RecordType::Single => "Single",
+        RecordType::Broadcast => "Broadcast",
+        RecordType::Other => "Other",
     }
 }
 
-/// The facts under an album's name: its kind where known, its year, its
+/// The facts under an album's name, after its type link: its year, its
 /// tracks and its length.
 pub(crate) fn album_facts(page: &AlbumPage) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(kind) = kind_of(page.record_type, &page.shelf) {
-        parts.push(kind.to_owned());
+    if page.shelf == Shelf::Live {
+        parts.push("Live".to_owned());
     }
     if let Some(year) = page.tile.year {
         parts.push(year.to_string());
@@ -311,14 +308,12 @@ mod tests {
     }
 
     #[test]
-    fn says_an_albums_kind_only_where_it_is_known() {
-        assert_eq!(kind_of(None, &Shelf::Albums), None);
-        assert_eq!(kind_of(Some(RecordType::Ep), &Shelf::Albums), Some("EP"));
-        assert_eq!(kind_of(Some(RecordType::Album), &Shelf::Live), Some("Live"));
-        assert_eq!(
-            kind_of(Some(RecordType::Single), &Shelf::Singles),
-            Some("Single")
-        );
+    fn names_the_primary_release_types() {
+        assert_eq!(release_type(RecordType::Album), "Album");
+        assert_eq!(release_type(RecordType::Ep), "EP");
+        assert_eq!(release_type(RecordType::Single), "Single");
+        assert_eq!(release_type(RecordType::Other), "Other");
+        assert_eq!(release_type(RecordType::Broadcast), "Broadcast");
     }
 
     #[test]
