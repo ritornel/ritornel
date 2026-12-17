@@ -72,6 +72,7 @@ pub(crate) struct Header {
     pub filter: Option<(usize, bool)>,
     pub panel: Option<AnyElement>,
     pub gutter: f32,
+    pub pinned: f32,
 }
 
 impl Header {
@@ -81,7 +82,9 @@ impl Header {
         top: f32,
         button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
     ) -> AnyElement {
+        let top = top.max(self.pinned);
         let compact = (top / COLLAPSE).clamp(0., 1.);
+        let count_opacity = 1. - compact + self.pinned / COLLAPSE;
         let edge = self.gutter;
         let title = self.title;
 
@@ -107,10 +110,11 @@ impl Header {
                 heading.into_any_element()
             }))
             .child(div().flex_1())
-            .when_some(self.count.filter(|_| compact < 1.), |bar, count| {
+            .when_some(self.count.filter(|_| count_opacity > 0.), |bar, count| {
                 bar.child(
                     div()
-                        .opacity(1. - compact)
+                        .debug_selector(|| "library-count".into())
+                        .opacity(count_opacity)
                         .mr(px(9.))
                         .pr(px(16.))
                         .h(px(18.))

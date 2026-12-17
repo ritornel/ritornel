@@ -1,5 +1,5 @@
 //! Where everything on a wall goes: tiles of 175 points, at least 20 apart
-//! across and 22 down; under letters, a lane of 64 points for the large
+//! across and 14 down; under letters, a lane of 64 points for the large
 //! letter and 40 between one letter's tiles and the next's; with the large
 //! letters off, a small heading over each letter's tiles; under a date, a
 //! heading of 52 points over each stretch's tiles. The room left over goes
@@ -53,11 +53,8 @@ impl Style {
         }
     }
     pub(crate) fn row_height(self) -> f32 {
-        if self.list() {
-            self.side() + 12.
-        } else {
-            self.side() + TEXT_HEIGHT
-        }
+        debug_assert!(self.list());
+        self.side() + 12.
     }
 }
 
@@ -76,12 +73,11 @@ pub(crate) enum Shape {
 
 pub(crate) const LANE: f32 = 64.;
 pub(crate) const GAP_X: f32 = 20.;
-pub(crate) const GAP_Y: f32 = 22.;
+pub(crate) const GAP_Y: f32 = 14.;
 pub(crate) const TILE: f32 = 175.;
 pub(crate) const MAX_COLUMNS: usize = 16;
 pub(crate) const MIN_COLUMNS: usize = 3;
-/// Leave two lines for the name so every row starts at a known offset.
-pub(crate) const TEXT_HEIGHT: f32 = 9. + 2. * 20. + 2. + 18.;
+const COLUMN_GAP: f32 = 22.;
 pub(crate) const GROUP_GAP: f32 = 40.;
 /// A heading of time: 12 above, a 30-point line and 10 below, then 4 to the tiles.
 pub(crate) const HEADING: f32 = 12. + 30. + 10.;
@@ -159,6 +155,7 @@ pub(crate) fn layout(
     sections: &[(String, usize)],
     shape: Shape,
     style: Style,
+    title_lines: u8,
     plays: bool,
 ) -> Layout {
     let side = style.side();
@@ -174,14 +171,14 @@ pub(crate) fn layout(
     let side = if list {
         side
     } else {
-        // Aim for the same gap as between rows, leaving at least GAP_X.
-        let fit = (room + GAP_Y) / columns as f32 - GAP_Y;
+        let fit = (room + COLUMN_GAP) / columns as f32 - COLUMN_GAP;
         fit.floor().clamp(side, style.max_side())
     };
     let row_height = if list {
         style.row_height()
     } else {
-        side + TEXT_HEIGHT + if plays { 18. } else { 0. }
+        let caption = 9. + f32::from(title_lines) * 20. + 2. + 18.;
+        side + caption + if plays { 18. } else { 0. }
     };
     let sections = if list { &[][..] } else { sections };
     let pitch = if list { row_height } else { row_height + GAP_Y };
@@ -449,11 +446,11 @@ mod tests {
             (1580., Shape::Lettered, Style::Grid),
             (3500., Shape::Plain, Style::Grid),
         ] {
-            let wall = layout(width, 24, &[], shape, style, true);
+            let wall = layout(width, 24, &[], shape, style, 2, true);
             assert!(wall.side >= style.side() && wall.side <= style.max_side());
             assert!(wall.gap >= GAP_X);
             if wall.side < style.max_side() {
-                assert!(wall.gap < GAP_Y + 2.);
+                assert!(wall.gap < COLUMN_GAP + 2.);
             }
             let last = wall
                 .origin_of(wall.columns - 1)
@@ -462,9 +459,33 @@ mod tests {
         }
     }
 
+    fn lettered_grid() -> Layout {
+        layout(
+            1020.,
+            25,
+            &letters(),
+            Shape::Lettered,
+            Style::Grid,
+            2,
+            false,
+        )
+    }
+
+    #[test]
+    fn artist_rows_reserve_one_name_line_and_albums_two() {
+        let grid = |lines| layout(1320., 12, &[], Shape::Plain, Style::Grid, lines, true);
+        let albums = grid(2);
+        let artists = grid(1);
+        assert_eq!(artists.pitch + 20., albums.pitch);
+        assert_eq!(
+            albums.pitch - albums.side,
+            9. + 40. + 2. + 18. + 18. + GAP_Y
+        );
+    }
+
     #[test]
     fn groups_stack_with_their_gaps_and_rows_are_found_by_place() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid, false);
+        let wall = lettered_grid();
         assert_eq!(wall.columns, 5);
         let (a, b, c) = (&wall.groups[0], &wall.groups[1], &wall.groups[2]);
         assert_eq!((a.start, a.count, a.lines), (0, 7, 2));
@@ -487,17 +508,17 @@ mod tests {
 
     #[test]
     fn headed_and_dated_walls_put_a_heading_over_each_group() {
-        let headed = layout(1020., 25, &letters(), Shape::Headed, Style::Grid, false);
+        let headed = layout(1020., 25, &letters(), Shape::Headed, Style::Grid, 2, false);
         assert_eq!(headed.left, 0.);
         assert_eq!(headed.columns, 5);
         assert_eq!(headed.groups[0].body_top, LETTER_HEADING);
         assert_eq!(headed.groups[1].top, headed.groups[0].height + LETTER_GAP);
         assert_eq!(headed.y_of(7), headed.groups[1].top + LETTER_HEADING);
-        let dated = layout(1020., 25, &letters(), Shape::Dated, Style::Grid, false);
+        let dated = layout(1020., 25, &letters(), Shape::Dated, Style::Grid, 2, false);
         assert_eq!(dated.groups[0].body_top, HEADING + HEADING_GAP);
         assert_eq!(dated.groups[1].top, dated.groups[0].height + PERIOD_GAP);
         assert!(
-            layout(1020., 0, &[], Shape::Lettered, Style::Grid, false)
+            layout(1020., 0, &[], Shape::Lettered, Style::Grid, 2, false)
                 .groups
                 .is_empty()
         );
@@ -506,7 +527,7 @@ mod tests {
     #[test]
     fn the_arrow_keys_move_as_the_real_wall_does() {
         // Five to a line: A is 0–4 and 5–6, B is 7–11, 12–16 and 17–19, C is 20–24.
-        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid, false);
+        let wall = lettered_grid();
         let go = |from: usize, steps: &[Step]| {
             steps
                 .iter()
@@ -555,7 +576,7 @@ mod tests {
             ],
             [0, 2, 24, 22, 23]
         );
-        let one = layout(1020., 12, &[], Shape::Lettered, Style::Grid, false);
+        let one = layout(1020., 12, &[], Shape::Lettered, Style::Grid, 2, false);
         assert_eq!(
             [
                 one.step_from(9, Down),
@@ -569,7 +590,7 @@ mod tests {
 
     #[test]
     fn with_nothing_selected_the_first_tile_wholly_in_view_is() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid, false);
+        let wall = lettered_grid();
         assert_eq!(wall.first_in_view(-120., 600.), Some(0));
         assert_eq!(wall.first_in_view(1., 600.), Some(5));
         assert_eq!(wall.first_in_view(wall.groups[1].top - 10., 900.), Some(7));
@@ -578,14 +599,14 @@ mod tests {
             Some(20)
         );
         assert_eq!(
-            layout(1020., 0, &[], Shape::Lettered, Style::Grid, false).first_in_view(0., 600.),
+            layout(1020., 0, &[], Shape::Lettered, Style::Grid, 2, false).first_in_view(0., 600.),
             None
         );
     }
 
     #[test]
     fn scrolls_only_as_far_as_keeps_the_line_in_view() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid, false);
+        let wall = lettered_grid();
         let margin = GAP_Y;
         let height = 100. + wall.y_of(8) + wall.row_height + margin;
         assert_eq!(wall.scroll_to_show(8, -100., height, 0., margin), None);

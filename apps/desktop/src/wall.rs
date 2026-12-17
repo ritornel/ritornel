@@ -40,9 +40,9 @@ use crate::blank::Blank;
 use crate::covers::{self, Cache, LoaderCounts, Wants};
 use crate::find::{Cut, cut};
 use crate::layout::{self, Layout, Shape, Style};
-#[cfg(test)]
-use crate::library_header::COLLAPSE;
-use crate::library_header::{DISPLAY_FONT, HEADER, Header, HeaderMenu, STRIP, header_height};
+use crate::library_header::{
+    COLLAPSE, DISPLAY_FONT, HEADER, Header, HeaderMenu, STRIP, header_height,
+};
 use crate::link::{Link, LinkEvent, State};
 use crate::measure::{Fling, Stats};
 use crate::motion::Motion;
@@ -628,7 +628,8 @@ pub(crate) struct Wall {
     pub covers: Cache,
     wants: Option<watch::Sender<Arc<Wants>>>,
     pub loader: Arc<Mutex<LoaderCounts>>,
-    /// How far the page is scrolled, from its top.
+    /// Distance from the expanded header, including the part collapsed
+    /// by opening Filters. Anchors and jumps share this coordinate system.
     pub top: f32,
     layout: Option<Layout>,
     pub motion: Motion,
@@ -1343,9 +1344,9 @@ impl Wall {
             Shape::Lettered | Shape::List | Shape::Plain => layout::GAP_Y,
         };
         self.top = if layout.y_of(index) == layout.y_of(0) {
-            0.
+            self.scroll_start()
         } else {
-            (HEADER + layout.y_of(index) - STRIP - under).max(0.)
+            (HEADER + layout.y_of(index) - STRIP - under).max(self.scroll_start())
         };
         self.elastic.reset();
         self.note_move();
@@ -1854,9 +1855,9 @@ impl Wall {
         if let Some(next) = layout.scroll_to_show(index, wall_top, viewport, STRIP, layout::GAP_Y) {
             self.elastic.reset();
             self.top = if next < wall_top && layout.y_of(index) == layout.y_of(0) {
-                0.
+                self.scroll_start()
             } else {
-                (HEADER + next).max(0.)
+                (HEADER + next).max(self.scroll_start())
             };
             self.note_move();
         }
@@ -2348,9 +2349,12 @@ impl Wall {
         viewport: f32,
         now: Instant,
     ) {
-        let max = (self.content_height() - viewport).max(0.);
+        let start = self.scroll_start();
+        let max = (self.content_height() - start - viewport).max(0.);
         let before = self.top;
-        self.elastic.scroll(&mut self.top, wheel, max);
+        let mut offset = (before - start).max(0.);
+        self.elastic.scroll(&mut offset, wheel, max);
+        self.top = start + offset;
         if self.top != before {
             self.note_move();
         }
@@ -2585,11 +2589,12 @@ impl Render for Wall {
 
 impl Wall {
     // Keep counts and years within reading distance of their names.
-    fn margin(&self, width: f32) -> f32 {
+    fn results_width(&self, width: f32) -> f32 {
+        let room = width - 2. * gutter(width);
         if self.style.list() && self.kind != WallKind::Songs {
-            ((width - 1040.) / 2.).round().max(40.)
+            room.min(1040_f32.max((room * 2. / 3.).round()))
         } else {
-            gutter(width)
+            room
         }
     }
 
@@ -2612,6 +2617,7 @@ impl Wall {
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
         if let Some(blank) = self.blank(cx) {
+            let header = header - self.scroll_start();
             return div()
                 .id("wall")
                 .role(gpui::Role::Main)
@@ -2645,9 +2651,9 @@ impl Wall {
             self.scroll_by(crate::elastic::Wheel::plain(dy), phase, viewport, started);
         }
 
-        let gutter = self.margin(width);
+        let gutter = gutter(width);
         self.gutter = gutter;
-        let wall_width = width - 2. * gutter;
+        let wall_width = self.results_width(width);
         let relayout = match &self.layout {
             None => true,
             Some(layout) => {
@@ -2664,6 +2670,7 @@ impl Wall {
                 &self.sections,
                 self.shape(),
                 self.style,
+                if self.kind == WallKind::Artists { 1 } else { 2 },
                 self.tile_plays(),
             );
             // A resize keeps the row at the top where it was on screen.
@@ -2704,7 +2711,8 @@ impl Wall {
         }
         let max = (self.content_height() - viewport).max(0.);
         if self.open {
-            self.top = self.top.clamp(0., max);
+            let start = self.scroll_start();
+            self.top = self.top.clamp(start, max.max(start));
         }
 
         if self.open {
@@ -2822,11 +2830,7 @@ impl Wall {
                         let y = (group_top - 6.)
                             .max(strip + 16.)
                             .min(group_top + group.height - 48.);
-                        let color = theme::mix(
-                            theme::mix(theme::ink(), theme::bg(), 0.62),
-                            theme::ink(),
-                            ink,
-                        );
+                        let color = theme::mix(theme::faint(), theme::ink(), ink);
                         let at = gpui::point(px(gutter), px(y + 48. + 6.));
                         children.push(
                             div()
@@ -3027,11 +3031,12 @@ impl Wall {
             }
             // A thin bar while the wall moves, as the system's overlay scroller has it.
             if moving || self.fling.is_some() {
-                let total = self.content_height();
-                let start = header_height(top) + self.panel_height() + 4.;
+                let floor = self.scroll_start();
+                let total = self.content_height() - floor;
+                let start = header_height(top.max(floor)) + self.panel_height() + 4.;
                 let track = (viewport - start - 4.).max(0.);
                 let length = (viewport / total * track).max(36.);
-                let at = start + top / (total - viewport).max(1.) * (track - length);
+                let at = start + (top - floor) / (total - viewport).max(1.) * (track - length);
                 children.push(
                     div()
                         .absolute()
@@ -3470,7 +3475,8 @@ impl Wall {
                 && (populated || active > 0 || self.filters_open))
                 .then_some((active, self.filters_open)),
             panel: self.controls(width, cx),
-            gutter: self.margin(width),
+            gutter: gutter(width),
+            pinned: self.scroll_start(),
         }
         .render(rail, top, |menu, label| {
             menu.button(
@@ -3573,6 +3579,11 @@ fn tile(
 ) -> impl IntoElement {
     let style = layout.style;
     let plays = row.plays.filter(|_| layout.plays);
+    let play_color = if theme::dark() {
+        crate::library_header::tinted_text()
+    } else {
+        theme::dim()
+    };
     // Settling, the art is drawn larger about its centre, its place the same.
     let side = layout.side * grow;
     let spill = (side - layout.side) / 2.;
@@ -3642,7 +3653,12 @@ fn tile(
         art = art.child(crate::marks::artwork_ring(radius, ring));
     }
     let mut title = row.title.clone();
-    if !style.list()
+    // Keep a single unbroken word from leaving its last letter on a line
+    // of its own. Scripts without spaces still use their own line breaks.
+    let wrap = !style.list()
+        && !row.round
+        && (!row.title.is_ascii() || row.title.contains(char::is_whitespace));
+    if wrap
         && let Some(lines) = crate::record::balanced(
             &title,
             layout.side,
@@ -3684,10 +3700,8 @@ fn tile(
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink())
-                        .when(style.list(), |name| name.truncate())
-                        .when(!style.list(), |name| {
-                            name.w_full().text_ellipsis().line_clamp(2)
-                        })
+                        .when(!wrap, |name| name.truncate())
+                        .when(wrap, |name| name.w_full().text_ellipsis().line_clamp(2))
                         .child(title),
                 )
                 .when(!(style.list() && row.round), |d| {
@@ -3706,7 +3720,7 @@ fn tile(
                         div()
                             .text_size(px(13.))
                             .line_height(px(18.))
-                            .text_color(crate::library_header::tinted_text())
+                            .text_color(play_color)
                             .font_features(crate::bar::tabular())
                             .child(words::plural(n, "play")),
                     )
@@ -3729,7 +3743,7 @@ fn tile(
                         .font_features(crate::bar::tabular())
                         .text_size(px(13.))
                         .line_height(px(18.))
-                        .text_color(crate::library_header::tinted_text())
+                        .text_color(play_color)
                         .child(words::thousands(n)),
                 )
             })
@@ -5357,6 +5371,99 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn open_filters_hold_the_title_count_and_panel_still(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            cx.set_reduce_motion(true);
+            w.collection(WallKind::Albums, cx);
+            w.panel.lists = ritornel_contract::ListSupport::all();
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let title = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("library-collection")
+                .unwrap_or_else(|| unreachable!())
+        };
+        let expanded = title(cx);
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        let compact = title(cx);
+        assert!(compact.size.width < expanded.size.width);
+        let count = cx.debug_bounds("library-count");
+        let panel = cx.debug_bounds("filter-done");
+        assert!(count.is_some() && panel.is_some());
+        let scroll = |cx: &mut gpui::VisualTestContext, by| {
+            wall.update(cx, |w, cx| {
+                w.scroll_by(
+                    crate::elastic::Wheel::plain(by),
+                    TouchPhase::Moved,
+                    w.viewport,
+                    Instant::now(),
+                );
+                cx.notify();
+            });
+            draw(&wall, &fake, 1, cx);
+        };
+        for distance in [12., 300., -500.] {
+            scroll(cx, distance);
+            assert_eq!(title(cx), compact);
+            assert_eq!(cx.debug_bounds("library-count"), count);
+            assert_eq!(cx.debug_bounds("filter-done"), panel);
+        }
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(title(cx), expanded);
+        scroll(cx, COLLAPSE);
+        assert_eq!(title(cx), compact);
+        assert!(cx.debug_bounds("library-count").is_none());
+    }
+
+    #[gpui::test]
+    fn toggling_filters_keeps_the_scrolled_album_against_the_strip(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            cx.set_reduce_motion(true);
+            w.collection(WallKind::Albums, cx);
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, _| {
+            w.jump(50);
+            w.top += 30.;
+        });
+        draw(&wall, &fake, 1, cx);
+        let position = |cx: &mut gpui::VisualTestContext| {
+            wall.update(cx, |w, _| {
+                let anchor = w.anchor().unwrap_or_else(|| unreachable!("scrolled"));
+                let art = w.art_bounds(anchor.index).unwrap_or_else(|| unreachable!());
+                (anchor.subject, art.origin.y - px(w.strip()))
+            })
+        };
+        let start = position(cx);
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(position(cx), start);
+        assert!(cx.debug_bounds("library-count").is_some());
+
+        let visit = wall.update(cx, |w, cx| {
+            let visit = w.leave();
+            w.edit(&Choice::Display(Style::List), cx);
+            visit
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| w.restore(&visit, cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(position(cx), start);
+
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(position(cx), start);
+        assert!(cx.debug_bounds("library-count").is_none());
     }
 
     #[gpui::test]

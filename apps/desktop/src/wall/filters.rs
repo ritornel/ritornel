@@ -273,6 +273,10 @@ impl Wall {
             || self.order.key == SortKey::Plays
             || self.filters_open
     }
+    pub(super) fn scroll_start(&self) -> f32 {
+        self.panel.pin.value
+    }
+
     pub(super) fn panel_height(&self) -> f32 {
         if !self.available() {
             return 0.;
@@ -313,7 +317,8 @@ impl Wall {
         } else {
             QUICK
         };
-        let instant = std::mem::take(&mut self.panel.snap)
+        let snap = std::mem::take(&mut self.panel.snap);
+        let instant = snap
             || cx.reduce_motion()
             || !self.available()
             || (self.kind == WallKind::Artists && !self.listening_supported());
@@ -322,6 +327,17 @@ impl Wall {
             .terms
             .advance(if terms { TERMS } else { 0. }, now, instant);
         let b = self.panel.body.advance(target, now, instant);
+        // The drawer consumes the first part of the scroll range. Follow
+        // its edge at rest, but leave a scrolled row at the same offset
+        // below the controls. A restored visit already has its own offset.
+        let at_start = self.top <= self.scroll_start();
+        let pinning = self
+            .panel
+            .pin
+            .advance(if target > 0. { COLLAPSE } else { 0. }, now, instant);
+        if at_start && !snap {
+            self.top = self.scroll_start();
+        }
         if !self.filters_open && self.panel.body.value == 0. {
             self.filter_search = None;
         }
@@ -335,7 +351,7 @@ impl Wall {
                 window.request_animation_frame();
             }
         }
-        if a || b || dim {
+        if a || b || pinning || dim {
             window.request_animation_frame();
         }
     }
@@ -435,7 +451,7 @@ impl Wall {
         if self.panel_height() == 0. {
             return None;
         }
-        let edge = self.margin(width);
+        let edge = gutter(width);
         let mut panel = div();
         if self.panel.terms.value > 0. {
             // Move the chip toward the title, keeping the same overall inset.
@@ -467,7 +483,8 @@ impl Wall {
                 let artists = self.kind == WallKind::Artists;
                 div()
                     .h(px(songs::HEAD))
-                    .px(px(edge))
+                    .ml(px(edge))
+                    .w(px(self.results_width(width)))
                     .flex()
                     .items_center()
                     .gap(px(LIST_GAP))
@@ -500,6 +517,7 @@ impl Wall {
 #[derive(Default)]
 pub(super) struct Panel {
     body: motion::Slide,
+    pin: motion::Slide,
     terms: motion::Slide,
     group: Group,
     names: HashMap<ArtistId, String>,
