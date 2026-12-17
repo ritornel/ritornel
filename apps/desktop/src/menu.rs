@@ -54,6 +54,7 @@ pub(crate) fn act(wall: &mut Wall, row: &TileRow, item: &str, cx: &mut Context<W
         return;
     };
     let many = match row.subject {
+        Subject::Song(_) => return,
         Subject::Album(album) => Many::Record {
             album,
             name: row.title.to_string(),

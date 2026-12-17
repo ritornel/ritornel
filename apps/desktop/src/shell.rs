@@ -287,6 +287,7 @@ pub(crate) struct Shell {
     library: Visit,
     collections: std::collections::HashMap<WallKind, Visit>,
     _choice: Subscription,
+    _song: Subscription,
     /// Whether the pointer is on the title bar's connection, which then
     /// says how the library is reached.
     connection_hovered: bool,
@@ -404,6 +405,16 @@ impl Shell {
         let open = cx.subscribe_in(&wall, window, Self::on_open);
         let library = wall.update(cx, |wall, _| wall.visit());
         let choice = cx.subscribe_in(&wall, window, Self::chosen);
+        let song = cx.subscribe_in(
+            &wall,
+            window,
+            |shell: &mut Self, _, event: &crate::wall::OpenSong, window, cx| {
+                shell.open_album(event.row.clone(), None, None, window, cx);
+                if let Some(album) = shell.album_page() {
+                    album.update(cx, |album, cx| album.mark(event.track, cx));
+                }
+            },
+        );
         let to_artist = cx.subscribe_in(
             &wall,
             window,
@@ -475,6 +486,7 @@ impl Shell {
             library,
             collections: Default::default(),
             _choice: choice,
+            _song: song,
             connection_hovered: false,
             arrival,
             leaving: None,
@@ -992,6 +1004,7 @@ impl Shell {
             return;
         };
         let album_ref = match row.subject {
+            Subject::Song(_) => return,
             crate::wall::Subject::Album(album) => album,
             crate::wall::Subject::Artist(artist) => {
                 // An artist with no picture, only their initial, has nothing

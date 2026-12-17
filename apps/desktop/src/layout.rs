@@ -14,8 +14,10 @@ pub(crate) enum Shape {
     Headed,
     /// Under headings of time.
     Dated,
+    List,
 }
 
+pub(crate) const SONG_HEIGHT: f32 = 56.;
 pub(crate) const LANE: f32 = 96.;
 pub(crate) const GAP_X: f32 = 18.;
 pub(crate) const GAP_Y: f32 = 22.;
@@ -36,6 +38,7 @@ pub(crate) const LETTER_GAP: f32 = 22.;
 impl Shape {
     fn gap_above(self) -> f32 {
         match self {
+            Self::List => 0.,
             Self::Lettered => GROUP_GAP,
             Self::Headed => LETTER_GAP,
             Self::Dated => PERIOD_GAP,
@@ -44,7 +47,7 @@ impl Shape {
 
     fn head(self) -> f32 {
         match self {
-            Self::Lettered => 0.,
+            Self::Lettered | Self::List => 0.,
             Self::Headed => LETTER_HEADING,
             Self::Dated => HEADING + HEADING_GAP,
         }
@@ -97,10 +100,15 @@ pub(crate) fn layout(
     sections: &[(String, usize)],
     shape: Shape,
 ) -> Layout {
-    let columns = columns_for(width, shape);
+    let list = shape == Shape::List;
+    let columns = if list { 1 } else { columns_for(width, shape) };
     let left = if shape == Shape::Lettered { LANE } else { 0. };
-    let row_height = TILE + TEXT_HEIGHT;
-    let pitch = row_height + GAP_Y;
+    let row_height = if list {
+        SONG_HEIGHT
+    } else {
+        TILE + TEXT_HEIGHT
+    };
+    let pitch = if list { row_height } else { row_height + GAP_Y };
     let room = width - left;
     let gap = if columns > 1 {
         ((room - columns as f32 * TILE) / (columns - 1) as f32).max(GAP_X)
@@ -124,7 +132,7 @@ pub(crate) fn layout(
             continue;
         }
         let lines = count.div_ceil(columns);
-        let tiles = lines as f32 * row_height + (lines - 1) as f32 * GAP_Y;
+        let tiles = (lines - 1) as f32 * pitch + row_height;
         if !groups.is_empty() {
             y += shape.gap_above();
         }
@@ -238,7 +246,8 @@ impl Layout {
             if y >= group.top + group.height {
                 continue;
             }
-            let line = ((y - group.top - group.body_top + GAP_Y) / self.pitch)
+            let line = ((y - group.top - group.body_top + (self.pitch - self.row_height))
+                / self.pitch)
                 .floor()
                 .max(0.) as usize;
             return (group.start + line * self.columns).min(group.start + group.count - 1);

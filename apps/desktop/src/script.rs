@@ -9,7 +9,8 @@
 //! - `pull <points>`: pull the wall with a touchpad, held; `lift`: let go
 //! - `open <index>`: click the tile of that row (it must be drawn)
 //! - `type <text>`: each character a key; `key <name>`: one key, as `down` or `cmd-down`
-//! - `wall artists` or `wall albums <artist|title|year|added>`: as the controls choose
+//! - `wall artists`, `wall albums <artist|title|year|added>` or
+//!   `wall songs <title|album|plays>`: as the controls choose
 //! - `tab <name>`: go to a tab, as clicking it does
 //! - `back`; `up`: the banner's way back, on an album's page or an artist's;
 //!   `record <n>`: a click on the nth record of the page open
@@ -227,6 +228,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     let mut words = rest.split_whitespace();
                     let kind = match words.next() {
                         Some("albums") => crate::wall::WallKind::Albums,
+                        Some("songs") => crate::wall::WallKind::Songs,
                         _ => crate::wall::WallKind::Artists,
                     };
                     let order = words.next().and_then(crate::wall::order_named);
