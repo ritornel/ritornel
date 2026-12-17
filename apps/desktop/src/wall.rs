@@ -3768,6 +3768,7 @@ mod tests {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
                 ritornel_contract::AlbumTile {
+                    play_count: None,
                     album: AlbumRef::ReleaseGroup {
                         id: Id::from_bytes(id).into(),
                     },

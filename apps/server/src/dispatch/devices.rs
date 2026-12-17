@@ -2582,6 +2582,17 @@ fn check_rules(library: &LibraryStore, rules: &[SyncRuleSpec]) -> Result<(), Rpc
         if rule.limit == Some(0) {
             return Err(invalid("rules", "a limit is at least one row"));
         }
+        if rule
+            .query
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.predicate.requires_v19())
+        {
+            return Err(invalid(
+                "rules",
+                "this filter is available only when browsing the library",
+            ));
+        }
         library
             .validate_query(rule.list.clone(), &rule.query)
             .map_err(|error| match error {

@@ -107,6 +107,12 @@
               "minimum": 0,
               "type": "integer"
             },
+            "playCount": {
+              "description": "Counted plays when the list asks for a play count or a listening period. A period counts only plays dated in that year or month.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "quality": {
               "$ref": "#/$defs/fromServer/$defs/Quality",
               "description": "The best copy across its tracks. Omitted when none of its tracks has a copy the library has read."
@@ -296,6 +302,12 @@
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
+            },
+            "playCount": {
+              "description": "Counted plays when the list asks for a play count or a listening period. A period counts only plays dated in that year or month.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "quality": {
               "$ref": "#/$defs/fromServer/$defs/Quality",
@@ -11044,6 +11056,97 @@
               "type": "object"
             },
             {
+              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording.",
+              "properties": {
+                "atLeast": {
+                  "description": "Inclusive lower bound. Supply at least one bound.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "atMost": {
+                  "description": "Inclusive upper bound.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "plays",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
+              "description": "At least one counted play in this local calendar year or month. The period also scopes the displayed play counts and play order.",
+              "properties": {
+                "atLeast": {
+                  "description": "Minimum counted plays in the period, at least one. Defaults to one.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "month": {
+                  "description": "Calendar month, 1 through 12. Omit for the whole year.",
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "played_during",
+                  "type": "string"
+                },
+                "year": {
+                  "description": "Calendar year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "year"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
+              "description": "The displayed release year in an inclusive range. Unknown years do not match.",
+              "properties": {
+                "fromYear": {
+                  "description": "First year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "throughYear": {
+                  "description": "Last year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "released",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "fromYear",
+                "throughYear"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
               "description": "Records of this kind, or the tracks on them. A record whose kind is not known is of none.",
               "properties": {
                 "kind": {
@@ -11183,6 +11286,21 @@
                 {
                   "const": "played_within",
                   "description": "[`Predicate::PlayedWithin`].",
+                  "type": "string"
+                },
+                {
+                  "const": "plays",
+                  "description": "[`Predicate::Plays`].",
+                  "type": "string"
+                },
+                {
+                  "const": "played_during",
+                  "description": "[`Predicate::PlayedDuring`].",
+                  "type": "string"
+                },
+                {
+                  "const": "released",
+                  "description": "[`Predicate::Released`].",
                   "type": "string"
                 },
                 {
@@ -11967,6 +12085,12 @@
             "peakYear": {
               "description": "The year it was played most: the first such, when two tie. Left out when none of its plays has a date.",
               "format": "int32",
+              "type": "integer"
+            },
+            "playCount": {
+              "description": "Counted plays when the list asks for a play count or a listening period. A period counts only plays dated in that year or month.",
+              "format": "uint64",
+              "minimum": 0,
               "type": "integer"
             },
             "plays": {
@@ -15023,7 +15147,7 @@
               "type": "boolean"
             },
             "playCount": {
-              "description": "How many times its recording has been played, by the current rule.",
+              "description": "Counted plays of the recording, within the requested period when one is set.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -15138,7 +15262,7 @@
               "type": "boolean"
             },
             "playCount": {
-              "description": "How many times its recording has been played, by the current rule.",
+              "description": "Counted plays of the recording, within the requested period when one is set.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -19963,6 +20087,112 @@
             },
             {
               "additionalProperties": false,
+              "description": "Lifetime counted plays, including those with no date. Zero means never played. On records, count a play once per tile containing its recording.",
+              "properties": {
+                "atLeast": {
+                  "description": "Inclusive lower bound. Supply at least one bound.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "atMost": {
+                  "description": "Inclusive upper bound.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "plays",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
+              "additionalProperties": false,
+              "description": "At least one counted play in this local calendar year or month. The period also scopes the displayed play counts and play order.",
+              "properties": {
+                "atLeast": {
+                  "description": "Minimum counted plays in the period, at least one. Defaults to one.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "month": {
+                  "description": "Calendar month, 1 through 12. Omit for the whole year.",
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "played_during",
+                  "type": "string"
+                },
+                "year": {
+                  "description": "Calendar year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "year"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
+              "additionalProperties": false,
+              "description": "The displayed release year in an inclusive range. Unknown years do not match.",
+              "properties": {
+                "fromYear": {
+                  "description": "First year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "throughYear": {
+                  "description": "Last year, 1 through 9999.",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "released",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "fromYear",
+                "throughYear"
+              ],
+              "type": "object",
+              "x-ritornel-since": 19
+            },
+            {
+              "additionalProperties": false,
               "description": "Records of this kind, or the tracks on them. A record whose kind is not known is of none.",
               "properties": {
                 "kind": {
@@ -22057,7 +22287,7 @@
       "since": 18
     }
   },
-  "contractVersion": 18,
+  "contractVersion": 19,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

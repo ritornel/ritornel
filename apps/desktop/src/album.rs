@@ -751,6 +751,7 @@ impl Album {
             }
             let name = version_name(version, &title, differ);
             let tile = AlbumTile {
+                play_count: None,
                 album: AlbumRef::Release {
                     id: version.release_id,
                 },

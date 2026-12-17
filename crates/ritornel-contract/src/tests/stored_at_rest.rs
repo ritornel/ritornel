@@ -41,7 +41,10 @@ use crate::{
 /// `session.role` takes only a role the server knows, which it checks
 /// where it writes and reads one, and a source added is only ever `folder`,
 /// which a stored result sent again must still hold to be answered.
-const EXPECTED_DIGEST: &str = "c86cd6425b09c1426e68d0fbc1f049eeaf560ec7d44bcfe064358da1d9e5374f";
+/// Contract 19 adds read-only list predicates. Both device validation and
+/// `SavedQuery::json` reject them recursively, so no new word reaches a
+/// stored rule. Every earlier rule retains its original representation.
+const EXPECTED_DIGEST: &str = "aa0ac2b614eb5adbc331055ac76e1c5522cdfd661d8bfd0482b3a82e97eed74c";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);

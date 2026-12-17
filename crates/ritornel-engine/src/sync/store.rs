@@ -58,6 +58,16 @@ impl SavedQuery {
     /// The query as it is stored. A word this server does not know is
     /// refused, never stored.
     pub(crate) fn json(&self) -> Result<String, Error> {
+        if self
+            .query
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.predicate.requires_v19())
+        {
+            return Err(Error::Invalid(
+                "this filter cannot be saved in device rules",
+            ));
+        }
         if !self.list.is_known() || !self.query.is_known() {
             return Err(Error::Corrupt(
                 "a saved query holds a word this server does not know",
@@ -2109,5 +2119,43 @@ impl ServerStore {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod saved_filter_tests {
+    use super::*;
+    use ritornel_contract::{FILTER_VERSION, Filter, Predicate};
+    #[test]
+    fn a_list_only_filter_cannot_be_saved_even_inside_all() {
+        for predicate in [
+            Predicate::Plays {
+                at_least: Some(1),
+                at_most: None,
+            },
+            Predicate::PlayedDuring {
+                year: 2021,
+                month: None,
+                at_least: None,
+            },
+            Predicate::Released {
+                from_year: 2000,
+                through_year: 2009,
+            },
+        ] {
+            let saved = SavedQuery {
+                list: ListKind::Albums,
+                query: Query {
+                    filter: Some(Filter {
+                        version: FILTER_VERSION,
+                        predicate: Predicate::All {
+                            of: vec![predicate],
+                        },
+                    }),
+                    ..Query::default()
+                },
+            };
+            assert!(matches!(saved.json(), Err(Error::Invalid(_))));
+        }
     }
 }

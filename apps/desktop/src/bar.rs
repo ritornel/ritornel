@@ -811,6 +811,7 @@ impl Render for PlayerBar {
                 let opens = track.release_id.map(|release| {
                     Arc::new(crate::wall::TileRow::of_album(
                         ritornel_contract::AlbumTile {
+                            play_count: None,
                             album: ritornel_contract::AlbumRef::Release { id: release },
                             title: track.album.clone(),
                             artist_credit: Some(ritornel_contract::Credit {

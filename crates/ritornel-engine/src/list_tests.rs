@@ -1640,10 +1640,176 @@ fn the_most_played_come_first_and_every_order_by_plays_is_total() {
 }
 
 #[test]
+fn lifetime_play_bounds_partition_albums_and_songs() {
+    let lib = played_and_rated();
+    let never = narrowed(Predicate::Plays {
+        at_least: None,
+        at_most: Some(0),
+    });
+    let played = narrowed(Predicate::Plays {
+        at_least: Some(1),
+        at_most: None,
+    });
+    for (all, zero, some) in [
+        (
+            tracks_page(&lib, &params(None)).total,
+            tracks_page(&lib, &never).total,
+            tracks_page(&lib, &played).total,
+        ),
+        (
+            albums_page(&lib, &params(None)).total,
+            albums_page(&lib, &never).total,
+            albums_page(&lib, &played).total,
+        ),
+    ] {
+        assert_eq!(all, zero + some);
+        assert!(some > 0);
+    }
+    assert!(
+        album_rows(&lib, &never)
+            .iter()
+            .all(|a| a.play_count == Some(0))
+    );
+    assert!(song_rows(&lib, &never).iter().all(|s| s.play_count == 0));
+    for a in album_rows(&lib, &played) {
+        assert!(a.play_count.unwrap() > 0);
+    }
+    let releases = narrowed(Predicate::Released {
+        from_year: 1990,
+        through_year: 1999,
+    });
+    let in_range = |year: Option<i64>| year.is_some_and(|y| (1990..=1999).contains(&y));
+    assert_eq!(
+        album_rows(&lib, &releases),
+        album_rows(&lib, &params(None))
+            .into_iter()
+            .filter(|a| in_range(a.year))
+            .collect::<Vec<_>>()
+    );
+    assert!(song_rows(&lib, &releases).iter().all(|t| in_range(t.year)));
+}
+
+#[test]
+fn local_period_counts_survive_paging_and_locate() {
+    let lib = played_and_rated();
+    let period = |month, at_least| ListParams {
+        sort: Some(SortKey::Plays),
+        ..narrowed(Predicate::PlayedDuring {
+            year: 2025,
+            month,
+            at_least,
+        })
+    };
+    let year = period(None, None);
+    let albums = album_rows(&lib, &year);
+    let tracks = song_rows(&lib, &year);
+    assert!(albums.len() > 1 && tracks.len() > 1);
+    assert!(
+        albums
+            .windows(2)
+            .all(|p| p[0].play_count >= p[1].play_count)
+    );
+    assert!(
+        tracks
+            .windows(2)
+            .all(|p| p[0].play_count >= p[1].play_count)
+    );
+    let mut months = std::collections::HashMap::new();
+    for month in 1..=12 {
+        for album in album_rows(&lib, &period(Some(month), None)) {
+            *months.entry(album.album.id()).or_insert(0u64) += album.play_count.unwrap();
+        }
+    }
+    for album in &albums {
+        assert_eq!(months.get(&album.album.id()).copied(), album.play_count);
+    }
+    let twice = period(None, Some(2));
+    assert_eq!(
+        song_rows(&lib, &twice),
+        tracks
+            .iter()
+            .filter(|t| t.play_count >= 2)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let page = ListParams {
+        offset: 1,
+        limit: Some(1),
+        ..year.clone()
+    };
+    assert_eq!(album_rows(&lib, &page), [albums[1].clone()]);
+    let found = lib
+        .store
+        .locate_album(&AlbumsLocateParams {
+            text: None,
+            filter: year.filter.clone(),
+            sort: year.sort.clone(),
+            as_of_at_ms: None,
+            target: AlbumLocateTarget::Album {
+                album: albums[1].album,
+            },
+        })
+        .unwrap();
+    assert_eq!(found.index, Some(1));
+    assert_eq!(found.total, albums.len() as u64);
+    let song = &tracks[0];
+    let recording = Id::from(song.recording_id);
+    let count: i64 = lib
+        .store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM play_event p JOIN recording r ON p.recording_id=r.id
+         WHERE r.public_uuid=?1 AND p.counts=1 AND p.excluded=0
+         AND p.local_date_ymd BETWEEN 20250101 AND 20251231",
+                [recording.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(song.play_count, count as u64);
+    let lifetime = song_rows(&lib, &params(None));
+    assert!(
+        lifetime
+            .iter()
+            .find(|t| t.track_id == song.track_id)
+            .unwrap()
+            .play_count
+            >= song.play_count
+    );
+}
+
+#[test]
 fn a_figure_or_a_set_no_list_takes_is_refused() {
     let library = library(3);
     let id = crate::Id::from_bytes([1; 16]);
     for predicate in [
+        Predicate::PlayedDuring {
+            year: 2024,
+            month: Some(13),
+            at_least: None,
+        },
+        Predicate::PlayedDuring {
+            year: 0,
+            month: None,
+            at_least: None,
+        },
+        Predicate::PlayedDuring {
+            year: 2024,
+            month: None,
+            at_least: Some(0),
+        },
+        Predicate::Released {
+            from_year: 2001,
+            through_year: 1999,
+        },
+        Predicate::Plays {
+            at_least: Some(9),
+            at_most: Some(2),
+        },
+        Predicate::Plays {
+            at_least: None,
+            at_most: None,
+        },
         Predicate::RatedAtLeast { rating: 0 },
         Predicate::RatedAtLeast { rating: 101 },
         Predicate::Tracks {
@@ -1761,7 +1927,16 @@ fn played_within_fails_closed_while_history_rebuild_pending() {
         }),
         ..ListParams::default()
     };
-    for q in [&base, &with_missing_artist] {
+    let never = narrowed(Predicate::Plays {
+        at_least: None,
+        at_most: Some(0),
+    });
+    let year = narrowed(Predicate::PlayedDuring {
+        year: 2018,
+        month: None,
+        at_least: None,
+    });
+    for q in [&base, &with_missing_artist, &never, &year] {
         for err in [
             library.store.list_tracks(q).unwrap_err(),
             library.store.list_albums(q).unwrap_err(),

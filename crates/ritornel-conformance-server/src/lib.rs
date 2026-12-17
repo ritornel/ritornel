@@ -421,7 +421,7 @@ impl PeerCore {
                 max_message_bytes: 1 << 20,
                 max_page_rows: 500,
             },
-            lists: ListSupport::all(),
+            lists: ListSupport::for_version(range.version),
             image_sizes: IMAGE_SIZES.to_vec(),
             public_key: Some(hex::encode(&self.signer.public_key())),
             proof: nonce.map(|bytes| {

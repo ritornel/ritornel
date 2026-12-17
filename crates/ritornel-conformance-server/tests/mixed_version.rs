@@ -532,6 +532,16 @@ async fn assert_satellite_pairs_with_synthetic_hub(
         .unwrap();
     assert_eq!(desc.server.role, ServerRole::Satellite);
     assert_eq!(desc.hub_contract_version, Some(expected_hub_range.version));
+    assert_eq!(
+        desc.server.lists,
+        ritornel_client::contract::ListSupport::for_version(expected_hub_range.version)
+    );
+    assert_eq!(
+        desc.server.lists.iter().any(|list| list
+            .predicates
+            .contains(&ritornel_client::contract::PredicateName::PlayedDuring)),
+        expected_hub_range.version >= 19
+    );
     assert_eq!(desc.hub_min_contract_version, Some(expected_hub_range.min));
 
     // Supported forwarded calls and features, and the satellite's own, stay
