@@ -182,7 +182,7 @@ impl Wall {
         if !self.available() {
             return 0.;
         }
-        let mut height = if self.kind == WallKind::Songs && self.total > 0 {
+        let mut height = if self.style.list() && self.total > 0 {
             songs::HEAD
         } else {
             0.
@@ -344,8 +344,31 @@ impl Wall {
         if self.filters_open {
             panel = panel.child(self.filters(edge, cx));
         }
-        if self.kind == WallKind::Songs && self.total > 0 {
-            panel = panel.child(self.columns(width, cx));
+        if self.style.list() && self.total > 0 {
+            panel = panel.child(if self.kind == WallKind::Songs {
+                self.columns(width, cx)
+            } else {
+                let artists = self.kind == WallKind::Artists;
+                div()
+                    .h(px(songs::HEAD))
+                    .px(px(edge))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .text_color(theme::dim())
+                    .child(div().ml(px(self.style.side() + 16.)).child(if artists {
+                        "Artist"
+                    } else {
+                        "Album"
+                    }))
+                    .child(
+                        div()
+                            .mr(px(12.))
+                            .child(if artists { "Albums" } else { "Released" }),
+                    )
+                    .into_any_element()
+            });
         }
         Some(panel.into_any_element())
     }
@@ -488,6 +511,36 @@ impl Wall {
                         )
                     })
                     .child(div().flex_1())
+                    .when(self.kind != WallKind::Songs, |bar| {
+                        bar.children([("Grid", Style::Grid), ("List", Style::List)].map(
+                            |(name, style)| {
+                                let current = self.style.list() == style.list();
+                                let next = match (self.style, style) {
+                                    (Style::CompactGrid, Style::List) => Style::CompactList,
+                                    (Style::CompactList, Style::Grid) => Style::CompactGrid,
+                                    _ => style,
+                                };
+                                div()
+                                    .id(name)
+                                    .keyboard_button(name, theme::focus_ring())
+                                    .aria_toggled(current.into())
+                                    .rounded(px(6.))
+                                    .px(px(10.))
+                                    .h(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .when(current, |b| b.bg(theme::fill2()))
+                                    .hover(theme::hovered)
+                                    .active(theme::pressed)
+                                    .child(name)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if !current {
+                                            cx.emit(Choice::Display(next))
+                                        }
+                                    }))
+                            },
+                        ))
+                    })
                     .child(
                         Button::new("filter-done", "Done", Role::Primary)
                             .compact()

@@ -40,7 +40,7 @@ use filters::{Counts, Rules};
 use crate::blank::Blank;
 use crate::covers::{self, Cache, LoaderCounts, Wants};
 use crate::find::{Cut, cut};
-use crate::layout::{self, Layout, Shape, TILE};
+use crate::layout::{self, Layout, Shape, Style};
 #[cfg(test)]
 use crate::library_header::COLLAPSE;
 use crate::library_header::{HEADER, Header, HeaderMenu, STRIP, header_height};
@@ -118,6 +118,7 @@ enum Relocated {
 pub(crate) struct Visit {
     serial: u64,
     pub kind: WallKind,
+    style: Style,
     pub rules: Rules,
     filters_open: bool,
     order: Order,
@@ -134,12 +135,14 @@ impl Visit {
         self.kind == other.kind
             && self.order == other.order
             && self.rules.active().eq(other.rules.active())
+            && self.style == other.style
     }
 }
 
 /// A choice returns the keys to the wall, even if the item was already checked.
 pub(crate) enum Choice {
     Collection(WallKind),
+    Display(Style),
     Order(Order),
     Filter(Option<Rule>),
     Focus,
@@ -165,6 +168,31 @@ pub(crate) enum WallKind {
 
 impl WallKind {
     const ALL: [Self; 3] = [Self::Artists, Self::Albums, Self::Songs];
+
+    pub(crate) fn styles(self) -> &'static [Style] {
+        use Style::*;
+        if self == Self::Songs {
+            &[List, CompactList]
+        } else {
+            &[Grid, CompactGrid, List, CompactList]
+        }
+    }
+    fn saved_style(self, preferences: &crate::remember::Remembered) -> Style {
+        self.styles()
+            .iter()
+            .copied()
+            .find(|s| {
+                preferences
+                    .layouts
+                    .get(self.name())
+                    .is_some_and(|label| label == s.label())
+            })
+            .unwrap_or(if self == Self::Songs {
+                Style::List
+            } else {
+                Style::Grid
+            })
+    }
 
     fn orders(self) -> &'static [Order] {
         match self {
@@ -218,7 +246,7 @@ pub(crate) struct Order {
 /// The Artists wall's one order, and the order a wall opens in when none was chosen.
 const BY_NAME: Order = Order {
     key: SortKey::Name,
-    label: "Name",
+    label: "By name",
     dated: false,
     id: "name",
 };
@@ -382,17 +410,7 @@ impl Row {
 
     fn names(&self, sort: &SortKey) -> Vec<String> {
         match self {
-            Self::Song(s) => {
-                if *sort == SortKey::Album {
-                    s.artist_credit
-                        .as_ref()
-                        .map(|credit| credit.text.clone())
-                        .into_iter()
-                        .collect()
-                } else {
-                    s.title.clone().into_iter().collect()
-                }
-            }
+            Self::Song(s) => s.title.clone().into_iter().collect(),
             Self::Tile(t) if *sort == SortKey::Year => {
                 vec![t.year.map_or_else(|| "No year".into(), |y| y.to_string())]
             }
@@ -476,7 +494,7 @@ struct Query {
 
 impl Query {
     fn live(&self) -> bool {
-        self.kind == WallKind::Songs
+        self.sort == SortKey::Plays
             || self
                 .filter
                 .as_ref()
@@ -685,6 +703,7 @@ pub(crate) struct Wall {
     totals: HashMap<WallKind, u64>,
     /// Which wall, in which order, and whether the large letters stand beside it.
     pub kind: WallKind,
+    style: Style,
     rules: Rules,
     filters_open: bool,
     pub order: Order,
@@ -827,6 +846,7 @@ impl Wall {
             library_revision: 0,
             totals: HashMap::new(),
             kind: WallKind::Artists,
+            style: Style::Grid,
             order: BY_NAME,
             letters: true,
         };
@@ -836,6 +856,7 @@ impl Wall {
             .into_iter()
             .find(|k| k.name() == remembered.wall)
             .unwrap_or(WallKind::Artists);
+        wall.style = wall.kind.saved_style(&remembered);
         wall.order = remembered_order(wall.kind, &remembered);
         if let Some(net) = now {
             wall.start(net, cx);
@@ -1032,7 +1053,7 @@ impl Wall {
     /// under letters in their lane, or under small headings with the large
     /// letters turned off.
     fn shape(&self) -> Shape {
-        if self.kind == WallKind::Songs {
+        if self.style.list() {
             Shape::List
         } else if self.order.dated {
             Shape::Dated
@@ -1051,6 +1072,9 @@ impl Wall {
     pub(crate) fn remember(&self) {
         let mut remembered = crate::remember::load();
         remembered.wall = self.kind.name().to_owned();
+        remembered
+            .layouts
+            .insert(self.kind.name().into(), self.style.label().into());
         match self.kind {
             WallKind::Albums => remembered.albums_sort = self.order.id.to_owned(),
             WallKind::Songs => remembered.songs_sort = self.order.id.to_owned(),
@@ -1060,12 +1084,22 @@ impl Wall {
     }
 
     pub(crate) fn collection(&mut self, kind: WallKind, cx: &mut Context<Self>) {
-        self.reset(kind, remembered_order(kind, &crate::remember::load()));
+        let prefs = crate::remember::load();
+        self.reset(kind, remembered_order(kind, &prefs));
+        self.style = kind.saved_style(&prefs);
         self.open(cx);
         cx.notify();
     }
 
     pub(crate) fn edit(&mut self, choice: &Choice, cx: &mut Context<Self>) {
+        if let Choice::Display(style) = choice {
+            if self.kind.styles().contains(style) && self.style != *style {
+                self.style = *style;
+                self.elastic.reset();
+                cx.notify();
+            }
+            return;
+        }
         let (order, rules) = match choice {
             Choice::Order(order) if *order != self.order && self.kind.orders().contains(order) => {
                 (order.clone(), self.rules)
@@ -1117,6 +1151,7 @@ impl Wall {
             WallKind::Albums,
             saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
         );
+        self.style = self.kind.saved_style(&crate::remember::load());
         self.panel_time = crate::away::now_ms();
         self.rules.release = Some(release);
         self.filters_open = true;
@@ -1149,6 +1184,7 @@ impl Wall {
         Visit {
             serial: self.visit_serial,
             kind: self.kind,
+            style: self.style,
             rules: self.rules,
             filters_open: self.filters_open,
             order: self.order.clone(),
@@ -1179,6 +1215,7 @@ impl Wall {
         if self.visit_serial == visit.serial {
             return;
         }
+        self.style = visit.style;
         if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
             self.filters_open = visit.filters_open;
             self.locating = None;
@@ -1247,6 +1284,7 @@ impl Wall {
         self.pending_jump = false;
         if self.kind != WallKind::Artists {
             self.reset(WallKind::Artists, BY_NAME);
+            self.style = WallKind::Artists.saved_style(&crate::remember::load());
             self.reveal = Some(artist);
             self.open(cx);
             cx.notify();
@@ -1503,8 +1541,11 @@ impl Wall {
         if !(starts || continues) || character.chars().count() != 1 {
             return false;
         }
-        // Sorted by when added there is no name to find.
-        if matches!(self.order.key, SortKey::Added | SortKey::Plays) {
+        // A track carries its own credit, not the album artist the server files it under.
+        if matches!(
+            self.order.key,
+            SortKey::Added | SortKey::Plays | SortKey::Album
+        ) {
             return true;
         }
         self.typed.push_str(character);
@@ -1666,7 +1707,7 @@ impl Wall {
                     epoch: asked_epoch,
                     revision: rev,
                 });
-                if wall.tracks_changes() && page.library_revision != wall.library_revision {
+                if wall.query().live() && page.library_revision != wall.library_revision {
                     wall.pending_jump = true;
                     wall.schedule_replace(cx);
                 } else if rev == wall.revision {
@@ -1912,7 +1953,7 @@ impl Wall {
                     Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => Err(()),
                     other => Ok(other.and_then(|loc| loc.index)),
                 };
-                let songs = if query.filter.is_none() {
+                let songs = if query.kind != WallKind::Songs && query.filter.is_none() {
                     songs_if_empty(&client, page.total).await
                 } else {
                     None
@@ -2137,7 +2178,7 @@ impl Wall {
                 wall.pages_in_flight = wall.pages_in_flight.saturating_sub(1);
                 match answer {
                     Ok(Ok(fetched)) => {
-                        if (wall.tracks_changes()
+                        if (wall.query().live()
                             && fetched.library_revision != wall.library_revision)
                             || fetched.catalog_revision != asked_revision
                             || wall.revision > asked_revision
@@ -2460,7 +2501,8 @@ impl Wall {
         let strip = self.strip();
         self.viewport = viewport;
         let scale = window.scale_factor();
-        let px_size = (TILE * scale).ceil() as u32;
+        let side = self.style.side();
+        let px_size = (side * scale).ceil() as u32;
 
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
@@ -2503,10 +2545,20 @@ impl Wall {
         let wall_width = width - 2. * gutter;
         let relayout = match &self.layout {
             None => true,
-            Some(layout) => layout.width != wall_width || layout.shape != self.shape(),
+            Some(layout) => {
+                layout.width != wall_width
+                    || layout.shape != self.shape()
+                    || layout.style != self.style
+            }
         };
         if relayout && self.total > 0 {
-            let next = layout::layout(wall_width, self.total, &self.sections, self.shape());
+            let next = layout::layout(
+                wall_width,
+                self.total,
+                &self.sections,
+                self.shape(),
+                self.style,
+            );
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
                 && self.top + STRIP > HEADER
@@ -2563,6 +2615,7 @@ impl Wall {
         }
 
         let mut children: Vec<AnyElement> = Vec::new();
+        let marked = crate::menu::marked(window, cx);
         // Where the wall is drawn: past either end while it is stretched.
         if self.elastic.step(started) {
             window.request_animation_frame();
@@ -2749,9 +2802,26 @@ impl Wall {
                 let y = header + line.y - top;
                 let visible = y + layout.row_height > strip && y < viewport;
                 for index in line.first..line.first + line.count {
-                    if layout.shape == Shape::List {
-                        if visible && let Some(Row::Song(song)) = self.entry(index) {
-                            children.push(self.song_row(song, index, layout.width, y, cx));
+                    if self.kind == WallKind::Songs {
+                        if visible {
+                            match self.entry(index) {
+                                Some(Row::Song(song)) => children.push(self.song_row(
+                                    song,
+                                    index,
+                                    layout.width,
+                                    y,
+                                    marked.as_ref(),
+                                    cx,
+                                )),
+                                _ => children.push(
+                                    div()
+                                        .absolute()
+                                        .top(px(y))
+                                        .left(px(gutter))
+                                        .child(songs::unread(index, layout.width))
+                                        .into_any_element(),
+                                ),
+                            }
                         }
                         continue;
                     }
@@ -2764,7 +2834,8 @@ impl Wall {
                     let entered = visible && !self.seen.contains(&index);
                     let mut shown = false;
                     let element = match &row {
-                        None => placeholder(index).into_any_element(),
+                        None if self.style.list() => songs::unread(index, layout.width),
+                        None => placeholder(index, side).into_any_element(),
                         Some(row) => {
                             let cover = row.art.and_then(|art| {
                                 if visible {
@@ -2803,6 +2874,7 @@ impl Wall {
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(1., |(_, scale)| scale);
                             tile(
+                                self.style,
                                 index,
                                 row,
                                 ground,
@@ -2830,7 +2902,11 @@ impl Wall {
                             .absolute()
                             .left(px(gutter + x))
                             .top(px(y))
-                            .w(px(TILE))
+                            .w(px(if self.style.list() {
+                                layout.width
+                            } else {
+                                side
+                            }))
                             .child(element)
                             .into_any_element(),
                     );
@@ -3137,25 +3213,47 @@ impl Wall {
     }
 }
 
-impl HeaderMenu {
-    fn select(self, index: usize, wall: &mut Wall, cx: &mut Context<Wall>) {
-        match self {
-            Self::Filters => {}
-            Self::Collection => {
-                if let Some(&kind) = WallKind::ALL.get(index) {
-                    cx.emit(Choice::Collection(kind));
-                }
-            }
-            Self::Order => {
-                if let Some(order) = wall.kind.orders().get(index) {
-                    cx.emit(Choice::Order(order.clone()));
-                }
-            }
-        }
-    }
-}
-
 impl Wall {
+    fn header_items(&self, menu: HeaderMenu) -> (Vec<crate::platform::MenuItem>, Vec<Choice>) {
+        use crate::platform::MenuItem;
+        let mut items = Vec::new();
+        let mut choices = Vec::new();
+        let mut add = |title: String, checked: bool, choice: Choice| {
+            items.push(MenuItem::Action {
+                title,
+                enabled: true,
+                checked,
+            });
+            choices.push(choice);
+        };
+        if menu == HeaderMenu::Collection {
+            for kind in WallKind::ALL {
+                let label = self.totals.get(&kind).map_or_else(
+                    || kind.title().to_owned(),
+                    |n| format!("{} ({})", kind.title(), words::thousands(*n)),
+                );
+                add(label, self.kind == kind, Choice::Collection(kind));
+            }
+        } else {
+            for order in self.kind.orders() {
+                add(
+                    order.label.to_owned(),
+                    *order == self.order,
+                    Choice::Order(order.clone()),
+                );
+            }
+            for &style in self.kind.styles() {
+                add(
+                    style.label().into(),
+                    self.style == style,
+                    Choice::Display(style),
+                );
+            }
+            items.insert(self.kind.orders().len(), MenuItem::Separator);
+        }
+        (items, choices)
+    }
+
     pub(crate) fn strip(&self) -> f32 {
         STRIP + self.panel_height()
     }
@@ -3176,11 +3274,12 @@ impl Wall {
 
     fn count_collections(&self, cx: &mut Context<Self>) {
         let Some(net) = &self.net else { return };
-        let epoch = self.epoch;
+        let session = net.client.clone();
         for kind in WallKind::ALL {
             if self.totals.contains_key(&kind) {
                 continue;
             }
+            let sent_on = session.clone();
             let client = net.client.clone();
             let read = net.rt().spawn(async move {
                 let params = ListParams {
@@ -3205,7 +3304,12 @@ impl Wall {
             cx.spawn(async move |wall, cx| {
                 if let Ok(Ok((rev, total))) = read.await {
                     let _ = wall.update(cx, |wall, cx| {
-                        if wall.epoch == epoch && wall.revision == rev {
+                        if wall.revision == rev
+                            && wall
+                                .net
+                                .as_ref()
+                                .is_some_and(|net| Arc::ptr_eq(&net.client, &sent_on))
+                        {
                             wall.totals.insert(kind, total);
                             cx.notify();
                         }
@@ -3224,7 +3328,7 @@ impl Wall {
             title: self.kind.title(),
             enabled,
             count: populated.then(|| self.count()),
-            order: (populated && self.kind.orders().len() > 1).then_some(self.order.label),
+            order: populated.then_some(self.order.label),
             filter: (self.available()
                 && self.kind != WallKind::Artists
                 && (populated || active > 0 || self.filters_open))
@@ -3243,43 +3347,25 @@ impl Wall {
             )
             .on_click(cx.listener(
                 move |wall, event: &gpui::ClickEvent, window, cx| {
-                    let (labels, checked) = match menu {
-                        HeaderMenu::Filters => return wall.toggle_filters(cx),
-                        HeaderMenu::Collection => (
-                            WallKind::ALL
-                                .map(|kind| match wall.totals.get(&kind) {
-                                    Some(total) => {
-                                        format!("{}    {}", kind.title(), words::thousands(*total))
-                                    }
-                                    None => kind.title().to_owned(),
-                                })
-                                .to_vec(),
-                            WallKind::ALL.iter().position(|kind| *kind == wall.kind),
-                        ),
-                        HeaderMenu::Order => (
-                            wall.kind
-                                .orders()
-                                .iter()
-                                .map(|o| o.label.to_owned())
-                                .collect(),
-                            wall.kind.orders().iter().position(|o| *o == wall.order),
-                        ),
-                    };
+                    if menu == HeaderMenu::Filters {
+                        return wall.toggle_filters(cx);
+                    }
+                    let (items, choices) = wall.header_items(menu);
                     wall.header_menu = Some(menu);
                     cx.notify();
                     let serial = wall.visit_serial;
                     let handle = window.window_handle();
                     let at = event.position();
                     cx.spawn(async move |wall, cx| {
-                        let index = crate::menu::choose(handle, labels, checked, at, cx).await;
+                        let index = crate::platform::pop_up_menu(handle, items, None, at, cx).await;
                         let _ = wall.update(cx, |wall, cx| {
                             if serial != wall.visit_serial {
                                 return;
                             }
                             wall.header_menu = None;
                             cx.notify();
-                            if let Some(index) = index {
-                                menu.select(index, wall, cx);
+                            if let Some(choice) = index.and_then(|i| choices.into_iter().nth(i)) {
+                                cx.emit(choice);
                             }
                         });
                     })
@@ -3291,17 +3377,17 @@ impl Wall {
 }
 
 /// A tile whose row has not been read: the same size, quiet bars for its words.
-fn placeholder(index: usize) -> impl IntoElement {
+fn placeholder(index: usize, side: f32) -> impl IntoElement {
     let first = 52. + ((index * 37) % 34) as f32;
     let second = 34. + ((index * 53) % 28) as f32;
     div()
         .flex()
         .flex_col()
-        .child(div().size(px(TILE)).rounded(px(10.)).bg(theme::fill()))
+        .child(div().size(px(side)).rounded(px(10.)).bg(theme::fill()))
         .child(
             div().mt(px(9.)).h(px(20.)).flex().items_center().child(
                 div()
-                    .w(px(TILE * first / 100.))
+                    .w(px(side * first / 100.))
                     .h(px(10.))
                     .rounded(px(5.))
                     .bg(theme::fill()),
@@ -3310,7 +3396,7 @@ fn placeholder(index: usize) -> impl IntoElement {
         .child(
             div().h(px(18.)).flex().items_center().child(
                 div()
-                    .w(px(TILE * second / 100.))
+                    .w(px(side * second / 100.))
                     .h(px(9.))
                     .rounded(px(5.))
                     .bg(theme::fill()),
@@ -3335,6 +3421,7 @@ fn ring_opacity(
 
 #[allow(clippy::too_many_arguments)]
 fn tile(
+    style: Style,
     index: usize,
     row: &Arc<TileRow>,
     ground: (Hsla, Hsla),
@@ -3347,8 +3434,8 @@ fn tile(
 ) -> impl IntoElement {
     // An artist is drawn round, a record with corners of 10.
     // Settling, the art is drawn larger about its centre, its place the same.
-    let side = TILE * grow;
-    let spill = (side - TILE) / 2.;
+    let side = style.side() * grow;
+    let spill = (side - style.side()) / 2.;
     let radius = if row.round { side / 2. } else { 10. };
     let group: SharedString = format!("tile-{index}").into();
     let mut art = div()
@@ -3420,37 +3507,63 @@ fn tile(
         .id(("tile", index))
         .group(group)
         .flex()
-        .flex_col()
-        .when(row.round, |tile| tile.items_center().text_center())
+        .when(!style.list(), |tile| tile.flex_col())
+        .when(style.list(), |tile| {
+            tile.items_center()
+                .h(px(style.row_height()))
+                .gap(px(16.))
+                .rounded(px(7.))
+                .hover(theme::hovered)
+        })
+        .when(row.round && !style.list(), |tile| {
+            tile.items_center().text_center()
+        })
         .cursor_pointer()
-        .child(art)
+        .child(art.flex_shrink_0())
         .child(
             div()
-                .mt(px(9.))
-                .h(px(20.))
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::ink())
-                .w_full()
-                .truncate()
-                .child(row.title.clone()),
+                .when(style.list(), |d| d.flex_1().min_w_0())
+                .when(!style.list(), |d| d.w_full().mt(px(9.)))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink())
+                        .truncate()
+                        .child(row.title.clone()),
+                )
+                .when(!(style.list() && row.round), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(theme::dim())
+                            .truncate()
+                            .child(row.artist.clone()),
+                    )
+                }),
         )
-        .child(
-            div()
-                .h(px(18.))
-                .text_size(px(13.))
-                .line_height(px(18.))
-                .text_color(theme::dim())
-                .w_full()
-                .truncate()
-                .child(row.artist.clone()),
-        )
+        .when(style.list(), |tile| {
+            let detail: SharedString = if row.round {
+                row.artist.clone()
+            } else {
+                row.year
+                    .map(|y| y.to_string())
+                    .unwrap_or_else(|| "—".into())
+                    .into()
+            };
+            tile.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::dim())
+                    .pr(px(12.))
+                    .child(detail),
+            )
+        })
         .on_click(
             cx.listener(move |wall, event: &gpui::ClickEvent, _window, cx| {
                 if event.standard_click() {
-                    let at = event.position();
-                    let _ = at;
                     let art = wall.art_bounds(index);
                     if let Some(art) = art {
                         cx.emit(OpenAlbum {
@@ -3484,11 +3597,15 @@ impl Wall {
         Some(Bounds::new(
             point(
                 px(self.gutter + x),
-                px(self.origin_y + self.panel_height() + HEADER + y
+                px(self.origin_y
+                    + self.panel_height()
+                    + HEADER
+                    + y
+                    + if self.style.list() { 6. } else { 0. }
                     - self.top
                     - self.elastic.shown()),
             ),
-            size(px(TILE), px(TILE)),
+            size(px(self.style.side()), px(self.style.side())),
         ))
     }
 }
@@ -4440,7 +4557,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn song_jump_reads_a_distant_page_and_opens_the_exact_track(cx: &mut gpui::TestAppContext) {
+    fn song_jump_opens_the_exact_track_on_a_distant_page(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         *fake
             .locate_index
@@ -4580,6 +4697,70 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         assert!(cx.debug_bounds("library-filters").is_none());
         assert!(cx.debug_bounds("filter-done").is_none());
+    }
+
+    #[gpui::test]
+    fn list_density_preserves_the_anchor_without_a_reread(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| {
+            w.jump(500);
+            let (items, choices) = w.header_items(HeaderMenu::Order);
+            assert_eq!(items.len(), choices.len() + 1);
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|i| matches!(
+                        i,
+                        crate::platform::MenuItem::Action { checked: true, .. }
+                    ))
+                    .count(),
+                2
+            );
+            w.edit(&Choice::Display(Style::List), cx);
+        });
+        draw(&wall, &fake, 1, cx);
+        for style in [Style::CompactList, Style::CompactGrid, Style::Grid] {
+            let (i, screen) = wall.update(cx, |w, cx| {
+                let anchor = w.anchor().unwrap_or_else(|| unreachable!());
+                w.edit(&Choice::Display(style), cx);
+                (anchor.index, anchor.screen)
+            });
+            draw(&wall, &fake, 1, cx);
+            wall.read_with(cx, |w, _| {
+                let layout = w.layout.as_ref().unwrap_or_else(|| unreachable!());
+                assert_eq!(layout.style, style);
+                assert_eq!(HEADER + layout.y_of(i) - w.top, screen);
+                let art = w.art_bounds(i).unwrap_or_else(|| unreachable!());
+                assert_eq!(art.size.width, px(style.side()));
+            });
+        }
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+    }
+
+    #[gpui::test]
+    fn play_count_change_updates_songs_at_the_same_catalog_revision(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+        let fake = Fake::default();
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.collection(WallKind::Songs, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        fake.library_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                catalog_revision: 1,
+                library_revision: 2,
+                changed: vec![LibraryChange::Stats],
+            })))
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| {
+            w.library_revision == 2 && w.replacing.is_none()
+        });
+        wall.read_with(cx, |w, _| assert_eq!(w.revision, 1));
     }
 
     #[gpui::test]
@@ -4866,7 +5047,8 @@ mod tests {
             );
         };
         scroll_header(cx);
-        assert!(cx.debug_bounds("library-order").is_none());
+        assert!(cx.debug_bounds("library-order").is_some());
+        assert!(cx.debug_bounds("library-filters").is_none());
         let focus = cx.update(|window, cx| {
             window.focus_next(cx);
             window.focused(cx)
