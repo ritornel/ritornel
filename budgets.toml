@@ -39,8 +39,8 @@
 # Size-specific artwork misses and the grid fallback add 24 desktop lines.
 # Filter strip spacing and responsive artwork add 27 desktop lines.
 # Artist listening queries and version-aware list support add 72 lines.
-# Artists listening controls add 39 desktop lines. The History change freed 9 workspace lines.
-max_shipped_loc = 185699
+# Artist filters, navigation and list alignment add 47 desktop lines.
+max_shipped_loc = 185707
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -109,8 +109,8 @@ shipped = true
 # Filter transitions, linked hub support and count layout add 16 desktop lines and 7 icon lines.
 # Size-specific artwork misses and the grid fallback add 24 desktop lines.
 # Filter strip spacing and responsive artwork add 27 desktop lines.
-# Artists listening controls add 39 desktop lines. The History change freed 9 workspace lines.
-max_loc = 43155
+# Artist filters, navigation and list alignment add 47 desktop lines.
+max_loc = 43163
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
