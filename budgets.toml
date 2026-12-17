@@ -30,7 +30,8 @@
 # Grid and list choices, compact rows and per-view restoration add 263 lines.
 # Layout-aware restoration and stable display settings add 25 lines.
 # Music headers, Play options and keyboard polish add 45 desktop lines and one shared UI line.
-max_shipped_loc = 184103
+# The split button and its menu add 24 shared UI lines and 10 desktop lines.
+max_shipped_loc = 184137
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -93,7 +94,8 @@ shipped = true
 # Grid and list choices, compact rows and per-view restoration add 263 lines.
 # Layout-aware restoration and stable display settings add 25 lines.
 # Music headers, Play options and keyboard polish add 45 desktop lines and one shared UI line.
-max_loc = 42030
+# The split button and its menu add 24 shared UI lines and 10 desktop lines.
+max_loc = 42040
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
