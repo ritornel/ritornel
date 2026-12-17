@@ -28,7 +28,8 @@
 # Combined Library filters, counts and search add 337 desktop lines.
 # Fresh cutoffs, focus handling and shared count scheduling add 83 lines.
 # Grid and list choices, compact rows and per-view restoration add 263 lines.
-max_shipped_loc = 184032
+# Layout-aware restoration and stable display settings add 25 lines.
+max_shipped_loc = 184057
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -89,7 +90,8 @@ shipped = true
 # Combined Library filters, counts and search add 337 desktop lines.
 # Fresh cutoffs, focus handling and shared count scheduling add 83 lines.
 # Grid and list choices, compact rows and per-view restoration add 263 lines.
-max_loc = 41960
+# Layout-aware restoration and stable display settings add 25 lines.
+max_loc = 41985
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
