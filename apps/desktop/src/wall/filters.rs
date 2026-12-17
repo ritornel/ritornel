@@ -447,11 +447,17 @@ impl Wall {
         let edge = gutter(width);
         let mut panel = div();
         if self.panel.terms.value > 0. {
+            // Move the chip toward the title, keeping the same overall inset.
+            // At rest this leaves 12 points between the chip and the divider.
+            let progress = (self.panel.terms.value / TERMS).min(1.);
+            let lift = px(7. * progress);
             panel = panel.child(
-                div().h(px(self.panel.terms.value)).overflow_hidden().child(
-                    self.chips(width, cx)
-                        .opacity((self.panel.terms.value / TERMS).min(1.)),
-                ),
+                div()
+                    .mt(-lift)
+                    .mb(lift)
+                    .h(px(self.panel.terms.value))
+                    .overflow_hidden()
+                    .child(self.chips(width, cx).opacity(progress)),
             );
         }
         if self.panel.body.value > 0. {
