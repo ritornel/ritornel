@@ -40,9 +40,13 @@ use crate::motion::Motion;
 use crate::net::Net;
 use crate::theme;
 
-/// The page's top margin, heading, and controls row, scrolling away with
-/// the wall. The 30-point heading is set on a 1.4 line height (42 pt).
-pub(crate) const HEADER: f32 = 20. + 42. + 6. + 52. + 14.;
+/// First row at rest, and the strip that remains above the scrolling rows.
+const HEADER: f32 = 104.;
+pub(crate) const STRIP: f32 = 56.;
+const HEADER_GAP: f32 = 16.;
+const COLLAPSE: f32 = HEADER - HEADER_GAP - STRIP;
+const TITLE_WIDTH_FRACTION: f32 = 0.036;
+
 const FOOT: f32 = 48.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
@@ -53,6 +57,11 @@ const PAGES_IN_FLIGHT: usize = 4;
 /// an error is asked a few times a minute, not once a frame.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
+
+fn header_height(top: f32) -> f32 {
+    STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
+}
+
 /// Decoded covers kept, in bytes of pixels. GPUI's sprite atlas holds a
 /// second copy of each on the GPU. `RITORNEL_GPUI_COVER_MB` overrides it,
 /// for measuring.
@@ -124,8 +133,8 @@ impl Visit {
     }
 }
 
-/// An explicit collection or sort change, with the visit it replaced.
-pub(crate) struct Choice(pub Visit);
+/// A choice returns the keys to the wall, even if the item was already checked.
+pub(crate) struct Choice(pub Option<Visit>);
 impl EventEmitter<Choice> for Wall {}
 
 /// What a tile is of.
@@ -144,6 +153,15 @@ pub(crate) enum WallKind {
 }
 
 impl WallKind {
+    const ALL: [Self; 2] = [Self::Artists, Self::Albums];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Artists => "Artists",
+            Self::Albums => "Albums",
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Artists => "artists",
@@ -186,38 +204,27 @@ const BY_NAME: Order = Order {
 };
 const BY_ARTIST: Order = Order {
     key: SortKey::Artist,
-    label: "Artist",
+    label: "By artist",
     dated: false,
     id: "artist",
 };
-const ARTIST_ORDERS: &[Order] = &[Order {
-    key: SortKey::Name,
-    label: "Name",
-    dated: false,
-    id: "name",
-}];
 const ALBUM_ORDERS: &[Order] = &[
-    Order {
-        key: SortKey::Artist,
-        label: "Artist",
-        dated: false,
-        id: "artist",
-    },
+    BY_ARTIST,
     Order {
         key: SortKey::Title,
-        label: "Title",
+        label: "By title",
         dated: false,
         id: "title",
     },
     Order {
         key: SortKey::Year,
-        label: "Year",
+        label: "By year",
         dated: true,
         id: "year",
     },
     Order {
         key: SortKey::Added,
-        label: "Recently added",
+        label: "By date added",
         dated: true,
         id: "added",
     },
@@ -228,23 +235,20 @@ const ALBUM_ORDERS: &[Order] = &[
 pub(crate) fn order_named(id: &str) -> Option<Order> {
     ALBUM_ORDERS
         .iter()
-        .chain(ARTIST_ORDERS)
+        .chain([&BY_NAME])
         .find(|order| order.id == id)
         .cloned()
 }
 
-/// The order a wall opens in.
-fn first_order(kind: WallKind) -> Order {
+/// Switching away from Albums leaves its last explicit order intact.
+fn saved_order(kind: WallKind, albums_sort: &str) -> Order {
     match kind {
         WallKind::Artists => BY_NAME,
-        WallKind::Albums => BY_ARTIST,
-    }
-}
-
-fn orders(kind: WallKind) -> &'static [Order] {
-    match kind {
-        WallKind::Artists => ARTIST_ORDERS,
-        WallKind::Albums => ALBUM_ORDERS,
+        WallKind::Albums => ALBUM_ORDERS
+            .iter()
+            .find(|order| order.id == albums_sort)
+            .cloned()
+            .unwrap_or(BY_ARTIST),
     }
 }
 
@@ -478,6 +482,7 @@ pub(crate) struct Wall {
     pub selected: Option<Selected>,
     /// The tile whose context menu is open, which wears the ring meanwhile.
     pub menu_open: Option<Subject>,
+    header_menu: Option<HeaderMenu>,
     /// What has been typed to find a name, and when the last key was.
     typed: String,
     /// What the lozenge says: what was typed, and the name found cut where
@@ -620,6 +625,7 @@ impl Wall {
             origin_y: TITLE_BAR,
             selected: None,
             menu_open: None,
+            header_menu: None,
             typed: String::new(),
             shown: None,
             typing_ends: None,
@@ -653,11 +659,7 @@ impl Wall {
         } else {
             WallKind::Artists
         };
-        wall.order = orders(wall.kind)
-            .iter()
-            .find(|order| wall.kind == WallKind::Albums && order.id == remembered.albums_sort)
-            .cloned()
-            .unwrap_or(first_order(wall.kind));
+        wall.order = saved_order(wall.kind, &remembered.albums_sort);
         if let Some(net) = now {
             wall.start(net, cx);
         }
@@ -713,6 +715,7 @@ impl Wall {
         // Revisions are the server's: another may count from elsewhere.
         self.heard_revision = 0;
         self.visit_serial += 1;
+        self.header_menu = None;
         self.forget_asks();
         self.open = false;
         self.epoch += 1;
@@ -859,11 +862,12 @@ impl Wall {
     /// Shows another wall or sort order from its top; the choice is
     /// remembered.
     pub(crate) fn choose(&mut self, kind: WallKind, order: Option<Order>, cx: &mut Context<Self>) {
+        let mut remembered = crate::remember::load();
         let order = order.unwrap_or_else(|| {
             if kind == self.kind {
                 self.order.clone()
             } else {
-                first_order(kind)
+                saved_order(kind, &remembered.albums_sort)
             }
         });
         let order = if kind == WallKind::Albums && order == BY_NAME {
@@ -872,13 +876,13 @@ impl Wall {
             order
         };
         if kind == self.kind && order == self.order {
+            cx.emit(Choice(None));
             return;
         }
         let previous = self.leave();
         let id = order.id;
         self.reset(kind, order);
-        cx.emit(Choice(previous));
-        let mut remembered = crate::remember::load();
+        cx.emit(Choice(Some(previous)));
         remembered.wall = kind.name().to_owned();
         if kind == WallKind::Albums {
             remembered.albums_sort = id.to_owned();
@@ -911,11 +915,11 @@ impl Wall {
             return Some(anchor);
         }
         let layout = self.layout.as_ref()?;
-        if self.top <= HEADER {
+        let top = self.top - HEADER;
+        if top + STRIP <= 0. {
             return None;
         }
-        let top = self.top - HEADER;
-        let index = layout.index_at(top);
+        let index = layout.index_at(top + STRIP);
         let screen = layout.y_of(index) - top;
         Some(Anchor {
             index,
@@ -944,6 +948,7 @@ impl Wall {
         self.clear_typed();
         self.index_at = None;
         self.menu_open = None;
+        self.header_menu = None;
         self.here = None;
         self.settling = None;
         self.elastic.reset();
@@ -994,11 +999,15 @@ impl Wall {
     pub(crate) fn jump(&mut self, index: usize) {
         let Some(layout) = &self.layout else { return };
         let under = match layout.shape {
-            Shape::Dated => 56.,
-            Shape::Headed => 36.,
+            Shape::Dated => layout::HEADING + layout::HEADING_GAP,
+            Shape::Headed => layout::LETTER_HEADING,
             Shape::Lettered => layout::GAP_Y,
         };
-        self.top = (HEADER + layout.y_of(index) - under).max(0.);
+        self.top = if layout.y_of(index) == layout.y_of(0) {
+            0.
+        } else {
+            (HEADER + layout.y_of(index) - STRIP - under).max(0.)
+        };
         self.elastic.reset();
         self.note_move();
     }
@@ -1477,7 +1486,7 @@ impl Wall {
                 return;
             }
             Some(selected) => layout.step_from(selected.index, step),
-            None => match layout.first_in_view(wall_top, wall_top + viewport) {
+            None => match layout.first_in_view(wall_top + STRIP, wall_top + viewport) {
                 Some(index) => index,
                 None => return,
             },
@@ -1504,7 +1513,7 @@ impl Wall {
     fn keep_in_view(&mut self, index: usize, viewport: f32) {
         let Some(layout) = &self.layout else { return };
         let wall_top = self.top - HEADER;
-        if let Some(next) = layout.scroll_to_show(index, wall_top, viewport, 0., layout::GAP_Y) {
+        if let Some(next) = layout.scroll_to_show(index, wall_top, viewport, STRIP, layout::GAP_Y) {
             self.elastic.reset();
             self.top = if next < wall_top && layout.y_of(index) == layout.y_of(0) {
                 0.
@@ -2198,16 +2207,6 @@ impl Wall {
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
         if let Some(blank) = self.blank(cx) {
-            let controls = self.open && self.total == 0 && !self.failed;
-            let (top, header) = if controls {
-                (
-                    HEADER,
-                    self.header(gutter(width), gutter(width) + rail, 20., cx),
-                )
-            } else {
-                let name = name_row(gutter(width), gutter(width) + rail, 20., None);
-                (HEADER - 66., name.into_any_element())
-            };
             return div()
                 .id("wall")
                 .role(gpui::Role::Main)
@@ -2215,11 +2214,11 @@ impl Wall {
                 .relative()
                 .size_full()
                 .overflow_hidden()
-                .child(header)
+                .child(self.header(width, rail, 0., cx))
                 .child(
                     div()
                         .absolute()
-                        .top(px(top))
+                        .top(px(HEADER))
                         .left_0()
                         .right_0()
                         .child(blank.render(viewport)),
@@ -2252,9 +2251,9 @@ impl Wall {
             let next = layout::layout(wall_width, self.total, &self.sections, self.shape());
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
-                && self.top > HEADER
+                && self.top + STRIP > HEADER
             {
-                let keep = before.index_at(self.top - HEADER);
+                let keep = before.index_at(self.top + STRIP - HEADER);
                 let offset = before.y_of(keep) - (self.top - HEADER);
                 self.top = HEADER + next.y_of(keep) - offset;
             }
@@ -2281,7 +2280,7 @@ impl Wall {
             self.reveal_at = None;
             self.reveal = None;
             crate::debug(format_args!("wall: revealing row {index}"));
-            let under = ((viewport - layout.pitch) / 2.).max(0.);
+            let under = STRIP + ((viewport - STRIP - layout.pitch) / 2.).max(0.);
             self.top = HEADER + layout.y_of(index) - under;
             self.elastic.reset();
             self.note_move();
@@ -2311,11 +2310,6 @@ impl Wall {
             window.request_animation_frame();
         }
         let top = self.top + self.elastic.shown();
-
-        // The name and the row of controls, scrolling away with the wall.
-        if top < HEADER {
-            children.push(self.header(gutter, gutter + rail, 20. - top, cx));
-        }
 
         let mut tiles_in_view = 0usize;
         let mut covers_shown = 0usize;
@@ -2385,12 +2379,12 @@ impl Wall {
                 None => None,
             };
             // What stands over each group: in the lettered shape the large
-            // letter in its lane, held 30 points under the top while its
+            // letter in its lane, held below the compact header while its
             // tiles pass; otherwise a heading over its tiles, a small
             // letter's or a stretch of time's, that scrolls away with them.
             let shown_from = layout
                 .groups
-                .partition_point(|group| group.top + group.height < wall_top);
+                .partition_point(|group| group.top + group.height < wall_top + STRIP);
             for group in layout
                 .groups
                 .iter()
@@ -2402,7 +2396,7 @@ impl Wall {
                 match layout.shape {
                     Shape::Lettered => {
                         let y = (group_top - 6.)
-                            .max(30.)
+                            .max(STRIP + 16.)
                             .min(group_top + group.height - 46.);
                         let color = theme::mix(
                             theme::mix(theme::ink(), theme::bg(), 0.62),
@@ -2415,6 +2409,8 @@ impl Wall {
                                 .id(SharedString::from(format!("letter-{}", group.start)))
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
+                                .tab_index(1)
+                                .tab_stop(y >= STRIP)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(y))
@@ -2442,6 +2438,8 @@ impl Wall {
                                 .id(SharedString::from(format!("letter-{}", group.start)))
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
+                                .tab_index(1)
+                                .tab_stop(group_top + 6. >= STRIP)
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(group_top + 6.))
@@ -2490,7 +2488,7 @@ impl Wall {
             let _ = moving;
             for line in &lines {
                 let y = HEADER + line.y - top;
-                let visible = y + layout.row_height > 0. && y < viewport;
+                let visible = y + layout.row_height > STRIP && y < viewport;
                 for index in line.first..line.first + line.count {
                     let (x, _) = layout.tile_origin(line, index);
                     let row = self.row(index);
@@ -2576,9 +2574,10 @@ impl Wall {
             // A thin bar while the wall moves, as the system's overlay scroller has it.
             if moving || self.fling.is_some() {
                 let total = self.content_height();
-                let track = viewport - 8.;
+                let start = header_height(top) + 4.;
+                let track = (viewport - start - 4.).max(0.);
                 let length = (viewport / total * track).max(36.);
-                let at = 4. + top / (total - viewport).max(1.) * (track - length);
+                let at = start + top / (total - viewport).max(1.) * (track - length);
                 children.push(
                     div()
                         .absolute()
@@ -2592,6 +2591,7 @@ impl Wall {
                 );
             }
         }
+        children.push(self.header(width, rail, top, cx));
         if let Some(lozenge) = self.lozenge(viewport, rail) {
             children.push(lozenge);
         }
@@ -2741,31 +2741,6 @@ fn letter_ink(motion: &Motion, now: Instant, shape: Shape) -> Hold {
     }
 }
 
-/// The page's name, and how many there are when that is known.
-fn name_row(gutter: f32, right: f32, y: f32, count: Option<String>) -> impl IntoElement {
-    div()
-        .absolute()
-        .left(px(gutter))
-        .right(px(right))
-        .top(px(y))
-        .flex()
-        .items_baseline()
-        .gap(px(14.))
-        .h(px(42.))
-        .child(crate::controls::page_title("Library"))
-        .children(count.map(|count| {
-            // The tracked name has no text baseline for the row to align
-            // the count by, so the count is set on the name's by hand.
-            div()
-                .relative()
-                .top(px(-4.))
-                .text_size(px(14.))
-                .text_color(theme::dim())
-                .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
-                .child(count)
-        }))
-}
-
 impl Wall {
     /// What the page says instead of the wall when disconnected or empty.
     fn blank(&self, cx: &mut Context<Self>) -> Option<Blank> {
@@ -2882,87 +2857,154 @@ impl Wall {
     }
 }
 
-impl Wall {
-    /// The page's name and how many there are, and one row of controls
-    /// under it, which wall at the left and the order at the right, scrolling
-    /// away with the wall.
-    fn header(&self, gutter: f32, right: f32, y: f32, cx: &mut Context<Self>) -> AnyElement {
-        let count = (self.open && self.total > 0).then(|| self.kind.count(self.total));
-        let choices = orders(self.kind);
-        let order = self.order.clone();
-        let empty = self.open && self.total == 0;
-        let sort = (choices.len() > 1 && !empty).then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(13.))
-                .text_color(theme::dim())
-                .child("Sort by")
-                .child(
-                    // As wide as its longest order, "Recently added". The
-                    // menu is the system's.
-                    crate::controls::pop_up(
-                        "sort",
-                        order.label,
-                        141.,
-                        cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
-                            let window = window.window_handle();
-                            let at = event.position();
-                            let checked = choices.iter().position(|each| *each == order);
-                            let labels = choices.iter().map(|each| each.label.to_owned()).collect();
-                            cx.spawn(async move |wall, cx| {
-                                let chosen =
-                                    crate::menu::choose(window, labels, checked, at, cx).await;
-                                if let Some(order) =
-                                    chosen.and_then(|index| choices.get(index)).cloned()
-                                {
-                                    let _ = wall.update(cx, |wall, cx| {
-                                        wall.choose(WallKind::Albums, Some(order), cx)
-                                    });
-                                }
-                            })
-                            .detach();
-                        }),
-                    ),
-                )
-        });
-        const KINDS: [(WallKind, &str); 2] =
-            [(WallKind::Artists, "Artists"), (WallKind::Albums, "Albums")];
-        let kinds = KINDS.map(|(kind, label)| (label, self.kind == kind));
+/// One menu per control, with the same targets throughout the scroll.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderMenu {
+    Collection,
+    Order,
+}
+
+impl HeaderMenu {
+    fn select(self, index: usize, wall: &mut Wall, cx: &mut Context<Wall>) {
+        match self {
+            Self::Collection => {
+                if let Some(&kind) = WallKind::ALL.get(index) {
+                    wall.choose(kind, None, cx);
+                }
+            }
+            Self::Order => {
+                if let Some(order) = ALBUM_ORDERS.get(index) {
+                    wall.choose(WallKind::Albums, Some(order.clone()), cx);
+                }
+            }
+        }
+    }
+
+    fn button(
+        self,
+        label: &'static str,
+        open: Option<Self>,
+        cx: &Context<Wall>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = match self {
+            Self::Collection => "library-collection",
+            Self::Order => "library-order",
+        };
         div()
-            .absolute()
-            .left(px(gutter))
-            .right(px(right))
-            .top(px(y))
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .keyboard_disclosure(label, open == Some(self), theme::focus_ring())
             .flex()
-            .flex_col()
-            .child(
-                div()
-                    .relative()
-                    .h(px(42.))
-                    .mb(px(6.))
-                    .child(name_row(0., 0., 0., count)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(22.))
-                    .h(px(52.))
-                    .child(crate::controls::segmented(
-                        "wall-kind",
-                        &kinds,
-                        cx,
-                        |wall: &mut Self, at, cx| {
-                            if let Some(&(kind, _)) = KINDS.get(at) {
-                                wall.choose(kind, None, cx);
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .px(px(8.))
+            .hover(theme::hovered)
+            .active(theme::pressed)
+            .on_click(
+                cx.listener(move |wall, event: &gpui::ClickEvent, window, cx| {
+                    let (labels, checked) = match self {
+                        Self::Collection => (
+                            WallKind::ALL.map(|kind| kind.title().to_owned()).to_vec(),
+                            WallKind::ALL.iter().position(|kind| *kind == wall.kind),
+                        ),
+                        Self::Order => (
+                            ALBUM_ORDERS.iter().map(|o| o.label.to_owned()).collect(),
+                            ALBUM_ORDERS.iter().position(|o| *o == wall.order),
+                        ),
+                    };
+                    wall.header_menu = Some(self);
+                    cx.notify();
+                    let serial = wall.visit_serial;
+                    let handle = window.window_handle();
+                    let at = event.position();
+                    cx.spawn(async move |wall, cx| {
+                        let index = crate::menu::choose(handle, labels, checked, at, cx).await;
+                        let _ = wall.update(cx, |wall, cx| {
+                            if serial != wall.visit_serial {
+                                return;
                             }
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .children(sort),
+                            wall.header_menu = None;
+                            cx.notify();
+                            if let Some(index) = index {
+                                self.select(index, wall, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }),
             )
+    }
+}
+
+impl Wall {
+    fn header(&self, width: f32, rail: f32, top: f32, cx: &Context<Self>) -> AnyElement {
+        let compact = (top / COLLAPSE).clamp(0., 1.);
+        let edge = gutter(width);
+        let title = self.kind.title();
+        let size = (width * TITLE_WIDTH_FRACTION).clamp(35., 46.);
+        let heading =
+            crate::tracked::tracked(title, size, 48., FontWeight(650.), theme::ink(), -0.034)
+                .toward(24., -0.024, compact);
+        let enabled = self.open && !self.failed;
+        let populated = enabled && self.total > 0;
+        let line = theme::line();
+        div()
+            .id("library-header")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right(px(rail))
+            .h(px(header_height(top)))
+            .bg(theme::bg())
+            .block_mouse_except_scroll()
+            .border_b_1()
+            .border_color(gpui::Rgba {
+                a: line.a * compact,
+                ..line
+            })
+            .flex()
+            .items_center()
+            .pt(px(8. * (1. - compact)))
+            .px(px(edge))
+            .child(if enabled {
+                HeaderMenu::Collection
+                    .button(title, self.header_menu, cx)
+                    .ml(px(-8.))
+                    .h(px(48.))
+                    .child(heading)
+                    .child(crate::icons::icon("chevron", 16., theme::dim()))
+                    .into_any_element()
+            } else {
+                heading.into_any_element()
+            })
+            .child(div().flex_1())
+            .when(populated && compact < 1., |bar| {
+                bar.child(
+                    div()
+                        .opacity(1. - compact)
+                        .text_size(px(13.))
+                        .text_color(theme::dim())
+                        .child(self.kind.count(self.total)),
+                )
+            })
+            .when(populated && self.kind == WallKind::Albums, |bar| {
+                bar.child(
+                    HeaderMenu::Order
+                        .button(self.order.label, self.header_menu, cx)
+                        .min_w(px(124.))
+                        .whitespace_nowrap()
+                        .justify_end()
+                        .ml(px(12.))
+                        .mr(px(-8.))
+                        .h(px(32.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink())
+                        .child(self.order.label)
+                        .child(crate::icons::icon("chevron", 12., theme::dim())),
+                )
+            })
             .into_any_element()
     }
 }
@@ -3279,14 +3321,16 @@ mod tests {
         fail_locate: Arc<std::sync::atomic::AtomicBool>,
         album_year: Arc<std::sync::atomic::AtomicI64>,
         rotate_albums: Arc<std::sync::atomic::AtomicBool>,
+        artist_shift: Arc<std::sync::atomic::AtomicU64>,
     }
 
     const ROWS: u64 = 1_000;
     const PAGES: usize = ROWS as usize / PAGE;
 
-    fn artists(offset: u64, limit: u64, images: &[Id]) -> Vec<ArtistRow> {
+    fn artists(offset: u64, limit: u64, images: &[Id], shift: u64) -> Vec<ArtistRow> {
         (offset..(offset + limit).min(ROWS))
-            .map(|index| {
+            .map(|position| {
+                let index = (position + ROWS - shift) % ROWS;
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
                 ArtistRow {
@@ -3431,7 +3475,12 @@ mod tests {
                     let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
                     if method == "artists.list" {
                         serde_json::to_value(ritornel_contract::Page {
-                            items: artists(offset, limit, &self.images),
+                            items: artists(
+                                offset,
+                                limit,
+                                &self.images,
+                                self.artist_shift.load(Ordering::SeqCst),
+                            ),
                             total: ROWS,
                             offset,
                             catalog_revision: rev,
@@ -3529,7 +3578,7 @@ mod tests {
         }
     }
 
-    use gpui::AppContext as _;
+    use gpui::{AppContext as _, VisualContext as _};
     use std::sync::atomic::Ordering;
 
     /// A wall in a window, reading through `net`, alongside its `Link` entity.
@@ -4231,6 +4280,156 @@ mod tests {
         });
     }
 
+    #[test]
+    fn returning_to_albums_uses_its_saved_order() {
+        assert_eq!(saved_order(WallKind::Albums, "added").key, SortKey::Added);
+        assert_eq!(saved_order(WallKind::Artists, "year").key, SortKey::Name);
+        assert_eq!(
+            saved_order(WallKind::Albums, "unknown").key,
+            SortKey::Artist
+        );
+    }
+
+    #[gpui::test]
+    fn only_the_open_menu_reports_expanded(cx: &mut gpui::TestAppContext) {
+        use gpui::Element as _;
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |_, cx| {
+            for menu in [HeaderMenu::Collection, HeaderMenu::Order] {
+                for open in [None, Some(HeaderMenu::Collection), Some(HeaderMenu::Order)] {
+                    let button = menu.button("Menu", open, cx);
+                    let mut node = Default::default();
+                    button.write_a11y_info(&mut node);
+                    assert_eq!(node.is_expanded(), Some(open == Some(menu)));
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn header_keeps_focus_and_blocks_the_tiles_beneath_it(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let opened = Rc::new(Cell::new(false));
+        let flag = opened.clone();
+        let _sub =
+            cx.update(|_, cx| cx.subscribe(&wall, move |_, _: &OpenAlbum, _| flag.set(true)));
+        let title = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("library-collection")
+                .unwrap_or_else(|| unreachable!("title"))
+        };
+        let start = title(cx);
+        let scroll_header = |cx: &mut gpui::VisualTestContext| {
+            let position = title(cx).center();
+            let before = wall.read_with(cx, |w, _| w.top);
+            cx.update(|window, cx| {
+                let scroll = ScrollEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-12.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(scroll), cx);
+            });
+            assert!(
+                wall.read_with(cx, |w, _| w.top > before),
+                "scroll over title"
+            );
+        };
+        scroll_header(cx);
+        assert!(cx.debug_bounds("library-order").is_none());
+        let focus = cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.focused(cx)
+        });
+        assert!(focus.is_some());
+        for top in [COLLAPSE / 2., HEADER + 25.] {
+            wall.update(cx, |w, cx| {
+                w.top = top;
+                cx.notify();
+            });
+            draw(&wall, &fake, 1, cx);
+            assert_eq!(cx.update(|window, cx| window.focused(cx)), focus);
+        }
+        assert!(title(cx).size.width < start.size.width);
+        scroll_header(cx);
+        let x = wall.read_with(cx, |w, _| w.art_bounds(1).unwrap_or_default().center().x);
+        let covered = point(x, px(STRIP / 2.));
+        cx.simulate_click(covered, gpui::Modifiers::none());
+        cx.simulate_mouse_down(covered, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(covered, MouseButton::Right, gpui::Modifiers::none());
+        assert!(!opened.get());
+        assert!(wall.read_with(cx, |w, _| w.menu_open.is_none()));
+        cx.simulate_click(point(x, px(STRIP + 10.)), gpui::Modifiers::none());
+        assert!(opened.get(), "the part below the header is clickable");
+    }
+
+    #[gpui::test]
+    fn lettered_jump_anchors_the_first_visible_line(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        cx.simulate_window_resize(cx.window_handle(), size(px(1100.), px(740.)));
+        draw(&wall, &fake, 1, cx);
+        let first = wall.update(cx, |w, _| {
+            let first = w
+                .layout
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("layout"))
+                .columns;
+            w.jump(first);
+            let anchor = w.anchor().unwrap_or_else(|| unreachable!("second line"));
+            assert_eq!(anchor.index, first);
+            assert_eq!(anchor.screen, STRIP + layout::GAP_Y);
+            first
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(740.)));
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |w, _| {
+            let art = w
+                .art_bounds(first)
+                .unwrap_or_else(|| unreachable!("visible tile"));
+            assert_eq!(art.origin.y, px(TITLE_BAR + STRIP + layout::GAP_Y));
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_jump_never_moves_the_wall(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        for shape in [Shape::Lettered, Shape::Headed, Shape::Dated] {
+            wall.update(cx, |w, cx| {
+                if shape == Shape::Dated {
+                    HeaderMenu::Collection.select(1, w, cx);
+                    HeaderMenu::Order.select(2, w, cx);
+                }
+                w.letters = shape == Shape::Lettered;
+                cx.notify();
+            });
+            until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+            draw(&wall, &fake, 1, cx);
+            wall.update(cx, |w, _| {
+                assert_eq!(w.shape(), shape);
+                let row = w.row(500).unwrap_or_else(|| unreachable!("loaded"));
+                w.selected = Some(Selected {
+                    id: row.id,
+                    subject: row.subject,
+                    index: 500,
+                    epoch: w.epoch,
+                    revision: w.revision,
+                });
+                w.jump(500);
+                let top = w.top;
+                let (_, _, art) = w.reach(600.).unwrap_or_else(|| unreachable!("selected"));
+                assert!(f32::from(art.origin.y) >= TITLE_BAR + STRIP + layout::GAP_Y);
+                assert_eq!(w.top, top, "{shape:?}");
+            });
+        }
+    }
+
     #[gpui::test]
     fn index_veil_puts_the_index_away_and_nothing_under_it_answers(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
@@ -4431,7 +4630,10 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
-        for (revision, top) in [(2, 0.), (3, HEADER / 2.), (4, HEADER)] {
+        // Once the first row crosses the compact strip, it becomes the
+        // anchor. Until then keep the amount of header showing unchanged.
+        let boundary = HEADER - STRIP;
+        for (revision, top) in [(2, 0.), (3, COLLAPSE / 2.), (4, boundary)] {
             wall.update(cx, |wall, _| wall.top = top);
             draw(&wall, &fake, 1, cx);
             fake.catalog_revision.store(revision, Ordering::SeqCst);
@@ -4442,6 +4644,16 @@ mod tests {
             draw(&wall, &fake, 1, cx);
             assert_eq!(wall.read_with(cx, |wall, _| wall.top), top);
         }
+        let top = boundary + 1.;
+        wall.update(cx, |w, _| w.top = top);
+        fake.catalog_revision.store(5, Ordering::SeqCst);
+        wall.update(cx, |w, cx| w.replace(cx));
+        until(&wall, &fake, cx, |w| w.revision == 5);
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |w, _| {
+            let layout = w.layout.as_ref().unwrap_or_else(|| unreachable!("drawn"));
+            assert_eq!(w.top, top + layout.y_of(20));
+        });
     }
 
     #[gpui::test]
@@ -4500,11 +4712,6 @@ mod tests {
         type Move = fn(&mut Wall, &mut Window, &mut Context<Wall>);
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
-        // Wherever the anchor is, the refresh finds it at row 600.
-        *fake
-            .locate_index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(600);
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
@@ -4531,17 +4738,28 @@ mod tests {
                 wall.step(layout::Step::Down, window, cx);
             });
             draw(&wall, &fake, 1, cx);
-            let anchor = wall.update(cx, |wall, _| {
-                let index = wall.layout.as_ref()?.index_at(wall.top - HEADER);
-                let row = wall.row(index)?;
-                match row.subject {
-                    Subject::Artist(id) => Some(ritornel_contract::ArtistId::from(id).to_string()),
-                    Subject::Album(_) => None,
-                }
+            let anchor = wall.update(cx, |wall, _| match wall.anchor()?.subject {
+                Subject::Artist(id) => Some(ritornel_contract::ArtistId::from(id).to_string()),
+                Subject::Album(_) => None,
             });
             let Some(anchor) = anchor else {
                 unreachable!("the row at the top is read");
             };
+            // Move row 200 to 600. A second refresh after an arrow move
+            // must see the same ordering in list and locate, including the
+            // new occupant of the row just below the header.
+            let shift = (revision - 1) * 400 % ROWS;
+            fake.artist_shift.store(shift, Ordering::SeqCst);
+            let positions: HashMap<_, _> = artists(0, ROWS, &[], shift)
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| (row.artist_id.to_string(), Some(i as u64)))
+                .collect();
+            assert_eq!(positions.get(&anchor), Some(&Some(600)));
+            *fake
+                .locate_for
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = positions;
             let (release, held) = tokio::sync::oneshot::channel();
             *fake
                 .hold_locate

@@ -98,7 +98,7 @@ pub(crate) fn record_menu(
 
 /// The system's pop-up of `items` at `at` in the window, `checked` ticked
 /// and under the pointer, as a pop-up button's menu opens: the index chosen,
-/// or `None`. Not on Windows or Linux yet.
+/// or `None`. Linux and Windows draw the menu in the app.
 pub(crate) async fn choose(
     window: gpui::AnyWindowHandle,
     items: Vec<String>,

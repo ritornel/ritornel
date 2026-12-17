@@ -9,7 +9,7 @@ use gpui::{
 use ritornel_ui::{
     ScrollState, ScrollView, accent,
     button::{Button, Role, icon_button},
-    controls::{notice, page_title, pop_up, segmented, toggle},
+    controls::{notice, page_title, pop_up, toggle},
     handle_tab_navigation,
     icons::Icons,
     marks::{self, Equalizer, Mark, StarAction, stars},
@@ -101,7 +101,6 @@ struct Gallery {
     scroll: Entity<ScrollState>,
     _observe: Subscription,
     started: Instant,
-    choice: usize,
     shuffle: bool,
     enabled: bool,
     rating: u32,
@@ -152,7 +151,6 @@ impl Gallery {
             _observe: cx.observe(&scroll, |_, _, cx| cx.notify()),
             scroll,
             started: Instant::now(),
-            choice: 0,
             shuffle: true,
             enabled: true,
             rating: 4,
@@ -237,16 +235,6 @@ impl Gallery {
     }
 
     fn selection(&self, cx: &Context<Self>) -> Div {
-        let tabs = segmented(
-            "layout",
-            &[("Albums", self.choice == 0), ("Artists", self.choice == 1)],
-            cx,
-            |view, choice, cx| {
-                view.choice = choice;
-                view.last = if choice == 0 { "Albums" } else { "Artists" }.into();
-                cx.notify();
-            },
-        );
         let sort = pop_up(
             "sort",
             self.order,
@@ -263,7 +251,7 @@ impl Gallery {
         .track_focus(&self.sort)
         .aria_expanded(self.menu)
         .debug_selector(|| "sort".into());
-        let mut choices = group().h(px(36.)).child(tabs).child(sort);
+        let mut choices = group().h(px(36.)).child(sort);
         if self.menu {
             let mut menu = theme::card(10.).flex().items_center().p(px(4.));
             for name in ["By artist", "By year"] {
@@ -288,7 +276,7 @@ impl Gallery {
             artwork = artwork.child(sample);
         }
         section("Selection")
-            .child(row("View & order", choices))
+            .child(row("Sort order", choices))
             .child(row("Artwork focus", artwork))
             .child(row(
                 "Switches",
@@ -460,18 +448,19 @@ fn appearance(cx: &Context<Gallery>) -> impl IntoElement {
             .child(if theme::dark() { "Dark" } else { "Light" })
             .into_any_element();
     }
-    segmented(
+    toggle(
         "appearance",
-        &[("Light", !theme::dark()), ("Dark", theme::dark())],
-        cx,
-        |_, i, cx| {
-            theme::follow(if i == 0 {
+        "Dark appearance",
+        theme::dark(),
+        true,
+        cx.listener(|_, _, _, cx| {
+            theme::follow(if theme::dark() {
                 WindowAppearance::Light
             } else {
                 WindowAppearance::Dark
             });
             cx.notify();
-        },
+        }),
     )
     .into_any_element()
 }
@@ -559,7 +548,6 @@ mod tests {
         cx.refresh().unwrap();
         for (selector, expected) in [
             ("Regular-Play", "Regular · Play"),
-            ("layout-Artists", "Artists"),
             ("enabled", "Rating disabled"),
             ("sort", "Rating disabled"),
             ("By year", "By year"),

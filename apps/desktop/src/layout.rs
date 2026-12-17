@@ -231,13 +231,14 @@ impl Layout {
         ))
     }
 
-    /// The first row whose tiles are at or below `y`.
+    /// First row with anything still visible at or below `y`. In the gap
+    /// after a row, anchor the next one so a resize cannot hide it.
     pub(crate) fn index_at(&self, y: f32) -> usize {
         for group in &self.groups {
             if y >= group.top + group.height {
                 continue;
             }
-            let line = ((y - group.top - group.body_top) / self.pitch)
+            let line = ((y - group.top - group.body_top + GAP_Y) / self.pitch)
                 .floor()
                 .max(0.) as usize;
             return (group.start + line * self.columns).min(group.start + group.count - 1);
@@ -364,6 +365,10 @@ mod tests {
         assert_eq!(wall.y_of(6), wall.pitch);
         assert_eq!(wall.y_of(7), b.top);
         assert_eq!(wall.index_at(wall.y_of(12) + 1.), 12);
+        let edge = wall.y_of(12) - GAP_Y;
+        assert_eq!(wall.index_at(edge - 1.), 7);
+        assert_eq!(wall.index_at(edge), 12);
+        assert_eq!(wall.index_at(edge + 1.), 12);
         assert_eq!(wall.index_at(wall.height + 500.), 24);
         assert_eq!(
             wall.group_of(19).map(|group| group.label.as_str()),
