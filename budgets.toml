@@ -68,8 +68,8 @@ max_workspace_deps = 377
 # `windows-link` 0.100 and drops `combine`.
 max_headless_hub_deps = 275
 # 2026-12-16: +2 for `zocket`, which `zbus` 6.6's `zruntime` 0.2.5 adds, and
-# `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 (Windows
-# only), less a second `roxmltree`.
+# `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 and
+# `polling` 3.12 (Windows only), less a second `roxmltree`.
 max_desktop_deps = 558
 
 [schema]
