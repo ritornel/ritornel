@@ -64,6 +64,7 @@ impl Group {
         let y = wall.panel.year;
         let decade = wall.panel.decade;
         let mut choices = match self {
+            Listening if wall.kind == WallKind::Artists => vec![Heard(true), Heard(false)],
             Listening if !wall.panel.listening => {
                 vec![Played(7), Played(30), Played(365), Played(90), Played(180)]
             }
@@ -151,6 +152,7 @@ impl Wall {
     fn groups(&self) -> impl Iterator<Item = Group> + '_ {
         GROUPS
             .into_iter()
+            .filter(|g| self.kind != WallKind::Artists || matches!(g, Listening | Count | Period))
             .filter(|g| self.panel.listening || !matches!(g, Count | Period | Year))
     }
 
@@ -184,13 +186,16 @@ impl Wall {
 
     pub(super) fn shown_groups(&self, cx: &gpui::App) -> Vec<(Group, Vec<Rule>)> {
         if self.filter_search.is_none() {
-            let quick = if self.panel.listening {
-                [Listening, Count, Period, Year]
+            let quick: &[Group] = if self.kind == WallKind::Artists {
+                &[Listening, Count, Period]
+            } else if self.panel.listening {
+                &[Listening, Count, Period, Year]
             } else {
-                LEGACY
+                &LEGACY
             };
             return quick
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|g| (g, g.choices(self, true)))
                 .collect();
         }
@@ -231,7 +236,12 @@ impl Wall {
         self.panel.group = group;
         self.panel.mode_at = Some(Instant::now());
         if self.filter_search.is_none() {
-            let field = cx.new(|cx| Field::new("Search filters and artists", cx));
+            let placeholder = if self.kind == WallKind::Artists {
+                "Search filters or enter a year"
+            } else {
+                "Search filters and artists"
+            };
+            let field = cx.new(|cx| Field::new(placeholder, cx));
             let sub = cx.subscribe(&field, |wall, _, event: &FieldEvent, cx| match event {
                 FieldEvent::Escaped => wall.quick(cx),
                 FieldEvent::Changed(text) => {
@@ -263,6 +273,9 @@ impl Wall {
     }
 
     fn find_artists(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if self.kind == WallKind::Artists {
+            return;
+        }
         let Some((field, _)) = &self.filter_search else {
             return;
         };
@@ -842,7 +855,7 @@ impl Wall {
                 )
             })
             .child(div().flex_1())
-            .when(self.kind == WallKind::Albums, |bar| {
+            .when(self.kind != WallKind::Songs, |bar| {
                 bar.child(self.layout_switch(cx))
             })
             .child(

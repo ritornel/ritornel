@@ -196,7 +196,7 @@ impl WallKind {
 
     fn orders(self) -> &'static [Order] {
         match self {
-            Self::Artists => &[BY_NAME],
+            Self::Artists => &[BY_NAME, BY_PLAYS],
             Self::Albums => ALBUM_ORDERS,
             Self::Songs => SONG_ORDERS,
         }
@@ -243,7 +243,7 @@ pub(crate) struct Order {
 }
 
 /// Each wall's sort orders, the first being the default it opens in.
-/// The Artists wall's one order, and the order a wall opens in when none was chosen.
+/// Artists opens by name for type-to-find. A visit keeps its chosen order.
 const BY_NAME: Order = Order {
     key: SortKey::Name,
     label: "By name",
@@ -921,6 +921,7 @@ impl Wall {
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
         self.panel.listening = false;
+        self.panel.artist_listening = false;
         self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
@@ -952,17 +953,18 @@ impl Wall {
             self.start(net, cx);
             return;
         }
-        let previous = self.panel.listening;
+        let previous = self.listening_supported();
         self.net = Some(net);
         self.update_support();
-        if previous != self.panel.listening && self.rules.needs_v19() {
+        let changed = previous != self.listening_supported();
+        if changed && (self.rules.needs_v19() || self.kind == WallKind::Artists) {
             self.forget_asks();
             self.open = false;
             self.try_again(cx);
         } else if back {
             self.resume(cx);
         } else {
-            if previous != self.panel.listening {
+            if changed {
                 self.count_options(cx);
             }
             cx.notify();
@@ -1088,6 +1090,15 @@ impl Wall {
         let Some(desc) = self.net.as_ref().and_then(|net| net.client.descriptor()) else {
             return;
         };
+        if desc.server.role != ServerRole::Satellite || desc.hub_contract_version.is_some() {
+            self.panel.artist_listening = desc.server.lists.iter().any(|list| {
+                list.kind == ritornel_contract::ListKind::Artists
+                    && list.sorts.contains(&SortKey::Plays)
+                    && list
+                        .predicates
+                        .contains(&ritornel_contract::PredicateName::PlayedDuring)
+            });
+        }
         self.panel.note_version(
             desc.server.role,
             desc.server.contract_version,
@@ -1095,9 +1106,21 @@ impl Wall {
         );
     }
 
-    fn album_plays(&self) -> bool {
-        self.panel.listening
-            && self.kind == WallKind::Albums
+    fn listening_supported(&self) -> bool {
+        self.panel.listening && (self.kind != WallKind::Artists || self.panel.artist_listening)
+    }
+
+    fn orders(&self) -> &'static [Order] {
+        if self.kind == WallKind::Artists && !self.listening_supported() {
+            &[BY_NAME]
+        } else {
+            self.kind.orders()
+        }
+    }
+
+    fn tile_plays(&self) -> bool {
+        self.listening_supported()
+            && self.kind != WallKind::Songs
             && (self.order.key == SortKey::Plays || self.rules.shows_plays())
     }
 
@@ -1139,7 +1162,7 @@ impl Wall {
             return;
         }
         let (order, rules) = match choice {
-            Choice::Order(order) if *order != self.order && self.kind.orders().contains(order) => {
+            Choice::Order(order) if *order != self.order && self.orders().contains(order) => {
                 (order.clone(), self.rules)
             }
             Choice::Filter(rule) => (
@@ -1354,7 +1377,7 @@ impl Wall {
     pub(crate) fn reveal(&mut self, artist: Id, cx: &mut Context<Self>) {
         self.selected = None;
         self.pending_jump = false;
-        if self.kind != WallKind::Artists {
+        if self.kind != WallKind::Artists || self.rules.active().next().is_some() {
             self.reset(WallKind::Artists, BY_NAME);
             self.style = WallKind::Artists.saved_style(&crate::remember::load());
             self.reveal = Some(artist);
@@ -2205,7 +2228,15 @@ impl Wall {
             cx.notify();
             return;
         }
-        if !self.panel.listening && self.rules.needs_v19() && net.client.descriptor().is_some() {
+        if self.kind == WallKind::Artists && !self.listening_supported() {
+            self.order = BY_NAME;
+            self.filters_open = false;
+            self.filter_search = None;
+        }
+        if !self.listening_supported()
+            && self.rules.needs_v19()
+            && net.client.descriptor().is_some()
+        {
             self.failed = true;
             self.failed_for_hub = false;
             cx.notify();
@@ -2540,7 +2571,7 @@ fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Row>> {
                 soft: theme::soft(&soft_name),
                 no_cover: artist.image_id.is_none().then_some(soft_name),
                 artist_id: Some(artist.artist_id.into()),
-                plays: None,
+                plays: artist.play_count,
                 year: None,
             })))
         })
@@ -2632,7 +2663,7 @@ impl Wall {
                 layout.width != wall_width
                     || layout.shape != self.shape()
                     || layout.style != self.style
-                    || layout.plays != self.album_plays()
+                    || layout.plays != self.tile_plays()
             }
         };
         if relayout && self.total > 0 {
@@ -2642,7 +2673,7 @@ impl Wall {
                 &self.sections,
                 self.shape(),
                 self.style,
-                self.album_plays(),
+                self.tile_plays(),
             );
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
@@ -3260,7 +3291,7 @@ impl Wall {
             let (title, text) = away.blank();
             return Some(Blank::new(title, text));
         }
-        if self.failed && !self.panel.listening && self.rules.needs_v19() {
+        if self.failed && !self.listening_supported() && self.rules.needs_v19() {
             let mut blank = Blank::new(
                 "A newer hub is needed for these filters.",
                 "Clear the filters to browse this collection.",
@@ -3354,7 +3385,7 @@ impl Wall {
                 add(label, self.kind == kind, Choice::Collection(kind));
             }
         } else {
-            for order in self.kind.orders() {
+            for order in self.orders() {
                 add(
                     order.label.to_owned(),
                     *order == self.order,
@@ -3368,7 +3399,7 @@ impl Wall {
                     Choice::Display(style),
                 );
             }
-            items.insert(self.kind.orders().len(), MenuItem::Separator);
+            items.insert(self.orders().len(), MenuItem::Separator);
         }
         (items, choices)
     }
@@ -3458,7 +3489,7 @@ impl Wall {
             }),
             order: populated.then_some(self.order.label),
             filter: (self.available()
-                && self.kind != WallKind::Artists
+                && (self.kind != WallKind::Artists || self.listening_supported())
                 && (populated || active > 0 || self.filters_open))
                 .then_some((active, self.filters_open)),
             panel: self.controls(width, cx),
@@ -4979,6 +5010,62 @@ mod tests {
             w.library_revision == 2 && w.replacing.is_none()
         });
         wall.read_with(cx, |w, _| assert_eq!(w.revision, 1));
+    }
+
+    #[gpui::test]
+    fn artist_filters_follow_the_visit(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        assert!(cx.debug_bounds("library-filters").is_none());
+        wall.update(cx, |w, cx| {
+            assert_eq!(w.orders(), &[BY_NAME]);
+            w.panel.listening = true;
+            w.panel.artist_listening = true;
+            w.toggle_filters(cx);
+            w.panel.snap = true;
+        });
+        until(&wall, &fake, cx, |w| w.counts.values.len() == 8);
+        draw(&wall, &fake, 1, cx);
+        for label in ["Listening · Never played", "Total plays · 100 or more"] {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        assert!(cx.debug_bounds("Listening · Last 30 days").is_none());
+        wall.update(cx, |w, cx| {
+            w.edit(&Choice::Filter(Some(Rule::Plays(100))), cx);
+            w.edit(&Choice::Filter(Some(Rule::During(2024, None))), cx);
+            w.edit(&Choice::Order(BY_PLAYS), cx);
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        let visit = wall.update(cx, |w, cx| {
+            let visit = w.leave();
+            w.collection(WallKind::Albums, cx);
+            visit
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        wall.update(cx, |w, cx| w.restore(&visit, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        wall.read_with(cx, |w, _| {
+            assert_eq!(w.kind, WallKind::Artists);
+            assert!(w.filters_open && w.tile_plays());
+            assert_eq!(w.query().sort, SortKey::Plays);
+            assert!(matches!(
+                w.query().filter.map(|f| f.predicate),
+                Some(Predicate::PlayedDuring {
+                    year: 2024,
+                    month: None,
+                    at_least: Some(100)
+                })
+            ));
+        });
+        wall.update(cx, |w, cx| {
+            w.panel.artist_listening = false;
+            w.collection(WallKind::Artists, cx);
+            w.edit(&Choice::Order(BY_PLAYS), cx);
+            assert_eq!(w.order, BY_NAME);
+            assert!(!w.filters_open);
+        });
     }
 
     #[gpui::test]

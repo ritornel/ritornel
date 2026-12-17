@@ -321,7 +321,7 @@ impl Wall {
         let instant = std::mem::take(&mut self.panel.snap)
             || cx.reduce_motion()
             || !self.available()
-            || self.kind == WallKind::Artists;
+            || (self.kind == WallKind::Artists && !self.listening_supported());
         let a = self
             .panel
             .terms
@@ -404,10 +404,10 @@ impl Wall {
             let key = (self.counts.generation, rules);
             self.counts.pending.insert(key);
             let client = net.client.clone();
-            let sort = if kind == WallKind::Songs {
-                SortKey::Title
-            } else {
-                SortKey::Artist
+            let sort = match kind {
+                WallKind::Artists => SortKey::Name,
+                WallKind::Albums => SortKey::Artist,
+                WallKind::Songs => SortKey::Title,
             };
             let read = net
                 .rt()
@@ -488,7 +488,7 @@ impl Wall {
                             .ml(px(self.style.side() + 16.))
                             .child(if artists { "Artist" } else { "Album" }),
                     )
-                    .when(self.album_plays(), |h| {
+                    .when(self.tile_plays(), |h| {
                         h.child(div().w(px(96.)).text_right().child("Plays"))
                     })
                     .child(div().w(px(76.)).pr(px(12.)).text_right().child(if artists {
@@ -521,6 +521,7 @@ pub(super) struct Panel {
     pub(super) snap: bool,
     veil: motion::Slide,
     pub(super) listening: bool,
+    pub(super) artist_listening: bool,
 }
 
 impl Panel {
