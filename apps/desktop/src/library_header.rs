@@ -55,7 +55,7 @@ pub(crate) struct Header {
     pub enabled: bool,
     pub count: Option<String>,
     pub order: Option<&'static str>,
-    pub filter: Option<&'static str>,
+    pub filter: Option<(usize, bool)>,
     pub panel: Option<AnyElement>,
     pub gutter: f32,
 }
@@ -118,17 +118,21 @@ impl Header {
                         .child(crate::icons::icon("chevron", 12., theme::dim())),
                 )
             })
-            .when_some(self.filter, |bar, label| {
+            .when_some(self.filter, |bar, (count, open)| {
+                let label = if count == 0 {
+                    "Filters".to_string()
+                } else {
+                    format!("Filters {count}")
+                };
                 bar.child(
-                    button(HeaderMenu::Filters, label)
+                    button(HeaderMenu::Filters, "Filters")
+                        .aria_label(label.clone())
                         .h(px(32.))
                         .ml(px(8.))
                         .mr(px(-8.))
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .when(self.panel.is_some() || label != "Filters", |b| {
-                            b.bg(theme::fill())
-                        })
+                        .when(open || count > 0, |b| b.bg(theme::fill()))
                         .child(label),
                 )
             });

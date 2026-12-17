@@ -2898,12 +2898,12 @@ mod scrub_isolation_tests {
                 let Page::Library { visit, detour } = s.pages.current() else {
                     unreachable!("in Library")
                 };
-                (visit.kind, visit.release, *detour)
+                (visit.kind, visit.rules.release, *detour)
             })
         };
         let albums = Choice::Collection(WallKind::Albums);
         choose(albums, cx);
-        choose(Choice::Filter(Some(Single)), cx);
+        choose(Choice::Filter(Some(crate::wall::Rule::Type(Single))), cx);
         wall.update(cx, |w, _| w.top = 400.);
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         shell.update(cx, |s, cx| s.go(Tab::Library, cx));
