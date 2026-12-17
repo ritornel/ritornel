@@ -48,7 +48,7 @@ impl Style {
     pub(crate) fn max_side(self) -> f32 {
         match self {
             Self::Grid => 192.,
-            Self::CompactGrid => 136.,
+            Self::CompactGrid => 128.,
             _ => self.side(),
         }
     }
@@ -174,7 +174,8 @@ pub(crate) fn layout(
     let side = if list {
         side
     } else {
-        let fit = (room + 22.) / columns as f32 - 22.;
+        // Aim for the same gap as between rows, leaving at least GAP_X.
+        let fit = (room + GAP_Y) / columns as f32 - GAP_Y;
         fit.floor().clamp(side, style.max_side())
     };
     let row_height = if list {
@@ -441,10 +442,19 @@ mod tests {
 
     #[test]
     fn spare_grid_space_goes_to_the_artwork() {
-        for width in [760., 1040., 1320., 1580.] {
-            let wall = layout(width, 24, &[], Shape::Plain, Style::Grid, true);
-            assert!(wall.side >= TILE && wall.side <= Style::Grid.max_side());
-            assert!(wall.gap >= GAP_X && wall.gap < 24.);
+        for (width, shape, style) in [
+            (760., Shape::Plain, Style::Grid),
+            (1040., Shape::Lettered, Style::CompactGrid),
+            (1320., Shape::Plain, Style::Grid),
+            (1580., Shape::Lettered, Style::Grid),
+            (3500., Shape::Plain, Style::Grid),
+        ] {
+            let wall = layout(width, 24, &[], shape, style, true);
+            assert!(wall.side >= style.side() && wall.side <= style.max_side());
+            assert!(wall.gap >= GAP_X);
+            if wall.side < style.max_side() {
+                assert!(wall.gap < GAP_Y + 2.);
+            }
             let last = wall
                 .origin_of(wall.columns - 1)
                 .unwrap_or_else(|| unreachable!());
