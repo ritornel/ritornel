@@ -1,5 +1,6 @@
-//! Desktop controls shared with the gallery ("Controls" in docs/internals/desktop.md).
-//! Buttons live in `button.rs`.
+//! Shared main window controls ("Controls" in docs/internals/desktop.md).
+//! Buttons live in `button.rs`. The desktop app keeps its Settings controls
+//! in `settings/controls.rs`.
 
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, InteractiveElement, ParentElement, Role as A11yRole,
@@ -370,12 +371,13 @@ mod tests {
                         }))
                         .child(label)
                 };
+                let albums = tab(0, "Albums");
+                assert_eq!(albums.a11y_role(), Some(A11yRole::Tab));
                 let tabs = div()
                     .id("tabs")
                     .role(A11yRole::TabList)
-                    .child(tab(0, "Albums"))
+                    .child(albums)
                     .child(tab(1, "Artists"));
-                assert_eq!(tabs.a11y_role(), Some(A11yRole::TabList));
                 div()
                     .id("controls-host")
                     .track_focus(&self.focus)

@@ -47,10 +47,6 @@ const HEADER_GAP: f32 = 16.;
 const COLLAPSE: f32 = HEADER - HEADER_GAP - STRIP;
 const TITLE_WIDTH_FRACTION: f32 = 0.036;
 
-fn header_height(top: f32) -> f32 {
-    STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
-}
-
 const FOOT: f32 = 48.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
@@ -61,6 +57,11 @@ const PAGES_IN_FLIGHT: usize = 4;
 /// an error is asked a few times a minute, not once a frame.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(30);
+
+fn header_height(top: f32) -> f32 {
+    STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
+}
+
 /// Decoded covers kept, in bytes of pixels. GPUI's sprite atlas holds a
 /// second copy of each on the GPU. `RITORNEL_GPUI_COVER_MB` overrides it,
 /// for measuring.
@@ -2991,7 +2992,8 @@ impl Wall {
                 bar.child(
                     HeaderMenu::Order
                         .button(self.order.label, self.header_menu, cx)
-                        .w(px(124.))
+                        .min_w(px(124.))
+                        .whitespace_nowrap()
                         .justify_end()
                         .ml(px(12.))
                         .mr(px(-8.))
@@ -3576,7 +3578,7 @@ mod tests {
         }
     }
 
-    use gpui::AppContext as _;
+    use gpui::{AppContext as _, VisualContext as _};
     use std::sync::atomic::Ordering;
 
     /// A wall in a window, reading through `net`, alongside its `Link` entity.
@@ -4289,6 +4291,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_the_open_menu_reports_expanded(cx: &mut gpui::TestAppContext) {
+        use gpui::Element as _;
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |_, cx| {
+            for menu in [HeaderMenu::Collection, HeaderMenu::Order] {
+                for open in [None, Some(HeaderMenu::Collection), Some(HeaderMenu::Order)] {
+                    let button = menu.button("Menu", open, cx);
+                    let mut node = Default::default();
+                    button.write_a11y_info(&mut node);
+                    assert_eq!(node.is_expanded(), Some(open == Some(menu)));
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
     fn header_keeps_focus_and_blocks_the_tiles_beneath_it(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -4352,8 +4371,9 @@ mod tests {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        cx.simulate_window_resize(cx.window_handle(), size(px(1100.), px(740.)));
         draw(&wall, &fake, 1, cx);
-        wall.update(cx, |w, _| {
+        let first = wall.update(cx, |w, _| {
             let first = w
                 .layout
                 .as_ref()
@@ -4363,6 +4383,15 @@ mod tests {
             let anchor = w.anchor().unwrap_or_else(|| unreachable!("second line"));
             assert_eq!(anchor.index, first);
             assert_eq!(anchor.screen, STRIP + layout::GAP_Y);
+            first
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(740.)));
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |w, _| {
+            let art = w
+                .art_bounds(first)
+                .unwrap_or_else(|| unreachable!("visible tile"));
+            assert_eq!(art.origin.y, px(TITLE_BAR + STRIP + layout::GAP_Y));
         });
     }
 
