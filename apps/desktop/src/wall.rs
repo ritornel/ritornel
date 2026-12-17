@@ -924,8 +924,7 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
-        self.panel.listening = false;
-        self.panel.artist_listening = false;
+        self.panel.lists.clear();
         self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
@@ -961,7 +960,11 @@ impl Wall {
         self.net = Some(net);
         self.update_support();
         let changed = previous != self.listening_supported();
-        if changed && (self.rules.needs_v19() || self.kind == WallKind::Artists) {
+        if changed
+            && (self.rules.needs_listening()
+                || (self.kind == WallKind::Artists
+                    && (self.order == BY_PLAYS || self.filters_open)))
+        {
             self.forget_asks();
             self.open = false;
             self.try_again(cx);
@@ -1094,24 +1097,15 @@ impl Wall {
         let Some(desc) = self.net.as_ref().and_then(|net| net.client.descriptor()) else {
             return;
         };
-        if desc.server.role != ServerRole::Satellite || desc.hub_contract_version.is_some() {
-            self.panel.artist_listening = desc.server.lists.iter().any(|list| {
-                list.kind == ritornel_contract::ListKind::Artists
-                    && list.sorts.contains(&SortKey::Plays)
-                    && list
-                        .predicates
-                        .contains(&ritornel_contract::PredicateName::PlayedDuring)
-            });
-        }
-        self.panel.note_version(
+        self.panel.note_lists(
             desc.server.role,
-            desc.server.contract_version,
             desc.hub_contract_version,
+            desc.server.lists,
         );
     }
 
     fn listening_supported(&self) -> bool {
-        self.panel.listening && (self.kind != WallKind::Artists || self.panel.artist_listening)
+        self.panel.supports_listening(self.kind)
     }
 
     fn orders(&self) -> &'static [Order] {
@@ -2234,15 +2228,14 @@ impl Wall {
         }
         if self.kind == WallKind::Artists
             && !self.listening_supported()
-            && net.client.descriptor().is_some()
+            && !self.panel.lists.is_empty()
         {
             self.order = BY_NAME;
             self.filters_open = false;
             self.filter_search = None;
         }
         if !self.listening_supported()
-            && self.rules.needs_v19()
-            && net.client.descriptor().is_some()
+            && self.rules.needs_listening()
         {
             self.failed = true;
             self.failed_for_hub = false;
@@ -3298,7 +3291,7 @@ impl Wall {
             let (title, text) = away.blank();
             return Some(Blank::new(title, text));
         }
-        if self.failed && !self.listening_supported() && self.rules.needs_v19() {
+        if self.failed && !self.listening_supported() && self.rules.needs_listening() {
             let mut blank = Blank::new(
                 "A newer hub is needed for these filters.",
                 "Clear the filters to browse this collection.",
@@ -5028,8 +5021,7 @@ mod tests {
         assert!(cx.debug_bounds("library-filters").is_none());
         wall.update(cx, |w, cx| {
             assert_eq!(w.orders(), &[BY_NAME]);
-            w.panel.listening = true;
-            w.panel.artist_listening = true;
+            w.panel.lists = ritornel_contract::ListSupport::all();
             w.toggle_filters(cx);
             w.panel.snap = true;
         });
@@ -5070,7 +5062,7 @@ mod tests {
         wall.update(cx, |w, cx| {
             w.reveal(Id::from_bytes([12; 16]), cx);
             assert!(w.visit().all_artists());
-            w.panel.artist_listening = false;
+            w.panel.lists = ritornel_contract::ListSupport::for_version(18);
             w.collection(WallKind::Artists, cx);
             w.edit(&Choice::Order(BY_PLAYS), cx);
             assert_eq!(w.order, BY_NAME);
@@ -5084,7 +5076,7 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         wall.update(cx, |w, cx| {
             w.collection(WallKind::Albums, cx);
-            w.panel.note_version(ServerRole::Satellite, 19, Some(19));
+            w.panel.lists = ritornel_contract::ListSupport::all();
             w.toggle_filters(cx);
         });
         until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 12);

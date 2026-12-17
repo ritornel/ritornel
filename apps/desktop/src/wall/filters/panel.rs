@@ -4,7 +4,7 @@ use super::*;
 impl Group {
     fn name(self, wall: &Wall) -> &'static str {
         match self {
-            Listening if !wall.panel.listening => "Recently played",
+            Listening if !wall.listening_supported() => "Recently played",
             Listening => "Listening",
             Count if wall.rules.choice(Period).is_some() => "Plays in period",
             Count => "Total plays",
@@ -35,7 +35,7 @@ impl Group {
         let decade = wall.panel.decade;
         let mut choices = match self {
             Listening if wall.kind == WallKind::Artists => vec![Heard(true), Heard(false)],
-            Listening if !wall.panel.listening => {
+            Listening if !wall.listening_supported() => {
                 vec![Played(7), Played(30), Played(365), Played(90), Played(180)]
             }
             Listening => vec![
@@ -130,7 +130,7 @@ impl Wall {
         GROUPS
             .into_iter()
             .filter(|g| self.kind != WallKind::Artists || matches!(g, Listening | Count | Period))
-            .filter(|g| self.panel.listening || !matches!(g, Count | Period | Year))
+            .filter(|g| self.listening_supported() || !matches!(g, Count | Period | Year))
     }
 
     fn matches(&self, cx: &gpui::App) -> Vec<(Group, Vec<Rule>)> {
@@ -165,7 +165,7 @@ impl Wall {
         if self.filter_search.is_none() {
             let quick: &[Group] = if self.kind == WallKind::Artists {
                 &[Listening, Count, Period]
-            } else if self.panel.listening {
+            } else if self.listening_supported() {
                 &[Listening, Count, Period, Year]
             } else {
                 &LEGACY
@@ -812,7 +812,7 @@ impl Wall {
                         .child("All filters")
                         .on_click(cx.listener(|wall, _, window, cx| {
                             wall.reveal_group(
-                                if wall.panel.listening {
+                                if wall.listening_supported() {
                                     Listening
                                 } else {
                                     Kind

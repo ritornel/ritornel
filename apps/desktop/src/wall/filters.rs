@@ -3,6 +3,7 @@ use super::*;
 use crate::icons::icon;
 use crate::library_header::{tint, tinted_text};
 use ritornel_contract::ArtistId;
+use ritornel_contract::{ListKind, ListSupport, PredicateName};
 mod motion;
 mod panel;
 use crate::input::{Field, FieldEvent};
@@ -169,7 +170,7 @@ impl Rules {
         self.active()
             .any(|r| matches!(r, Plays(_) | During(..) | Heard(_)))
     }
-    pub(super) fn needs_v19(self) -> bool {
+    pub(super) fn needs_listening(self) -> bool {
         self.shows_plays() || self.choice(Year).is_some()
     }
     pub(super) fn live(self) -> bool {
@@ -516,18 +517,34 @@ pub(super) struct Panel {
     pub(super) pending: Option<Instant>,
     pub(super) snap: bool,
     veil: motion::Slide,
-    pub(super) listening: bool,
-    pub(super) artist_listening: bool,
+    pub(super) lists: Vec<ListSupport>,
 }
 
 impl Panel {
-    /// A missing hub version during a disconnect says nothing about its filters.
-    pub(super) fn note_version(&mut self, role: ServerRole, version: u32, hub: Option<u32>) {
-        if version < 19 || role != ServerRole::Satellite {
-            self.listening = version >= 19;
-        } else if let Some(hub) = hub {
-            self.listening = hub >= 19;
+    // Keep the last known capabilities while a satellite is disconnected.
+    pub(super) fn note_lists(
+        &mut self,
+        role: ServerRole,
+        hub: Option<u32>,
+        lists: Vec<ListSupport>,
+    ) {
+        if role != ServerRole::Satellite || hub.is_some() {
+            self.lists = lists;
         }
+    }
+
+    pub(super) fn supports_listening(&self, kind: WallKind) -> bool {
+        let kind = match kind {
+            WallKind::Artists => ListKind::Artists,
+            WallKind::Albums => ListKind::Albums,
+            WallKind::Songs => ListKind::Tracks,
+        };
+        self.lists.iter().any(|list| {
+            list.kind == kind
+                && list.sorts.contains(&SortKey::Plays)
+                && list.predicates.contains(&PredicateName::Plays)
+                && list.predicates.contains(&PredicateName::PlayedDuring)
+        })
     }
 }
 
@@ -545,8 +562,11 @@ mod tests {
             (19, Some(18), false),
             (18, Some(19), false),
         ] {
-            panel.note_version(ServerRole::Satellite, satellite, hub);
-            assert_eq!(panel.listening, enabled);
+            let role = ServerRole::Satellite;
+            panel.note_lists(role, hub, ListSupport::for_server(role, satellite, hub));
+            for kind in WallKind::ALL {
+                assert_eq!(panel.supports_listening(kind), enabled);
+            }
         }
     }
 
