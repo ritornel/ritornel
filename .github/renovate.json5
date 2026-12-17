@@ -52,9 +52,6 @@
         // windows-sys 0.61.
         "windows",
         "windows-sys",
-        // Only ritornel-contract's tests use syn, while serde_derive, ts-rs
-        // and schemars build syn 2.
-        "syn",
         // Each wants a change of its own: rusqlite moves the bundled SQLite
         // under every library and history write, and lofty changes the tags
         // written to the files sent to devices.
