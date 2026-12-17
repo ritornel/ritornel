@@ -72,7 +72,7 @@ pub(crate) struct Header {
     pub filter: Option<(usize, bool)>,
     pub panel: Option<AnyElement>,
     pub gutter: f32,
-    pub pinned: f32,
+    pub scroll_start: f32,
 }
 
 impl Header {
@@ -82,12 +82,11 @@ impl Header {
         top: f32,
         button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
     ) -> AnyElement {
-        let top = top.max(self.pinned);
+        let top = top.max(self.scroll_start);
         let compact = (top / COLLAPSE).clamp(0., 1.);
-        let count_opacity = 1. - compact + self.pinned / COLLAPSE;
+        let count_opacity = 1. - compact + self.scroll_start / COLLAPSE;
         let edge = self.gutter;
         let title = self.title;
-
         let heading =
             crate::tracked::tracked(title, 40., 48., FontWeight::SEMIBOLD, theme::ink(), -0.03)
                 .toward(24., -0.02, compact);

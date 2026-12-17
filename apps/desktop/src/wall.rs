@@ -628,8 +628,10 @@ pub(crate) struct Wall {
     pub covers: Cache,
     wants: Option<watch::Sender<Arc<Wants>>>,
     pub loader: Arc<Mutex<LoaderCounts>>,
-    /// Distance from the expanded header, including the part collapsed
-    /// by opening Filters. Anchors and jumps share this coordinate system.
+    /// Measured from the expanded header. Opening Filters moves the minimum
+    /// offset (scroll_start) from zero to COLLAPSE. At the top we follow that
+    /// minimum. Further down the offset already includes the collapse, so
+    /// keeping it unchanged holds the same row against the moving panel.
     pub top: f32,
     layout: Option<Layout>,
     pub motion: Motion,
@@ -2588,16 +2590,6 @@ impl Render for Wall {
 }
 
 impl Wall {
-    // Keep counts and years within reading distance of their names.
-    fn results_width(&self, width: f32) -> f32 {
-        let room = width - 2. * gutter(width);
-        if self.style.list() && self.kind != WallKind::Songs {
-            room.min(1040_f32.max((room * 2. / 3.).round()))
-        } else {
-            room
-        }
-    }
-
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let started = Instant::now();
         self.frame += 1;
@@ -2653,7 +2645,7 @@ impl Wall {
 
         let gutter = gutter(width);
         self.gutter = gutter;
-        let wall_width = self.results_width(width);
+        let wall_width = width - 2. * gutter;
         let relayout = match &self.layout {
             None => true,
             Some(layout) => {
@@ -3031,12 +3023,12 @@ impl Wall {
             }
             // A thin bar while the wall moves, as the system's overlay scroller has it.
             if moving || self.fling.is_some() {
-                let floor = self.scroll_start();
-                let total = self.content_height() - floor;
-                let start = header_height(top.max(floor)) + self.panel_height() + 4.;
+                let minimum = self.scroll_start();
+                let total = self.content_height() - minimum;
+                let start = header_height(top.max(minimum)) + self.panel_height() + 4.;
                 let track = (viewport - start - 4.).max(0.);
                 let length = (viewport / total * track).max(36.);
-                let at = start + (top - floor) / (total - viewport).max(1.) * (track - length);
+                let at = start + (top - minimum) / (total - viewport).max(1.) * (track - length);
                 children.push(
                     div()
                         .absolute()
@@ -3476,7 +3468,7 @@ impl Wall {
                 .then_some((active, self.filters_open)),
             panel: self.controls(width, cx),
             gutter: gutter(width),
-            pinned: self.scroll_start(),
+            scroll_start: self.scroll_start(),
         }
         .render(rail, top, |menu, label| {
             menu.button(
@@ -3652,24 +3644,24 @@ fn tile(
     if ring > 0. && !away {
         art = art.child(crate::marks::artwork_ring(radius, ring));
     }
-    let mut title = row.title.clone();
     // Keep a single unbroken word from leaving its last letter on a line
     // of its own. Scripts without spaces still use their own line breaks.
     let wrap = !style.list()
         && !row.round
         && (!row.title.is_ascii() || row.title.contains(char::is_whitespace));
-    if wrap
-        && let Some(lines) = crate::record::balanced(
-            &title,
+    let title = if wrap {
+        crate::record::balanced(
+            &row.title,
             layout.side,
             NAME_SIZE,
             FontWeight::MEDIUM.0,
             DISPLAY_FONT,
             window,
         )
-    {
-        title = lines.into();
+    } else {
+        None
     }
+    .map_or_else(|| row.title.clone(), Into::into);
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
     div()
@@ -4946,6 +4938,24 @@ mod tests {
                 original.anchor.map(|a| a.subject)
             );
         });
+    }
+
+    #[gpui::test]
+    fn list_uses_the_same_width_as_the_grid(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        for style in [Style::Grid, Style::List, Style::CompactList] {
+            wall.update(cx, |w, cx| w.edit(&Choice::Display(style), cx));
+            draw(&wall, &fake, 1, cx);
+            wall.read_with(cx, |w, _| {
+                let layout = w.layout.as_ref().unwrap_or_else(|| unreachable!());
+                assert_eq!(layout.style, style);
+                assert_eq!((w.gutter, layout.width), (40., 1320.));
+            });
+        }
     }
 
     #[gpui::test]

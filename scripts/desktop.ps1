@@ -211,6 +211,7 @@ switch ($Command) {
             New-Item -ItemType Directory -Force $stage | Out-Null
             $desktopPayload = Join-Path $stage 'Ritornel.exe'
             $serverPayload = Join-Path $stage 'ritornel-server.exe'
+            Copy-Item -LiteralPath "$app\fonts\OFL.txt" -Destination (Join-Path $stage 'InterTight-OFL.txt')
             Copy-Item -LiteralPath $gpui -Destination $desktopPayload
             Move-Item -LiteralPath $saved -Destination $serverPayload
             python "$root\scripts\check-shipped-server.py" $serverPayload --desktop $desktopPayload

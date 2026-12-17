@@ -273,8 +273,9 @@ impl Wall {
             || self.order.key == SortKey::Plays
             || self.filters_open
     }
+
     pub(super) fn scroll_start(&self) -> f32 {
-        self.panel.pin.value
+        self.panel.scroll_start.value
     }
 
     pub(super) fn panel_height(&self) -> f32 {
@@ -322,19 +323,16 @@ impl Wall {
             || cx.reduce_motion()
             || !self.available()
             || (self.kind == WallKind::Artists && !self.listening_supported());
-        let a = self
+        let terms_moving = self
             .panel
             .terms
             .advance(if terms { TERMS } else { 0. }, now, instant);
-        let b = self.panel.body.advance(target, now, instant);
-        // The drawer consumes the first part of the scroll range. Follow
-        // its edge at rest, but leave a scrolled row at the same offset
-        // below the controls. A restored visit already has its own offset.
+        let body_moving = self.panel.body.advance(target, now, instant);
         let at_start = self.top <= self.scroll_start();
-        let pinning = self
-            .panel
-            .pin
-            .advance(if target > 0. { COLLAPSE } else { 0. }, now, instant);
+        let collapsing =
+            self.panel
+                .scroll_start
+                .advance(if target > 0. { COLLAPSE } else { 0. }, now, instant);
         if at_start && !snap {
             self.top = self.scroll_start();
         }
@@ -351,7 +349,7 @@ impl Wall {
                 window.request_animation_frame();
             }
         }
-        if a || b || pinning || dim {
+        if terms_moving || body_moving || collapsing || dim {
             window.request_animation_frame();
         }
     }
@@ -483,8 +481,7 @@ impl Wall {
                 let artists = self.kind == WallKind::Artists;
                 div()
                     .h(px(songs::HEAD))
-                    .ml(px(edge))
-                    .w(px(self.results_width(width)))
+                    .px(px(edge))
                     .flex()
                     .items_center()
                     .gap(px(LIST_GAP))
@@ -517,7 +514,7 @@ impl Wall {
 #[derive(Default)]
 pub(super) struct Panel {
     body: motion::Slide,
-    pin: motion::Slide,
+    scroll_start: motion::Slide,
     terms: motion::Slide,
     group: Group,
     names: HashMap<ArtistId, String>,

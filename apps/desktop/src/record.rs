@@ -306,19 +306,19 @@ pub(crate) fn balanced(
                 .width,
         )
     };
-    let words: Vec<&str> = title.split(' ').collect();
     let length = measure(title);
-    let broken = if words.len() < 2 || length <= width || length > 2. * width + size {
+    let broken = if length <= width || length > 2. * width + size {
         None
     } else {
-        (1..words.len())
-            .filter_map(|at| {
-                let (first, last) = (words.get(..at)?.join(" "), words.get(at..)?.join(" "));
-                let longer = measure(&first).max(measure(&last));
-                (longer <= width).then_some((longer, format!("{first}\n{last}")))
+        title
+            .match_indices(' ')
+            .filter_map(|(at, _)| {
+                let (first, last) = (title.get(..at)?, title.get(at + 1..)?);
+                let longer = measure(first).max(measure(last));
+                (longer <= width).then_some((longer, first, last))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, broken)| broken)
+            .map(|(_, first, last)| format!("{first}\n{last}"))
     };
     BROKEN.with(|cache| cache_broken(&mut cache.borrow_mut(), key, broken.clone()));
     broken
