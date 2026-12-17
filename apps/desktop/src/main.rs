@@ -26,6 +26,7 @@ mod icons;
 mod input;
 mod layout;
 mod lean;
+mod library_header;
 mod link;
 mod logs;
 mod measure;

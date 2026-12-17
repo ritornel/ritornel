@@ -1491,6 +1491,7 @@ impl Render for Artist {
         let banner = Banner {
             title: self.name.clone(),
             facts,
+            release: None,
             up_label: "Artists".into(),
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
             backdrop: self.banner_blur.clone(),
