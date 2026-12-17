@@ -90,7 +90,6 @@ A button's other states are the builder's:
 
 The main window's pages share their other controls and surfaces, so each is drawn in one place:
 
-- **Segmented control (`controls::segmented`):** The gallery shows its choices side by side on `fill`, 28 points tall, the one chosen on `raised` in the ink at weight 600, the others in `dim` at weight 500.
 - **Pop-up button (`controls::pop_up`):** Its choice on `fill` at weight 600, a fixed width so it does not change size with the choice, and an accent chevron at its right.
 - **Page title (`controls::page_title`):** 30 points on a line of 42, bold, tracked −0.022 em, for History and the pages that have no content yet (`blank.rs`).
 - **Notice box (`controls::notice`):** What waits on you (`Need`) or went wrong (`Fail`) on its page, on the status's tint, 680 points wide at most: what it is, after a dot; since when and what to do about it; and a compact button that does it, if one can, or several ways out side by side (`controls::notice_with`). Its words are in `ink` and `dim` and its dot in the status's text form, since amber's own mark would not show on its tint. An album, an artist or the history that could not be read says so in one (`problem::Problem`): since the first failure in a row, the last one's reason, and Try again, which is busy while the page is read again. A page already read stays as it was.

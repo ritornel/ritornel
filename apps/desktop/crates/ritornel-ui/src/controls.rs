@@ -1,76 +1,16 @@
 //! Desktop controls shared with the gallery ("Controls" in docs/internals/desktop.md).
-//! The gallery also exercises the segmented control. Buttons live in `button.rs`.
+//! Buttons live in `button.rs`.
 
 use gpui::{
-    App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, KeyDownEvent,
-    ParentElement, Role as A11yRole, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    App, ClickEvent, ElementId, FontWeight, InteractiveElement, ParentElement, Role as A11yRole,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use crate::InteractiveExt as _;
 use crate::button::Button;
 use crate::marks::{Mark, SAID};
 use crate::theme::{self, Status};
 use crate::tracked::{Tracked, tracked};
-use crate::{InteractiveExt as _, step_focus};
-
-/// A segmented control: its choices side by side on `fill`, the one chosen
-/// raised on a card of its own. Each choice is named by its label within
-/// the control's `id`, and a click on one hands its place in `choices` to
-/// `on_choose`.
-pub fn segmented<V: 'static>(
-    id: impl Into<ElementId>,
-    choices: &[(&'static str, bool)],
-    cx: &Context<V>,
-    on_choose: impl Fn(&mut V, usize, &mut Context<V>) + Clone + 'static,
-) -> Stateful<gpui::Div> {
-    let id = id.into();
-    let scope = id.to_string();
-    let count = choices.len();
-    let segments = choices.iter().enumerate().map(|(at, &(label, on))| {
-        let choose = on_choose.clone();
-        let arrow_choose = on_choose.clone();
-        let selector = format!("{scope}-{label}");
-        let base = div()
-            .id(label)
-            .debug_selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .h(px(28.))
-            .px(px(13.))
-            .rounded(px(8.))
-            .whitespace_nowrap()
-            .keyboard_tab(label, on, theme::focus_ring())
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if let Some(next) = step_focus(&event.keystroke, at, count, true, window, cx) {
-                    arrow_choose(view, next, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_click(cx.listener(move |view, _, _, cx| choose(view, at, cx)));
-        if on {
-            base.bg(theme::raised())
-                .text_color(theme::ink())
-                .font_weight(FontWeight(600.))
-                .shadow(vec![theme::css_shadow(1., 3., gpui::rgba(0x00000024))])
-                .child(label)
-        } else {
-            base.text_color(theme::dim())
-                .font_weight(FontWeight(500.))
-                .hover(theme::hovered_ink)
-                .active(theme::pressed)
-                .child(label)
-        }
-    });
-    div()
-        .id(id)
-        .role(A11yRole::TabList)
-        .flex()
-        .p(px(2.))
-        .rounded(px(10.))
-        .bg(theme::fill())
-        .text_size(px(13.))
-        .children(segments)
-}
 
 /// A pop-up button: its choice on `fill`, `width` wide so that it does not
 /// change size with the choice, and the chevron at its right in the accent,
@@ -247,32 +187,30 @@ pub fn toggle(
 
 #[cfg(test)]
 mod tests {
-    use gpui::{IntoElement, Modifiers, Render, VisualContext as _, size};
+    use gpui::{Context, IntoElement, Modifiers, Render, VisualContext as _, size};
 
     use super::*;
 
+    #[derive(Default)]
     struct Host {
-        chosen: usize,
+        opened: bool,
     }
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let choices = [("Artists", self.chosen == 0), ("Albums", self.chosen == 1)];
             div()
                 .flex()
                 .flex_col()
-                .child(segmented(
-                    "kinds",
-                    &choices,
-                    cx,
-                    |host: &mut Self, at, cx| {
-                        host.chosen = at;
-                        cx.notify();
-                    },
-                ))
                 .child(
-                    pop_up("sort", "Recently added", 141., |_, _, _| {})
-                        .debug_selector(|| "pop-up".into()),
+                    pop_up(
+                        "sort",
+                        "Recently added",
+                        141.,
+                        cx.listener(|host, _, _, _| {
+                            host.opened = true;
+                        }),
+                    )
+                    .debug_selector(|| "pop-up".into()),
                 )
                 .child(
                     div()
@@ -283,18 +221,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_segment_clicked_is_chosen_and_a_pop_up_keeps_its_width(cx: &mut gpui::TestAppContext) {
-        let (host, cx) = cx.add_window_view(|_, _| Host { chosen: 0 });
+    fn pop_up_keeps_its_width(cx: &mut gpui::TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_, _| Host::default());
         cx.simulate_window_resize(cx.window_handle(), size(px(600.), px(400.)));
         assert!(cx.refresh().is_ok());
 
-        let albums = cx.debug_bounds("kinds-Albums");
-        assert!(albums.is_some(), "the Albums segment is drawn");
-        if let Some(albums) = albums {
-            assert_eq!(albums.size.height, px(28.));
-            cx.simulate_click(albums.center(), Modifiers::none());
-        }
-        assert_eq!(host.read_with(cx, |host, _| host.chosen), 1);
+        let popup = cx
+            .debug_bounds("pop-up")
+            .unwrap_or_else(|| unreachable!("pop-up"));
+        cx.simulate_click(popup.center(), Modifiers::none());
+        assert!(host.read_with(cx, |host, _| host.opened));
 
         assert_eq!(
             cx.debug_bounds("pop-up").map(|bounds| bounds.size),
@@ -419,16 +355,27 @@ mod tests {
         impl Render for ControlsHost {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let slider = Rc::clone(&self.slider);
-                let seg = segmented(
-                    "seg",
-                    &[("Albums", self.tab == 0), ("Artists", self.tab == 1)],
-                    cx,
-                    |h, choice, cx| {
-                        h.tab = choice;
-                        cx.notify();
-                    },
-                );
-                assert_eq!(seg.a11y_role(), Some(A11yRole::TabList));
+                let tab = |at, label: &'static str| {
+                    div()
+                        .id(label)
+                        .keyboard_tab(label, self.tab == at, theme::focus_ring())
+                        .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                            if let Some(next) =
+                                crate::step_focus(&event.keystroke, at, 2, true, window, cx)
+                            {
+                                host.tab = next;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(label)
+                };
+                let tabs = div()
+                    .id("tabs")
+                    .role(A11yRole::TabList)
+                    .child(tab(0, "Albums"))
+                    .child(tab(1, "Artists"));
+                assert_eq!(tabs.a11y_role(), Some(A11yRole::TabList));
                 div()
                     .id("controls-host")
                     .track_focus(&self.focus)
@@ -438,7 +385,7 @@ mod tests {
                             cx.stop_propagation();
                         }
                     })
-                    .child(seg)
+                    .child(tabs)
                     .child(toggle(
                         "sw",
                         "Auto",
@@ -496,7 +443,7 @@ mod tests {
             cx.run_until_parked();
         };
 
-        // Tab -> first segment -> Right arrow moves selection & focus to "Artists".
+        // Tab -> first tab -> Right arrow moves selection & focus to "Artists".
         press(cx, "tab");
         press(cx, "right");
         assert_eq!(host.read_with(cx, |h, _| h.tab), 1);
