@@ -11402,7 +11402,8 @@ export type TrackFound = {
    */
   track?: number,
   /**
-   * The year of its release.
+   * The year of this edition. A grouped album's release filter uses the
+   * first release year of the group, which can differ from this value.
    */
   year?: number,
   /**
@@ -11512,7 +11513,8 @@ export type TrackRow = {
    */
   track?: number,
   /**
-   * The year of its release.
+   * The year of this edition. A grouped album's release filter uses the
+   * first release year of the group, which can differ from this value.
    */
   year?: number,
   /**

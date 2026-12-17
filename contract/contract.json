@@ -11117,7 +11117,7 @@
               "x-ritornel-since": 19
             },
             {
-              "description": "The displayed release year in an inclusive range. Unknown years do not match.",
+              "description": "The album tile's year in an inclusive range, for albums and their tracks. A group uses its first year. Editions shown separately use their own. Unknown years do not match.",
               "properties": {
                 "fromYear": {
                   "description": "First year, 1 through 9999.",
@@ -15186,7 +15186,7 @@
               "x-ritornel-id-prefix": "track"
             },
             "year": {
-              "description": "The year of its release.",
+              "description": "The year of this edition. A grouped album's release filter uses the first release year of the group, which can differ from this value.",
               "format": "int64",
               "type": "integer"
             }
@@ -15301,7 +15301,7 @@
               "x-ritornel-id-prefix": "track"
             },
             "year": {
-              "description": "The year of its release.",
+              "description": "The year of this edition. A grouped album's release filter uses the first release year of the group, which can differ from this value.",
               "format": "int64",
               "type": "integer"
             }
@@ -20162,7 +20162,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "The displayed release year in an inclusive range. Unknown years do not match.",
+              "description": "The album tile's year in an inclusive range, for albums and their tracks. A group uses its first year. Editions shown separately use their own. Unknown years do not match.",
               "properties": {
                 "fromYear": {
                   "description": "First year, 1 through 9999.",

@@ -223,7 +223,9 @@ pub enum Predicate {
         #[cfg_attr(test, ts(optional))]
         at_least: Option<u32>,
     },
-    /// The displayed release year in an inclusive range. Unknown years do not match.
+    /// The album tile's year in an inclusive range, for albums and their tracks.
+    /// A group uses its first year. Editions shown separately use their own.
+    /// Unknown years do not match.
     #[cfg_attr(test, schemars(extend("x-ritornel-since" = 19)))]
     Released {
         /// First year, 1 through 9999.
@@ -1065,7 +1067,8 @@ pub struct TrackRow {
     /// Its track number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<i64>,
-    /// The year of its release.
+    /// The year of this edition. A grouped album's release filter uses the
+    /// first release year of the group, which can differ from this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<i64>,
     /// How long it is.
@@ -1148,6 +1151,19 @@ mod tests {
 
     fn id(byte: u8) -> Id {
         Id::from_bytes([byte; 16])
+    }
+
+    #[test]
+    fn nested_conditions_raise_the_minimum_player_version() {
+        let condition = Predicate::All {
+            of: vec![Predicate::All {
+                of: vec![Predicate::Plays {
+                    at_least: None,
+                    at_most: Some(0),
+                }],
+            }],
+        };
+        assert_eq!(condition.min_contract_version(), 19);
     }
 
     #[test]

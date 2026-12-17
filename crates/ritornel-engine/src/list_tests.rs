@@ -1676,7 +1676,7 @@ fn lifetime_play_bounds_partition_both_lists() {
     }
 }
 #[test]
-fn release_ranges_match_the_year_on_each_row() {
+fn release_ranges_match_the_album_year() {
     let lib = library(45);
     let releases = narrowed(Predicate::Released {
         from_year: 1990,
@@ -1688,13 +1688,6 @@ fn release_ranges_match_the_year_on_each_row() {
         album_rows(&lib, &params(None))
             .into_iter()
             .filter(|a| in_range(a.year))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        song_rows(&lib, &releases),
-        song_rows(&lib, &params(None))
-            .into_iter()
-            .filter(|t| in_range(t.year))
             .collect::<Vec<_>>()
     );
 }
@@ -4111,6 +4104,15 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
             client: None,
         })
         .unwrap();
+
+    let reissue = narrowed(Predicate::Released {
+        from_year: 2020,
+        through_year: 2020,
+    });
+    let tracks = song_rows(&library, &reissue);
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].title.as_deref(), Some("Reissue 2020"));
+    assert_eq!(album_rows(&library, &reissue)[0].year, Some(2020));
 
     let replica_path = library.scratch.path().join("expanded-songs-sort.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
