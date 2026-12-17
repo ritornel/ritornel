@@ -49,6 +49,8 @@ pub(crate) const FADE: Duration = Duration::from_millis(120);
 pub(crate) struct Wants {
     pub missing_epoch: u64,
     pub ids: Vec<Id>,
+    /// The regular grid may have a cached cover even when a smaller size is unavailable.
+    pub grid_px: u32,
     pub px: u32,
 }
 
@@ -63,6 +65,7 @@ pub(crate) enum Arrived {
     },
     Missing {
         art: Id,
+        px: u32,
         epoch: u64,
     },
 }
@@ -432,6 +435,7 @@ impl Loader {
         let arrive = self.arrive.clone();
         let wanted = self.wanted.clone();
         let epoch = wanted.borrow().missing_epoch;
+        let grid_px = wanted.borrow().grid_px;
         let still_wanted = wanted.clone();
         let counts = Arc::clone(&self.counts);
         // Whether the wall still wants it, at these pixels.
@@ -441,7 +445,7 @@ impl Loader {
         };
         async move {
             let missing = || {
-                let _ = arrive.unbounded_send(Arrived::Missing { art, epoch });
+                let _ = arrive.unbounded_send(Arrived::Missing { art, px, epoch });
                 (art, px, Read::Missing(epoch))
             };
             let bucket = crate::net::bucket_in(&sizes, px);
@@ -464,20 +468,42 @@ impl Loader {
                     Ok(bytes)
                 }
             };
-            let bytes = match fetch_bucket(bucket).await {
-                Ok(bytes) => bytes,
+            // A disconnected source may leave only the regular grid size on disk.
+            // Reuse it in memory first, or ask once for it after a smaller size misses.
+            let grid = crate::net::bucket_in(&sizes, grid_px);
+            let result = if grid > bucket
+                && let Some(bytes) = compressed
+                    .lock()
+                    .ok()
+                    .and_then(|held| held.get((art, grid)))
+            {
+                Ok((grid, bytes))
+            } else {
+                match fetch_bucket(bucket).await {
+                    Err(NoArt::Missing) if grid > bucket => {
+                        if !still() {
+                            return (art, px, Read::Dropped);
+                        }
+                        fetch_bucket(grid).await.map(|bytes| (grid, bytes))
+                    }
+                    answer => answer.map(|bytes| (bucket, bytes)),
+                }
+            };
+            let (size, bytes) = match result {
+                Ok(pair) => pair,
                 Err(NoArt::Missing) => return missing(),
                 // Asked for again after a while (`Retries`).
                 Err(NoArt::Failed) => return (art, px, Read::Failed),
             };
             // Not square, and too short once cut square: once more, larger.
-            let (size, bytes) = if let Some(larger) = sharper(&bytes, px, bucket, &sizes)
+            let (size, bytes) = if size == bucket
+                && let Some(larger) = sharper(&bytes, px, bucket, &sizes)
                 && still()
                 && let Ok(sharp) = fetch_bucket(larger).await
             {
                 (larger, sharp)
             } else {
-                (bucket, bytes)
+                (size, bytes)
             };
             let Ok(permit) = Arc::clone(&decode).acquire_owned().await else {
                 return (art, px, Read::Dropped);
@@ -729,7 +755,7 @@ pub(crate) struct Cache {
     ready: HashMap<Id, Ready>,
     /// Each cover's average colour, once it has been seen.
     pub colors: HashMap<Id, Rgba>,
-    pub missing: HashSet<Id>,
+    pub missing: HashSet<(Id, u32)>,
     pub missing_epoch: u64,
     bytes: usize,
     budget: usize,
@@ -817,9 +843,9 @@ impl Cache {
         cx: &mut App,
     ) {
         match arrived {
-            Arrived::Missing { art, epoch } => {
+            Arrived::Missing { art, px, epoch } => {
                 if epoch == self.missing_epoch {
-                    self.missing.insert(art);
+                    self.missing.insert((art, px));
                 }
             }
             Arrived::Ready {
@@ -1671,6 +1697,7 @@ mod tests {
         let now = Instant::now();
         let wants = |ids: &[Id], px| {
             let wants = Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: ids.to_vec(),
                 px,
@@ -1704,17 +1731,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn missing_thumbnail_does_not_hide_the_grid_cover(cx: &mut gpui::TestAppContext) {
+        let art = Id::from_bytes([7; 16]);
+        let mut cache = Cache::new(1024);
+        let missing = Arrived::Missing {
+            art,
+            px: 88,
+            epoch: cache.missing_epoch,
+        };
+        cx.update(|cx| cache.land(missing, 300, |_| true, 0, cx));
+        assert!(cache.missing.contains(&(art, 88)));
+        assert!(!cache.missing.contains(&(art, 300)));
+    }
+
+    #[test]
+    fn unavailable_thumbnail_falls_back_to_the_grid_once() -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        crate::net::rt().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = listener.local_addr()?;
+            let art = Id::from_bytes([9; 16]);
+            let (_send, wanted) = watch::channel(Arc::new(Wants {
+                ids: vec![art],
+                px: 88,
+                grid_px: 300,
+                missing_epoch: 0,
+            }));
+            let (arrive, _answers) = unbounded();
+            let loader = Loader {
+                art: Arc::new(ArtHttp::at(endpoint)),
+                sizes: vec![96, 192, 384],
+                wanted,
+                arrive,
+                decode: Arc::new(Semaphore::new(1)),
+                compressed: Arc::default(),
+                counts: Arc::default(),
+            };
+            let serve = async {
+                for size in [96, 384] {
+                    let (mut socket, _) = listener.accept().await?;
+                    let mut request = String::new();
+                    BufReader::new(&mut socket).read_line(&mut request).await?;
+                    assert!(request.contains(&format!("/{size}?")));
+                    let (status, body) = if size == 96 {
+                        ("404 Not Found", vec![])
+                    } else {
+                        ("200 OK", jpeg(size))
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(header.as_bytes()).await?;
+                    socket.write_all(&body).await?;
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let fetch = async {
+                assert_eq!(loader.fetch(art, 88).await.2, Read::Delivered);
+                assert_eq!(loader.fetch(art, 88).await.2, Read::Delivered);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(serve, fetch).0
+            })
+            .await?
+        })
+    }
+
+    #[gpui::test]
     fn a_late_missing_response_cannot_block_a_new_catalog(cx: &mut gpui::TestAppContext) {
         let art = Id::from_bytes([7; 16]);
         let mut cache = Cache::new(1024);
         let epoch = cache.missing_epoch;
         cache.retry_missing();
 
-        cx.update(|cx| cache.land(Arrived::Missing { art, epoch }, 64, |_| true, 0, cx));
-        assert!(!cache.missing.contains(&art));
+        cx.update(|cx| cache.land(Arrived::Missing { art, px: 64, epoch }, 64, |_| true, 0, cx));
+        assert!(!cache.missing.contains(&(art, 64)));
 
         // The loader may see the same wanted ID on both sides of the refresh.
         let wants = Wants {
+            grid_px: 0,
             ids: vec![art],
             px: 64,
             missing_epoch: cache.missing_epoch,
@@ -1803,6 +1899,7 @@ mod tests {
             tokio::spawn(loader.run());
             let art = Id::from_bytes([7; 16]);
             wants.send_replace(Arc::new(Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
@@ -1811,6 +1908,7 @@ mod tests {
             assert!(head.is_some_and(|head| head.contains("/64?")));
             // The scale changes while it is read.
             wants.send_replace(Arc::new(Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: vec![art],
                 px: 200,
@@ -1897,6 +1995,7 @@ mod tests {
 
             let art = Id::from_bytes([9; 16]);
             wants.send_replace(Arc::new(Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
@@ -1913,6 +2012,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             wants.send_replace(Arc::new(Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: vec![],
                 px: 64,
@@ -1926,6 +2026,7 @@ mod tests {
             // decode from the cached compressed bytes with no second HTTP read.
             tokio::spawn(loader.run());
             wants.send_replace(Arc::new(Wants {
+                grid_px: 0,
                 missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
