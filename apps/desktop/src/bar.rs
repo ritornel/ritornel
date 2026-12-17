@@ -809,23 +809,16 @@ impl Render for PlayerBar {
                     album_at = Some(range);
                 }
                 let opens = track.release_id.map(|release| {
-                    Arc::new(crate::wall::TileRow::of_album(
-                        ritornel_contract::AlbumTile {
-                            play_count: None,
-                            album: ritornel_contract::AlbumRef::Release { id: release },
-                            title: track.album.clone(),
-                            artist_credit: Some(ritornel_contract::Credit {
-                                text: artist.clone(),
-                                artist_ids: Vec::new(),
-                            }),
-                            year: None,
-                            track_count: 0,
-                            duration_ms: 0,
-                            version_count: 0,
-                            image_id: track.image_id,
-                            quality: None,
-                        },
-                    ))
+                    crate::menu::release_row(
+                        release.into(),
+                        track.album.clone(),
+                        Some(ritornel_contract::Credit {
+                            text: artist.clone(),
+                            artist_ids: Vec::new(),
+                        }),
+                        track.image_id.map(Into::into),
+                        None,
+                    )
                 });
                 let this = cx.entity().downgrade();
                 let mut line = gpui::InteractiveText::new(

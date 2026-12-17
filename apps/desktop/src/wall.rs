@@ -21,13 +21,12 @@ use gpui::{
 };
 use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{
-    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats, Method, TracksList,
-    TracksLocate,
+    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, Method, TracksList, TracksLocate,
 };
 use ritornel_contract::{
     AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
-    ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, NoParams, Predicate,
-    RecordType, ServerRole, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
+    ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListParams, Located, Predicate, RecordType,
+    ServerRole, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
@@ -206,6 +205,10 @@ impl WallKind {
         }
     }
 
+    fn default_order(self) -> Order {
+        self.orders().first().cloned().unwrap_or(BY_NAME)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Artists => "Artists",
@@ -246,7 +249,6 @@ pub(crate) struct Order {
     pub id: &'static str,
 }
 
-/// Each wall's sort orders, the first being the default it opens in.
 /// Artists opens by name for type-to-find. A visit keeps its chosen order.
 const BY_NAME: Order = Order {
     key: SortKey::Name,
@@ -312,31 +314,20 @@ pub(crate) fn order_named(id: &str) -> Option<Order> {
 }
 
 fn remembered_order(kind: WallKind, remembered: &crate::remember::Remembered) -> Order {
-    saved_order(
-        kind,
-        if kind == WallKind::Songs {
-            &remembered.songs_sort
-        } else {
-            &remembered.albums_sort
-        },
-    )
+    let sort = match kind {
+        WallKind::Artists => return BY_NAME,
+        WallKind::Albums => &remembered.albums_sort,
+        WallKind::Songs => &remembered.songs_sort,
+    };
+    saved_order(kind, sort)
 }
 
-/// Switching collections leaves each last explicit order intact.
 fn saved_order(kind: WallKind, sort: &str) -> Order {
-    match kind {
-        WallKind::Artists => BY_NAME,
-        WallKind::Songs => SONG_ORDERS
-            .iter()
-            .find(|order| order.id == sort)
-            .cloned()
-            .unwrap_or(BY_TITLE),
-        WallKind::Albums => ALBUM_ORDERS
-            .iter()
-            .find(|order| order.id == sort)
-            .cloned()
-            .unwrap_or(BY_ARTIST),
-    }
+    kind.orders()
+        .iter()
+        .find(|order| order.id == sort)
+        .cloned()
+        .unwrap_or_else(|| kind.default_order())
 }
 
 pub(crate) struct TileRow {
@@ -629,9 +620,6 @@ pub(crate) struct Wall {
     /// the wall is hidden without changing which visit it represents.
     visit_serial: u64,
     total: usize,
-    /// How many songs the library has, read when the wall opens empty:
-    /// whether the library is empty, or only the wall.
-    songs: Option<u64>,
     sections: Vec<(String, usize)>,
     pages: HashMap<usize, Page>,
     pages_in_flight: usize,
@@ -805,7 +793,6 @@ impl Wall {
             epoch: 0,
             visit_serial: 0,
             total: 0,
-            songs: None,
             sections: Vec::new(),
             pages: HashMap::new(),
             pages_in_flight: 0,
@@ -924,8 +911,7 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.counts.clear();
-        self.panel.listening = false;
-        self.panel.artist_listening = false;
+        self.panel.lists.clear();
         self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
@@ -961,7 +947,11 @@ impl Wall {
         self.net = Some(net);
         self.update_support();
         let changed = previous != self.listening_supported();
-        if changed && (self.rules.needs_v19() || self.kind == WallKind::Artists) {
+        if changed
+            && (self.rules.needs_listening()
+                || (self.kind == WallKind::Artists
+                    && (self.order == BY_PLAYS || self.filters_open)))
+        {
             self.forget_asks();
             self.open = false;
             self.try_again(cx);
@@ -1094,24 +1084,15 @@ impl Wall {
         let Some(desc) = self.net.as_ref().and_then(|net| net.client.descriptor()) else {
             return;
         };
-        if desc.server.role != ServerRole::Satellite || desc.hub_contract_version.is_some() {
-            self.panel.artist_listening = desc.server.lists.iter().any(|list| {
-                list.kind == ritornel_contract::ListKind::Artists
-                    && list.sorts.contains(&SortKey::Plays)
-                    && list
-                        .predicates
-                        .contains(&ritornel_contract::PredicateName::PlayedDuring)
-            });
-        }
-        self.panel.note_version(
+        self.panel.note_lists(
             desc.server.role,
-            desc.server.contract_version,
             desc.hub_contract_version,
+            desc.server.lists,
         );
     }
 
     fn listening_supported(&self) -> bool {
-        self.panel.listening && (self.kind != WallKind::Artists || self.panel.artist_listening)
+        self.panel.supports_listening(self.kind)
     }
 
     fn orders(&self) -> &'static [Order] {
@@ -1226,13 +1207,11 @@ impl Wall {
     }
 
     pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Rc<Visit> {
-        self.reset(
-            WallKind::Albums,
-            saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
-        );
-        self.style = self.kind.saved_style(&crate::remember::load());
+        let prefs = crate::remember::load();
+        self.reset(WallKind::Albums, remembered_order(WallKind::Albums, &prefs));
+        self.style = self.kind.saved_style(&prefs);
         self.panel_time = crate::away::now_ms();
-        self.rules.release = Some(release);
+        self.rules = self.rules.toggle(Rule::Type(release), self.panel_time);
         self.filters_open = true;
         self.prepare_filters();
         self.open(cx);
@@ -2052,13 +2031,8 @@ impl Wall {
                     Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => Err(()),
                     other => Ok(other.and_then(|loc| loc.index)),
                 };
-                let songs = if query.kind != WallKind::Songs && query.filter.is_none() {
-                    songs_if_empty(&client, page.total).await
-                } else {
-                    None
-                };
                 return Ok::<_, ritornel_client::Error>((
-                    page, anchor_at, near, found, songs, max_rev, drifted,
+                    page, anchor_at, near, found, max_rev, drifted,
                 ));
             }
             unreachable!("bounded loop always returns on attempt == 2")
@@ -2072,7 +2046,7 @@ impl Wall {
                     return;
                 }
                 wall.replacing = None;
-                if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
+                if let Ok(Ok((page, anchor_at, near, found, max_rev, drifted))) = answer {
                     if wall.panel.pending.take().is_some() {
                         wall.top = 0.;
                     }
@@ -2081,7 +2055,6 @@ impl Wall {
                     wall.panel_time = now;
                     wall.rules = rules;
                     wall.total = page.total as usize;
-                    wall.songs = songs;
                     wall.sections = page.sections;
                     wall.pages.clear();
                     wall.pages_in_flight = 0;
@@ -2234,15 +2207,15 @@ impl Wall {
         }
         if self.kind == WallKind::Artists
             && !self.listening_supported()
-            && net.client.descriptor().is_some()
+            && !self.panel.lists.is_empty()
         {
             self.order = BY_NAME;
             self.filters_open = false;
             self.filter_search = None;
         }
         if !self.listening_supported()
-            && self.rules.needs_v19()
-            && net.client.descriptor().is_some()
+            && self.rules.needs_listening()
+            && !self.panel.lists.is_empty()
         {
             self.failed = true;
             self.failed_for_hub = false;
@@ -3298,7 +3271,7 @@ impl Wall {
             let (title, text) = away.blank();
             return Some(Blank::new(title, text));
         }
-        if self.failed && !self.listening_supported() && self.rules.needs_v19() {
+        if self.failed && !self.listening_supported() && self.rules.needs_listening() {
             let mut blank = Blank::new(
                 "A newer hub is needed for these filters.",
                 "Clear the filters to browse this collection.",
@@ -3343,7 +3316,7 @@ impl Wall {
                     "Songs appear here when a music folder is scanned.",
                 ));
             }
-            let (title, then) = empty_words(self.songs);
+            let (title, then) = empty_words(self.totals.get(&WallKind::Songs).copied());
             let mut blank = Blank::new(
                 title,
                 format!(
@@ -3431,43 +3404,28 @@ impl Wall {
 
     fn count_collections(&self, cx: &mut Context<Self>) {
         let Some(net) = &self.net else { return };
-        let session = net.client.clone();
         for kind in WallKind::ALL {
             if self.totals.contains_key(&kind) {
                 continue;
             }
-            let sent_on = session.clone();
-            let client = net.client.clone();
+            let sent_on = net.client.clone();
+            let client = sent_on.clone();
             let read = net.rt().spawn(async move {
-                let params = ListParams {
-                    limit: Some(0),
-                    ..Default::default()
-                };
-                match kind {
-                    WallKind::Artists => client
-                        .call::<ArtistsList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                    WallKind::Albums => client
-                        .call::<AlbumsList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                    WallKind::Songs => client
-                        .call::<TracksList>(&params)
-                        .await
-                        .map(|p| (p.catalog_revision, p.total)),
-                }
+                Rules::default()
+                    .query(kind, kind.default_order().key)
+                    .list(&client, 0, 0, false)
+                    .await
             });
             cx.spawn(async move |wall, cx| {
-                if let Ok(Ok((rev, total))) = read.await {
+                if let Ok(Ok(page)) = read.await {
                     let _ = wall.update(cx, |wall, cx| {
-                        if wall.revision == rev
+                        if wall.revision == page.catalog_revision
                             && wall
                                 .net
                                 .as_ref()
                                 .is_some_and(|net| Arc::ptr_eq(&net.client, &sent_on))
                         {
-                            wall.totals.insert(kind, total);
+                            wall.totals.insert(kind, page.total);
                             cx.notify();
                         }
                     });
@@ -3804,23 +3762,12 @@ impl Wall {
     }
 }
 
-/// How many songs the library has, asked only when a wall opens empty:
-/// whether the library is empty too.
-async fn songs_if_empty(client: &ritornel_client::Client, total: u64) -> Option<u64> {
-    if total > 0 {
-        return None;
-    }
-    let stats = client.call::<LibraryStats>(&NoParams {}).await;
-    stats.ok().map(|stats| stats.recordings)
-}
-
-/// What an empty wall says, by how many songs the library has: that the
-/// library is empty, or that its songs name no album and so are on no wall.
+/// A collection can be empty while Songs still has loose tracks.
 fn empty_words(songs: Option<u64>) -> (&'static str, &'static str) {
     if songs.is_some_and(|songs| songs > 0) {
         (
             "No albums yet.",
-            "Its songs name no album, so there are no artists or albums to show. Search finds them.",
+            "Browse Songs to find tracks without an album.",
         )
     } else {
         (
@@ -5028,8 +4975,7 @@ mod tests {
         assert!(cx.debug_bounds("library-filters").is_none());
         wall.update(cx, |w, cx| {
             assert_eq!(w.orders(), &[BY_NAME]);
-            w.panel.listening = true;
-            w.panel.artist_listening = true;
+            w.panel.lists = ritornel_contract::ListSupport::all();
             w.toggle_filters(cx);
             w.panel.snap = true;
         });
@@ -5070,7 +5016,7 @@ mod tests {
         wall.update(cx, |w, cx| {
             w.reveal(Id::from_bytes([12; 16]), cx);
             assert!(w.visit().all_artists());
-            w.panel.artist_listening = false;
+            w.panel.lists = ritornel_contract::ListSupport::for_version(18);
             w.collection(WallKind::Artists, cx);
             w.edit(&Choice::Order(BY_PLAYS), cx);
             assert_eq!(w.order, BY_NAME);
@@ -5084,7 +5030,7 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         wall.update(cx, |w, cx| {
             w.collection(WallKind::Albums, cx);
-            w.panel.note_version(ServerRole::Satellite, 19, Some(19));
+            w.panel.lists = ritornel_contract::ListSupport::all();
             w.toggle_filters(cx);
         });
         until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 12);

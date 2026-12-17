@@ -47,7 +47,7 @@ fn actions(song: &TrackRow, at: gpui::Point<Pixels>, window: &mut Window, cx: &m
 fn open(song: &TrackRow, at: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Wall>) {
     if let Some(release) = song.release_id {
         cx.emit(OpenSong {
-            row: menu::release_row(release.into(), song.album_title.clone(), None, None),
+            row: menu::release_row(release.into(), song.album_title.clone(), None, None, None),
             track: song.track_id.into(),
         });
     } else {
