@@ -181,6 +181,41 @@ fn history_members(
     keys(connection, &sql, params)
 }
 
+/// Count the matched credits of the song as heard. The projection already
+/// folds merged artists and repeated credits, and keeps name-only imports separate.
+/// Seek the listener/artist/date index once per artist, including zeroes.
+pub(super) fn artist_plays(
+    connection: &Connection,
+    dates: Option<(i64, i64)>,
+) -> Result<HashMap<i64, u64>, Error> {
+    let range = if dates.is_some() {
+        "AND local_date_ymd BETWEEN ?1 AND ?2"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT a.id AS member, (SELECT count(*) FROM play_event_artist
+         WHERE listener_id=(SELECT min(id) FROM listener) AND counted=1
+         AND heard_artist_id=h.id {range}) AS plays
+         FROM artist a LEFT JOIN heard_artist h ON h.artist_id=a.id WHERE a.listed=1"
+    );
+    let bounds = dates.map(|(start, end)| [start, end]);
+    let params = rusqlite::params_from_iter(bounds.iter().flatten());
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_map(params, |r| {
+            Ok((r.get("member")?, r.get::<_, i64>("plays")? as u64))
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(super) fn period_bounds(year: u16, month: Option<u8>) -> (i64, i64) {
+    let base = i64::from(year) * 10000;
+    let start = base + i64::from(month.unwrap_or(1)) * 100 + 1;
+    let end = base + i64::from(month.unwrap_or(12)) * 100 + 31;
+    (start, end)
+}
+
 /// Count each recording first. As in the lifetime album totals, a recording
 /// contributes only once per tile even when it appears on several editions.
 pub(super) fn period_plays(
@@ -190,9 +225,7 @@ pub(super) fn period_plays(
     month: Option<u8>,
     minimum: u32,
 ) -> Result<HashMap<i64, u64>, Error> {
-    let base = i64::from(year) * 10000;
-    let first = base + i64::from(month.unwrap_or(1)) * 100 + 1;
-    let last = base + i64::from(month.unwrap_or(12)) * 100 + 31;
+    let (first, last) = period_bounds(year, month);
     let members = if albums {
         "SELECT DISTINCT r.tile_key AS member, coalesce(s.successor_id,t.recording_id) AS recording
          FROM track t JOIN release r ON r.id=t.release_id
@@ -390,6 +423,35 @@ const ALBUM_ADDED_WITHIN: &str = "SELECT tile_key FROM release
 mod tests {
     use super::ALBUM_ADDED_WITHIN;
     use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn artist_totals_use_counted_library_credits() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE listener(id);
+             CREATE TABLE artist(id,listed);
+             CREATE TABLE heard_artist(id,artist_id,library_artist_id);
+             CREATE TABLE play_event_artist(heard_artist_id,play_event_id,listener_id,
+                 counted,local_date_ymd);
+             INSERT INTO listener VALUES(1),(2);
+             INSERT INTO artist VALUES(1,1),(2,1),(3,1),(4,0);
+             INSERT INTO heard_artist VALUES(11,1,NULL),(12,2,NULL),(13,NULL,3),(14,4,NULL);
+             INSERT INTO play_event_artist VALUES
+               (11,1,1,1,20241031),(11,2,1,1,20241101),(12,2,1,1,20241101),
+               (11,3,1,1,NULL),(11,4,1,0,20241102),(11,5,2,1,20241102),
+               (13,6,1,1,20241102),(14,7,1,1,20241102);",
+        )
+        .unwrap();
+        assert_eq!(
+            super::artist_plays(&conn, None).unwrap(),
+            [(1, 3), (2, 1), (3, 0)].into()
+        );
+        let dates = super::period_bounds(2024, Some(11));
+        assert_eq!(
+            super::artist_plays(&conn, Some(dates)).unwrap(),
+            [(1, 1), (2, 1), (3, 0)].into()
+        );
+    }
 
     #[test]
     fn period_counts_each_recording_once_per_tile() {

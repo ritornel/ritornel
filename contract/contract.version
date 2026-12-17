@@ -2,4 +2,4 @@
 # `mise run contract`. scripts/check-contract.py refuses a wire that differs
 # from main's under main's version: raise CONTRACT_VERSION, once, for it.
 version 19
-digest f34527104603016e
+digest 7700783b8f571678

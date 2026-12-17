@@ -174,10 +174,8 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
     const version = next.role === "satellite"
       ? Math.min(next.contractVersion, next.hubContractVersion ?? MIN_CONTRACT_VERSION)
       : next.contractVersion;
-    next.lists = next.lists.map(list => ({
-      ...list,
-      predicates: listPredicates[list.kind]?.filter(([, since]) => since <= version)
-        .map(([name]) => name) ?? list.predicates,
+    next.lists = (listsByVersion[version] ?? next.lists).map(list => ({
+      kind: list.kind, sorts: [...list.sorts], predicates: [...list.predicates],
     }));
   }
   return next;

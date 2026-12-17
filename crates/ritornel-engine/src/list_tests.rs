@@ -1652,6 +1652,11 @@ fn lifetime_play_bounds_partition_both_lists() {
     });
     for (all, zero, some) in [
         (
+            artists_page(&lib, &params(None)).total,
+            artists_page(&lib, &never).total,
+            artists_page(&lib, &played).total,
+        ),
+        (
             tracks_page(&lib, &params(None)).total,
             tracks_page(&lib, &never).total,
             tracks_page(&lib, &played).total,
@@ -1690,6 +1695,91 @@ fn release_ranges_match_the_album_year() {
             .filter(|a| in_range(a.year))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn artist_play_counts_follow_the_artist_page() {
+    let lib = played_and_rated();
+    let listener = lib.store.history().default_listener().unwrap().unwrap();
+    let today = crate::Today {
+        year: 2026,
+        month: 12,
+        date: 20261231,
+        now_ms: 1_798_718_400_000,
+    };
+    let order = params(Some(SortKey::Plays));
+    let ranked = artists_page(&lib, &order);
+    assert!(ranked.items.iter().any(|a| a.play_count.unwrap() > 0));
+    assert!(
+        ranked
+            .items
+            .windows(2)
+            .all(|p| p[0].play_count >= p[1].play_count)
+    );
+    for artist in &ranked.items {
+        let history = lib
+            .store
+            .artist_history(listener, artist.artist_id.into(), today)
+            .unwrap();
+        assert_eq!(artist.play_count, Some(history.map_or(0, |h| h.plays)));
+    }
+    let filtered = ListParams {
+        sort: Some(SortKey::Plays),
+        ..narrowed(Predicate::All {
+            of: vec![
+                Predicate::Plays {
+                    at_least: Some(2),
+                    at_most: None,
+                },
+                Predicate::PlayedDuring {
+                    year: 2025,
+                    month: None,
+                    at_least: None,
+                },
+            ],
+        })
+    };
+    let year = artists_page(&lib, &filtered);
+    assert!(year.items.len() > 1);
+    assert!(
+        year.items
+            .windows(2)
+            .all(|p| p[0].play_count >= p[1].play_count)
+    );
+    let second = &year.items[1];
+    let page = artists_page(
+        &lib,
+        &ListParams {
+            limit: Some(1),
+            offset: 1,
+            ..filtered.clone()
+        },
+    );
+    assert_eq!(page.items, std::slice::from_ref(second));
+    let found = lib
+        .store
+        .locate_artist(&ArtistsLocateParams {
+            text: None,
+            filter: filtered.filter.clone(),
+            sort: filtered.sort.clone(),
+            as_of_at_ms: None,
+            target: ArtistLocateTarget::Artist {
+                artist_id: second.artist_id,
+            },
+        })
+        .unwrap();
+    assert_eq!(found.index, Some(1));
+    assert_eq!(found.total, year.total);
+    let by_name = artists_page(
+        &lib,
+        &ListParams {
+            sort: None,
+            include_sections: Some(true),
+            ..filtered
+        },
+    );
+    assert!(by_name.items.contains(second));
+    assert!(by_name.sections.is_some_and(|s| !s.is_empty()));
 }
 
 #[test]
@@ -1972,6 +2062,14 @@ fn played_within_fails_closed_while_history_rebuild_pending() {
         month: None,
         at_least: None,
     });
+    for q in [&never, &year, &params(Some(SortKey::Plays))] {
+        assert!(matches!(
+            library.store.list_artists(q),
+            Err(crate::list::ListError::Engine(
+                crate::Error::HistoryRebuilding
+            ))
+        ));
+    }
     for q in [&base, &with_missing_artist, &never, &year] {
         for err in [
             library.store.list_tracks(q).unwrap_err(),

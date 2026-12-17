@@ -814,6 +814,7 @@ mod tests {
     #[test]
     fn unknown_top_kind_lights_first_hit() {
         let artist = ArtistRow {
+            play_count: None,
             artist_id: (Id::from_bytes([1; 16])).into(),
             name: Some("Harbour".to_owned()),
             sort_name: None,
@@ -838,6 +839,7 @@ mod tests {
         let mut view = View {
             text: "Harbour".to_owned(),
             hits: vec![Hit::Artist(ArtistRow {
+                play_count: None,
                 artist_id: (Id::from_bytes([1; 16])).into(),
                 name: Some("Harbour".to_owned()),
                 sort_name: None,
@@ -955,6 +957,7 @@ mod tests {
     fn answer(search: &Entity<SearchBox>, cx: &mut gpui::VisualTestContext) {
         search.update(cx, |search, cx| {
             search.view.hits = vec![Hit::Artist(ArtistRow {
+                play_count: None,
                 artist_id: HARBOUR.into(),
                 name: Some("Harbour".to_owned()),
                 sort_name: None,
