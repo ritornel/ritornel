@@ -17,7 +17,7 @@ bundled-mtpz-keys = []
 ritornel-device.workspace = true
 mtp-rs.workspace = true
 # The digest a file on a device is told by. Pinned as `ritornel-device` pins it.
-blake3 = "=1.8.7"
+blake3 = "=1.8.9"
 # Streaming upload chunks for `mtp-rs`.
 bytes = "1.12.1"
 # Executor for driving `mtp-rs`'s runtime-agnostic futures behind synchronous
