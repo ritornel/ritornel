@@ -20,9 +20,9 @@
 # comparison.
 
 [workspace]
-# Raised from 182,283 to the exact measured 182,328 (main 182,276 + 52 in PR #851);
-# no cushion remains until the per-PR net-line check (#726) lands.
-max_shipped_loc = 182328
+# Desktop Back and Forward with per-visit Library state (#860) add 236 shipped
+# lines to 182,328. The cap matches the measured total.
+max_shipped_loc = 182564
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
