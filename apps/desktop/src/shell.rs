@@ -400,7 +400,7 @@ impl Shell {
     ) -> Self {
         let open = cx.subscribe_in(&wall, window, Self::on_open);
         let library = wall.update(cx, |wall, _| wall.visit());
-        let choice = cx.subscribe(&wall, Self::chosen);
+        let choice = cx.subscribe_in(&wall, window, Self::chosen);
         let to_artist = cx.subscribe_in(
             &wall,
             window,
@@ -831,17 +831,25 @@ impl Shell {
         cx.notify();
     }
 
-    fn chosen(&mut self, wall: Entity<Wall>, choice: &crate::wall::Choice, cx: &mut Context<Self>) {
+    fn chosen(
+        &mut self,
+        wall: &Entity<Wall>,
+        choice: &crate::wall::Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Page::Library { visit, .. } = self.pages.current_mut() else {
             return;
         };
+        window.focus(&self.focus, cx);
+        let Some(previous) = &choice.0 else { return };
         self.library = wall.update(cx, |wall, _| wall.visit());
         // A collection opens a visit. Sorting edits the current visit.
-        if choice.0.kind == self.library.kind {
+        if previous.kind == self.library.kind {
             *visit = self.library.clone();
             return;
         }
-        *visit = choice.0.clone();
+        *visit = previous.clone();
         self.finish_carry(cx);
         self.pages.go(Page::Library {
             visit: self.library.clone(),
@@ -1233,7 +1241,7 @@ impl Shell {
         let found = self.wall.update(cx, |wall, _| {
             let index = wall.index_of(Subject::Artist(artist))?;
             let tile = wall.art_bounds(index)?;
-            if !moves::seen(tile, TITLE_BAR, bottom) {
+            if !moves::seen(tile, TITLE_BAR + crate::wall::STRIP, bottom) {
                 return None;
             }
             let row = wall.row(index)?;
@@ -1584,7 +1592,11 @@ impl Shell {
         };
         let now = Instant::now();
         let Some(carry) = &mut self.carry else { return };
-        carry.phase = match to.filter(|to| moves::seen(*to, TITLE_BAR, height - PLAYER_BAR)) {
+        let top = match carry.target {
+            Target::Wall(_) => TITLE_BAR + crate::wall::STRIP,
+            _ => TITLE_BAR,
+        };
+        carry.phase = match to.filter(|to| moves::seen(*to, top, height - PLAYER_BAR)) {
             Some(to) => {
                 carry.radius.1 = match carry.target {
                     Target::Album(_) => 12.,
@@ -2798,6 +2810,18 @@ mod scrub_isolation_tests {
             },
             cx,
         )
+    }
+
+    #[gpui::test]
+    fn choosing_a_collection_returns_keys_to_the_wall(cx: &mut gpui::TestAppContext) {
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        for kind in [WallKind::Albums, WallKind::Albums, WallKind::Artists] {
+            cx.update(|window, cx| window.focus_next(cx));
+            assert!(!cx.update(|window, cx| shell.read(cx).focus.is_focused(window)));
+            wall.update(cx, |w, cx| w.choose(kind, None, cx));
+            assert!(cx.update(|window, cx| shell.read(cx).focus.is_focused(window)));
+        }
     }
 
     #[gpui::test]
