@@ -336,13 +336,14 @@ pub(crate) fn release_row(
     title: Option<String>,
     credit: Option<Credit>,
     art: Option<Id>,
+    year: Option<i64>,
 ) -> Arc<TileRow> {
     Arc::new(TileRow::of_album(ritornel_contract::AlbumTile {
         play_count: None,
         album: AlbumRef::Release { id: release.into() },
         title,
         artist_credit: credit,
-        year: None,
+        year,
         track_count: 0,
         duration_ms: 0,
         version_count: 0,
@@ -355,7 +356,7 @@ fn go_to_album(release: Option<Id>, title: Option<String>, art: Option<Id>) -> O
     let release = release?;
     item("Go to Album", move |window, cx| {
         if let Some(shell) = shell(cx) {
-            let row = release_row(release, title, None, art);
+            let row = release_row(release, title, None, art, None);
             shell.update(cx, |shell, cx| {
                 shell.open_album(row, None, None, window, cx)
             });
