@@ -30,5 +30,34 @@
       registryUrls: ["https://prefix.dev/conda-forge/"],
     },
     { matchManagers: ["github-actions"], groupName: "actions" },
+    // Breaking releases held until something else moves, on the dashboard
+    // until then. Patch releases still come.
+    {
+      matchPackageNames: [
+        // axum 0.8.9's WebSocket still takes sha1 0.10 and tokio-tungstenite
+        // 0.29, and moving ours would only add a second copy of each.
+        "sha1",
+        "tokio-tungstenite",
+        // mdns-sd still takes if-addrs 0.15.
+        "if-addrs",
+        // GPUI's Linux backend still takes ashpd 0.13, whose D-Bus
+        // executor the desktop app's portal listener shares.
+        "ashpd",
+        // cpal and souvlaki still take windows 0.62, and most of the tree
+        // windows-sys 0.61.
+        "windows",
+        "windows-sys",
+        // Only ritornel-contract's tests use syn, while serde_derive, ts-rs
+        // and schemars build syn 2.
+        "syn",
+        // Each wants a change of its own: rusqlite moves the bundled SQLite
+        // under every library and history write, and lofty changes the tags
+        // written to the files sent to devices.
+        "rusqlite",
+        "lofty",
+      ],
+      matchUpdateTypes: ["major", "minor"],
+      dependencyDashboardApproval: true,
+    },
   ],
 }
