@@ -330,7 +330,7 @@ impl Wall {
     }
 
     pub(super) fn chips(&self, width: f32, cx: &Context<Self>) -> gpui::Div {
-        let edge = gutter(width);
+        let edge = self.margin(width);
         div()
             .h(px(TERMS))
             .px(px(edge))
@@ -855,7 +855,7 @@ impl Wall {
                     .on_click(cx.listener(|wall, _, _, cx| wall.toggle_filters(cx))),
             );
         div()
-            .mx(px(gutter(width)))
+            .mx(px(self.margin(width)))
             .text_size(px(13.))
             .text_color(theme::ink())
             .border_t_1()

@@ -42,7 +42,7 @@ use crate::find::{Cut, cut};
 use crate::layout::{self, Layout, Shape, Style};
 #[cfg(test)]
 use crate::library_header::COLLAPSE;
-use crate::library_header::{HEADER, Header, HeaderMenu, STRIP, header_height};
+use crate::library_header::{DISPLAY_FONT, HEADER, Header, HeaderMenu, STRIP, header_height};
 use crate::link::{Link, LinkEvent, State};
 use crate::measure::{Fling, Stats};
 use crate::motion::Motion;
@@ -51,6 +51,8 @@ use crate::theme;
 use crate::words;
 
 const FOOT: f32 = 48.;
+const LIST_GAP: f32 = 12.;
+const NAME_SIZE: f32 = 16.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
 const KEEP_PAGES: usize = 200;
@@ -2582,6 +2584,15 @@ impl Render for Wall {
 }
 
 impl Wall {
+    // Keep counts and years within reading distance of their names.
+    fn margin(&self, width: f32) -> f32 {
+        if self.style.list() && self.kind != WallKind::Songs {
+            ((width - 1040.) / 2.).round().max(40.)
+        } else {
+            gutter(width)
+        }
+    }
+
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let started = Instant::now();
         self.frame += 1;
@@ -2634,7 +2645,7 @@ impl Wall {
             self.scroll_by(crate::elastic::Wheel::plain(dy), phase, viewport, started);
         }
 
-        let gutter = gutter(width);
+        let gutter = self.margin(width);
         self.gutter = gutter;
         let wall_width = width - 2. * gutter;
         let relayout = match &self.layout {
@@ -2810,13 +2821,13 @@ impl Wall {
                     Shape::Lettered => {
                         let y = (group_top - 6.)
                             .max(strip + 16.)
-                            .min(group_top + group.height - 46.);
+                            .min(group_top + group.height - 48.);
                         let color = theme::mix(
                             theme::mix(theme::ink(), theme::bg(), 0.62),
                             theme::ink(),
                             ink,
                         );
-                        let at = gpui::point(px(gutter), px(y + 46. + 6.));
+                        let at = gpui::point(px(gutter), px(y + 48. + 6.));
                         children.push(
                             div()
                                 .id(SharedString::from(format!("letter-{}", group.start)))
@@ -2833,11 +2844,12 @@ impl Wall {
                                     wall.index_at = Some(at);
                                     cx.notify();
                                 }))
+                                .font_family(DISPLAY_FONT)
                                 .child(crate::tracked::tracked(
                                     label,
-                                    46.,
-                                    46.,
-                                    FontWeight::LIGHT,
+                                    40.,
+                                    48.,
+                                    FontWeight::MEDIUM,
                                     color,
                                     -0.02,
                                 ))
@@ -2857,9 +2869,6 @@ impl Wall {
                                 .left(px(gutter))
                                 .top(px(group_top + 6.))
                                 .h(px(22.))
-                                .text_size(px(17.))
-                                .line_height(px(22.))
-                                .font_weight(FontWeight(650.))
                                 .text_color(theme::dim())
                                 .hover(theme::hovered_ink)
                                 .active(theme::pressed)
@@ -2868,11 +2877,12 @@ impl Wall {
                                     wall.index_at = Some(at);
                                     cx.notify();
                                 }))
+                                .font_family(DISPLAY_FONT)
                                 .child(crate::tracked::tracked(
                                     label,
-                                    17.,
+                                    16.,
                                     22.,
-                                    FontWeight(650.),
+                                    FontWeight::SEMIBOLD,
                                     theme::dim(),
                                     -0.01,
                                 ))
@@ -2885,11 +2895,12 @@ impl Wall {
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(group_top + 12.))
+                                .font_family(DISPLAY_FONT)
                                 .child(crate::tracked::tracked(
                                     label,
-                                    22.,
+                                    24.,
                                     30.,
-                                    FontWeight::BOLD,
+                                    FontWeight::SEMIBOLD,
                                     theme::ink(),
                                     -0.015,
                                 ))
@@ -2984,6 +2995,7 @@ impl Wall {
                                 ring,
                                 grow,
                                 away,
+                                window,
                                 cx,
                             )
                             .into_any_element()
@@ -3458,9 +3470,9 @@ impl Wall {
                 && (populated || active > 0 || self.filters_open))
                 .then_some((active, self.filters_open)),
             panel: self.controls(width, cx),
-            gutter: gutter(width),
+            gutter: self.margin(width),
         }
-        .render(width, rail, top, |menu, label| {
+        .render(rail, top, |menu, label| {
             menu.button(
                 label,
                 if menu == HeaderMenu::Filters {
@@ -3509,7 +3521,7 @@ fn placeholder(index: usize, side: f32) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .child(div().size(px(side)).rounded(px(10.)).bg(theme::fill()))
+        .child(div().size(px(side)).rounded(px(6.)).bg(theme::fill()))
         .child(
             div().mt(px(9.)).h(px(20.)).flex().items_center().child(
                 div()
@@ -3556,15 +3568,15 @@ fn tile(
     ring: f32,
     grow: f32,
     away: bool,
+    window: &Window,
     cx: &mut Context<Wall>,
 ) -> impl IntoElement {
     let style = layout.style;
     let plays = row.plays.filter(|_| layout.plays);
-    // An artist is drawn round, a record with corners of 10.
     // Settling, the art is drawn larger about its centre, its place the same.
     let side = layout.side * grow;
     let spill = (side - layout.side) / 2.;
-    let radius = if row.round { side / 2. } else { 10. };
+    let radius = if row.round { side / 2. } else { 6. };
     let group: SharedString = format!("tile-{index}").into();
     let mut art = div()
         .id("art")
@@ -3629,6 +3641,19 @@ fn tile(
     if ring > 0. && !away {
         art = art.child(crate::marks::artwork_ring(radius, ring));
     }
+    let mut title = row.title.clone();
+    if !style.list()
+        && let Some(lines) = crate::record::balanced(
+            &title,
+            layout.side,
+            NAME_SIZE,
+            FontWeight::MEDIUM.0,
+            DISPLAY_FONT,
+            window,
+        )
+    {
+        title = lines.into();
+    }
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
     div()
@@ -3639,7 +3664,7 @@ fn tile(
         .when(style.list(), |tile| {
             tile.items_center()
                 .h(px(style.row_height()))
-                .gap(px(16.))
+                .gap(px(LIST_GAP))
                 .rounded(px(7.))
                 .hover(theme::hovered)
         })
@@ -3654,16 +3679,21 @@ fn tile(
                 .when(!style.list(), |d| d.w_full().mt(px(9.)))
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .font_family(DISPLAY_FONT)
+                        .text_size(px(NAME_SIZE))
                         .line_height(px(20.))
-                        .font_weight(FontWeight(540.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink())
-                        .truncate()
-                        .child(row.title.clone()),
+                        .when(style.list(), |name| name.truncate())
+                        .when(!style.list(), |name| {
+                            name.w_full().text_ellipsis().line_clamp(2)
+                        })
+                        .child(title),
                 )
                 .when(!(style.list() && row.round), |d| {
                     d.child(
                         div()
+                            .mt(px(2.))
                             .text_size(px(13.))
                             .line_height(px(18.))
                             .text_color(theme::dim())
@@ -3674,9 +3704,9 @@ fn tile(
                 .when_some(plays.filter(|_| !style.list()), |d, n| {
                     d.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(13.))
                             .line_height(px(18.))
-                            .text_color(theme::dim())
+                            .text_color(crate::library_header::tinted_text())
                             .font_features(crate::bar::tabular())
                             .child(words::plural(n, "play")),
                     )
@@ -3698,7 +3728,8 @@ fn tile(
                         .text_right()
                         .font_features(crate::bar::tabular())
                         .text_size(px(13.))
-                        .text_color(theme::dim())
+                        .line_height(px(18.))
+                        .text_color(crate::library_header::tinted_text())
                         .child(words::thousands(n)),
                 )
             })
@@ -3708,6 +3739,8 @@ fn tile(
                     .text_right()
                     .text_size(px(13.))
                     .text_color(theme::dim())
+                    .line_height(px(18.))
+                    .font_features(crate::bar::tabular())
                     .pr(px(12.))
                     .child(detail),
             )
@@ -5547,6 +5580,8 @@ mod tests {
         let wall = host.read_with(cx, |host, _| host.0.clone());
         let net = Net::satellite(fake.client(), true);
         wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
+        // Five columns put row 200 at the start of a line.
+        cx.simulate_resize(size(px(1100.), px(900.)));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |wall, _| {
@@ -5681,6 +5716,8 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        // Five columns put row 200 at the start of a line.
+        cx.simulate_resize(size(px(1100.), px(900.)));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |wall, _| {
@@ -5733,6 +5770,8 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        // Five columns put row 200 at the start of a line.
+        cx.simulate_resize(size(px(1100.), px(900.)));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
         draw(&wall, &fake, 1, cx);
         let moves: [(&str, Move); 3] = [

@@ -1,5 +1,5 @@
-//! Where everything on a wall goes: tiles of 150 points, at least 18 apart
-//! across and 22 down; under letters, a lane of 96 points for the large
+//! Where everything on a wall goes: tiles of 175 points, at least 20 apart
+//! across and 22 down; under letters, a lane of 64 points for the large
 //! letter and 40 between one letter's tiles and the next's; with the large
 //! letters off, a small heading over each letter's tiles; under a date, a
 //! heading of 52 points over each stretch's tiles. The room left over goes
@@ -40,14 +40,14 @@ impl Style {
         match self {
             Self::Grid => TILE,
             Self::CompactGrid => 108.,
-            Self::List => 44.,
+            Self::List => 48.,
             Self::CompactList => 32.,
         }
     }
     /// Decode once per density even while resizing the window.
     pub(crate) fn max_side(self) -> f32 {
         match self {
-            Self::Grid => 192.,
+            Self::Grid => 232.,
             Self::CompactGrid => 128.,
             _ => self.side(),
         }
@@ -74,14 +74,14 @@ pub(crate) enum Shape {
     Plain,
 }
 
-pub(crate) const LANE: f32 = 96.;
-pub(crate) const GAP_X: f32 = 18.;
+pub(crate) const LANE: f32 = 64.;
+pub(crate) const GAP_X: f32 = 20.;
 pub(crate) const GAP_Y: f32 = 22.;
-pub(crate) const TILE: f32 = 150.;
+pub(crate) const TILE: f32 = 175.;
 pub(crate) const MAX_COLUMNS: usize = 16;
 pub(crate) const MIN_COLUMNS: usize = 3;
-/// Under a tile's art: 9 points, a 20-point title and an 18-point line.
-pub(crate) const TEXT_HEIGHT: f32 = 9. + 20. + 18.;
+/// Leave two lines for the name so every row starts at a known offset.
+pub(crate) const TEXT_HEIGHT: f32 = 9. + 2. * 20. + 2. + 18.;
 pub(crate) const GROUP_GAP: f32 = 40.;
 /// A heading of time: 12 above, a 30-point line and 10 below, then 4 to the tiles.
 pub(crate) const HEADING: f32 = 12. + 30. + 10.;
@@ -433,9 +433,9 @@ mod tests {
     #[test]
     fn as_many_tiles_as_fit_and_the_lane_is_left_for_the_letter() {
         assert_eq!(columns_for(1100. - 80., Shape::Lettered, TILE), 5);
-        assert_eq!(columns_for(1100. - 80., Shape::Dated, TILE), 6);
-        assert_eq!(columns_for(2000., Shape::Lettered, TILE), 11);
-        assert_eq!(columns_for(2000., Shape::Dated, TILE), 12);
+        assert_eq!(columns_for(1100. - 80., Shape::Dated, TILE), 5);
+        assert_eq!(columns_for(2000., Shape::Lettered, TILE), 10);
+        assert_eq!(columns_for(2000., Shape::Dated, TILE), 10);
         assert_eq!(columns_for(300., Shape::Lettered, TILE), 3);
         assert_eq!(columns_for(9000., Shape::Dated, TILE), 16);
     }
@@ -489,7 +489,7 @@ mod tests {
     fn headed_and_dated_walls_put_a_heading_over_each_group() {
         let headed = layout(1020., 25, &letters(), Shape::Headed, Style::Grid, false);
         assert_eq!(headed.left, 0.);
-        assert_eq!(headed.columns, 6);
+        assert_eq!(headed.columns, 5);
         assert_eq!(headed.groups[0].body_top, LETTER_HEADING);
         assert_eq!(headed.groups[1].top, headed.groups[0].height + LETTER_GAP);
         assert_eq!(headed.y_of(7), headed.groups[1].top + LETTER_HEADING);
@@ -587,7 +587,12 @@ mod tests {
     fn scrolls_only_as_far_as_keeps_the_line_in_view() {
         let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid, false);
         let margin = GAP_Y;
-        assert_eq!(wall.scroll_to_show(8, -100., 900., 0., margin), None);
+        let height = 100. + wall.y_of(8) + wall.row_height + margin;
+        assert_eq!(wall.scroll_to_show(8, -100., height, 0., margin), None);
+        assert_eq!(
+            wall.scroll_to_show(8, -100., height - 1., 0., margin),
+            Some(-99.)
+        );
         let top = wall.y_of(7) + 50.;
         assert_eq!(
             wall.scroll_to_show(7, top, 600., 0., margin),

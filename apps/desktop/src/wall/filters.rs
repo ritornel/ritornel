@@ -435,7 +435,7 @@ impl Wall {
         if self.panel_height() == 0. {
             return None;
         }
-        let edge = gutter(width);
+        let edge = self.margin(width);
         let mut panel = div();
         if self.panel.terms.value > 0. {
             // Move the chip toward the title, keeping the same overall inset.
@@ -470,13 +470,15 @@ impl Wall {
                     .px(px(edge))
                     .flex()
                     .items_center()
-                    .gap(px(16.))
-                    .text_size(px(12.))
+                    .gap(px(LIST_GAP))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::dim())
                     .child(
                         div()
                             .flex_1()
-                            .ml(px(self.style.side() + 16.))
+                            .ml(px(self.style.side() + LIST_GAP))
                             .child(if artists { "Artist" } else { "Album" }),
                     )
                     .when(self.tile_plays(), |h| {

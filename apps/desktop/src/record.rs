@@ -154,7 +154,15 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
         .is_some_and(|(landings, record)| landings.hidden(*record));
     let picture = picture.filter(|_| !away);
     let label = title.clone();
-    let title = balanced(&title, side, words.title, words.weight, window).map_or(title, Into::into);
+    let title = balanced(
+        &title,
+        side,
+        words.title,
+        words.weight,
+        crate::platform::UI_FONT,
+        window,
+    )
+    .map_or(title, Into::into);
     let id = id.into();
     let group: SharedString = format!("record-{id}").into();
     div()
@@ -240,7 +248,8 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
 }
 
 /// A title broken already, by its text, and the bits of its width, size and weight.
-type Broken = HashMap<(String, u32, u32, u32), Option<String>>;
+type BreakKey = (String, u32, u32, u32, &'static str);
+type Broken = HashMap<BreakKey, Option<String>>;
 
 /// Cap on cached wrapped titles so long browsing sessions stay bounded.
 const MAX_BROKEN: usize = 2048;
@@ -249,7 +258,7 @@ thread_local! {
     static BROKEN: RefCell<Broken> = RefCell::new(HashMap::new());
 }
 
-fn cache_broken(cache: &mut Broken, key: (String, u32, u32, u32), value: Option<String>) {
+fn cache_broken(cache: &mut Broken, key: BreakKey, value: Option<String>) {
     if cache.len() >= MAX_BROKEN && !cache.contains_key(&key) {
         cache.clear();
     }
@@ -260,12 +269,20 @@ fn cache_broken(cache: &mut Broken, key: (String, u32, u32, u32), value: Option<
 /// breaks a short paragraph: at the break that makes its longer line the
 /// shortest, so that the lines balance rather than leave one word alone.
 /// `None` when it fits on one line, or needs more than two.
-fn balanced(title: &str, width: f32, size: f32, weight: f32, window: &Window) -> Option<String> {
+pub(crate) fn balanced(
+    title: &str,
+    width: f32,
+    size: f32,
+    weight: f32,
+    family: &'static str,
+    window: &Window,
+) -> Option<String> {
     let key = (
         title.to_owned(),
         width.to_bits(),
         size.to_bits(),
         weight.to_bits(),
+        family,
     );
     if let Some(known) = BROKEN.with(|broken| broken.borrow().get(&key).cloned()) {
         return known;
@@ -273,6 +290,7 @@ fn balanced(title: &str, width: f32, size: f32, weight: f32, window: &Window) ->
     let measure = |text: &str| {
         let mut font = window.text_style().font();
         font.weight = FontWeight(weight);
+        font.family = family.into();
         let run = gpui::TextRun {
             len: text.len(),
             font,
@@ -289,7 +307,8 @@ fn balanced(title: &str, width: f32, size: f32, weight: f32, window: &Window) ->
         )
     };
     let words: Vec<&str> = title.split(' ').collect();
-    let broken = if words.len() < 2 || measure(title) <= width {
+    let length = measure(title);
+    let broken = if words.len() < 2 || length <= width || length > 2. * width + size {
         None
     } else {
         (1..words.len())
@@ -384,7 +403,7 @@ mod tests {
     fn wrapped_title_cache_stays_bounded() {
         let mut cache = Broken::new();
         for i in 0..(MAX_BROKEN + 25) {
-            cache_broken(&mut cache, (format!("title-{i}"), 0, 0, 0), None);
+            cache_broken(&mut cache, (format!("title-{i}"), 0, 0, 0, "Test"), None);
         }
         assert!(cache.len() <= MAX_BROKEN);
     }
