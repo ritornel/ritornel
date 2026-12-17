@@ -513,7 +513,15 @@ fn failed_launch_waits_for_look_again_while_finding_continues(cx: &mut gpui::Tes
     let lock = data.join(ritornel_contract::local::SERVER_LOCK);
     must(std::fs::write(&lock, "4313\n"), "write the lock");
     let held = must(std::fs::File::open(&lock), "open the lock");
-    must(held.try_lock(), "hold the lock");
+    // The link keeps probing with a shared lock. As a server would,
+    // wait for that probe to release it before announcing preparation.
+    wait_until(cx, "hold the server lock", |_| match held.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        result => {
+            must(result, "hold the lock");
+            true
+        }
+    });
     let preparing = data.join(ritornel_contract::local::PREPARING_JSON);
     let step = r#"{"pid":4313,"step":"backup"}"#;
     must(std::fs::write(&preparing, step), "say it is preparing");

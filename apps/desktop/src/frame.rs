@@ -25,6 +25,7 @@ actions!(
     [
         Quit,
         Back,
+        Forward,
         Hide,
         HideOthers,
         ShowAll,
@@ -109,6 +110,7 @@ pub(crate) fn menus(cx: &mut App) {
     bindings.extend(keys(system.hide, Hide, None));
     bindings.extend(keys(system.hide_others, HideOthers, None));
     bindings.extend(keys(system.back, Back, None));
+    bindings.extend(keys(system.forward, Forward, None));
     bindings.extend(keys(system.minimize, Minimize, None));
     bindings.extend(key("secondary-f", Find, None, cx));
     bindings.extend(key("shift-secondary-f", LeanBack, None, cx));
@@ -143,6 +145,7 @@ pub(crate) fn menus(cx: &mut App) {
             MenuItem::action("Lean Back", LeanBack),
             MenuItem::separator(),
             MenuItem::action("Back", Back),
+            MenuItem::action("Forward", Forward),
         ]),
         Menu::new("Controls").items([
             MenuItem::action("Play", Play),
@@ -182,12 +185,44 @@ pub(crate) struct DevicesTab {
 /// Told whether the pointer is on something.
 pub(crate) type OnHover = Rc<dyn Fn(bool, &mut gpui::Window, &mut App)>;
 
+fn navigation_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(24.))
+        .h(px(28.))
+        .mx(px(-6.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::dim())
+        .role(A11yRole::Button)
+        .aria_label(label)
+        .when(!enabled, |button| button.opacity(theme::DISABLED))
+        .when(enabled, |button| {
+            button
+                .keyboard_focus(theme::focus_ring())
+                .on_click(click)
+                .hover(theme::hovered)
+                .active(theme::pressed)
+        })
+        // The press must not start a window drag.
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(id, 16., theme::dim()))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the title bar's parts, as the shell has them"
 )]
 pub(crate) fn title_bar(
     can_go_back: bool,
+    can_go_forward: bool,
     lit: Tab,
     // Whether the bar lies over a banner's picture, not the page's ground.
     over_picture: bool,
@@ -199,6 +234,7 @@ pub(crate) fn title_bar(
     search: gpui::AnyElement,
     devices: DevicesTab,
     on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+    on_forward: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     on_tab: OnTab,
 ) -> impl IntoElement {
     // The lit tab wears the accent on its own tint, as a lit button of the
@@ -297,30 +333,13 @@ pub(crate) fn title_bar(
                 })
                 // With no menu bar, the app's menus are a button away.
                 .when(!platform::CHROME.menu_bar, |left| left.child(menu_button()))
-                .child(
-                    div()
-                        .id("back")
-                        .w(px(24.))
-                        .h(px(28.))
-                        .mx(px(-6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme::dim())
-                        .role(A11yRole::Button)
-                        .aria_label("Back")
-                        .when(!can_go_back, |back| back.opacity(theme::DISABLED))
-                        .when(can_go_back, |back| {
-                            back.keyboard_focus(theme::focus_ring())
-                                .hover(theme::hovered)
-                                .active(theme::pressed)
-                        })
-                        // The press must not start a window drag.
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(on_back)
-                        .child(icon("back", 16., theme::dim())),
-                )
+                .child(navigation_button("back", "Back", can_go_back, on_back))
+                .child(navigation_button(
+                    "forward",
+                    "Forward",
+                    can_go_forward,
+                    on_forward,
+                ))
                 .child(
                     div()
                         .id("nav-tabs")
@@ -535,6 +554,7 @@ mod tests {
         ) -> impl IntoElement {
             title_bar(
                 false,
+                false,
                 self.lit,
                 false,
                 None,
@@ -544,6 +564,7 @@ mod tests {
                     offered: self.offered,
                     badge: self.badge,
                 },
+                |_, _, _| {},
                 |_, _, _| {},
                 Rc::new(|_, _, _| {}),
             )

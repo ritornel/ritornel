@@ -1,8 +1,7 @@
-//! The way back: the pages you came through ("Frame and navigation" in
-//! docs/internals/desktop.md). Every click that goes deeper opens a page,
-//! and Back returns to the one before exactly as it was left. Here a page
-//! is kept whole, its entity and all, rather than as a scroll position and
-//! a memo: going back draws it again at once.
+//! Back and Forward keep whole pages except for Library visits, which
+//! share one wall ("Frame and navigation" in docs/internals/desktop.md).
+
+use gpui::NavigationDirection;
 
 /// The tabs of the title bar, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +41,14 @@ pub(crate) trait Place {
     fn same(&self, other: &Self) -> bool;
 }
 
-/// The most pages kept to go back to. Older ones are forgotten.
+/// Maximum number of visits kept in addition to the current one.
 pub(crate) const DEPTH: usize = 100;
 
-/// The page open and the pages behind it.
+/// The current page and up to DEPTH other pages split between both directions.
 #[derive(Debug)]
 pub(crate) struct History<P> {
     behind: Vec<P>,
+    ahead: Vec<P>,
     current: P,
 }
 
@@ -56,6 +56,7 @@ impl<P: Place> History<P> {
     pub(crate) fn new(first: P) -> Self {
         Self {
             behind: Vec::new(),
+            ahead: Vec::new(),
             current: first,
         }
     }
@@ -64,8 +65,16 @@ impl<P: Place> History<P> {
         &self.current
     }
 
-    pub(crate) fn can_go_back(&self) -> bool {
-        !self.behind.is_empty()
+    /// Update the current visit before leaving it.
+    pub(crate) fn current_mut(&mut self) -> &mut P {
+        &mut self.current
+    }
+
+    pub(crate) fn can_move(&self, direction: NavigationDirection) -> bool {
+        match direction {
+            NavigationDirection::Back => !self.behind.is_empty(),
+            NavigationDirection::Forward => !self.ahead.is_empty(),
+        }
     }
 
     /// The page Back would go to.
@@ -73,9 +82,13 @@ impl<P: Place> History<P> {
         self.behind.last()
     }
 
-    /// Pages behind the current one, oldest first.
-    pub(crate) fn behind(&self) -> &[P] {
-        &self.behind
+    /// Keep the nearest two pages in each direction warm.
+    pub(crate) fn distant(&self) -> impl Iterator<Item = &P> {
+        self.behind
+            .iter()
+            .rev()
+            .skip(2)
+            .chain(self.ahead.iter().rev().skip(2))
     }
 
     /// Opens `place`, keeping this page to come back to. The page already
@@ -84,6 +97,7 @@ impl<P: Place> History<P> {
         if place.same(&self.current) {
             return false;
         }
+        self.ahead.clear();
         let left = std::mem::replace(&mut self.current, place);
         self.behind.push(left);
         if self.behind.len() > DEPTH {
@@ -92,10 +106,14 @@ impl<P: Place> History<P> {
         true
     }
 
-    /// Goes back one page, giving the page that was left. `None` when there is none.
-    pub(crate) fn back(&mut self) -> Option<P> {
-        let previous = self.behind.pop()?;
-        Some(std::mem::replace(&mut self.current, previous))
+    /// Move one step and return the page just left, if there was a step.
+    pub(crate) fn travel(&mut self, direction: NavigationDirection) -> Option<&P> {
+        let (from, to) = match direction {
+            NavigationDirection::Back => (&mut self.behind, &mut self.ahead),
+            NavigationDirection::Forward => (&mut self.ahead, &mut self.behind),
+        };
+        to.push(std::mem::replace(&mut self.current, from.pop()?));
+        to.last()
     }
 }
 
@@ -130,6 +148,7 @@ impl Freshness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use NavigationDirection::{Back, Forward};
 
     #[derive(Debug, Clone, PartialEq)]
     enum Test {
@@ -152,15 +171,22 @@ mod tests {
     #[test]
     fn going_deeper_and_back_returns_through_the_pages_in_order() {
         let mut history = History::new(Test::Tab(Tab::Library));
-        assert!(!history.can_go_back());
+        assert!(!history.can_move(Back));
         assert!(history.go(Test::Album(1)));
         assert!(history.go(Test::Album(2)));
         assert_eq!(history.current().tab(), Tab::Library);
-        assert_eq!(history.back(), Some(Test::Album(2)));
+        assert_eq!(history.travel(Back), Some(&Test::Album(2)));
         assert_eq!(history.current(), &Test::Album(1));
-        assert_eq!(history.back(), Some(Test::Album(1)));
+        assert_eq!(history.travel(Back), Some(&Test::Album(1)));
         assert_eq!(history.current(), &Test::Tab(Tab::Library));
-        assert_eq!(history.back(), None);
+        assert_eq!(history.travel(Back), None);
+        assert!(history.travel(Forward).is_some());
+        assert_eq!(history.current(), &Test::Album(1));
+        assert!(!history.go(Test::Album(1)));
+        assert!(history.can_move(Forward));
+        assert!(history.go(Test::Album(3)));
+        assert_eq!(history.travel(Forward), None);
+        assert_eq!(history.previous(), Some(&Test::Album(1)));
     }
 
     #[test]
@@ -196,7 +222,7 @@ mod tests {
             history.go(Test::Album(page));
         }
         let mut steps = 0;
-        while history.back().is_some() {
+        while history.travel(Back).is_some() {
             steps += 1;
         }
         assert_eq!(steps, DEPTH);

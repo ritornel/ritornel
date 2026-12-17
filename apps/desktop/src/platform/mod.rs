@@ -46,7 +46,7 @@ pub(crate) use system::{
     THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, choose_folder, fit_window, footprint,
     forget_main_window, give_back, hold_appearance, key_text, locale, main_window, memory_line,
     pop_up_menu, scroll_details, settings_dir, start, start_server, started_here, stop_server,
-    swiped_back,
+    swiped,
 };
 
 #[cfg(target_os = "macos")]
@@ -144,6 +144,8 @@ pub(crate) struct Keys {
     pub minimize: &'static [&'static str],
     /// Back, besides the mouse's back button.
     pub back: &'static [&'static str],
+    /// Forward, besides the mouse's forward button.
+    pub forward: &'static [&'static str],
     /// What is held with ← or → to go to the previous or next song.
     pub skip: gpui::Modifiers,
     /// A text field's: a word at a time, to the line's ends, and what
@@ -249,6 +251,7 @@ mod fallback {
         hide_others: &[],
         minimize: &[],
         back: &["alt-left"],
+        forward: &["alt-right"],
         skip: held(true, false),
         word_left: &["ctrl-left"],
         word_right: &["ctrl-right"],
@@ -294,9 +297,9 @@ mod fallback {
         None
     }
 
-    /// Whether a swipe across has asked to go back since this was last asked.
-    pub(crate) fn swiped_back() -> bool {
-        false
+    /// Only macOS supplies swipe gestures.
+    pub(crate) fn swiped() -> Option<gpui::NavigationDirection> {
+        None
     }
 
     /// Registers the main window for platform scroll/swipe tracking.
