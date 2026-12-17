@@ -24,7 +24,7 @@ serde_json = "1.0.154"
 sha1 = "=0.10.7"
 # NFKC, the first step of the mechanical normalisation of a name. Pinned
 # exactly: a changed table would change stored match names.
-unicode-normalization = "=0.1.26"
+unicode-normalization = "=0.1.25"
 
 [dev-dependencies]
 # The property tests the notes name: resolving twice gives the same result.

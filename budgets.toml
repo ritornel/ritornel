@@ -63,13 +63,13 @@ max_poison_into_inner = 117
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 max_workspace_deps = 377
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
-# 2026-12-16: +1 for `jni` 0.22.5 (under `cpal` and `rustls-platform-verifier`,
-# Android only), which adds `android_system_properties` and `windows-link`
-# 0.100 and drops `combine`.
+# 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
+# `rustls-platform-verifier`), which adds `android_system_properties` and
+# `windows-link` 0.100 and drops `combine`.
 max_headless_hub_deps = 275
 # 2026-12-16: +2 for `zocket`, which `zbus` 6.6's `zruntime` 0.2.5 adds, and
-# `windows-sys` 0.101 under `async-signal` 0.2.15 (Windows only), less a
-# second `roxmltree`.
+# `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 (Windows
+# only), less a second `roxmltree`.
 max_desktop_deps = 558
 
 [schema]

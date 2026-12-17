@@ -17,7 +17,7 @@ serde_json = "1.0.154"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 symphonia = { workspace = true, features = ["all", "opt-simd"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-unicode-normalization = "=0.1.26"
+unicode-normalization = "=0.1.25"
 blake3.workspace = true
 
 [features]

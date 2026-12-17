@@ -35,7 +35,7 @@ sha2 = "0.11.1"
 # Draws covers for invented libraries.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
 # Normalizes portable filenames using the same Unicode tables as the catalog.
-unicode-normalization = "=0.1.26"
+unicode-normalization = "=0.1.25"
 # What log lines are written through: the server collects them.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 

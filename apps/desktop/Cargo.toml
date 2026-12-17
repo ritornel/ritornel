@@ -40,7 +40,7 @@ serde_json = "=1.0.157"
 # Same-directory temporary files for atomic preference updates.
 tempfile = "=3.27.0"
 # Folding names as the server does, for type-to-find's lozenge (`find.rs`).
-unicode-normalization = "=0.1.26"
+unicode-normalization = "=0.1.25"
 # Word and character boundaries in the search field (`input.rs`).
 unicode-segmentation = "=1.14.0"
 # Dates and times in the system's zone, and the zones a person may choose,
