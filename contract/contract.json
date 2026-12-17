@@ -6189,7 +6189,7 @@
           "type": "object"
         },
         "HistoryStream": {
-          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nIt counts every dated play that counts and is not excluded, bound to the library or not: History is the record of all of it. A play is the artist's its source named, and an artist is known by their name, whatever its case. A day of more than 300 plays is a device catching up, not listening, and is left out.",
+          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays dated in that month. The chart runs through the server's current month or the first month of listening if later. A bound play uses the track credit when available, falling back to the recording. Unbound listens use the queued track credit when available. Unbound imports use the reported artist. Artist names are compared without regard to case.",
           "properties": {
             "artists": {
               "description": "The artists the layers name.",
@@ -6199,7 +6199,7 @@
               "type": "array"
             },
             "daysLeftOut": {
-              "description": "The days left out, as devices catching up.",
+              "description": "Always zero because no day is omitted for its play count. Retained for clients that require this field.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -6222,7 +6222,7 @@
               "type": "integer"
             },
             "months": {
-              "description": "How many months there are, from the first to this one.",
+              "description": "Number of months shown, starting at `fromMonth`.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
