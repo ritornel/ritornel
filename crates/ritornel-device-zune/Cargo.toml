@@ -24,9 +24,9 @@ bytes = "1.12.1"
 # `DeviceSession` verbs without spawning a background runtime.
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 # Pure-Rust MTPZ session handshake primitives (AES-128, RSA-1024, SHA-1, CSPRNG).
-aes = "0.8.4"
+aes = "0.9.0"
 getrandom = "0.4.3"
-num-bigint = "0.4.6"
+num-bigint = "0.5.0"
 sha1 = "0.10.7"
 
 [lints]
