@@ -47,7 +47,7 @@ impl DevicesPage {
                 .as_ref()
                 .is_some_and(|music| music.total > 0);
         let groups = grouped
-            .then(|| self.group_pop_up("music-group", open.music.by, Devices::group_music, cx));
+            .then(|| self.group_select("music-group", open.music.by, Devices::group_music, cx));
         let view = div().flex().flex_col().child(
             rows::bar()
                 .child(rows::chip("Music", Some(detail.facts.tracks), !other).on_click(show(false)))

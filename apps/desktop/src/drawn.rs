@@ -494,6 +494,7 @@ impl Popup {
             .child(
                 div()
                     .id(("menu-level", depth))
+                    .debug_selector(move || format!("drawn-menu-{depth}"))
                     .role(gpui::Role::Menu)
                     .max_h(px(tall))
                     .when(depth == 0, |rows| {
@@ -606,6 +607,7 @@ impl Render for Popup {
         let mut levels = vec![
             anchored()
                 .position(self.at)
+                .snap_to_window_with_margin(px(ritornel_ui::EDGE_MARGIN))
                 .child(self.panel(0, window, cx))
                 .into_any_element(),
         ];
@@ -633,6 +635,7 @@ impl Render for Popup {
                     .attach(beside, Anchor::TopRight)
                     .anchor(Anchor::TopLeft)
                     .offset(point(px(-2.), px(-PAD)))
+                    .snap_to_window_with_margin(px(ritornel_ui::EDGE_MARGIN))
                     .child(self.panel(depth, window, cx))
                     .into_any_element(),
             );
@@ -709,5 +712,168 @@ mod tests {
         assert_eq!(row_of(&items, 2), Some(3));
         assert_eq!(row_of(&items, 3), None);
         assert!((top_of(&items, 2) - (ROW + RULE)).abs() < f32::EPSILON);
+    }
+
+    #[gpui::test]
+    fn select_keyboard_open_choose_cancel_and_clamping_with_drawn_menu(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, VisualContext as _};
+
+        use crate::controls::{Select, menu_anchor};
+
+        struct SelectDrawnHost {
+            focus: FocusHandle,
+            open: bool,
+            chosen: usize,
+            right_edge: bool,
+        }
+
+        const LABELS: [&str; 3] = ["By artist", "By title", "By year"];
+
+        impl Render for SelectDrawnHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let chosen = self.chosen;
+                let label = LABELS.get(chosen).copied().unwrap_or("");
+                let select = Select::new("order-select", label, 148.)
+                    .open(self.open)
+                    .on_open(
+                        cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
+                            host.open = true;
+                            cx.notify();
+                            let items: Vec<MenuItem> = LABELS
+                                .iter()
+                                .enumerate()
+                                .map(|(i, title)| MenuItem::Action {
+                                    title: (*title).to_owned(),
+                                    enabled: true,
+                                    checked: i == host.chosen,
+                                })
+                                .collect();
+                            let at = menu_anchor(*bounds, window.viewport_size(), true);
+                            let handle = window.window_handle();
+                            cx.spawn(async move |host, cx| {
+                                let picked = pop_up(handle, items, Some(chosen), at, cx).await;
+                                let _ = host.update(cx, |host, cx| {
+                                    host.open = false;
+                                    if let Some(index) = picked {
+                                        host.chosen = index;
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }),
+                    );
+
+                let mut box_div = div().absolute().child(select);
+                box_div = if self.right_edge {
+                    box_div.left(px(700.)).top(px(510.))
+                } else {
+                    box_div.left(px(120.)).top(px(90.))
+                };
+
+                div()
+                    .id("drawn-select-root")
+                    .track_focus(&self.focus)
+                    .relative()
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(box_div)
+                    .children(layer(window, cx))
+            }
+        }
+
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            SelectDrawnHost {
+                focus,
+                open: false,
+                chosen: 0,
+                right_edge: false,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(860.), px(560.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+        };
+
+        let trigger = cx
+            .debug_bounds("order-select")
+            .unwrap_or_else(|| unreachable!("order-select"));
+        // Tab onto Select and press Enter to open the drawn menu anchored to the control.
+        press(cx, "tab");
+        let trigger_focus = cx.update(|w, cx| w.focused(cx));
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        let menu = cx
+            .debug_bounds("drawn-menu-0")
+            .unwrap_or_else(|| unreachable!("drawn-menu-0"));
+        assert!(
+            (f32::from(menu.left()) - (f32::from(trigger.left()) - PAD)).abs() <= 2.,
+            "drawn menu must anchor to trigger left edge: menu={menu:?} trigger={trigger:?}"
+        );
+        assert!(
+            f32::from(menu.top()) >= ritornel_ui::EDGE_MARGIN,
+            "drawn menu must stay inside top margin: {menu:?}"
+        );
+
+        // Down moves to "By title" and Enter picks it, closing the menu and restoring focus.
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(host.read_with(cx, |h, _| h.chosen), 1);
+        assert_eq!(cx.update(|w, cx| w.focused(cx)), trigger_focus);
+
+        // Re-open with Space and cancel with Escape: choice stays unchanged.
+        press(cx, "space");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "down");
+        press(cx, "escape");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(host.read_with(cx, |h, _| h.chosen), 1);
+
+        // Near the bottom-right corner of 860x560, the drawn menu clamps inside EDGE_MARGIN.
+        host.update(cx, |h, cx| {
+            h.right_edge = true;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        press(cx, "enter");
+        let clamped = cx
+            .debug_bounds("drawn-menu-0")
+            .unwrap_or_else(|| unreachable!("clamped drawn-menu-0"));
+        assert!(
+            f32::from(clamped.right()) <= 860. - ritornel_ui::EDGE_MARGIN + 1.,
+            "drawn menu must clamp inside right margin: {clamped:?}"
+        );
+        assert!(
+            f32::from(clamped.bottom()) <= 560. - ritornel_ui::EDGE_MARGIN + 1.,
+            "drawn menu must clamp inside bottom margin: {clamped:?}"
+        );
+        press(cx, "escape");
     }
 }

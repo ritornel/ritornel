@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Context, Global, Pixels, Point, Window};
+use gpui::{App, Bounds, Context, Global, Pixels, Point, Window};
 use ritornel_contract::{AlbumRef, Credit, Id, PlayContext, PlaySource, QueuePlace, TrackSummary};
 
 use crate::platform::MenuItem;
@@ -273,6 +273,35 @@ pub(crate) fn fill(shown: f32) -> gpui::Rgba {
     }
 }
 
+/// Action index of the first checked top-level item, matching the platform
+/// menu's numbering (which skips separators and counts actions inside submenus).
+pub(crate) fn checked_action(items: &[MenuItem]) -> Option<usize> {
+    fn count(items: &[MenuItem]) -> usize {
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => 0,
+                MenuItem::Action { .. } => 1,
+                MenuItem::Submenu { items, .. } => count(items),
+            })
+            .sum()
+    }
+    let mut index = 0;
+    for item in items {
+        match item {
+            MenuItem::Separator => {}
+            MenuItem::Action { checked, .. } => {
+                if *checked {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            MenuItem::Submenu { items, .. } => index += count(items),
+        }
+    }
+    None
+}
+
 /// Pops up `entries` at `at` in the window, the thing `key` names marked
 /// while it is open (`popup` and `menu`). Opened after the frame that
 /// draws the mark; the item chosen runs once it has closed.
@@ -283,12 +312,58 @@ pub(crate) fn popup(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_menu(key, entries, None, at, window, cx);
+}
+
+/// Pops up `entries` anchored to a `Select` control's measured `bounds`,
+/// aligning its checked item over the control (native `NSMenu` positioning on
+/// macOS, `OverlayHost`-tier drawn flyout on Linux/Windows) and dismissing any
+/// active transient popover first.
+pub(crate) fn select(
+    key: impl Into<String>,
+    entries: Vec<Option<Entry>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    ritornel_ui::OverlayHost::dismiss(window, cx);
     let entries = tidy(entries);
     if entries.is_empty() {
         return;
     }
     let mut runs = Vec::new();
     let items = native(entries, &mut runs);
+    let checked = checked_action(&items);
+    let at = crate::controls::menu_anchor(bounds, window.viewport_size(), checked.is_some());
+    present_menu(key.into(), items, runs, checked, at, window, cx);
+}
+
+fn open_menu(
+    key: String,
+    entries: Vec<Option<Entry>>,
+    under: Option<usize>,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let entries = tidy(entries);
+    if entries.is_empty() {
+        return;
+    }
+    let mut runs = Vec::new();
+    let items = native(entries, &mut runs);
+    present_menu(key, items, runs, under, at, window, cx);
+}
+
+fn present_menu(
+    key: String,
+    items: Vec<MenuItem>,
+    mut runs: Vec<Option<Run>>,
+    under: Option<usize>,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     crate::debug(format_args!("menu: {key}: {}", described(&items)));
     cx.set_global(Marked {
         key: Some(key),
@@ -299,7 +374,7 @@ pub(crate) fn popup(
     let handle = window.window_handle();
     window.on_next_frame(move |_, cx| {
         cx.spawn(async move |cx| {
-            let chosen = crate::platform::pop_up_menu(handle, items, None, at, cx).await;
+            let chosen = crate::platform::pop_up_menu(handle, items, under, at, cx).await;
             let run = chosen
                 .and_then(|index| runs.get_mut(index))
                 .and_then(Option::take);
