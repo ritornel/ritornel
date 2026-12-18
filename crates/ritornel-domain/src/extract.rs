@@ -422,52 +422,39 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
-const fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
-                29
-            } else {
-                28
-            }
+/// Returns whether the whole value is a valid manual release date: `YYYY`,
+/// `YYYY-MM`, or a valid calendar date `YYYY-MM-DD` with a year in
+/// `1000..3000`.
+pub fn is_strict_date(value: &str) -> bool {
+    let valid = || -> Option<()> {
+        let (year, month, day) = match *value.as_bytes() {
+            [y0, y1, y2, y3] => (parse_ascii_digits(&[y0, y1, y2, y3])?, None, None),
+            [y0, y1, y2, y3, b'-', m0, m1] => (
+                parse_ascii_digits(&[y0, y1, y2, y3])?,
+                Some(parse_ascii_digits(&[m0, m1])?),
+                None,
+            ),
+            [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] => (
+                parse_ascii_digits(&[y0, y1, y2, y3])?,
+                Some(parse_ascii_digits(&[m0, m1])?),
+                Some(parse_ascii_digits(&[d0, d1])?),
+            ),
+            _ => return None,
+        };
+        if !(1000..3000).contains(&year) {
+            return None;
         }
-        _ => 0,
-    }
-}
-
-/// Validates a manual release date: the whole value must be `YYYY`, `YYYY-MM`,
-/// or a valid calendar date `YYYY-MM-DD` with a year in `1000..3000`.
-pub fn parse_strict_date(value: &str) -> Option<(&str, i64)> {
-    let (year, month, day) = match *value.as_bytes() {
-        [y0, y1, y2, y3] => (parse_ascii_digits(&[y0, y1, y2, y3])?, None, None),
-        [y0, y1, y2, y3, b'-', m0, m1] => (
-            parse_ascii_digits(&[y0, y1, y2, y3])?,
-            Some(parse_ascii_digits(&[m0, m1])?),
-            None,
-        ),
-        [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] => (
-            parse_ascii_digits(&[y0, y1, y2, y3])?,
-            Some(parse_ascii_digits(&[m0, m1])?),
-            Some(parse_ascii_digits(&[d0, d1])?),
-        ),
-        _ => return None,
+        if let Some(month) = month {
+            jiff::civil::Date::new(
+                i16::try_from(year).ok()?,
+                i8::try_from(month).ok()?,
+                i8::try_from(day.unwrap_or(1)).ok()?,
+            )
+            .ok()?;
+        }
+        Some(())
     };
-    if !(1000..3000).contains(&year) {
-        return None;
-    }
-    if let Some(month) = month {
-        if !(1..=12).contains(&month) {
-            return None;
-        }
-        if let Some(day) = day
-            && !(1..=days_in_month(year, month)).contains(&day)
-        {
-            return None;
-        }
-    }
-    Some((value, i64::from(year)))
+    valid().is_some()
 }
 
 /// The release types in the values of a release-type tag, in lower case.
@@ -1311,7 +1298,7 @@ mod tests {
             ("2024-04-30", 2024),
             ("2999-12-31", 2999),
         ] {
-            assert_eq!(parse_strict_date(input), Some((input, year)), "{input:?}");
+            assert!(is_strict_date(input), "{input:?}");
             assert_eq!(
                 parse_date(input),
                 Some((input.to_owned(), year)),
@@ -1358,7 +1345,7 @@ mod tests {
             "2004–10",
             "October 2004",
         ] {
-            assert_eq!(parse_strict_date(invalid), None, "{invalid:?}");
+            assert!(!is_strict_date(invalid), "{invalid:?}");
         }
     }
 

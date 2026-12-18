@@ -1513,6 +1513,9 @@ impl Catalog {
         field: &str,
         value: &str,
     ) -> Result<ProjectedWrite, Error> {
+        if let Some(replayed) = self.replayed_curation(&request)? {
+            return Ok(replayed);
+        }
         if value.is_empty() {
             return Err(Error::Invalid("an edit value may not be empty"));
         }
@@ -1522,7 +1525,7 @@ impl Catalog {
             | (Kind::TrackAppearance, "title")
             | (Kind::Release, "album") => {}
             (Kind::Release, "date") | (Kind::ReleaseGroup, "original_date") => {
-                if ritornel_domain::extract::parse_strict_date(value).is_none() {
+                if !ritornel_domain::extract::is_strict_date(value) {
                     return Err(Error::Invalid(
                         "a date edit must be YYYY, YYYY-MM, or YYYY-MM-DD",
                     ));
