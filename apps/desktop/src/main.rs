@@ -16,6 +16,7 @@ mod blur;
 mod carry;
 mod covers;
 mod devices;
+mod dock;
 mod drawn;
 mod elastic;
 mod find;
@@ -198,6 +199,10 @@ fn main() {
         })
         .detach();
         let link = link::new(args.data_dir.as_deref(), cx);
+        let notices = cx.new(|_| notices::Notices::default());
+        let player = cx.new(|cx| player::Player::new(&link, notices.clone(), cx));
+        let places = cx.new(|cx| places::Places::new(&link, player.clone(), notices.clone(), cx));
+        cx.set_global(menu::AppPlayer(player.clone()));
         // How the app looks, as remembered, for every window to follow.
         cx.set_global(remember::Looks::remembered());
         let scripted = args.script.is_some();
@@ -208,6 +213,7 @@ fn main() {
         platform::defer_native_quit(&stop, quitting.clone(), move || {
             native.spawn(async |cx| cx.update(close_windows)).detach();
         });
+        dock::install(player.clone(), cx);
         install_quit(stop, quitting, cx);
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
@@ -260,6 +266,9 @@ fn main() {
         // Dock's icon brings a window back: a new one when it was closed,
         // the one there is otherwise (a measure never opens a second).
         let reopening = link.clone();
+        let reopen_player = player.clone();
+        let reopen_notices = notices.clone();
+        let reopen_places = places.clone();
         *reopen.borrow_mut() = Some(Box::new(move |cx| {
             if reopening.read(cx).quitting.get() {
                 return;
@@ -279,14 +288,23 @@ fn main() {
                         height: args.height,
                         measure: None,
                     };
-                    if open_main(again, reopening.clone(), cx).is_err() {
+                    if open_main(
+                        again,
+                        reopening.clone(),
+                        reopen_player.clone(),
+                        reopen_notices.clone(),
+                        reopen_places.clone(),
+                        cx,
+                    )
+                    .is_err()
+                    {
                         complain(format_args!("the window could not be opened again"));
                     }
                 }
             }
             cx.activate(true);
         }));
-        let Ok(window) = open_main(first, link, cx) else {
+        let Ok(window) = open_main(first, link, player, notices, places, cx) else {
             complain(format_args!("the window could not be opened"));
             cx.quit();
             return;
@@ -390,6 +408,9 @@ struct Measure {
 fn open_main(
     opening: Opening,
     link: gpui::Entity<link::Link>,
+    player: gpui::Entity<player::Player>,
+    notices: gpui::Entity<notices::Notices>,
+    places: gpui::Entity<places::Places>,
     cx: &mut App,
 ) -> gpui::Result<gpui::WindowHandle<MainWindow>> {
     let Opening {
@@ -423,8 +444,6 @@ fn open_main(
             })
             .detach();
         let scale = window.scale_factor();
-        let notices = cx.new(|_| notices::Notices::default());
-        let player = cx.new(|cx| player::Player::new(&link, notices.clone(), cx));
         let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), scale, cx));
         if let Some(measure) = measure {
             let wall = wall.clone();
@@ -444,7 +463,7 @@ fn open_main(
                 .detach();
             });
         }
-        cx.new(|cx| MainWindow::new(link, wall, player, notices, window, cx))
+        cx.new(|cx| MainWindow::new(link, wall, player, notices, places, window, cx))
     })
 }
 

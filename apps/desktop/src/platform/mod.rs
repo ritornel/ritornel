@@ -42,11 +42,11 @@ use linux as system;
 use fallback as system;
 
 pub(crate) use system::{
-    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SERVER_APART, SHOW_FOLDER,
-    THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
-    forget_main_window, give_back, hold_appearance, key_text, locale, main_window, memory_line,
-    pop_up_menu, scroll_details, settings_dir, start, start_server, started_here, stop_server,
-    swiped,
+    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, HAS_DOCK, KEYS, MONO_FONT, SERVER_APART,
+    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
+    forget_main_window, give_back, hold_appearance, install_dock_menu, key_text, locale,
+    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
+    started_here, stop_server, swiped,
 };
 
 /// Asks for a folder with the system's picker, refusing paths that are not
@@ -352,6 +352,17 @@ mod fallback {
     #[cfg(feature = "dev-tools")]
     pub(crate) fn dismiss_menu(cx: &mut gpui::App) {
         crate::drawn::dismiss(cx);
+    }
+
+    /// Whether the system has a macOS Dock menu and icon.
+    pub(crate) const HAS_DOCK: bool = false;
+
+    /// Registers a builder for the system's Dock icon right-click menu.
+    /// No-op on systems without a macOS Dock menu.
+    pub(crate) fn install_dock_menu(
+        _build: impl Fn() -> Vec<super::MenuItem> + 'static,
+        _on_choose: impl Fn(usize) + 'static,
+    ) {
     }
 
     /// Whether the server the app starts outlives it. Here it does not:

@@ -480,6 +480,7 @@ impl Player {
                 // A new session follows nothing of another place's yet.
                 player.follow(cx);
                 player.read(cx);
+                cx.notify();
             }
             // The same session, saying something new of itself, such as a
             // library made since: what plays next is read again, or, with

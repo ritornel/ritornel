@@ -437,12 +437,20 @@ pub(crate) struct Here(pub gpui::WeakEntity<crate::shell::Shell>);
 
 impl Global for Here {}
 
+/// The app-level player, kept alive across main-window closes on macOS so the
+/// menu bar and Dock menu keep acting when no main window is open.
+pub(crate) struct AppPlayer(pub gpui::Entity<crate::player::Player>);
+
+impl Global for AppPlayer {}
+
 fn shell(cx: &App) -> Option<gpui::Entity<crate::shell::Shell>> {
     cx.try_global::<Here>()?.0.upgrade()
 }
 
 pub(crate) fn player(cx: &App) -> Option<gpui::Entity<crate::player::Player>> {
-    Some(shell(cx)?.read(cx).player.clone())
+    shell(cx)
+        .map(|shell| shell.read(cx).player.clone())
+        .or_else(|| cx.try_global::<AppPlayer>().map(|app| app.0.clone()))
 }
 
 /// A record by its release, as a page opens it.
@@ -674,6 +682,23 @@ pub(crate) fn entry_menu(
     entries
 }
 
+/// The Rating submenu choices (`★★★★★` through `★`, then `None`), with the
+/// checkmark matching [`crate::player::stars_of`] (including Last.fm loves).
+pub(crate) fn rating_choices(
+    own: Option<u32>,
+    loved: bool,
+) -> [(&'static str, Option<u32>, bool); 6] {
+    let shown = crate::player::stars_of(own, loved);
+    [
+        ("★★★★★", Some(100), shown == 5),
+        ("★★★★", Some(80), shown == 4),
+        ("★★★", Some(60), shown == 3),
+        ("★★", Some(40), shown == 2),
+        ("★", Some(20), shown == 1),
+        ("None", None, shown == 0),
+    ]
+}
+
 /// The song playing, in the player bar and at the head of Up next: where
 /// it is from, and its stars.
 pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
@@ -681,16 +706,11 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
     entries.push(SEPARATOR);
     if let (Some(recording), Some(player)) = (track.recording_id, player(cx)) {
         let own = player.read(cx).own(recording.into(), track.rating, None);
-        let stars = crate::player::stars_of(own, false);
-        let rate = |to: Option<u32>| {
-            let checked = match to {
-                None => own.is_none(),
-                Some(to) => own.is_some() && stars == to / 20,
-            };
-            let text = to.map_or_else(|| "None".to_owned(), |to| "★".repeat((to / 20) as usize));
+        let [stars @ .., none] = rating_choices(own, track.loved);
+        let entry = |(text, to, checked): (&str, Option<u32>, bool)| {
             let player = player.clone();
             Some(Entry::Action {
-                text,
+                text: text.to_owned(),
                 enabled: true,
                 checked,
                 run: Box::new(move |_, cx| {
@@ -698,9 +718,9 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
                 }),
             })
         };
-        let mut items: Vec<Option<Entry>> = [100, 80, 60, 40, 20].map(|to| rate(Some(to))).into();
+        let mut items: Vec<Option<Entry>> = stars.into_iter().map(entry).collect();
         items.push(SEPARATOR);
-        items.push(rate(None));
+        items.push(entry(none));
         entries.push(Some(Entry::Sub {
             text: "Rating".to_owned(),
             items,
