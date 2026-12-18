@@ -350,11 +350,8 @@ fn covered_replacements(
             .and_then(|parent| root_of.get(&parent).copied())
             .unwrap_or(id);
         root_of.insert(id, root);
-        if live || read {
-            let primary = *primary_of.entry(root).or_insert(id);
-            if live && replaces.is_some() && id > primary {
-                covered.insert(id);
-            }
+        if (live || read) && id > *primary_of.entry(root).or_insert(id) {
+            covered.insert(id);
         }
     }
     Ok(covered)
