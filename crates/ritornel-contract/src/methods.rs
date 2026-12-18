@@ -614,6 +614,21 @@ methods! {
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
 
+    /// `history.span`: play counts, listening days, and month or day buckets
+    /// over a period, optionally scoped to an artist, album, or song.
+    HistorySpanCall: "history.span", Query, needs: [LibraryRead],
+    HistorySpanParams => HistorySpan, on_satellite: Forward, since: 20;
+
+    /// `history.songs`: most played songs in a period, ranked by recording
+    /// when bound or by normalized artist and title when unbound.
+    HistorySongs: "history.songs", Query, needs: [LibraryRead],
+    HeardListParams => HeardSongs, on_satellite: Forward, since: 20;
+
+    /// `history.plays`: chronological play log over a date range, around a
+    /// play, or for a subject, with bidirectional cursors and session starts.
+    HistoryPlaysCall: "history.plays", Query, needs: [LibraryRead],
+    HistoryPlaysParams => HistoryPlays, on_satellite: Forward, since: 20;
+
     /// `history.rebuild`: drops the plays and derives them again from what
     /// the sources reported, in one transaction, or says what that would
     /// change.
@@ -1069,6 +1084,9 @@ mod tests {
                 "history.albums",
                 "history.recording",
                 "history.stream",
+                "history.span",
+                "history.songs",
+                "history.plays",
                 "history.rebuild",
                 "history.timeZones",
                 "history.setTimeZones",

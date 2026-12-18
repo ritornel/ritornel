@@ -508,6 +508,7 @@ mod tests {
             artists: ["Old Friend", "Ada", "Bo", "Cy"]
                 .map(str::to_owned)
                 .to_vec(),
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 4,
         }

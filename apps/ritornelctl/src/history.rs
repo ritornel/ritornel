@@ -10,18 +10,22 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
-    HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetTimeZones, HistoryTimeZones,
+    HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent, HistorySetTimeZones,
+    HistorySongs, HistorySpanCall, HistoryStreamCall, HistoryTimeZones,
 };
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
-    HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams,
-    HistoryRebuilt, HistoryRecentParams, ListKind, ListParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, RecentPlays, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods,
+    HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
+    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySpan,
+    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams, NoParams,
+    OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
+    SetTimeZonesParams, SpanGranularity, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
 use crate::cli::{
-    Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, TimeZonesArgs, ZoneCommand,
+    Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, SubjectArgs, TimeZonesArgs,
+    WhenArgs, ZoneCommand,
 };
 use crate::playback::clock;
 use crate::server;
@@ -180,30 +184,17 @@ fn render_of(of: &HistoryOf) -> String {
     lines.push(("In the last year", of.last_year.to_string()));
     text.push_str(&server::facts(&lines));
     if let Some(span) = of.span {
-        let most = of
-            .years
-            .iter()
-            .map(|year| year.plays)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        text.push('\n');
-        for year in span.from_year..=span.to_year {
-            let plays = of
-                .years
-                .iter()
-                .find(|played| played.year == year)
-                .map_or(0, |played| played.plays);
-            // A bar of up to 40, as long as the plays: a measure, where the
-            // page's picture is eased to show the quiet years.
-            let bar = "█".repeat(usize::try_from(plays * 40 / most).unwrap_or(0));
-            let bar = if plays > 0 && bar.is_empty() {
-                "▏"
-            } else {
-                &bar
-            };
-            text.push_str(&format!("{year}  {plays:>6}  {bar}\n"));
-        }
+        push_bars(
+            &mut text,
+            (span.from_year..=span.to_year).map(|year| {
+                let plays = of
+                    .years
+                    .iter()
+                    .find(|played| played.year == year)
+                    .map_or(0, |played| played.plays);
+                (year.to_string(), plays)
+            }),
+        );
     }
     if !of.records.is_empty() {
         text.push_str("\nPlayed most\n");
@@ -220,6 +211,22 @@ fn render_of(of: &HistoryOf) -> String {
         }
     }
     text
+}
+
+/// Appends a 40-column horizontal bar chart for `(label, plays)` rows.
+fn push_bars(text: &mut String, rows: impl IntoIterator<Item = (String, u64)>) {
+    let rows: Vec<(String, u64)> = rows.into_iter().collect();
+    let most = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+    text.push('\n');
+    for (label, plays) in rows {
+        let bar = "█".repeat(usize::try_from(plays * 40 / most).unwrap_or(0));
+        let bar = if plays > 0 && bar.is_empty() {
+            "▏"
+        } else {
+            &bar
+        };
+        text.push_str(&format!("{label}  {plays:>6}  {bar}\n"));
+    }
 }
 
 /// How many search results to fetch at a time.
@@ -321,17 +328,208 @@ async fn named(
     })
 }
 
-/// What `history artists` and `history albums` ask for.
-fn heard_params(args: &HeardArgs) -> HeardListParams {
-    HeardListParams {
+/// Parses `--weekdays` and `--hours` into a wire [`HistoryWhen`].
+fn parse_when_args(args: &WhenArgs) -> Result<Option<HistoryWhen>, Error> {
+    let weekdays = match &args.weekdays {
+        None => None,
+        Some(raw) => {
+            let mut days = Vec::new();
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match token.to_ascii_lowercase().as_str() {
+                    "sun" | "sunday" => days.push(Weekday::Sunday),
+                    "mon" | "monday" => days.push(Weekday::Monday),
+                    "tue" | "tues" | "tuesday" => days.push(Weekday::Tuesday),
+                    "wed" | "wednesday" => days.push(Weekday::Wednesday),
+                    "thu" | "thur" | "thurs" | "thursday" => days.push(Weekday::Thursday),
+                    "fri" | "friday" => days.push(Weekday::Friday),
+                    "sat" | "saturday" => days.push(Weekday::Saturday),
+                    "weekend" | "weekends" => {
+                        days.push(Weekday::Saturday);
+                        days.push(Weekday::Sunday);
+                    }
+                    "weekday" | "weekdays" => {
+                        days.extend([
+                            Weekday::Monday,
+                            Weekday::Tuesday,
+                            Weekday::Wednesday,
+                            Weekday::Thursday,
+                            Weekday::Friday,
+                        ]);
+                    }
+                    _ => {
+                        return Err(Error::Nothing(
+                            "weekdays must be comma-separated sun..sat, weekend, or weekday",
+                        ));
+                    }
+                }
+            }
+            if days.is_empty() {
+                return Err(Error::Nothing("weekdays must not be empty"));
+            }
+            Some(days)
+        }
+    };
+    let (from_hour, to_hour) = match &args.hours {
+        None => (None, None),
+        Some(raw) => {
+            let Some((from, to)) = raw.split_once('-') else {
+                return Err(Error::Nothing(
+                    "hours must be written from-to, such as 18-23",
+                ));
+            };
+            let from: u8 = from
+                .trim()
+                .parse()
+                .map_err(|_| Error::Nothing("hours must be integers 0..=23"))?;
+            let to: u8 = to
+                .trim()
+                .parse()
+                .map_err(|_| Error::Nothing("hours must be integers 0..=23"))?;
+            (Some(from), Some(to))
+        }
+    };
+    if weekdays.is_none() && from_hour.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(HistoryWhen {
+            weekdays,
+            from_hour,
+            to_hour,
+        }))
+    }
+}
+
+/// Resolves an artist flag (`ArtistId`, library artist name, or heard key).
+async fn resolve_artist_ref(
+    client: &Client,
+    text: &str,
+) -> Result<HistoryArtistParams, ritornel_client::Error> {
+    if let Ok(id) = text.parse::<ArtistId>() {
+        return Ok(HistoryArtistParams {
+            artist_id: Some(id),
+            key: None,
+        });
+    }
+    match named(client, ListKind::Artists, text).await? {
+        Named::One(Target::Artist(id)) => Ok(HistoryArtistParams {
+            artist_id: Some(id),
+            key: None,
+        }),
+        _ => Ok(HistoryArtistParams {
+            artist_id: None,
+            key: Some(text.to_owned()),
+        }),
+    }
+}
+
+/// Resolves optional `--artist` / `--album` / `--song` flags into a
+/// [`HistorySubject`].
+async fn resolve_subject(
+    client: &Client,
+    args: &SubjectArgs,
+) -> Result<Option<HistorySubject>, Error> {
+    if let Some(artist) = args.artist.as_deref() {
+        let resolved = resolve_artist_ref(client, artist).await?;
+        return Ok(Some(HistorySubject::Artist {
+            artist_id: resolved.artist_id,
+            key: resolved.key,
+        }));
+    }
+    if let Some(album) = args.album.as_deref() {
+        if let Some((akey, key)) = album.split_once("::") {
+            return Ok(Some(HistorySubject::Album {
+                album: None,
+                artist_key: Some(akey.to_owned()),
+                key: Some(key.to_owned()),
+            }));
+        }
+        return match named(client, ListKind::Albums, album).await? {
+            Named::One(Target::Album(album_ref)) => Ok(Some(HistorySubject::Album {
+                album: Some(album_ref),
+                artist_key: None,
+                key: None,
+            })),
+            _ => Err(Error::Nothing(
+                "that names no one album: pass its ID or artistKey::albumKey",
+            )),
+        };
+    }
+    if let Some(song) = args.song.as_deref() {
+        if let Ok(id) = song.parse::<RecordingId>() {
+            return Ok(Some(HistorySubject::Song {
+                recording_id: Some(id),
+                artist_key: None,
+                title_key: None,
+            }));
+        }
+        if let Some((akey, tkey)) = song.split_once("::") {
+            return Ok(Some(HistorySubject::Song {
+                recording_id: None,
+                artist_key: Some(akey.to_owned()),
+                title_key: Some(tkey.to_owned()),
+            }));
+        }
+        return Err(Error::Nothing(
+            "name a song by its recordingId or as artistKey::titleKey",
+        ));
+    }
+    Ok(None)
+}
+
+fn parse_cursor(raw: &str) -> Result<PlayCursor, Error> {
+    let Some((at, id)) = raw.split_once(':') else {
+        return Err(Error::Nothing(
+            "a cursor is written <at_ms>:<play_id> or undated:<play_id>",
+        ));
+    };
+    let played_at_ms = if at == "undated" {
+        None
+    } else {
+        Some(
+            at.parse::<i64>()
+                .map_err(|_| Error::Nothing("invalid cursor timestamp"))?,
+        )
+    };
+    let play_id: PlayId = id
+        .parse()
+        .map_err(|_| Error::Nothing("invalid cursor PlayId"))?;
+    Ok(PlayCursor {
+        played_at_ms,
+        play_id,
+    })
+}
+
+fn format_cursor(cursor: &PlayCursor) -> String {
+    match cursor.played_at_ms {
+        Some(at) => format!("{at}:{}", cursor.play_id),
+        None => format!("undated:{}", cursor.play_id),
+    }
+}
+
+/// What `history artists`, `history albums`, and `history songs` ask for.
+async fn heard_params(
+    client: &Client,
+    args: &HeardArgs,
+    when: Option<HistoryWhen>,
+) -> Result<HeardListParams, ritornel_client::Error> {
+    let artist = match &args.artist {
+        Some(text) => Some(resolve_artist_ref(client, text).await?),
+        None => None,
+    };
+    Ok(HeardListParams {
         order: Some(match args.by.as_deref() {
             Some("first") => HeardOrder::First,
             Some("last") => HeardOrder::Last,
+            Some("days") => HeardOrder::Days,
             _ => HeardOrder::Plays,
         }),
         limit: args.limit,
-        offset: None,
-    }
+        offset: args.offset,
+        from_date: args.when.from.clone(),
+        to_date: args.when.to.clone(),
+        artist,
+        when,
+    })
 }
 
 /// The years an artist or an album was heard over, as `2014–2026`, or one
@@ -352,32 +550,60 @@ fn years(heard: &Heard) -> String {
     }
 }
 
-/// Rows of names, plays and years, the names padded to one width.
-fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
+/// Rows of names, plays and years, the names padded to one width, with an
+/// optional indented sub-line under each row.
+fn heard_rows(
+    rows: &[(String, &Heard, Option<String>)],
+    total: u64,
+    kind: &str,
+    filtered: bool,
+) -> String {
     if rows.is_empty() {
-        return "Nothing heard yet.\n".to_owned();
+        return if filtered {
+            "Nothing matched.\n"
+        } else {
+            "Nothing heard yet.\n"
+        }
+        .to_owned();
     }
     let width = rows
         .iter()
-        .map(|(name, _)| name.chars().count())
+        .map(|(name, _, _)| name.chars().count())
         .max()
         .unwrap_or(0);
     let plays = rows
         .iter()
-        .map(|(_, heard)| heard.plays.to_string().len())
+        .map(|(_, heard, _)| heard.plays.to_string().len())
+        .max()
+        .unwrap_or(0);
+    let days_w = rows
+        .iter()
+        .filter_map(|(_, heard, _)| heard.days.filter(|&d| d > 0))
+        .map(|d| d.to_string().len())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    for (name, heard) in rows {
+    for (name, heard, detail) in rows {
         let pad = width - name.chars().count();
+        let days = if days_w == 0 {
+            String::new()
+        } else if let Some(d) = heard.days.filter(|&d| d > 0) {
+            format!("  {:>days_w$}d", d)
+        } else {
+            format!("  {:>days_w$} ", "")
+        };
         let line = format!(
-            "{name}{:pad$}  {:>plays$}  {}",
+            "{name}{:pad$}  {:>plays$}{days}  {}",
             "",
             heard.plays,
             years(heard)
         );
         text.push_str(line.trim_end());
         text.push('\n');
+        if let Some(detail) = detail {
+            text.push_str(detail);
+            text.push('\n');
+        }
     }
     if total > rows.len() as u64 {
         text.push_str(&format!("{} of {total} {kind}\n", rows.len()));
@@ -385,27 +611,134 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
     text
 }
 
-fn render_artists(heard: &HeardArtists) -> String {
-    let rows: Vec<(String, &Heard)> = heard
-        .artists
-        .iter()
-        .map(|artist| (artist.name.clone(), &artist.heard))
-        .collect();
-    heard_rows(&rows, heard.total, "artists")
+fn is_filtered(args: &HeardArgs) -> bool {
+    args.artist.is_some()
+        || args.when.from.is_some()
+        || args.when.to.is_some()
+        || args.when.weekdays.is_some()
+        || args.when.hours.is_some()
 }
 
-fn render_albums(heard: &HeardAlbums) -> String {
-    let rows: Vec<(String, &Heard)> = heard
+fn render_artists(heard: &HeardArtists, filtered: bool) -> String {
+    let rows: Vec<_> = heard
+        .artists
+        .iter()
+        .map(|artist| (artist.name.clone(), &artist.heard, None))
+        .collect();
+    heard_rows(&rows, heard.total, "artists", filtered)
+}
+
+fn render_albums(heard: &HeardAlbums, filtered: bool) -> String {
+    let rows: Vec<_> = heard
         .albums
         .iter()
         .map(|album| {
             (
                 format!("{} \u{2014} {}", album.name, album.artist_name),
                 &album.heard,
+                None,
             )
         })
         .collect();
-    heard_rows(&rows, heard.total, "albums")
+    heard_rows(&rows, heard.total, "albums", filtered)
+}
+
+fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
+    let rows: Vec<_> = heard
+        .songs
+        .iter()
+        .map(|song| {
+            let label = if song.artist_name.is_empty() {
+                song.title.clone()
+            } else {
+                format!("{} \u{2014} {}", song.title, song.artist_name)
+            };
+            let detail = (song.albums.len() > 1).then(|| {
+                let sources: Vec<String> = song
+                    .albums
+                    .iter()
+                    .map(|a| format!("{} ({})", a.name, a.plays))
+                    .collect();
+                format!("    on: {}", sources.join(", "))
+            });
+            (label, &song.heard, detail)
+        })
+        .collect();
+    heard_rows(&rows, heard.total, "songs", filtered)
+}
+
+fn render_span(span: &HistorySpan) -> String {
+    if span.plays == 0 {
+        return "No plays in this span.\n".to_owned();
+    }
+    let mut lines = vec![
+        ("Plays", span.plays.to_string()),
+        ("Listening days", span.days.to_string()),
+    ];
+    if let Some(first) = &span.first_played_date {
+        lines.push(("First played", first.clone()));
+    }
+    if let Some(last) = &span.last_played_date {
+        lines.push(("Last played", last.clone()));
+    }
+    if span.undated > 0 {
+        lines.push(("Undated", span.undated.to_string()));
+    }
+    let mut text = server::facts(&lines);
+    if !span.buckets.is_empty() {
+        push_bars(
+            &mut text,
+            span.buckets.iter().map(|b| (b.period.clone(), b.plays)),
+        );
+    }
+    if !span.series.is_empty() {
+        text.push_str("\nBreakdown\n");
+        for item in &span.series {
+            text.push_str(&format!("  {:<40} {:>6}\n", item.name, item.plays));
+        }
+    }
+    text
+}
+
+fn render_plays(result: &HistoryPlays) -> String {
+    if result.plays.is_empty() {
+        return "No plays matched.\n".to_owned();
+    }
+    let mut text = String::new();
+    for (idx, entry) in result.plays.iter().enumerate() {
+        if entry.session_start {
+            if idx > 0 {
+                text.push('\n');
+            }
+            text.push_str("--- session ---\n");
+        }
+        text.push_str(&render_play(&entry.play));
+    }
+    if let Some(older) = &result.older {
+        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    }
+    if let Some(newer) = &result.newer {
+        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    }
+    text
+}
+
+fn render_stream(stream: &HistoryStream) -> String {
+    let Some(from) = &stream.from_month else {
+        return "No dated plays yet.\n".to_owned();
+    };
+    let total: u64 = stream.total.iter().sum();
+    let mut text = format!(
+        "From {from}, {} months, {total} plays, {} layers, {} named artists.\n",
+        stream.months,
+        stream.layers.len(),
+        stream.artists.len(),
+    );
+    for layer in &stream.layers {
+        let sum: u64 = layer.plays.iter().sum();
+        text.push_str(&format!("  {}  {:>6}\n", layer.year, sum));
+    }
+    text
 }
 
 /// What a page says of an artist or an album, named by ID or by name.
@@ -519,6 +852,28 @@ fn set_zones(
     })
 }
 
+const V20_FILTERS_MSG: &str =
+    "server does not support history period filters or days ordering (requires contract 20)";
+
+fn uses_v20_heard_args(args: &HeardArgs, when: &Option<HistoryWhen>) -> bool {
+    args.when.from.is_some()
+        || args.when.to.is_some()
+        || args.artist.is_some()
+        || when.is_some()
+        || args.by.as_deref() == Some("days")
+}
+
+fn require_method<M: ritornel_client::contract::Method>(
+    client: &Client,
+    what: &'static str,
+) -> Result<(), Error> {
+    if client.can::<M>() {
+        Ok(())
+    } else {
+        Err(Error::Nothing(what))
+    }
+}
+
 pub(crate) fn history(
     args: &HistoryArgs,
     env: local::Env<'_>,
@@ -538,18 +893,123 @@ pub(crate) fn history(
         Some(HistoryCommand::Artist(of)) => history_of(of, env, out, false),
         Some(HistoryCommand::Album(of)) => history_of(of, env, out, true),
         Some(HistoryCommand::Artists(args)) => {
-            let params = heard_params(args);
+            let when = parse_when_args(&args.when)?;
+            let needs_v20 = uses_v20_heard_args(args, &when);
             let found = server::ask(&args.server, env, async |client| {
-                client.call::<HistoryArtists>(&params).await
-            })?;
-            server::print(&args.server, out, &found, render_artists)
+                if needs_v20
+                    && let Err(err) = require_method::<HistorySongs>(client, V20_FILTERS_MSG)
+                {
+                    return Ok(Err(err));
+                }
+                let params = heard_params(client, args, when).await?;
+                client.call::<HistoryArtists>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_artists(f, is_filtered(args))
+            })
         }
         Some(HistoryCommand::Albums(args)) => {
-            let params = heard_params(args);
+            let when = parse_when_args(&args.when)?;
+            let needs_v20 = uses_v20_heard_args(args, &when);
             let found = server::ask(&args.server, env, async |client| {
-                client.call::<HistoryAlbums>(&params).await
+                if needs_v20
+                    && let Err(err) = require_method::<HistorySongs>(client, V20_FILTERS_MSG)
+                {
+                    return Ok(Err(err));
+                }
+                let params = heard_params(client, args, when).await?;
+                client.call::<HistoryAlbums>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_albums(f, is_filtered(args))
+            })
+        }
+        Some(HistoryCommand::Songs(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySongs>(
+                    client,
+                    "server does not support history.songs (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let params = heard_params(client, args, when).await?;
+                client.call::<HistorySongs>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_songs(f, is_filtered(args))
+            })
+        }
+        Some(HistoryCommand::Span(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let by = match args.by.as_deref() {
+                Some("day") => SpanGranularity::Day,
+                _ => SpanGranularity::Month,
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySpanCall>(
+                    client,
+                    "server does not support history.span (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySpanParams {
+                    subject,
+                    from_date: args.when.from.clone(),
+                    to_date: args.when.to.clone(),
+                    by,
+                    when,
+                };
+                client.call::<HistorySpanCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_span)
+        }
+        Some(HistoryCommand::Plays(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let around_play_id = args
+                .around
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("around must be a valid PlayId"))
+                })
+                .transpose()?;
+            let before = args.before.as_deref().map(parse_cursor).transpose()?;
+            let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistoryPlaysCall>(
+                    client,
+                    "server does not support history.plays (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistoryPlaysParams {
+                    around_play_id,
+                    from_date: args.when.from.clone(),
+                    to_date: args.when.to.clone(),
+                    subject,
+                    when,
+                    before,
+                    after,
+                    limit: args.limit,
+                };
+                client.call::<HistoryPlaysCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_plays)
+        }
+        Some(HistoryCommand::Stream(args)) => {
+            let found = server::ask(args, env, async |client| {
+                client.call::<HistoryStreamCall>(&NoParams {}).await
             })?;
-            server::print(&args.server, out, &found, render_albums)
+            server::print(args, out, &found, render_stream)
         }
         Some(HistoryCommand::OnThisDay(day)) => {
             let params = OnThisDayParams {
@@ -686,5 +1146,94 @@ mod tests {
         let (found, ()) = tokio::join!(named(&client, ListKind::Artists, "Match"), serve);
         let found = found.unwrap();
         assert!(matches!(found, Named::One(Target::Artist(id)) if Id::from(id) == wanted));
+    }
+
+    #[tokio::test]
+    async fn v20_history_reads_are_gated_against_v19_hub_and_v19_forwarded_hub() {
+        use ritornel_client::contract::{
+            CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION,
+        };
+
+        async fn negotiate(descriptor: Value) -> Client {
+            let (outgoing, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+            let (replies, incoming) = tokio::sync::mpsc::channel(2);
+            let client = Client::over_memory(outgoing, incoming);
+            let hello = HelloParams {
+                presence: None,
+                name: "ritornelctl-test".to_owned(),
+                kind: ClientKind::Cli,
+                version: "0.2.0".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
+            };
+            let serve = async {
+                let text = requests.recv().await.unwrap();
+                let call: Value = serde_json::from_str(&text).unwrap();
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":call["id"],"result":descriptor}).to_string())
+                    .await
+                    .unwrap();
+            };
+            let (res, ()) = tokio::join!(client.hello(&hello), serve);
+            res.unwrap();
+            client
+        }
+
+        // Direct v19 hub: v19 history.artists allowed, v20 methods refused.
+        let v19_hub = negotiate(json!({
+            "serverId": "server_11111111111111111111111111111111",
+            "name": "old-hub",
+            "role": "hub",
+            "contractVersion": 19,
+            "minContractVersion": 18,
+            "capabilities": [],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+        }))
+        .await;
+        assert!(v19_hub.can::<HistoryArtists>());
+        assert!(require_method::<HistorySongs>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySpanCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistoryPlaysCall>(&v19_hub, "v20").is_err());
+
+        // v20 satellite forwarding to a v19 hub: v20 history methods still refused.
+        let sat_to_v19 = negotiate(json!({
+            "serverId": "server_22222222222222222222222222222222",
+            "name": "sat",
+            "role": "satellite",
+            "contractVersion": 20,
+            "minContractVersion": 18,
+            "capabilities": ["playback"],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+            "hubPermissions": ["library:read"],
+            "hubContractVersion": 19,
+            "hubMinContractVersion": 18,
+            "hubCapabilities": [],
+        }))
+        .await;
+        assert!(sat_to_v19.can::<HistoryArtists>());
+        assert!(require_method::<HistorySongs>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySpanCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistoryPlaysCall>(&sat_to_v19, "v20").is_err());
+
+        // v20 hub: all v20 methods allowed.
+        let v20_hub = negotiate(json!({
+            "serverId": "server_33333333333333333333333333333333",
+            "name": "new-hub",
+            "role": "hub",
+            "contractVersion": 20,
+            "minContractVersion": 18,
+            "capabilities": [],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+        }))
+        .await;
+        assert!(require_method::<HistorySongs>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySpanCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistoryPlaysCall>(&v20_hub, "v20").is_ok());
     }
 }

@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 19;
+export const CONTRACT_VERSION = 20;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -147,6 +147,9 @@ export const METHODS = {
   "history.albums": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.recording": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.stream": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
+  "history.span": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.songs": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.timeZones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.setTimeZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -270,6 +273,9 @@ export type MethodMap = {
   "history.albums": { params: HeardListParams; result: HeardAlbums };
   "history.recording": { params: RecordingHistoryParams; result: RecordingHistory };
   "history.stream": { params: NoParams; result: HistoryStream };
+  "history.span": { params: HistorySpanParams; result: HistorySpan };
+  "history.songs": { params: HeardListParams; result: HeardSongs };
+  "history.plays": { params: HistoryPlaysParams; result: HistoryPlays };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
   "history.timeZones": { params: NoParams; result: TimeZonePeriods };
   "history.setTimeZones": { params: SetTimeZonesParams; result: TimeZonesSet };
@@ -4141,6 +4147,12 @@ export type HeardAlbum = {
    * The local date of the last, as `YYYY-MM-DD`, when one has a date.
    */
   lastPlayedDate?: string,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) on which this item was
+   * played within the queried period (dated plays only). Left out by
+   * servers before contract 20.
+   */
+  days?: number,
 };
 
 /**
@@ -4190,6 +4202,12 @@ export type HeardArtist = {
    * The local date of the last, as `YYYY-MM-DD`, when one has a date.
    */
   lastPlayedDate?: string,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) on which this item was
+   * played within the queried period (dated plays only). Left out by
+   * servers before contract 20.
+   */
+  days?: number,
 };
 
 /**
@@ -4211,7 +4229,7 @@ export type HeardArtists = {
 };
 
 /**
- * The params of `history.artists` and `history.albums`.
+ * The params of `history.artists`, `history.albums`, and `history.songs`.
  */
 export type HeardListParams = {
   /**
@@ -4227,12 +4245,101 @@ export type HeardListParams = {
    * How many to pass over first. None when left out.
    */
   offset?: number,
+  /**
+   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  fromDate?: string,
+  /**
+   * Last local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  toDate?: string,
+  /**
+   * Narrow to plays crediting one artist (by library `artistId` or heard
+   * `key`, never both).
+   */
+  artist?: HistoryArtistParams,
+  /**
+   * Narrow by local weekday and/or hour of day.
+   */
+  when?: HistoryWhen,
 };
 
 /**
- * How `history.artists` and `history.albums` order what they list.
+ * How `history.artists`, `history.albums`, and `history.songs` order what
+ * they list.
  */
-export type HeardOrder = "plays" | "first" | "last";
+export type HeardOrder = "plays" | "first" | "last" | "days";
+
+/**
+ * One song heard, ranked by recording when bound or by `(artistKey, titleKey)`
+ * when unbound.
+ */
+export type HeardSong = {
+  /**
+   * The library's recording, when this song is bound.
+   */
+  recordingId?: `recording_${string}`,
+  /**
+   * The library's primary artist, when known.
+   */
+  artistId?: `artist_${string}`,
+  /**
+   * The song's primary artist key, which `HistorySubject::Song` takes.
+   */
+  artistKey: string,
+  /**
+   * Normalized folded title key under `artistKey`.
+   */
+  titleKey: string,
+  /**
+   * Display title (library recording title, or most-played spelling).
+   */
+  title: string,
+  /**
+   * Display artist name.
+   */
+  artistName: string,
+  /**
+   * Albums this song was heard from, ordered by plays descending.
+   */
+  albums: Array<SongAlbum>,
+  /**
+   * The plays.
+   */
+  plays: number,
+  /**
+   * The local date of the first, as `YYYY-MM-DD`, when one has a date.
+   */
+  firstPlayedDate?: string,
+  /**
+   * The local date of the last, as `YYYY-MM-DD`, when one has a date.
+   */
+  lastPlayedDate?: string,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) on which this item was
+   * played within the queried period (dated plays only). Left out by
+   * servers before contract 20.
+   */
+  days?: number,
+};
+
+/**
+ * The result of `history.songs`.
+ */
+export type HeardSongs = {
+  /**
+   * This page of songs.
+   */
+  songs: Array<HeardSong>,
+  /**
+   * How many distinct songs matched in all.
+   */
+  total: number,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
 
 /**
  * The params of `server.hello`: who is calling.
@@ -4447,6 +4554,141 @@ export type HistoryOf = {
 };
 
 /**
+ * One play in `history.plays`: a [`Play`] with its session boundary flag.
+ */
+export type HistoryPlay = {
+  /**
+   * Whether this play begins a new listening session (30 minutes or more
+   * after the previous play ended; never split at midnight).
+   */
+  sessionStart: boolean,
+  /**
+   * The play. Its ID is computed, and a client that meets one it does
+   * not know reads again.
+   */
+  playId: `play_${string}`,
+  /**
+   * When it was: when it began for a listen, or worked out from its end
+   * for a stream or a player's log. Left out for a play with no date.
+   */
+  playedAtMs?: number,
+  /**
+   * Its local date, as `YYYY-MM-DD`, in `zoneName`.
+   */
+  localDate?: string,
+  /**
+   * Its local hour.
+   */
+  localHour?: number,
+  /**
+   * The zone its local date is in.
+   */
+  zoneName?: string,
+  /**
+   * That zone's offset from UTC then, in minutes.
+   */
+  utcOffsetMinutes?: number,
+  /**
+   * Which clock its time rests on: `hub_age` or `server_wall` for a
+   * listen, `source_utc` for a play another service reported, `device_wall`
+   * or `device_offset` for a player's log, or `none` for an undated play.
+   */
+  clockBasis: string,
+  /**
+   * What it was of.
+   */
+  track: PlayedTrack,
+  /**
+   * Audio rendered, over every listen of it. Left out where played time is
+   * not known, such as a scrobble or a player's log.
+   */
+  playedMs?: number,
+  /**
+   * The track's length.
+   */
+  durationMs?: number,
+  /**
+   * What became of it.
+   */
+  outcome: PlayOutcome,
+  /**
+   * Whether it counts, by the play rule.
+   */
+  counts: boolean,
+  /**
+   * Whether it is excluded.
+   */
+  excluded: boolean,
+  /**
+   * The captures behind it, the first first.
+   */
+  captures: Array<PlayedCapture>,
+};
+
+/**
+ * The result of `history.plays`.
+ */
+export type HistoryPlays = {
+  /**
+   * Plays in chronological order (oldest first).
+   */
+  plays: Array<HistoryPlay>,
+  /**
+   * Cursor to pass as `before` to load older plays, when more exist.
+   */
+  older?: PlayCursor,
+  /**
+   * Cursor to pass as `after` to load newer plays, when more exist.
+   */
+  newer?: PlayCursor,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
+ * The params of `history.plays`.
+ */
+export type HistoryPlaysParams = {
+  /**
+   * Open a chronological window centered on this play. Cannot be combined
+   * with `fromDate`, `toDate`, `when`, `before`, or `after`.
+   */
+  aroundPlayId?: `play_${string}`,
+  /**
+   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  fromDate?: string,
+  /**
+   * Last local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  toDate?: string,
+  /**
+   * Narrow to one artist, album, or song.
+   */
+  subject?: HistorySubject,
+  /**
+   * Narrow by local weekday and/or hour of day.
+   */
+  when?: HistoryWhen,
+  /**
+   * Load plays strictly older than this cursor (cannot be combined with
+   * `after` or `aroundPlayId`).
+   */
+  before?: PlayCursor,
+  /**
+   * Load plays strictly newer than this cursor (cannot be combined with
+   * `before` or `aroundPlayId`).
+   */
+  after?: PlayCursor,
+  /**
+   * How many plays to return, at most 500. Defaults to 50.
+   */
+  limit?: number,
+};
+
+/**
  * The params of `history.rebuild`.
  */
 export type HistoryRebuildParams = {
@@ -4522,17 +4764,83 @@ export type HistoryRecentParams = {
 };
 
 /**
+ * The result of `history.span`.
+ */
+export type HistorySpan = {
+  /**
+   * Total counted plays in the span (includes `undated` when no date bound
+   * or `when` filter is set).
+   */
+  plays: number,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) in the span.
+   */
+  days: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) among dated plays in the span.
+   */
+  firstPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among dated plays in the span.
+   */
+  lastPlayedDate?: string,
+  /**
+   * Counted plays without an eligible local date (undated, no zone, or
+   * stamped after now). Zero when a date bound or `when` filter is set.
+   */
+  undated: number,
+  /**
+   * Non-empty month or day buckets, oldest first.
+   */
+  buckets: Array<SpanBucket>,
+  /**
+   * Sub-series referenced by [`SpanBucket::layers`], ordered by total plays
+   * descending. Empty when there is no subject or a song subject.
+   */
+  series: Array<SpanSeries>,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
+ * The params of `history.span`.
+ */
+export type HistorySpanParams = {
+  /**
+   * Optional artist, album, or song to narrow the span to.
+   */
+  subject?: HistorySubject,
+  /**
+   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  fromDate?: string,
+  /**
+   * Last local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  toDate?: string,
+  /**
+   * Bucket granularity: `month` or `day`.
+   */
+  by: SpanGranularity,
+  /**
+   * Narrow by local weekday and/or hour of day.
+   */
+  when?: HistoryWhen,
+};
+
+/**
  * The result of `history.stream`: the listener's whole history as the
  * History tab draws it, a stream across the months in layers by the year
  * each artist was first heard ("History tab and Lean back" in
  * docs/internals/desktop.md).
  *
- * Each month shown includes all counted, non-excluded plays dated in
- * that month. The chart runs through the server's current month or the
- * first month of listening if later. A bound play uses the track credit
- * when available, falling back to the recording. Unbound listens use the
- * queued track credit when available. Unbound imports use the reported
- * artist. Artist names are compared without regard to case.
+ * Each month shown includes all counted, non-excluded plays with an eligible
+ * local date in that month (instant at or before now). The chart runs through
+ * the server's current month or the first month of listening if later. Artists
+ * are resolved through `heard_artist` links, and each play contributes once to
+ * its first-credited artist's first-heard layer.
  */
 export type HistoryStream = {
   /**
@@ -4556,6 +4864,11 @@ export type HistoryStream = {
    */
   artists: Array<string>,
   /**
+   * Addressable reference for each entry in [`Self::artists`], in the same
+   * order. Left out by servers before contract 20.
+   */
+  artistRefs?: Array<StreamArtistRef>,
+  /**
    * Always zero because no day is omitted for its play count.
    * Retained for clients that require this field.
    */
@@ -4564,6 +4877,64 @@ export type HistoryStream = {
    * The library revision this was read at.
    */
   libraryRevision: number,
+};
+
+/**
+ * What a `history.span` or `history.plays` call is narrowed to.
+ */
+export type HistorySubject = { "type": "artist",
+  /**
+   * The library's artist.
+   */
+  artistId?: `artist_${string}`,
+  /**
+   * An artist heard, by their name's key.
+   */
+  key?: string, } | { "type": "album",
+  /**
+   * The library's album.
+   */
+  ref?: AlbumRef,
+  /**
+   * An album heard: its artist's key.
+   */
+  artistKey?: string,
+  /**
+   * An album heard: its own key, under its artist.
+   */
+  key?: string, } | { "type": "song",
+  /**
+   * The library's recording.
+   */
+  recordingId?: `recording_${string}`,
+  /**
+   * An unbound song heard: its artist's key.
+   */
+  artistKey?: string,
+  /**
+   * An unbound song heard: its normalized title key.
+   */
+  titleKey?: string,
+};
+
+/**
+ * Local weekday and hour-of-day filter evaluated in each play's own zone.
+ */
+export type HistoryWhen = {
+  /**
+   * Local weekdays to include. Omit for every day of the week; must not be
+   * empty when provided.
+   */
+  weekdays?: Array<Weekday>,
+  /**
+   * First local hour (`0..=23`, inclusive). Must be paired with `toHour`.
+   * When `fromHour > toHour`, wraps past midnight.
+   */
+  fromHour?: number,
+  /**
+   * Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`.
+   */
+  toHour?: number,
 };
 
 /**
@@ -10377,6 +10748,32 @@ export type SocketTicket = {
 };
 
 /**
+ * One album a song in `history.songs` was heard from ("also heard on").
+ */
+export type SongAlbum = {
+  /**
+   * The album's display title.
+   */
+  name: string,
+  /**
+   * The library's release group, when heard from a library record.
+   */
+  releaseGroupId?: `releasegroup_${string}`,
+  /**
+   * Artist key under which this album is addressed.
+   */
+  artistKey: string,
+  /**
+   * Album key under its artist.
+   */
+  key: string,
+  /**
+   * Counted plays of this song from this album in the queried period.
+   */
+  plays: number,
+};
+
+/**
  * One key of a query's order.
  */
 export type Sort<K = SortKey> = {
@@ -10512,6 +10909,77 @@ export type SourcesList = {
 };
 
 /**
+ * One non-empty month or day bucket in [`HistorySpan`].
+ */
+export type SpanBucket = {
+  /**
+   * Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when
+   * grouped by `day`.
+   */
+  period: string,
+  /**
+   * Total counted plays in this bucket.
+   */
+  plays: number,
+  /**
+   * Breakdown by [`HistorySpan::series`] when the query has an artist or
+   * album subject (empty otherwise). For an artist subject, plays with no
+   * album contribute to `plays` and are omitted from `layers`.
+   */
+  layers: Array<SpanLayerPlays>,
+};
+
+/**
+ * Bucket granularity for `history.span`.
+ */
+export type SpanGranularity = "month" | "day";
+
+/**
+ * One series's play count inside a [`SpanBucket`].
+ */
+export type SpanLayerPlays = {
+  /**
+   * Zero-based index into [`HistorySpan::series`].
+   */
+  series: number,
+  /**
+   * Plays of that series in this bucket.
+   */
+  plays: number,
+};
+
+/**
+ * One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a
+ * song of an album.
+ */
+export type SpanSeries = {
+  /**
+   * Display name of the record or song.
+   */
+  name: string,
+  /**
+   * Total dated plays of this series within the span.
+   */
+  plays: number,
+  /**
+   * Library release group, when this series is a library record.
+   */
+  releaseGroupId?: `releasegroup_${string}`,
+  /**
+   * Library recording, when this series is a bound song.
+   */
+  recordingId?: `recording_${string}`,
+  /**
+   * Artist key for an unbound album or song series.
+   */
+  artistKey?: string,
+  /**
+   * Album key (for an unbound album) or title key (for an unbound song).
+   */
+  key?: string,
+};
+
+/**
  * One row of Spotify's extended streaming history, as Ritornel keeps it.
  *
  * It is the whole of what is taken from a row. The row's IP address, user
@@ -10629,6 +11097,23 @@ export type StorageStatus = {
    * file.
    */
   truncated: boolean,
+};
+
+/**
+ * Identity of one artist named by [`HistoryStream::artists`], so a client can
+ * open any river artist in `history.artist` or `history.span`. Both fields are
+ * absent for unattributed plays.
+ */
+export type StreamArtistRef = {
+  /**
+   * The library's artist, when this river artist resolves to one.
+   */
+  artistId?: `artist_${string}`,
+  /**
+   * The artist's heard key, which `history.artist` and `history.span` take.
+   * Opaque and not to be stored long-term when `artistId` is present.
+   */
+  key?: string,
 };
 
 /**
@@ -11905,6 +12390,11 @@ export type WatchingSet = {
 };
 
 /**
+ * Day of the week in a play's local calendar, for filtering History reads.
+ */
+export type Weekday = "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday";
+
+/**
  * How many plays fell in one year, by their local dates.
  */
 export type YearPlays = {
@@ -11952,7 +12442,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

@@ -12,6 +12,7 @@ mod device_log_tests;
 mod history_facts_tests;
 mod history_foundation_tests;
 mod history_pages_tests;
+mod history_reads_tests;
 mod history_store_tests;
 mod history_stream_tests;
 pub(crate) mod import_store_tests;

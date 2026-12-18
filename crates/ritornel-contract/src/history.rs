@@ -437,7 +437,8 @@ pub struct HistoryAlbumParams {
     pub key: Option<String>,
 }
 
-/// How `history.artists` and `history.albums` order what they list.
+/// How `history.artists`, `history.albums`, and `history.songs` order what
+/// they list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -449,10 +450,61 @@ pub enum HeardOrder {
     First,
     /// Last heard most recently first.
     Last,
+    /// Most distinct local listening days first.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    Days,
 }
 
-/// The params of `history.artists` and `history.albums`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Day of the week in a play's local calendar, for filtering History reads.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    /// Sunday (`local_dow = 0`).
+    Sunday = 0,
+    /// Monday (`local_dow = 1`).
+    Monday = 1,
+    /// Tuesday (`local_dow = 2`).
+    Tuesday = 2,
+    /// Wednesday (`local_dow = 3`).
+    Wednesday = 3,
+    /// Thursday (`local_dow = 4`).
+    Thursday = 4,
+    /// Friday (`local_dow = 5`).
+    Friday = 5,
+    /// Saturday (`local_dow = 6`).
+    Saturday = 6,
+}
+
+impl Weekday {
+    /// The SQLite `local_dow` integer (`0` for Sunday through `6` for Saturday).
+    pub const fn to_dow(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Local weekday and hour-of-day filter evaluated in each play's own zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistoryWhen {
+    /// Local weekdays to include. Omit for every day of the week; must not be
+    /// empty when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekdays: Option<Vec<Weekday>>,
+    /// First local hour (`0..=23`, inclusive). Must be paired with `toHour`.
+    /// When `fromHour > toHour`, wraps past midnight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_hour: Option<u8>,
+    /// Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_hour: Option<u8>,
+}
+
+/// The params of `history.artists`, `history.albums`, and `history.songs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, ts(optional_fields))]
@@ -467,6 +519,23 @@ pub struct HeardListParams {
     /// How many to pass over first. None when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// First local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub from_date: Option<String>,
+    /// Last local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub to_date: Option<String>,
+    /// Narrow to plays crediting one artist (by library `artistId` or heard
+    /// `key`, never both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub artist: Option<HistoryArtistParams>,
+    /// Narrow by local weekday and/or hour of day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub when: Option<HistoryWhen>,
 }
 
 /// How many artists or albums a History list gives when not told.
@@ -490,6 +559,11 @@ pub struct Heard {
     /// The local date of the last, as `YYYY-MM-DD`, when one has a date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played_date: Option<String>,
+    /// Distinct local listening dates (`YYYY-MM-DD`) on which this item was
+    /// played within the queried period (dated plays only). Left out by
+    /// servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u64>,
 }
 
 /// One artist heard, with files or not.
@@ -642,17 +716,33 @@ pub struct StreamLayer {
     pub most: Vec<Vec<u32>>,
 }
 
+/// Identity of one artist named by [`HistoryStream::artists`], so a client can
+/// open any river artist in `history.artist` or `history.span`. Both fields are
+/// absent for unattributed plays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct StreamArtistRef {
+    /// The library's artist, when this river artist resolves to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<ArtistId>,
+    /// The artist's heard key, which `history.artist` and `history.span` take.
+    /// Opaque and not to be stored long-term when `artistId` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
 /// The result of `history.stream`: the listener's whole history as the
 /// History tab draws it, a stream across the months in layers by the year
 /// each artist was first heard ("History tab and Lean back" in
 /// docs/internals/desktop.md).
 ///
-/// Each month shown includes all counted, non-excluded plays dated in
-/// that month. The chart runs through the server's current month or the
-/// first month of listening if later. A bound play uses the track credit
-/// when available, falling back to the recording. Unbound listens use the
-/// queued track credit when available. Unbound imports use the reported
-/// artist. Artist names are compared without regard to case.
+/// Each month shown includes all counted, non-excluded plays with an eligible
+/// local date in that month (instant at or before now). The chart runs through
+/// the server's current month or the first month of listening if later. Artists
+/// are resolved through `heard_artist` links, and each play contributes once to
+/// its first-credited artist's first-heard layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -669,9 +759,321 @@ pub struct HistoryStream {
     pub layers: Vec<StreamLayer>,
     /// The artists the layers name.
     pub artists: Vec<String>,
+    /// Addressable reference for each entry in [`Self::artists`], in the same
+    /// order. Left out by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_refs: Option<Vec<StreamArtistRef>>,
     /// Always zero because no day is omitted for its play count.
     /// Retained for clients that require this field.
     pub days_left_out: u64,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
+/// What a `history.span` or `history.plays` call is narrowed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum HistorySubject {
+    /// One artist, by library `artistId` or heard `key` (never both).
+    Artist {
+        /// The library's artist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        artist_id: Option<ArtistId>,
+        /// An artist heard, by their name's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        key: Option<String>,
+    },
+    /// One album, by library `ref` or by `(artistKey, key)`.
+    Album {
+        /// The library's album.
+        #[serde(
+            rename = "ref",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::list::strict_album_ref_opt"
+        )]
+        #[cfg_attr(test, ts(optional))]
+        album: Option<AlbumRef>,
+        /// An album heard: its artist's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        artist_key: Option<String>,
+        /// An album heard: its own key, under its artist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        key: Option<String>,
+    },
+    /// One song, by library `recordingId` or by `(artistKey, titleKey)`.
+    Song {
+        /// The library's recording.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        recording_id: Option<RecordingId>,
+        /// An unbound song heard: its artist's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        artist_key: Option<String>,
+        /// An unbound song heard: its normalized title key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        title_key: Option<String>,
+    },
+}
+
+/// Bucket granularity for `history.span`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SpanGranularity {
+    /// One bucket per calendar month (`YYYY-MM`).
+    Month,
+    /// One bucket per calendar day (`YYYY-MM-DD`).
+    Day,
+}
+
+/// The params of `history.span`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySpanParams {
+    /// Optional artist, album, or song to narrow the span to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<HistorySubject>,
+    /// First local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<String>,
+    /// Last local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<String>,
+    /// Bucket granularity: `month` or `day`.
+    pub by: SpanGranularity,
+    /// Narrow by local weekday and/or hour of day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<HistoryWhen>,
+}
+
+/// One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a
+/// song of an album.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct SpanSeries {
+    /// Display name of the record or song.
+    pub name: String,
+    /// Total dated plays of this series within the span.
+    pub plays: u64,
+    /// Library release group, when this series is a library record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group_id: Option<ReleaseGroupId>,
+    /// Library recording, when this series is a bound song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<RecordingId>,
+    /// Artist key for an unbound album or song series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_key: Option<String>,
+    /// Album key (for an unbound album) or title key (for an unbound song).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// One series's play count inside a [`SpanBucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SpanLayerPlays {
+    /// Zero-based index into [`HistorySpan::series`].
+    pub series: u32,
+    /// Plays of that series in this bucket.
+    pub plays: u64,
+}
+
+/// One non-empty month or day bucket in [`HistorySpan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SpanBucket {
+    /// Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when
+    /// grouped by `day`.
+    pub period: String,
+    /// Total counted plays in this bucket.
+    pub plays: u64,
+    /// Breakdown by [`HistorySpan::series`] when the query has an artist or
+    /// album subject (empty otherwise). For an artist subject, plays with no
+    /// album contribute to `plays` and are omitted from `layers`.
+    pub layers: Vec<SpanLayerPlays>,
+}
+
+/// The result of `history.span`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySpan {
+    /// Total counted plays in the span (includes `undated` when no date bound
+    /// or `when` filter is set).
+    pub plays: u64,
+    /// Distinct local listening dates (`YYYY-MM-DD`) in the span.
+    pub days: u64,
+    /// Earliest local date (`YYYY-MM-DD`) among dated plays in the span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_played_date: Option<String>,
+    /// Latest local date (`YYYY-MM-DD`) among dated plays in the span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_date: Option<String>,
+    /// Counted plays without an eligible local date (undated, no zone, or
+    /// stamped after now). Zero when a date bound or `when` filter is set.
+    pub undated: u64,
+    /// Non-empty month or day buckets, oldest first.
+    pub buckets: Vec<SpanBucket>,
+    /// Sub-series referenced by [`SpanBucket::layers`], ordered by total plays
+    /// descending. Empty when there is no subject or a song subject.
+    pub series: Vec<SpanSeries>,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
+/// One album a song in `history.songs` was heard from ("also heard on").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct SongAlbum {
+    /// The album's display title.
+    pub name: String,
+    /// The library's release group, when heard from a library record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group_id: Option<ReleaseGroupId>,
+    /// Artist key under which this album is addressed.
+    pub artist_key: String,
+    /// Album key under its artist.
+    pub key: String,
+    /// Counted plays of this song from this album in the queried period.
+    pub plays: u64,
+}
+
+/// One song heard, ranked by recording when bound or by `(artistKey, titleKey)`
+/// when unbound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HeardSong {
+    /// The library's recording, when this song is bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub recording_id: Option<RecordingId>,
+    /// The library's primary artist, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_id: Option<ArtistId>,
+    /// The song's primary artist key, which `HistorySubject::Song` takes.
+    pub artist_key: String,
+    /// Normalized folded title key under `artistKey`.
+    pub title_key: String,
+    /// Display title (library recording title, or most-played spelling).
+    pub title: String,
+    /// Display artist name.
+    pub artist_name: String,
+    /// Albums this song was heard from, ordered by plays descending.
+    pub albums: Vec<SongAlbum>,
+    /// How often and when.
+    #[serde(flatten)]
+    pub heard: Heard,
+}
+
+/// The result of `history.songs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HeardSongs {
+    /// This page of songs.
+    pub songs: Vec<HeardSong>,
+    /// How many distinct songs matched in all.
+    pub total: u64,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
+/// One play in `history.plays`: a [`Play`] with its session boundary flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPlay {
+    /// The play, in the same shape as `history.recent`.
+    #[serde(flatten)]
+    pub play: Play,
+    /// Whether this play begins a new listening session (30 minutes or more
+    /// after the previous play ended; never split at midnight).
+    pub session_start: bool,
+}
+
+/// The params of `history.plays`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistoryPlaysParams {
+    /// Open a chronological window centered on this play. Cannot be combined
+    /// with `fromDate`, `toDate`, `when`, `before`, or `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_play_id: Option<PlayId>,
+    /// First local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<String>,
+    /// Last local date to include, as `YYYY-MM-DD` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<String>,
+    /// Narrow to one artist, album, or song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<HistorySubject>,
+    /// Narrow by local weekday and/or hour of day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<HistoryWhen>,
+    /// Load plays strictly older than this cursor (cannot be combined with
+    /// `after` or `aroundPlayId`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub before: Option<PlayCursor>,
+    /// Load plays strictly newer than this cursor (cannot be combined with
+    /// `before` or `aroundPlayId`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub after: Option<PlayCursor>,
+    /// How many plays to return, at most 500. Defaults to 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The result of `history.plays`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistoryPlays {
+    /// Plays in chronological order (oldest first).
+    pub plays: Vec<HistoryPlay>,
+    /// Cursor to pass as `before` to load older plays, when more exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older: Option<PlayCursor>,
+    /// Cursor to pass as `after` to load newer plays, when more exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<PlayCursor>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }

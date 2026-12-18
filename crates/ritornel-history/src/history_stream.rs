@@ -5,12 +5,13 @@
 //! Each displayed month includes all counted, non-excluded plays with an
 //! eligible local date in that month (instant at or before now, via
 //! `ritornel_domain::history::classify_play`). Artists come from `heard_artist`
-//! links, while each play contributes once to one layer so the layers of a
-//! month always sum to that month's total.
+//! links so every river artist carries an addressable reference
+//! (`artistRefs`), while each play contributes once to one layer so the layers
+//! of a month always sum to that month's total.
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::{HistoryStream, StreamLayer};
+use ritornel_contract::{HistoryStream, StreamArtistRef, StreamLayer};
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_domain::normalize::{artist_key, artist_spelling};
 use ritornel_store::HistorySnapshotToken;
@@ -97,10 +98,11 @@ fn pick_layer_artist(credits: &[(i64, usize)], _first_month: &[i64]) -> Option<u
 /// Registers a canonical river artist, returning its index.
 fn intern_artist(
     index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    names: &mut Vec<String>,
+    entries: &mut Vec<(String, StreamArtistRef)>,
     first_month: &mut Vec<i64>,
     key: RiverArtistKey,
     name: &str,
+    artist_ref: StreamArtistRef,
     month: i64,
 ) -> usize {
     match index_by_key.get(&key) {
@@ -113,8 +115,8 @@ fn intern_artist(
             idx
         }
         None => {
-            let idx = names.len();
-            names.push(name.to_owned());
+            let idx = entries.len();
+            entries.push((name.to_owned(), artist_ref));
             first_month.push(month);
             index_by_key.insert(key, idx);
             idx
@@ -166,7 +168,7 @@ fn fallback_unlinked_plays(
     heard_artists: &HashMap<i64, ResolvedHeardArtist>,
     play_months: &mut HashMap<i64, (i64, PlayCredits)>,
     index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    names: &mut Vec<String>,
+    entries: &mut Vec<(String, StreamArtistRef)>,
     first_month: &mut Vec<i64>,
 ) -> Result<(), Error> {
     let json = serde_json::to_string(unlinked)?;
@@ -181,6 +183,7 @@ fn fallback_unlinked_plays(
     )?;
     let mut credit_artists = connection.prepare_cached(
         "SELECT coalesce(sa.successor_id, acn.artist_id) AS cid,
+                ca.public_uuid AS cuuid,
                 ca.display_name AS cname
          FROM artist_credit_name acn
          LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
@@ -220,22 +223,28 @@ fn fallback_unlinked_plays(
         let Some((month, credits)) = play_months.get_mut(&pe_id) else {
             continue;
         };
-        let library_artists: Vec<(i64, String)> = credit_artists
+        let library_artists: Vec<(i64, [u8; 16], String)> = credit_artists
             .query_map([credit_id], |r| {
                 Ok((
                     r.get("cid")?,
+                    r.get("cuuid")?,
                     r.get::<_, Option<String>>("cname")?.unwrap_or_default(),
                 ))
             })?
             .collect::<Result<_, _>>()?;
         if !library_artists.is_empty() {
-            for (pos, (cid, name)) in library_artists.into_iter().enumerate() {
+            for (pos, (cid, cuuid, name)) in library_artists.into_iter().enumerate() {
+                let artist_ref = StreamArtistRef {
+                    artist_id: Some(Id::from_bytes(cuuid).into()),
+                    key: Some(artist_key(&name)),
+                };
                 let idx = intern_artist(
                     index_by_key,
-                    names,
+                    entries,
                     first_month,
                     RiverArtistKey::Library(cid),
                     &name,
+                    artist_ref,
                     *month,
                 );
                 credits.push((i64::try_from(pos).unwrap_or(i64::MAX), idx));
@@ -256,21 +265,36 @@ fn fallback_unlinked_plays(
                 .prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?
                 .query_row([&key], |r| r.get(0))
                 .optional()?;
-            let (artist_key_id, shown_name) = match existing
+            let (artist_key_id, shown_name, artist_ref) = match existing
                 .and_then(|ha_id| heard_artists.get(&ha_id).map(|info| (ha_id, info)))
             {
-                Some((ha_id, info)) => match info.canonical_artist {
-                    Some(cid) => (RiverArtistKey::Library(cid), info.name.as_str()),
-                    None => (RiverArtistKey::Named(ha_id), info.name.as_str()),
-                },
-                None => (RiverArtistKey::Fallback(key), spelling.as_str()),
+                Some((ha_id, info)) => {
+                    let key_id = match info.canonical_artist {
+                        Some(cid) => RiverArtistKey::Library(cid),
+                        None => RiverArtistKey::Named(ha_id),
+                    };
+                    let artist_ref = StreamArtistRef {
+                        artist_id: info.artist_id,
+                        key: Some(info.key.clone()),
+                    };
+                    (key_id, info.name.as_str(), artist_ref)
+                }
+                None => (
+                    RiverArtistKey::Fallback(key.clone()),
+                    spelling.as_str(),
+                    StreamArtistRef {
+                        artist_id: None,
+                        key: Some(key),
+                    },
+                ),
             };
             let idx = intern_artist(
                 index_by_key,
-                names,
+                entries,
                 first_month,
                 artist_key_id,
                 shown_name,
+                artist_ref,
                 *month,
             );
             credits.push((0, idx));
@@ -311,6 +335,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             total: Vec::new(),
             layers: Vec::new(),
             artists: Vec::new(),
+            artist_refs: Some(Vec::new()),
             days_left_out: 0,
             library_revision,
         });
@@ -318,7 +343,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
 
     let heard_artists = load_heard_artists(connection)?;
     let mut index_by_key: HashMap<RiverArtistKey, usize> = HashMap::new();
-    let mut names: Vec<String> = Vec::new();
+    let mut entries: Vec<(String, StreamArtistRef)> = Vec::new();
     let mut first_month: Vec<i64> = Vec::new();
 
     {
@@ -338,12 +363,17 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                 Some(cid) => RiverArtistKey::Library(cid),
                 None => RiverArtistKey::Named(ha_id),
             };
+            let artist_ref = StreamArtistRef {
+                artist_id: info.artist_id,
+                key: Some(info.key.clone()),
+            };
             let artist_idx = intern_artist(
                 &mut index_by_key,
-                &mut names,
+                &mut entries,
                 &mut first_month,
                 key,
                 &info.name,
+                artist_ref,
                 *month,
             );
             credits.push((link_id, artist_idx));
@@ -361,7 +391,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             &heard_artists,
             &mut play_months,
             &mut index_by_key,
-            &mut names,
+            &mut entries,
             &mut first_month,
         )?;
     }
@@ -380,10 +410,11 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         if matches!(credits, PlayCredits::None) {
             intern_artist(
                 &mut index_by_key,
-                &mut names,
+                &mut entries,
                 &mut first_month,
                 RiverArtistKey::Nobody,
                 "",
+                StreamArtistRef::default(),
                 *month,
             );
         }
@@ -415,9 +446,10 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         }
     }
 
-    // Only the artists a layer names are sent, each once.
+    // Only the artists a layer names are sent, each once, with parallel refs.
     let mut sent: HashMap<usize, u32> = HashMap::new();
     let mut artists: Vec<String> = Vec::new();
+    let mut artist_refs: Vec<StreamArtistRef> = Vec::new();
     let layers = layers
         .into_iter()
         .map(|(year, (plays, most))| StreamLayer {
@@ -430,7 +462,12 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                         month.into_iter().map(|(artist, n)| (n, artist)).collect();
                     ranked.sort_unstable_by(|a, b| {
                         b.0.cmp(&a.0)
-                            .then_with(|| names.get(a.1).cmp(&names.get(b.1)))
+                            .then_with(|| {
+                                entries
+                                    .get(a.1)
+                                    .map(|e| e.0.as_str())
+                                    .cmp(&entries.get(b.1).map(|e| e.0.as_str()))
+                            })
                             .then(a.1.cmp(&b.1))
                     });
                     ranked
@@ -438,7 +475,10 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                         .take(NAMED)
                         .map(|(_, artist)| {
                             *sent.entry(artist).or_insert_with(|| {
-                                artists.push(names.get(artist).cloned().unwrap_or_default());
+                                let (name, artist_ref) =
+                                    entries.get(artist).cloned().unwrap_or_default();
+                                artists.push(name);
+                                artist_refs.push(artist_ref);
                                 u32::try_from(artists.len() - 1).unwrap_or(0)
                             })
                         })
@@ -458,6 +498,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         total,
         layers,
         artists,
+        artist_refs: Some(artist_refs),
         days_left_out: 0,
         library_revision,
     })
