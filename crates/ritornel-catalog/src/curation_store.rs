@@ -765,13 +765,35 @@ fn entity_id_by_public(connection: &Connection, kind: Kind, entity: Id) -> Resul
 
 impl Catalog {
     fn replayed_curation(&self, request: &WriteRequest) -> Result<Option<ProjectedWrite>, Error> {
+        let Some(replayed) = self.replayed_curation_now(request)? else {
+            return Ok(None);
+        };
+        if replayed.projected {
+            return Ok(Some(replayed));
+        }
+        Ok(Some(self.finish_curation_write(replayed.written)))
+    }
+
+    /// Replays an already-committed curation command from its stored receipt
+    /// without waking catalog projection. Callers that must not project right
+    /// now (such as while a scan is running) use this so retries still replay
+    /// instead of failing the active-scan gate.
+    pub fn replayed_curation_now(
+        &self,
+        request: &WriteRequest,
+    ) -> Result<Option<ProjectedWrite>, Error> {
         let Some(command) = &request.command else {
             return Ok(None);
         };
         let Some(written) = self.replay(command)? else {
             return Ok(None);
         };
-        Ok(Some(self.finish_curation_write(written)))
+        let wm = self.read(watermarks)?;
+        Ok(Some(ProjectedWrite {
+            projected: wm.projected_catalog_rev >= written.catalog_revision,
+            projected_catalog_revision: wm.projected_catalog_rev,
+            written,
+        }))
     }
 
     fn finish_curation_write(&self, written: Written) -> ProjectedWrite {

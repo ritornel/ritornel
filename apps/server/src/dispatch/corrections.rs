@@ -117,20 +117,6 @@ fn answer_refused(error: ritornel_engine::Error) -> RpcError {
     }
 }
 
-/// A yes, an undo or a keep-apart works the catalog out again, so it waits
-/// for a scan that is running: one between two of its batches has read
-/// files it has not yet judged as moved, missing or replaced.
-fn no_scan_running(stores: &Stores) -> Result<(), RpcError> {
-    if stores.server.running("scan").map_err(refused)? {
-        return Err(RpcError::new(
-            ErrorCode::Unavailable,
-            "a scan is running: answer once it has finished",
-        )
-        .with_reason(ErrorReason::ScanRunning));
-    }
-    Ok(())
-}
-
 fn stored<T: serde::de::DeserializeOwned>(method: &str, json: &str) -> Result<T, RpcError> {
     serde_json::from_str(json).map_err(|error| {
         RpcError::new(
@@ -228,6 +214,35 @@ impl Core {
         }
     }
 
+    /// A yes, an undo or a keep-apart works the catalog out again, so a fresh
+    /// write waits for a scan that is running: one between two of its batches
+    /// has read files it has not yet judged as moved, missing or replaced.
+    /// Retries of an already-committed command still replay their stored
+    /// receipt (or report `idempotency_mismatch`) without waking catalog
+    /// projection mid-scan.
+    fn replay_or_require_no_scan(
+        &self,
+        stores: &Stores,
+        request: &WriteRequest,
+    ) -> Result<Option<Answered>, RpcError> {
+        if !stores.server.running("scan").map_err(refused)? {
+            return Ok(None);
+        }
+        let replayed = self.library(stores, |library| {
+            library
+                .replayed_curation_now(request)
+                .map_err(answer_refused)
+        })?;
+        match replayed {
+            Some(written) => Ok(Some(answered_response(CurationApply::NAME, written)?)),
+            None => Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "a scan is running: answer once it has finished",
+            )
+            .with_reason(ErrorReason::ScanRunning)),
+        }
+    }
+
     /// A `curation.apply` that confirms: yes to proposals, in one write.
     fn corrections_confirm(
         &self,
@@ -236,11 +251,13 @@ impl Core {
         apply: &CurationApplyParams,
         params: &ConfirmParams,
     ) -> Result<Answered, RpcError> {
-        // No scan is claimed from this check to the end of the write.
-        let _answering = lock(&self.answering);
-        no_scan_running(stores)?;
         let key = params.command_id;
         let request = command_write::<CurationApply>(key, apply, session)?;
+        // No scan is claimed from this check to the end of the write.
+        let _answering = lock(&self.answering);
+        if let Some(replayed) = self.replay_or_require_no_scan(stores, &request)? {
+            return Ok(replayed);
+        }
         let confirmations = params.answers.clone();
         let written = self.library(stores, |library| {
             library
@@ -269,11 +286,13 @@ impl Core {
         apply: &CurationApplyParams,
         params: &UndoParams,
     ) -> Result<Answered, RpcError> {
-        // No scan is claimed from this check to the end of the write.
-        let _answering = lock(&self.answering);
-        no_scan_running(stores)?;
         let key = params.command_id;
         let request = command_write::<CurationApply>(key, apply, session)?;
+        // No scan is claimed from this check to the end of the write.
+        let _answering = lock(&self.answering);
+        if let Some(replayed) = self.replay_or_require_no_scan(stores, &request)? {
+            return Ok(replayed);
+        }
         let answers = params
             .decision_ids
             .iter()
@@ -337,11 +356,13 @@ impl Core {
         apply: &CurationApplyParams,
         params: &KeepApartParams,
     ) -> Result<Answered, RpcError> {
-        // No scan is claimed from this check to the end of the write.
-        let _answering = lock(&self.answering);
-        no_scan_running(stores)?;
         let key = params.command_id;
         let request = command_write::<CurationApply>(key, apply, session)?;
+        // No scan is claimed from this check to the end of the write.
+        let _answering = lock(&self.answering);
+        if let Some(replayed) = self.replay_or_require_no_scan(stores, &request)? {
+            return Ok(replayed);
+        }
         let releases = params
             .release_ids
             .iter()
@@ -1628,6 +1649,186 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(answer(5).unwrap()["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn committed_curation_commands_replay_and_reject_mismatch_while_scan_is_running() {
+        let catalogue = Arc::new(Recorded::default());
+        catalogue
+            .replies
+            .lock()
+            .unwrap()
+            .insert(DISC.to_owned(), (200, REPLY.to_owned()));
+        let (core, scratch, session) = hub(Some(catalogue));
+        // Add a second release so `keep_apart` has two distinct releases to guard.
+        let other = scratch.path().join("music/Harbour Strings/Harbour Light");
+        std::fs::create_dir_all(&other).unwrap();
+        let tags = [
+            ("TIT2", "Pier"),
+            ("TPE1", "Harbour Strings"),
+            ("TALB", "Harbour Light"),
+            ("TRCK", "1"),
+        ];
+        std::fs::write(other.join("01 Pier.aiff"), aiff(90, 9, &tags)).unwrap();
+        let sources = call(&core, &session, "sources.list", json!({})).unwrap();
+        call(
+            &core,
+            &session,
+            "library.scan",
+            json!({
+                "commandId": CommandId::from(key(0xc3)),
+                "sourceId": sources["sources"][0]["sourceId"],
+            }),
+        )
+        .unwrap();
+        core.with_library(|server, library| {
+            let job = server
+                .claim_job(ritornel_contract::Id::from_bytes([0xb1; 16]))
+                .unwrap()
+                .unwrap();
+            let row = job.id;
+            run_scan(job, server, library, ScanSettings::default()).unwrap();
+            server
+                .finish_job(row, ritornel_engine::JobState::Succeeded, None)
+                .unwrap();
+        })
+        .unwrap();
+
+        switch(&core, &session, 2, true);
+        lookup(&core, &session, 3, false).await.unwrap();
+        let list = call(&core, &session, "curation.list", json!({})).unwrap();
+        let proposal = list["proposals"][0].clone();
+        let albums = call(&core, &session, "albums.list", json!({})).unwrap();
+        let release_of = |i: usize| {
+            let page = call(
+                &core,
+                &session,
+                "albums.get",
+                json!({ "ref": albums["items"][i]["ref"] }),
+            )
+            .unwrap();
+            page["releaseId"].clone()
+        };
+        let release_a = release_of(0);
+        let release_b = release_of(1);
+
+        let confirm_params = |byte: u8| {
+            json!({
+                "type": "confirm",
+                "commandId": CommandId::from(key(byte)),
+                "answers": [{
+                    "proposalId": proposal["proposalId"],
+                    "mbReleaseGroupId": proposal["candidates"][0]["mbReleaseGroupId"],
+                    "fingerprint": proposal["fingerprint"],
+                }]
+            })
+        };
+        let confirmed = call(&core, &session, "curation.apply", confirm_params(10)).unwrap();
+        assert_eq!(confirmed["status"], "done");
+        let decision_id = confirmed["answers"][0]["decisionId"].clone();
+
+        let undo_params = |byte: u8| {
+            json!({
+                "type": "undo",
+                "commandId": CommandId::from(key(byte)),
+                "decisionIds": [decision_id],
+            })
+        };
+        let undone = call(&core, &session, "curation.apply", undo_params(11)).unwrap();
+        assert_eq!(undone["status"], "done");
+
+        let apart_params = |byte: u8| {
+            json!({
+                "type": "keep_apart",
+                "commandId": CommandId::from(key(byte)),
+                "releaseIds": [release_a, release_b],
+            })
+        };
+        let kept_apart = call(&core, &session, "curation.apply", apart_params(12)).unwrap();
+        assert_eq!(kept_apart["status"], "done");
+
+        // Mark a scan job as running.
+        let id = |byte: u8| ritornel_contract::Id::from_bytes([byte; 16]);
+        {
+            let stores = core.stores.read().unwrap();
+            let server = &stores.as_ref().unwrap().server;
+            let job = ritornel_engine::NewJob {
+                kind: "scan",
+                dedupe_key: "main".to_owned(),
+                target_kind: "source",
+                target: id(0x61),
+                params_json: "{}".to_owned(),
+                session: None,
+            };
+            let command = ritornel_engine::Command {
+                id: id(0x62),
+                fingerprint: ritornel_engine::Fingerprint::of("library.scan", &[2]),
+            };
+            server.start_job(command, "library.scan", job).unwrap();
+            server.claim_job(id(0x63)).unwrap().unwrap();
+        }
+
+        // Retrying each already-committed command must replay its stored receipt.
+        assert_eq!(
+            call(&core, &session, "curation.apply", confirm_params(10)).unwrap(),
+            confirmed
+        );
+        assert_eq!(
+            call(&core, &session, "curation.apply", undo_params(11)).unwrap(),
+            undone
+        );
+        assert_eq!(
+            call(&core, &session, "curation.apply", apart_params(12)).unwrap(),
+            kept_apart
+        );
+
+        // Reusing a committed commandId with different params must report mismatch,
+        // not `scan_running`.
+        let mismatch = call(&core, &session, "curation.apply", undo_params(10)).unwrap_err();
+        assert_eq!(mismatch.0, ErrorCode::IdempotencyMismatch);
+
+        // Fresh uncommitted commands are still gated by `scan_running`.
+        for fresh in [confirm_params(20), undo_params(21), apart_params(22)] {
+            let refused = call(&core, &session, "curation.apply", fresh).unwrap_err();
+            assert_eq!(
+                (refused.0, refused.1["reason"].clone()),
+                (ErrorCode::Unavailable, json!("scan_running"))
+            );
+        }
+
+        // If a committed command has not yet been projected when a retry arrives
+        // during a scan, replay reports `accepted` without waking projection
+        // over in-flight scan state.
+        let library_db = scratch.path().join("data/library.db");
+        let unprojected_rev: i64 = {
+            let db = rusqlite::Connection::open(&library_db).unwrap();
+            db.execute(
+                "UPDATE library_meta
+                 SET projected_catalog_revision = catalog_revision - 1
+                 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let pending = call(&core, &session, "curation.apply", apart_params(12)).unwrap();
+        assert_eq!(pending["status"], "accepted");
+        assert_eq!(pending["answers"], kept_apart["answers"]);
+        let rev_after: i64 = {
+            let db = rusqlite::Connection::open(&library_db).unwrap();
+            db.query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rev_after, unprojected_rev);
     }
 
     #[tokio::test]
