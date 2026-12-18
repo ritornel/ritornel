@@ -168,7 +168,7 @@ Three other read paths serve narrower reads:
 
 - **`library.search`** — Stateless single-call dropdown search returning top matching `artists`, `albums`, and `tracks` (with album `imageId`) plus `top` kind (default 5 per kind, max `MAX_SEARCH_RESULTS` = 20), stamped with both `libraryRevision` and `catalogRevision`. (`artists.get` and `albums.get` are similarly stamped with both revisions.)
 - **`queue.window`** — Direct revision-stamped reads of the playback queue (`offset`, `limit` up to 500, `order: queue | play | up_next`) returning `queueRevision`, `total`, `currentIndex`, and `entries`.
-- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums` (paged), `history.recording`, and `history.stream` answer listening-history reads directly.
+- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs` (paged), `history.recording`, `history.stream`, `history.span`, and `history.plays` answer listening-history reads directly.
 
 ## Events and subscriptions
 
@@ -287,7 +287,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Jobs & identity | `jobs.list`, `jobs.get`, `jobs.cancel`, `ops.identityReview` |
 | Browse & media | `artists.list`, `artists.locate`, `albums.list`, `albums.locate`, `tracks.list`, `tracks.locate`, `library.search`, `albums.get`, `artists.get`, `tracks.get`, `media.token` |
 | Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `playback.setMediaTarget`, `queue.window`, `queue.edit`, `player.loadTracks` |
-| History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.recording`, `history.stream`, `history.rebuild`, `history.timeZones`, `history.setTimeZones`, `history.export`, `library.setRating` |
+| History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs`, `history.recording`, `history.stream`, `history.span`, `history.plays`, `history.rebuild`, `history.timeZones`, `history.setTimeZones`, `history.export`, `library.setRating` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.run`, `imports.get`, `imports.list` |
 | Curation | `curation.discs`, `curation.lookup`, `curation.list`, `curation.get`, `curation.preview`, `curation.apply`, `curation.answers`, `curation.answer`, `library.editMetadata` |

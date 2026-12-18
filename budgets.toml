@@ -98,13 +98,15 @@ max_replica_virtual_tables = 1
 
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
-max_rpcs = 116
+# Contract v20: +3 for history.span, history.songs, and history.plays.
+max_rpcs = 119
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
-max_wire_types = 502
+# Contract v20: +16 for History span, songs, plays, time-of-week, subject, and stream artist refs.
+max_wire_types = 518
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -211,7 +213,8 @@ max_loc = 12300
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
-max_loc = 15550
+# History period reads took the crate past the feature-period headroom and more History work follows.
+max_loc = 17500
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

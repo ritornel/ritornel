@@ -1,0 +1,1768 @@
+//! End-to-end tests for History reads (`history.span`, `history.songs`,
+//! `history.plays`, extended `history.artists`/`history.albums`, `heard_artist`-
+//! backed `history.stream`, unified counting, and `HistorySnapshotToken`
+//! fail-closed behavior during rebuilds).
+
+use ritornel_contract::{
+    HeardListParams, HeardOrder, HistoryArtistParams, HistoryPlaysParams, HistorySpanParams,
+    HistorySubject, HistoryWhen, PlayCursor, SpanGranularity, Weekday,
+};
+use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
+use ritornel_store::{InvalidationSet, WriteScope};
+
+use super::import_store_tests::{batch, record, rig};
+use crate::invent::testing::NOW;
+use crate::{Error, Id, Observations, Today, WriteRequest, ZonePeriodRow};
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+const TODAY: Today = Today {
+    now_ms: NOW,
+    year: 2026,
+    month: 11,
+    date: 20261115,
+};
+
+fn set_zone(library: &crate::LibraryStore, listener: Id, zone: &str) {
+    library
+        .history()
+        .set_zone_periods(
+            WriteRequest {
+                method: "history.setTimeZones",
+                command: None,
+                client: None,
+            },
+            listener,
+            None,
+            vec![ZonePeriodRow {
+                zone_name: zone.to_owned(),
+                from_ms: None,
+                to_ms: None,
+            }],
+            |changed| changed.to_string(),
+        )
+        .unwrap();
+}
+
+fn scrobble(at_ms: i64, artist: &str, album: Option<&str>, title: &str, n: u64) -> ImportRecord {
+    let mut key = b"hr".to_vec();
+    key.extend_from_slice(&at_ms.to_be_bytes());
+    key.extend_from_slice(&n.to_be_bytes());
+    ImportRecord {
+        source_key: key,
+        played_at_ms: at_ms,
+        track: TrackText {
+            artist: artist.to_owned(),
+            album: album.map(str::to_owned),
+            title: title.to_owned(),
+        },
+        ids: Identifiers::default(),
+        payload_json: format!("{{\"n\":{n}}}"),
+    }
+}
+
+#[test]
+fn new_history_reads_fail_closed_while_history_rebuild_pending() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+    rig.ingest(&batch(
+        vec![record(NOW - DAY, "Amber Window", "Plain Sight", 0)],
+        NOW - 2 * DAY,
+        NOW,
+    ));
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.mark_rebuild",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        history.heard_songs(listener, HeardListParams::default(), TODAY),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        history.history_span(
+            listener,
+            HistorySpanParams {
+                subject: None,
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        history.history_plays(listener, HistoryPlaysParams::default(), TODAY),
+        Err(Error::HistoryRebuilding)
+    ));
+}
+
+#[test]
+fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    // 2026-08-01 is Saturday (dow 6); 2026-08-02 is Sunday (dow 0); 2026-08-03 is Monday (dow 1).
+    let sat_20 = ritornel_domain::history::start_of_day_ms(20260801, "UTC").unwrap() + 20 * HOUR;
+    let sun_21 = ritornel_domain::history::start_of_day_ms(20260802, "UTC").unwrap() + 21 * HOUR;
+    let mon_10 = ritornel_domain::history::start_of_day_ms(20260803, "UTC").unwrap() + 10 * HOUR;
+    let sep_15 = ritornel_domain::history::start_of_day_ms(20260915, "UTC").unwrap() + 19 * HOUR;
+
+    // Artist A: 4 plays all on Monday morning (1 listening day).
+    // Artist B: 2 plays across Saturday & Sunday evenings (2 listening days).
+    // Artist C: 1 play in September, plus 1 future-dated play.
+    let records = vec![
+        scrobble(mon_10, "Artist A", Some("Album A1"), "Morning Song", 1),
+        scrobble(
+            mon_10 + 5 * MINUTE,
+            "Artist A",
+            Some("Album A1"),
+            "Morning Song",
+            2,
+        ),
+        scrobble(
+            mon_10 + 10 * MINUTE,
+            "Artist A",
+            Some("Album A1"),
+            "Morning Song",
+            3,
+        ),
+        scrobble(
+            mon_10 + 15 * MINUTE,
+            "Artist A",
+            Some("Album A2"),
+            "Other Track",
+            4,
+        ),
+        scrobble(
+            sat_20,
+            "Artist B",
+            Some("Stone Harbor"),
+            "Paper Lanterns",
+            5,
+        ),
+        scrobble(
+            sun_21,
+            "Artist B",
+            Some("Studio Session"),
+            "Paper Lanterns!",
+            6,
+        ),
+        scrobble(sep_15, "Artist C", Some("Autumn"), "Late Leaf", 7),
+        scrobble(NOW + 5 * DAY, "Artist C", Some("Autumn"), "Future Track", 8),
+    ];
+    let _ = history
+        .ingest(Observations::Imports {
+            account: rig.account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: sat_20 - HOUR,
+                    to_ms: NOW + 6 * DAY,
+                },
+                cursor: "{}".into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // Order by days: Artist B (2d, 2 plays) beats Artist A (1d, 4 plays) and
+    // Artist C (1d, 2 lifetime plays with 1 future).
+    let by_days = history
+        .heard_artists(
+            listener,
+            HeardListParams {
+                order: Some(HeardOrder::Days),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let names: Vec<(&str, u64, Option<u64>)> = by_days
+        .artists
+        .iter()
+        .map(|a| (a.name.as_str(), a.heard.plays, a.heard.days))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Artist B", 2, Some(2)),
+            ("Artist A", 4, Some(1)),
+            ("Artist C", 2, Some(1)),
+        ]
+    );
+
+    // Weekend evenings (Sat/Sun, 18-23) in August -> only Artist B!
+    let weekend_evenings = HeardListParams {
+        from_date: Some("2026-08-01".into()),
+        to_date: Some("2026-08-31".into()),
+        when: Some(HistoryWhen {
+            weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
+            from_hour: Some(18),
+            to_hour: Some(23),
+        }),
+        order: Some(HeardOrder::Days),
+        ..HeardListParams::default()
+    };
+    let we_artists = history
+        .heard_artists(listener, weekend_evenings.clone(), TODAY)
+        .unwrap();
+    assert_eq!(we_artists.total, 1);
+    assert_eq!(we_artists.artists[0].name, "Artist B");
+    assert_eq!(we_artists.artists[0].heard.days, Some(2));
+
+    // `history.songs` merges unbound "Paper Lanterns" and "Paper Lanterns!"
+    // across two albums ("Stone Harbor" and "Studio Session") into one row with two sources!
+    let b_songs = history
+        .heard_songs(
+            listener,
+            HeardListParams {
+                artist: Some(HistoryArtistParams {
+                    artist_id: None,
+                    key: Some("artist b".into()),
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(b_songs.total, 1);
+    let song = &b_songs.songs[0];
+    assert_eq!(song.title_key, "paper lanterns");
+    assert_eq!(song.heard.plays, 2);
+    assert_eq!(song.heard.days, Some(2));
+    assert_eq!(song.albums.len(), 2);
+    let album_names: Vec<&str> = song.albums.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(album_names, ["Stone Harbor", "Studio Session"]);
+
+    // Artist filter on `history.albums` returns only Artist A's two albums.
+    let a_albums = history
+        .heard_albums(
+            listener,
+            HeardListParams {
+                artist: Some(HistoryArtistParams {
+                    artist_id: None,
+                    key: Some("artist a".into()),
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(a_albums.total, 2);
+    assert_eq!(a_albums.albums[0].name, "Album A1");
+    assert_eq!(a_albums.albums[0].heard.plays, 3);
+    assert_eq!(a_albums.albums[1].name, "Album A2");
+    assert_eq!(a_albums.albums[1].heard.plays, 1);
+
+    // `history.span` lifetime reports future-dated play as undated; bounded
+    // span reports undated = 0.
+    let life_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: None,
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(life_span.plays, 8);
+    assert_eq!(life_span.undated, 1);
+    assert_eq!(life_span.days, 4);
+    assert_eq!(life_span.buckets.len(), 2);
+    assert_eq!(life_span.buckets[0].period, "2026-08");
+    assert_eq!(life_span.buckets[0].plays, 6);
+    assert_eq!(life_span.buckets[1].period, "2026-09");
+    assert_eq!(life_span.buckets[1].plays, 1);
+
+    // Artist subject span carries album layers.
+    let artist_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: Some(HistorySubject::Artist {
+                    artist_id: None,
+                    key: Some("artist a".into()),
+                }),
+                from_date: Some("2026-08-01".into()),
+                to_date: Some("2026-08-31".into()),
+                by: SpanGranularity::Day,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(artist_span.plays, 4);
+    assert_eq!(artist_span.days, 1);
+    assert_eq!(artist_span.undated, 0);
+    assert_eq!(artist_span.series.len(), 2);
+    assert_eq!(artist_span.series[0].name, "Album A1");
+    assert_eq!(artist_span.series[0].plays, 3);
+    assert_eq!(artist_span.buckets.len(), 1);
+    assert_eq!(artist_span.buckets[0].layers.len(), 2);
+
+    // Album subject span carries song layers.
+    let album_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: Some(HistorySubject::Album {
+                    album: None,
+                    artist_key: Some("artist a".into()),
+                    key: Some("album a1".into()),
+                }),
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(album_span.plays, 3);
+    assert_eq!(album_span.series.len(), 1);
+    assert_eq!(album_span.series[0].name, "Morning Song");
+
+    // Empty period returns zero plays and empty buckets.
+    let empty = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: None,
+                from_date: Some("2025-01-01".into()),
+                to_date: Some("2025-12-31".into()),
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!((empty.plays, empty.days, empty.undated), (0, 0, 0));
+    assert!(empty.buckets.is_empty());
+
+    // Stream exposes parallel `artist_refs` and excludes future-dated play.
+    let stream = history.history_stream(listener, TODAY).unwrap();
+    assert_eq!(stream.total.iter().sum::<u64>(), 7);
+    let refs = stream.artist_refs.as_ref().expect("contract 20 artistRefs");
+    assert_eq!(refs.len(), stream.artists.len());
+    assert!(refs.iter().all(|r| r.key.is_some()));
+}
+
+#[test]
+fn history_plays_handles_around_midnight_sessions_and_bidirectional_cursors() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    // Session 1 crosses midnight from 2026-08-03 23:38 into 2026-08-04 00:05.
+    // Session 2 starts 45 minutes later at 2026-08-04 00:50.
+    // Includes two plays at the exact same timestamp (tie-break test).
+    let aug3 = ritornel_domain::history::start_of_day_ms(20260803, "UTC").unwrap();
+    let times = [
+        aug3 + 23 * HOUR + 38 * MINUTE,
+        aug3 + 23 * HOUR + 50 * MINUTE,
+        aug3 + 24 * HOUR + 5 * MINUTE,
+        aug3 + 24 * HOUR + 50 * MINUTE,
+        aug3 + 24 * HOUR + 50 * MINUTE, // exact timestamp tie
+        aug3 + 25 * HOUR + 5 * MINUTE,
+    ];
+    let records: Vec<ImportRecord> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| {
+            scrobble(
+                at,
+                "Night Artist",
+                Some("Night Album"),
+                &format!("Song {i}"),
+                i as u64,
+            )
+        })
+        .collect();
+    let _ = history
+        .ingest(Observations::Imports {
+            account: rig.account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: aug3,
+                    to_ms: aug3 + 26 * HOUR,
+                },
+                cursor: "{}".into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // Full chronological list via forward cursor pagination (page size 2).
+    let mut forward_ids = Vec::new();
+    let mut after: Option<PlayCursor> = None;
+    loop {
+        let page = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    from_date: Some("2026-08-03".into()),
+                    to_date: Some("2026-08-04".into()),
+                    after,
+                    limit: Some(2),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(!page.plays.is_empty());
+        forward_ids.extend(page.plays.iter().map(|(p, _)| p.play_id));
+        after = page.newer.map(|c| PlayCursor {
+            played_at_ms: c.at_ms,
+            play_id: c.play_id.into(),
+        });
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(forward_ids.len(), 6);
+
+    // Reverse cursor pagination (page size 2) starting from the newest end
+    // (no `from_date`) visits the exact same 6 plays with no gaps or duplicates.
+    let mut backward_ids = Vec::new();
+    let mut before: Option<PlayCursor> = None;
+    loop {
+        let page = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    to_date: Some("2026-08-04".into()),
+                    before,
+                    limit: Some(2),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        let mut chunk: Vec<Id> = page.plays.iter().map(|(p, _)| p.play_id).collect();
+        chunk.reverse();
+        backward_ids.extend(chunk);
+        before = page.older.map(|c| PlayCursor {
+            played_at_ms: c.at_ms,
+            play_id: c.play_id.into(),
+        });
+        if before.is_none() {
+            break;
+        }
+    }
+    backward_ids.reverse();
+    assert_eq!(backward_ids, forward_ids);
+
+    // `aroundPlayId` centered on play 2 (2026-08-04 00:05) with limit 4 spans
+    // across midnight and marks session boundaries accurately.
+    let around = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(forward_ids[2].into()),
+                limit: Some(4),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(around.plays.len(), 4);
+    assert!(around.older.is_some());
+    assert!(around.newer.is_some());
+    let flags: Vec<bool> = around.plays.iter().map(|(_, s)| *s).collect();
+    // Plays 1 (23:50), 2 (00:05), 3 (00:50), 4 (00:50):
+    // Play 1 continues play 0 (23:38, 12m gap) -> false!
+    // Play 2 continues play 1 (23:50 -> 00:05, 15m across midnight) -> false!
+    // Play 3 starts a new session (00:05 -> 00:50, 45m gap) -> true!
+    // Play 4 is at the same instant as play 3 -> false!
+    assert_eq!(flags, [false, false, true, false]);
+
+    // Day query for 2026-08-04 alone STILL knows 00:05 continues the 23:50 session from 2026-08-03!
+    let aug4 = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-08-04".into()),
+                to_date: Some("2026-08-04".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(aug4.plays.len(), 4);
+    assert!(aug4.older.is_none());
+    assert!(aug4.newer.is_none());
+    let aug4_flags: Vec<bool> = aug4.plays.iter().map(|(_, s)| *s).collect();
+    assert_eq!(aug4_flags, [false, true, false, false]);
+}
+
+#[test]
+fn history_reads_reject_invalid_dates_when_and_conflicting_play_params() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+
+    for bad_date in ["2026-02-30", "2026-13-01", "2026-8-1", "not-a-date"] {
+        let err = history.history_span(
+            listener,
+            HistorySpanParams {
+                subject: None,
+                from_date: Some(bad_date.into()),
+                to_date: None,
+                by: SpanGranularity::Day,
+                when: None,
+            },
+            TODAY,
+        );
+        assert!(matches!(err, Err(Error::Invalid(_))), "{bad_date}: {err:?}");
+    }
+
+    assert!(matches!(
+        history.heard_artists(
+            listener,
+            HeardListParams {
+                from_date: Some("2026-09-01".into()),
+                to_date: Some("2026-08-01".into()),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::Invalid(_))
+    ));
+
+    assert!(matches!(
+        history.heard_artists(
+            listener,
+            HeardListParams {
+                when: Some(HistoryWhen {
+                    weekdays: Some(Vec::new()),
+                    from_hour: None,
+                    to_hour: None,
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::Invalid(_))
+    ));
+
+    assert!(matches!(
+        history.heard_artists(
+            listener,
+            HeardListParams {
+                when: Some(HistoryWhen {
+                    weekdays: None,
+                    from_hour: Some(18),
+                    to_hour: None,
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::Invalid(_))
+    ));
+
+    assert!(matches!(
+        history.history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(Id::from_bytes([1; 16]).into()),
+                from_date: Some("2026-08-01".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+
+    // Zone period starts on 2026-01-01 in America/New_York; an earlier play
+    // in 2025 has no zone period, so it stays zoneless (event_at_ms set,
+    // local_date_ymd NULL).
+    let zone_start = ritornel_domain::history::start_of_day_ms(20260101, "UTC").unwrap();
+    history
+        .set_zone_periods(
+            WriteRequest {
+                method: "history.setTimeZones",
+                command: None,
+                client: None,
+            },
+            listener,
+            None,
+            vec![ZonePeriodRow {
+                zone_name: "America/New_York".to_owned(),
+                from_ms: Some(zone_start),
+                to_ms: None,
+            }],
+            |changed| changed.to_string(),
+        )
+        .unwrap();
+
+    // 1. Zoneless play (2025-12-15 UTC, before zone_start)
+    let zoneless_at =
+        ritornel_domain::history::start_of_day_ms(20251215, "UTC").unwrap() + 12 * HOUR;
+    // 2. DST spring-forward in America/New_York: 2026-03-08 01:55 EST (06:55Z)
+    //    and 03:05 EDT (07:05Z) -> 10 real minutes apart -> same session.
+    let mar8_utc = ritornel_domain::history::start_of_day_ms(20260308, "UTC").unwrap();
+    let dst_spring_1 = mar8_utc + 6 * HOUR + 55 * MINUTE;
+    let dst_spring_2 = mar8_utc + 7 * HOUR + 5 * MINUTE;
+    // 3. Midnight boundary in America/New_York (EDT = UTC-4):
+    //    2026-08-03 23:59 EDT (2026-08-04T03:59Z) and 2026-08-04 00:01 EDT (04:01Z)
+    //    -> different local dates, 2 real minutes apart -> same session!
+    let aug4_utc = ritornel_domain::history::start_of_day_ms(20260804, "UTC").unwrap();
+    let ny_2359 = aug4_utc + 3 * HOUR + 59 * MINUTE;
+    let ny_0001 = aug4_utc + 4 * HOUR + MINUTE;
+    // 4. DST fall-back in America/New_York: 2026-11-01 01:55 EDT (05:55Z),
+    //    01:05 EST (06:05Z, 10m later -> same session), and 01:40 EST (06:40Z,
+    //    35m later -> new session). All three have local_hour == 1!
+    let nov1_utc = ritornel_domain::history::start_of_day_ms(20261101, "UTC").unwrap();
+    let dst_fall_1 = nov1_utc + 5 * HOUR + 55 * MINUTE;
+    let dst_fall_2 = nov1_utc + 6 * HOUR + 5 * MINUTE;
+    let dst_fall_3 = nov1_utc + 6 * HOUR + 40 * MINUTE;
+    // 5. Future-dated play (after TODAY.now_ms)
+    let future_at = NOW + 2 * DAY;
+
+    let records = vec![
+        scrobble(
+            zoneless_at,
+            "Zone Artist",
+            Some("Zone Album"),
+            "Zoneless",
+            1,
+        ),
+        scrobble(
+            dst_spring_1,
+            "Zone Artist",
+            Some("Zone Album"),
+            "Spring 1",
+            2,
+        ),
+        scrobble(
+            dst_spring_2,
+            "Zone Artist",
+            Some("Zone Album"),
+            "Spring 2",
+            3,
+        ),
+        scrobble(
+            ny_2359,
+            "Zone Artist",
+            Some("Zone Album"),
+            "Before Midnight",
+            4,
+        ),
+        scrobble(
+            ny_0001,
+            "Zone Artist",
+            Some("Zone Album"),
+            "After Midnight",
+            5,
+        ),
+        scrobble(dst_fall_1, "Zone Artist", Some("Zone Album"), "Fall 1", 6),
+        scrobble(dst_fall_2, "Zone Artist", Some("Zone Album"), "Fall 2", 7),
+        scrobble(dst_fall_3, "Zone Artist", Some("Zone Album"), "Fall 3", 8),
+        scrobble(future_at, "Zone Artist", Some("Zone Album"), "Future", 9),
+    ];
+    let _ = history
+        .ingest(Observations::Imports {
+            account: rig.account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: zoneless_at - HOUR,
+                    to_ms: future_at + HOUR,
+                },
+                cursor: "{}".into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // Also add one truly undated counted play (event_at_ms IS NULL,
+    // local_date_ymd IS NULL) as a device counter would produce.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.undated_play",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+            |write| {
+                let c = write.connection();
+                let lid: i64 = c.query_row("SELECT min(id) FROM listener", [], |r| r.get(0))?;
+                let ha_id: i64 = c.query_row(
+                    "SELECT id FROM heard_artist WHERE name_key = 'zone artist'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let uuid = Id::from_bytes([0xEE; 16]);
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, clock_basis, time_anchor, zone_basis,
+                        calendar_basis, evidence_class, outcome, counts, count_basis,
+                        play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, 'none', 'none', 'none', 'none', 'observed', 'listened', 1,
+                             'source_verdict', 1, 1, 0, 1, ?3)",
+                    (uuid.as_bytes().as_slice(), lid, write.rev()),
+                )?;
+                let pe_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted, rev)
+                     VALUES (?1, ?2, ?3, 1, ?4)",
+                    (ha_id, pe_id, lid, write.rev()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Lifetime span: all 10 counted plays included; 3 are undated (zoneless +
+    // NULL instant + future-dated); 7 dated across 4 local days (Mar 8, Aug 3,
+    // Aug 4, Nov 1).
+    let life = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: None,
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Day,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(life.plays, 10);
+    assert_eq!(life.undated, 3);
+    assert_eq!(life.days, 4);
+    let periods: Vec<(&str, u64)> = life
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays))
+        .collect();
+    assert_eq!(
+        periods,
+        [
+            ("2026-03-08", 2),
+            ("2026-08-03", 1),
+            ("2026-08-04", 1),
+            ("2026-11-01", 3),
+        ]
+    );
+
+    // River stream holds the exact same 7 dated plays; layer totals equal total.
+    let stream = history.history_stream(listener, TODAY).unwrap();
+    assert_eq!(stream.total.iter().sum::<u64>(), 7);
+    for m in 0..stream.months as usize {
+        let sum: u64 = stream.layers.iter().map(|l| l.plays[m]).sum();
+        assert_eq!(sum, stream.total[m], "month {m}");
+    }
+
+    // Lifetime artist total includes all 10 plays (4 listening days); bounded
+    // 2026-08-03 has only the 23:59 play; 2026-08-04 has only the 00:01 play.
+    let all_artists = history
+        .heard_artists(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(all_artists.artists[0].heard.plays, 10);
+    assert_eq!(all_artists.artists[0].heard.days, Some(4));
+
+    let aug3_plays = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-08-03".into()),
+                to_date: Some("2026-08-03".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(aug3_plays.plays.len(), 1);
+    assert_eq!(
+        aug3_plays.plays[0].0.title.as_deref(),
+        Some("Before Midnight")
+    );
+    assert!(aug3_plays.plays[0].1);
+
+    // 2026-08-04 00:01 EDT continues the 23:59 EDT session across midnight!
+    let aug4_plays = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-08-04".into()),
+                to_date: Some("2026-08-04".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(aug4_plays.plays.len(), 1);
+    assert_eq!(
+        aug4_plays.plays[0].0.title.as_deref(),
+        Some("After Midnight")
+    );
+    assert!(!aug4_plays.plays[0].1, "00:01 continues 23:59 session");
+
+    // DST spring-forward: 01:55 EST -> 03:05 EDT is 10 real minutes -> 1 session.
+    let spring = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-03-08".into()),
+                to_date: Some("2026-03-08".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let spring_flags: Vec<(&str, bool)> = spring
+        .plays
+        .iter()
+        .map(|(p, s)| (p.title.as_deref().unwrap_or(""), *s))
+        .collect();
+    assert_eq!(spring_flags, [("Spring 1", true), ("Spring 2", false)]);
+
+    // DST fall-back: all 3 plays fall in local hour 1; Fall 1 -> Fall 2 (10m)
+    // stays in one session; Fall 2 -> Fall 3 (35m) starts a new session.
+    let fall = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-11-01".into()),
+                to_date: Some("2026-11-01".into()),
+                when: Some(HistoryWhen {
+                    weekdays: Some(vec![Weekday::Sunday]),
+                    from_hour: Some(1),
+                    to_hour: Some(1),
+                }),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let fall_flags: Vec<(&str, bool)> = fall
+        .plays
+        .iter()
+        .map(|(p, s)| (p.title.as_deref().unwrap_or(""), *s))
+        .collect();
+    assert_eq!(
+        fall_flags,
+        [("Fall 1", true), ("Fall 2", false), ("Fall 3", true)]
+    );
+}
+
+#[test]
+fn stream_duet_layers_sum_to_total_and_artist_filter_isolates_artist() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    // Seed two library artists and a duet play:
+    // - Solo A in 2024-05 (first-heard year 2024)
+    // - Solo B in 2025-05 (first-heard year 2025)
+    // - Duet (A credited first, B credited second) in 2026-05
+    let may24 = ritornel_domain::history::start_of_day_ms(20240510, "UTC").unwrap() + 12 * HOUR;
+    let may25 = ritornel_domain::history::start_of_day_ms(20250510, "UTC").unwrap() + 12 * HOUR;
+    let may26 = ritornel_domain::history::start_of_day_ms(20260510, "UTC").unwrap() + 12 * HOUR;
+
+    let (artist_a_id, artist_b_id) = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "test.duet",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::STATS),
+            move |write| {
+                let c = write.connection();
+                let rev = write.rev();
+                let lid: i64 = c.query_row("SELECT min(id) FROM listener", [], |r| r.get(0))?;
+                let aid_a = Id::from_bytes([0xA1; 16]);
+                let aid_b = Id::from_bytes([0xB2; 16]);
+                c.execute(
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('artist', ?1, ?2)",
+                    (aid_a.as_bytes().as_slice(), rev),
+                )?;
+                let a_row = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO artist (id, public_uuid, display_name, rev)
+                     VALUES (?1, ?2, 'Alpha', ?3)",
+                    (a_row, aid_a.as_bytes().as_slice(), rev),
+                )?;
+                c.execute(
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('artist', ?1, ?2)",
+                    (aid_b.as_bytes().as_slice(), rev),
+                )?;
+                let b_row = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO artist (id, public_uuid, display_name, rev)
+                     VALUES (?1, ?2, 'Beta', ?3)",
+                    (b_row, aid_b.as_bytes().as_slice(), rev),
+                )?;
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (a_row, rev),
+                )?;
+                let ha_a = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (b_row, rev),
+                )?;
+                let ha_b = c.last_insert_rowid();
+
+                for (idx, (at, ymd, artists)) in [
+                    (1_u8, (may24, 20240510_i64, vec![ha_a])),
+                    (2_u8, (may25, 20250510_i64, vec![ha_b])),
+                    (3_u8, (may26, 20260510_i64, vec![ha_a, ha_b])),
+                ] {
+                    let pu = Id::from_bytes([idx; 16]);
+                    c.execute(
+                        "INSERT INTO play_event
+                           (public_uuid, listener_id, event_at_ms, clock_basis, time_anchor,
+                            zone_basis, calendar_basis, evidence_class, local_date_ymd, month_day,
+                            local_hour, local_dow, outcome, counts, count_basis, play_rule_version,
+                            grouper_version, excluded, is_ours, rev)
+                         VALUES (?1, ?2, ?3, 'source_utc', 'start', 'assumed', 'zone', 'observed',
+                                 ?4, 510, 12, 0, 'listened', 1, 'source_verdict', 1, 1, 0, 0, ?5)",
+                        (pu.as_bytes().as_slice(), lid, at, ymd, rev),
+                    )?;
+                    let pe = c.last_insert_rowid();
+                    for ha in artists {
+                        c.execute(
+                            "INSERT INTO play_event_artist
+                               (heard_artist_id, play_event_id, listener_id, counted,
+                                local_date_ymd, event_at_ms, rev)
+                             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                            (ha, pe, lid, ymd, at, rev),
+                        )?;
+                    }
+                }
+                Ok(serde_json::to_string(&(aid_a, aid_b))?)
+            },
+        )
+        .map(|w| serde_json::from_str::<(Id, Id)>(&w.result_json).unwrap())
+        .unwrap();
+
+    // River: 3 total plays, every month's layers sum to total, and the 2026-05
+    // duet lands in the 2024 layer (first-credited artist Alpha's first year).
+    let stream = history.history_stream(listener, TODAY).unwrap();
+    assert_eq!(stream.total.iter().sum::<u64>(), 3);
+    for m in 0..stream.months as usize {
+        let sum: u64 = stream.layers.iter().map(|l| l.plays[m]).sum();
+        assert_eq!(sum, stream.total[m], "month {m}");
+    }
+    let layer_2024 = stream.layers.iter().find(|l| l.year == 2024).unwrap();
+    let layer_2025 = stream.layers.iter().find(|l| l.year == 2025).unwrap();
+    assert_eq!(layer_2024.plays.iter().sum::<u64>(), 2);
+    assert_eq!(layer_2025.plays.iter().sum::<u64>(), 1);
+    let refs = stream.artist_refs.as_ref().unwrap();
+    assert_eq!(refs.len(), stream.artists.len());
+    assert!(refs.iter().any(|r| r.artist_id == Some(artist_a_id.into())));
+    assert!(refs.iter().any(|r| r.artist_id == Some(artist_b_id.into())));
+
+    // Rankings credit BOTH artists for the 2026 duet.
+    let ranked = history
+        .heard_artists(
+            listener,
+            HeardListParams {
+                from_date: Some("2026-05-01".into()),
+                to_date: Some("2026-05-31".into()),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(ranked.total, 2);
+
+    // Filtering `history.artists` to Alpha does NOT leak duet partner Beta.
+    let filtered = history
+        .heard_artists(
+            listener,
+            HeardListParams {
+                artist: Some(HistoryArtistParams {
+                    artist_id: Some(artist_a_id.into()),
+                    key: None,
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.artists[0].name, "Alpha");
+    assert_eq!(filtered.artists[0].heard.plays, 2);
+}
+
+#[test]
+fn history_plays_subject_filters_include_uncounted_and_cursors_stop_at_ends() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    let aug10 = ritornel_domain::history::start_of_day_ms(20260810, "UTC").unwrap() + 14 * HOUR;
+    let records = vec![
+        scrobble(aug10, "Solo Band", Some("First Record"), "Opening", 1),
+        scrobble(
+            aug10 + 5 * MINUTE,
+            "Other Band",
+            Some("Other Record"),
+            "Detour",
+            2,
+        ),
+        scrobble(
+            aug10 + 10 * MINUTE,
+            "Solo Band",
+            Some("First Record"),
+            "Closing",
+            3,
+        ),
+    ];
+    let _ = history
+        .ingest(Observations::Imports {
+            account: rig.account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: aug10 - HOUR,
+                    to_ms: aug10 + HOUR,
+                },
+                cursor: "{}".into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // Mark the second Solo Band play as uncounted (counts = 0) to prove
+    // subject-scoped `history.plays` still returns uncounted plays marked.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.uncount",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+            move |write| {
+                let c = write.connection();
+                c.execute(
+                    "UPDATE play_event SET counts = 0 WHERE event_at_ms = ?1",
+                    [aug10 + 10 * MINUTE],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0 WHERE event_at_ms = ?1",
+                    [aug10 + 10 * MINUTE],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Subject: Artist returns both Solo Band plays (counted and uncounted).
+    let by_artist = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                subject: Some(HistorySubject::Artist {
+                    artist_id: None,
+                    key: Some("solo band".into()),
+                }),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(by_artist.plays.len(), 2);
+    assert!(by_artist.plays[0].0.counts);
+    assert!(!by_artist.plays[1].0.counts);
+    assert!(by_artist.older.is_none());
+    assert!(by_artist.newer.is_none());
+
+    // Subject: Unbound Song returns only "Opening".
+    let by_song = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                subject: Some(HistorySubject::Song {
+                    recording_id: None,
+                    artist_key: Some("solo band".into()),
+                    title_key: Some("opening".into()),
+                }),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(by_song.plays.len(), 1);
+    assert_eq!(by_song.plays[0].0.title.as_deref(), Some("Opening"));
+
+    // `aroundPlayId` at the very first play has older = None, newer = Some;
+    // at the very last play has older = Some, newer = None.
+    let all = history
+        .history_plays(listener, HistoryPlaysParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(all.plays.len(), 3);
+    let at_first = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(all.plays[0].0.play_id.into()),
+                limit: Some(2),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(at_first.older.is_none());
+    assert!(at_first.newer.is_some());
+    let at_last = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(all.plays[2].0.play_id.into()),
+                limit: Some(2),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(at_last.older.is_some());
+    assert!(at_last.newer.is_none());
+}
+
+#[test]
+fn stream_artist_refs_include_unbound_capture_queued_track() {
+    use crate::invent::testing::{library_drawing, tamper};
+    use crate::{LISTEN_RECORD_VERSION, ListenRecord, SendStamps};
+    let drawn = library_drawing(3);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+
+    // Pick a real track and its source item from the invented library, then
+    // remove the source item's placement so the capture derives unbound while
+    // its queued `trackId` still names that track.
+    let (track_id, artist_name, server_id, source_item_id): (Id, String, Id, Id) = library
+        .read(|c| {
+            let (tu, aname, siu): ([u8; 16], String, [u8; 16]) = c.query_row(
+                "SELECT ta.public_uuid, a.display_name, si.public_uuid
+                 FROM track ta
+                 JOIN placement p ON p.track_id = ta.id
+                 JOIN source_item si ON si.id = p.source_item_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id = coalesce(ta.display_artist_credit_id,
+                        (SELECT display_artist_credit_id FROM recording WHERE id = ta.recording_id))
+                 JOIN artist a ON a.id = acn.artist_id
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let su: [u8; 16] = c.query_row(
+                "SELECT s.public_uuid FROM server s
+                 JOIN library_meta m ON m.hub_server_id = s.id
+                 WHERE m.id = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                Id::from_bytes(tu),
+                aname,
+                Id::from_bytes(su),
+                Id::from_bytes(siu),
+            ))
+        })
+        .unwrap();
+
+    library
+        .write(
+            WriteRequest {
+                method: "test.unbind_source_item",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::STATS),
+            move |write| {
+                write.connection().execute(
+                    "DELETE FROM placement WHERE source_item_id = (
+                       SELECT id FROM source_item WHERE public_uuid = ?1)",
+                    [source_item_id.as_bytes().as_slice()],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let unbound_item = source_item_id;
+    let unbound_asset = Id::from_bytes([0x56; 16]);
+    let boot = Id::from_bytes([0x57; 16]);
+    let started = NOW - 2 * HOUR;
+    let rec = ListenRecord {
+        record_version: LISTEN_RECORD_VERSION,
+        observation_id: Id::from_bytes([0x58; 16]).into(),
+        listener_id: listener.into(),
+        actor_session_id: None,
+        played_on_server_id: server_id.into(),
+        track_id: track_id.into(),
+        audio_asset_id: unbound_asset.into(),
+        copy_kind: "master".into(),
+        player_id: None,
+        hardware_kind: None,
+        via: None,
+        source_item_id: unbound_item.into(),
+        source_revision_number: 1,
+        started_at_ms: started,
+        zone_name: Some("UTC".into()),
+        started_mono_ms: 10_000,
+        boot_id: boot.into(),
+        start_reason: "user_pick".into(),
+        continues_observation_id: None,
+        start_position_ms: 0,
+        track_duration_ms: 180_000,
+        played_ms: 180_000,
+        heard_ranges: vec![[0, 180_000]],
+        heard_ranges_approximate: false,
+        max_position_ms: 180_000,
+        seek_count: 0,
+        pause_count: 0,
+        end_position_ms: 180_000,
+        end_reason: "finished".into(),
+        ended_at_ms: started + 180_000,
+        handoff_mono_ms: None,
+        ended_mono_ms: Some(190_000),
+        context_kind: "album".into(),
+        context_id: None,
+        shuffle: false,
+        output_name: None,
+        platform: None,
+    };
+    let stamps = SendStamps {
+        sent_at_ms: started + 190_000,
+        sent_mono_ms: 200_000,
+        sent_boot: boot,
+    };
+    let _ = history
+        .ingest(Observations::Listen {
+            record: &rec,
+            stamps,
+        })
+        .unwrap();
+
+    // Unbound capture is linked into `heard_artist` via its queued track!
+    let artists = history
+        .heard_artists(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert!(
+        artists
+            .artists
+            .iter()
+            .any(|a| a.name == artist_name && a.artist_id.is_some()),
+        "expected {artist_name} in {:?}",
+        artists.artists
+    );
+    let stream = history.history_stream(listener, TODAY).unwrap();
+    assert_eq!(stream.total.iter().sum::<u64>(), 1);
+    assert!(stream.artists.iter().any(|a| a == &artist_name));
+    assert!(
+        stream
+            .artist_refs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|r| r.artist_id.is_some())
+    );
+
+    // Pre-upgrade fallback (before `play_event_artist` links exist) preserves
+    // both `artists` and `artistRefs`.
+    tamper(library, "DELETE FROM play_event_artist");
+    let upgraded = history.history_stream(listener, TODAY).unwrap();
+    assert!(upgraded.artists.iter().any(|a| a == &artist_name));
+    assert!(
+        upgraded
+            .artist_refs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|r| r.artist_id.is_some() && r.key.is_some())
+    );
+}
+
+#[test]
+fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundaries() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    let day1 = ritornel_domain::history::start_of_day_ms(20260820, "UTC").unwrap();
+    let day2 = ritornel_domain::history::start_of_day_ms(20260821, "UTC").unwrap();
+    // 1) Continuous midnight session for Solo Artist: 23:59 on day1 -> 00:01 on day2.
+    // 2) Continuous session across a `when` gap (00:50 -> 01:10 -> 01:30 -> 02:00)
+    //    with another artist in between, testing both `when` paging and subject filtering.
+    let records = vec![
+        scrobble(
+            day1 + 23 * HOUR + 59 * MINUTE,
+            "Solo Artist",
+            None,
+            "Late",
+            1,
+        ),
+        scrobble(day2 + MINUTE, "Solo Artist", None, "After Midnight", 2),
+        scrobble(day2 + 50 * MINUTE, "Solo Artist", None, "Before Gap", 3),
+        scrobble(
+            day2 + HOUR + 10 * MINUTE,
+            "Bridge Band",
+            None,
+            "Bridge 1",
+            4,
+        ),
+        scrobble(
+            day2 + HOUR + 35 * MINUTE,
+            "Bridge Band",
+            None,
+            "Bridge 2",
+            5,
+        ),
+        scrobble(day2 + 2 * HOUR, "Solo Artist", None, "After Gap", 6),
+    ];
+    rig.ingest(&batch(records, day1, NOW));
+
+    // Subject-filtered day2 query must NOT restart session at 00:01 (preceded by 23:59)
+    // and must NOT restart session at 02:00 (continuous listening via Bridge Band).
+    let subj_day2 = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                subject: Some(HistorySubject::Artist {
+                    artist_id: None,
+                    key: Some("solo artist".into()),
+                }),
+                from_date: Some("2026-08-21".into()),
+                to_date: Some("2026-08-21".into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(subj_day2.plays.len(), 3);
+    assert!(
+        !subj_day2.plays[0].1,
+        "00:01 continues 23:59 session across midnight even under subject + date filter"
+    );
+    assert!(
+        subj_day2.plays[1].1,
+        "00:50 is 49 minutes after 00:01 and starts a new session"
+    );
+    assert!(
+        !subj_day2.plays[2].1,
+        "02:00 continues the 00:50..01:30 whole-timeline session"
+    );
+
+    // Filtered `when` excluding hour 1 (`from_hour: 2, to_hour: 0`):
+    // Page A holds [00:01, 00:50, 02:00]; Page B starts at `after = 00:50` -> [02:00].
+    // `02:00` must get `sessionStart == false` on BOTH pages!
+    let when_excl_h1 = Some(HistoryWhen {
+        weekdays: None,
+        from_hour: Some(2),
+        to_hour: Some(0),
+    });
+    let page_a = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-08-21".into()),
+                to_date: Some("2026-08-21".into()),
+                when: when_excl_h1.clone(),
+                limit: Some(10),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(page_a.plays.len(), 3);
+    assert!(
+        !page_a.plays[2].1,
+        "02:00 on Page A must be sessionStart=false"
+    );
+
+    let cursor_0050 = ritornel_contract::PlayCursor {
+        played_at_ms: page_a.plays[1].0.at_ms,
+        play_id: page_a.plays[1].0.play_id.into(),
+    };
+    let page_b = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                from_date: Some("2026-08-21".into()),
+                to_date: Some("2026-08-21".into()),
+                when: when_excl_h1,
+                after: Some(cursor_0050),
+                limit: Some(10),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(page_b.plays.len(), 1);
+    assert!(
+        !page_b.plays[0].1,
+        "02:00 on Page B must match Page A (sessionStart=false)"
+    );
+}
+
+#[test]
+fn history_plays_around_paginates_across_undated_and_dated_plays() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    let aug10 = ritornel_domain::history::start_of_day_ms(20260810, "UTC").unwrap() + 12 * HOUR;
+    rig.ingest(&batch(
+        vec![scrobble(aug10, "Dated Act", None, "Dated Track", 1)],
+        aug10 - DAY,
+        NOW,
+    ));
+    let undated_id: Id = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "test.insert_undated_play",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                let rev = write.rev();
+                let lid: i64 = c.query_row(
+                    "SELECT id FROM listener WHERE public_uuid = ?1",
+                    [listener.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )?;
+                let pu = Id::from_bytes([0x61; 16]);
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, event_at_ms, clock_basis, time_anchor,
+                        zone_basis, calendar_basis, evidence_class, outcome, counts,
+                        count_basis, play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, NULL, 'none', 'start', 'none', 'none', 'observed',
+                             'listened', 1, 'source_verdict', 1, 1, 0, 0, ?3)",
+                    (pu.as_bytes().as_slice(), lid, rev),
+                )?;
+                Ok(serde_json::to_string(&pu)?)
+            },
+        )
+        .map(|w| serde_json::from_str::<Id>(&w.result_json).unwrap())
+        .unwrap();
+
+    let dated_id = history
+        .history_plays(listener, HistoryPlaysParams::default(), TODAY)
+        .unwrap()
+        .plays
+        .into_iter()
+        .find(|(p, _)| p.at_ms.is_some())
+        .unwrap()
+        .0
+        .play_id;
+
+    // Centering on the undated play finds the dated play newer than it.
+    let around_undated = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(undated_id.into()),
+                limit: Some(5),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(around_undated.plays.len(), 2);
+    assert_eq!(around_undated.plays[0].0.play_id, undated_id);
+    assert_eq!(around_undated.plays[1].0.play_id, dated_id);
+
+    let around_undated_one = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(undated_id.into()),
+                limit: Some(1),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(around_undated_one.plays.len(), 1);
+    assert!(around_undated_one.older.is_none());
+    assert!(around_undated_one.newer.is_some());
+
+    // Centering on the dated play finds the undated play older than it.
+    let around_dated = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(dated_id.into()),
+                limit: Some(5),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(around_dated.plays.len(), 2);
+    assert_eq!(around_dated.plays[0].0.play_id, undated_id);
+    assert_eq!(around_dated.plays[1].0.play_id, dated_id);
+
+    let around_dated_one = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(dated_id.into()),
+                limit: Some(1),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(around_dated_one.plays.len(), 1);
+    assert!(around_dated_one.older.is_some());
+    assert!(around_dated_one.newer.is_none());
+}
+
+#[test]
+fn unbound_song_drilldown_matches_primary_artist_only() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    let aug15 = ritornel_domain::history::start_of_day_ms(20260815, "UTC").unwrap() + 12 * HOUR;
+    // Two unbound plays with identical title "Shared Song":
+    //   1) Duet credited Alpha (primary) then Beta (secondary)
+    //   2) Solo credited Beta (primary)
+    rig.ingest(&batch(
+        vec![
+            scrobble(aug15, "Alpha", None, "Shared Song", 1),
+            scrobble(aug15 + HOUR, "Beta", None, "Shared Song", 2),
+        ],
+        aug15 - DAY,
+        NOW,
+    ));
+
+    // Attach Beta as secondary artist on Alpha's play so it is an unbound duet
+    // (Alpha primary, Beta secondary).
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.add_secondary_artist",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                let rev = write.rev();
+                let lid: i64 = c.query_row(
+                    "SELECT id FROM listener WHERE public_uuid = ?1",
+                    [listener.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )?;
+                let alpha_pe: i64 = c.query_row(
+                    "SELECT pa.play_event_id FROM play_event_artist pa
+                     JOIN heard_artist h ON h.id = pa.heard_artist_id
+                     WHERE h.name_key = 'alpha'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let beta_ha: i64 = c.query_row(
+                    "SELECT id FROM heard_artist WHERE name_key = 'beta'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20260815, ?4, ?5)",
+                    (beta_ha, alpha_pe, lid, aug15, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // `history.songs` ranks Alpha's duet and Beta's solo as two distinct 1-play songs.
+    let songs = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(songs.total, 2);
+    assert!(songs.songs.iter().all(|s| s.heard.plays == 1));
+
+    // Opening Beta's song in `history.span` and `history.plays` must return ONLY
+    // Beta's solo (1 play), never Alpha's duet where Beta is secondary.
+    let beta_song = HistorySubject::Song {
+        recording_id: None,
+        artist_key: Some("beta".into()),
+        title_key: Some("shared song".into()),
+    };
+    let span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: Some(beta_song.clone()),
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(span.plays, 1, "Beta song span must exclude Alpha+Beta duet");
+
+    let plays = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                subject: Some(beta_song),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(
+        plays.plays.len(),
+        1,
+        "Beta song plays must exclude Alpha+Beta duet"
+    );
+}
+
+#[test]
+fn unbound_song_drilldown_reopens_under_namesake_library_artists() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    let aug16 = ritornel_domain::history::start_of_day_ms(20260816, "UTC").unwrap() + 12 * HOUR;
+    rig.ingest(&batch(
+        vec![scrobble(aug16, "Echo Twin", None, "Signal Ridge", 1)],
+        aug16 - DAY,
+        NOW,
+    ));
+
+    // Insert two namesake library artists both named "Echo Twin", and link the
+    // unbound play to the first library artist's `heard_artist` row.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.namesake_artists",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                let rev = write.rev();
+                let mut rows = Vec::new();
+                for byte in [0x91_u8, 0x92_u8] {
+                    let id = Id::from_bytes([byte; 16]);
+                    c.execute(
+                        "INSERT INTO entity (kind, public_uuid, rev) VALUES ('artist', ?1, ?2)",
+                        (id.as_bytes().as_slice(), rev),
+                    )?;
+                    let aid = c.last_insert_rowid();
+                    c.execute(
+                        "INSERT INTO artist (id, public_uuid, display_name, rev)
+                         VALUES (?1, ?2, 'Echo Twin', ?3)",
+                        (aid, id.as_bytes().as_slice(), rev),
+                    )?;
+                    c.execute(
+                        "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                        (aid, rev),
+                    )?;
+                    rows.push(c.last_insert_rowid());
+                }
+                c.execute(
+                    "UPDATE play_event_artist SET heard_artist_id = ?1",
+                    [rows[0]],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let songs = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(songs.total, 1);
+    let subject = HistorySubject::Song {
+        recording_id: None,
+        artist_key: Some(songs.songs[0].artist_key.clone()),
+        title_key: Some(songs.songs[0].title_key.clone()),
+    };
+    let span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                subject: Some(subject.clone()),
+                from_date: None,
+                to_date: None,
+                by: SpanGranularity::Month,
+                when: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(span.plays, 1);
+
+    let plays = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                subject: Some(subject),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(plays.plays.len(), 1);
+}

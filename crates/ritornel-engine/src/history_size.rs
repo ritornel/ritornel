@@ -421,7 +421,7 @@ fn imported_size() {
         assert!(
             store
                 .history()
-                .heard_artists(listener, heard, today)
+                .heard_artists(listener, heard.clone(), today)
                 .unwrap()
                 .total
                 > 0
@@ -431,12 +431,153 @@ fn imported_size() {
         assert!(
             store
                 .history()
-                .heard_albums(listener, heard, today)
+                .heard_albums(listener, heard.clone(), today)
                 .unwrap()
                 .total
                 > 0
         );
     });
+    // Period and time-of-week reads at 250,000 plays, with latency bounds.
+    let month_params = ritornel_contract::HeardListParams {
+        from_date: Some("2026-08-01".into()),
+        to_date: Some("2026-08-31".into()),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let month_artists = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_artists(listener, month_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let month_albums = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_albums(listener, month_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let year_params = ritornel_contract::HeardListParams {
+        from_date: Some("2025-01-01".into()),
+        to_date: Some("2025-12-31".into()),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let year_artists = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_artists(listener, year_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let year_songs = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_songs(listener, year_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let weekend_params = ritornel_contract::HeardListParams {
+        when: Some(ritornel_contract::HistoryWhen {
+            weekdays: Some(vec![
+                ritornel_contract::Weekday::Saturday,
+                ritornel_contract::Weekday::Sunday,
+            ]),
+            from_hour: None,
+            to_hour: None,
+        }),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let lifetime_weekend_artists = slowest(3, || {
+        assert!(
+            store
+                .history()
+                .heard_artists(listener, weekend_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let lifetime_days_span = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .history_span(
+                    listener,
+                    ritornel_contract::HistorySpanParams {
+                        subject: None,
+                        from_date: None,
+                        to_date: None,
+                        by: ritornel_contract::SpanGranularity::Day,
+                        when: None,
+                    },
+                    today,
+                )
+                .unwrap()
+                .days
+                > 1000
+        );
+    });
+    let recent_one = store.history().recent_plays(listener, 1, None).unwrap();
+    let around_id = recent_one[0].play_id;
+    let around_plays = slowest(5, || {
+        assert_eq!(
+            store
+                .history()
+                .history_plays(
+                    listener,
+                    ritornel_contract::HistoryPlaysParams {
+                        around_play_id: Some(around_id.into()),
+                        limit: Some(30),
+                        ..ritornel_contract::HistoryPlaysParams::default()
+                    },
+                    today,
+                )
+                .unwrap()
+                .plays
+                .len(),
+            30
+        );
+    });
+    assert!(
+        month_artists.as_millis() < 100,
+        "month artists too slow: {month_artists:?}"
+    );
+    assert!(
+        month_albums.as_millis() < 100,
+        "month albums too slow: {month_albums:?}"
+    );
+    assert!(
+        year_artists.as_millis() < 250,
+        "year artists too slow: {year_artists:?}"
+    );
+    assert!(
+        year_songs.as_millis() < 350,
+        "year songs too slow: {year_songs:?}"
+    );
+    assert!(
+        lifetime_weekend_artists.as_millis() < 500,
+        "lifetime weekend artists too slow: {lifetime_weekend_artists:?}"
+    );
+    assert!(
+        lifetime_days_span.as_millis() < 500,
+        "lifetime per-day span too slow: {lifetime_days_span:?}"
+    );
+    assert!(
+        around_plays.as_millis() < 50,
+        "around plays too slow: {around_plays:?}"
+    );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.
     let catalog = slowest(3, || {
@@ -480,6 +621,11 @@ fn imported_size() {
          the import report: {report:?}\n\
          History's artists: {artists:?}\n\
          History's albums: {albums:?}\n\
+         month artists / albums: {month_artists:?} / {month_albums:?}\n\
+         year artists / songs: {year_artists:?} / {year_songs:?}\n\
+         lifetime weekend artists: {lifetime_weekend_artists:?}\n\
+         lifetime per-day span: {lifetime_days_span:?}\n\
+         plays around (30): {around_plays:?}\n\
          a change to the catalog: {catalog:?}\n\
          a full rebuild: {rebuild:?}\n\
          plays {}, matched {}",

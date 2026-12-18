@@ -615,6 +615,14 @@ pub(crate) enum HistoryCommand {
     Artists(HeardArgs),
     /// List albums you have heard.
     Albums(HeardArgs),
+    /// List songs you have heard.
+    Songs(HeardArgs),
+    /// Show play counts and buckets over a date span.
+    Span(SpanArgs),
+    /// Show chronological plays with session boundaries.
+    Plays(PlaysArgs),
+    /// Show the listening stream by year first heard.
+    Stream(ServerArgs),
     /// Show plays on this date across the years.
     OnThisDay(DayArgs),
     /// Rebuild plays from recorded listens.
@@ -667,13 +675,85 @@ pub(crate) struct OfArgs {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct WhenArgs {
+    /// First local date to include, as YYYY-MM-DD.
+    #[arg(long, value_name = "date")]
+    pub(crate) from: Option<String>,
+    /// Last local date to include, as YYYY-MM-DD.
+    #[arg(long, value_name = "date")]
+    pub(crate) to: Option<String>,
+    /// Local weekdays: comma-separated names (sun..sat), `weekend`, or `weekday`.
+    #[arg(long, value_name = "days")]
+    pub(crate) weekdays: Option<String>,
+    /// Local hour range `from-to` in 0..=23 (wraps past midnight when from > to).
+    #[arg(long, value_name = "from-to")]
+    pub(crate) hours: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct HeardArgs {
-    /// The order: plays, first or last.
-    #[arg(long, value_parser = ["plays", "first", "last"], value_name = "by")]
+    /// The order: plays, first, last, or days.
+    #[arg(long, value_parser = ["plays", "first", "last", "days"], value_name = "by")]
     pub(crate) by: Option<String>,
     /// How many.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
+    /// How many to skip first.
+    #[arg(long, value_name = "n")]
+    pub(crate) offset: Option<u32>,
+    /// Narrow to one artist, by ID, name, or heard key.
+    #[arg(long, value_name = "artist")]
+    pub(crate) artist: Option<String>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SubjectArgs {
+    /// Scope to one artist, by ID, name, or heard key.
+    #[arg(long, conflicts_with_all = ["album", "song"], value_name = "artist")]
+    pub(crate) artist: Option<String>,
+    /// Scope to one album, by ID or name.
+    #[arg(long, conflicts_with_all = ["artist", "song"], value_name = "album")]
+    pub(crate) album: Option<String>,
+    /// Scope to one song, by recording ID or `artistKey::titleKey`.
+    #[arg(long, conflicts_with_all = ["artist", "album"], value_name = "song")]
+    pub(crate) song: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SpanArgs {
+    /// Bucket granularity: month or day.
+    #[arg(long, value_parser = ["month", "day"], value_name = "by")]
+    pub(crate) by: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct PlaysArgs {
+    /// Center on one play by its PlayId.
+    #[arg(long, value_name = "play_id")]
+    pub(crate) around: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    pub(crate) before: Option<String>,
+    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    pub(crate) after: Option<String>,
+    /// How many plays.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
