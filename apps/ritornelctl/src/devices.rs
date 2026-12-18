@@ -1320,8 +1320,8 @@ fn render_formats(formats: &DeviceFormats) -> String {
                 .map(|over| format!(", {} too much", size(over)))
                 .unwrap_or_default();
             format!(
-                "{:<8}  {}{over}, about {}\n",
-                open_format_name(&offer.format),
+                "{}  {}{over}, about {}\n",
+                server::pad_right(&server::safe_text(&open_format_name(&offer.format)), 8),
                 size(offer.estimated_bytes),
                 took(offer.estimated_ms)
             )
@@ -1370,9 +1370,9 @@ fn render_actions(actions: &SyncActions) -> String {
                     .map(|error| format!(", {}", said(&error.code)))
                     .unwrap_or_default();
                 format!(
-                    "{}  {:<9}{} - {}, {}, {}, {}{error}\n",
+                    "{}  {}{} - {}, {}, {}, {}{error}\n",
                     row.sync_action_id,
-                    said(&row.kind),
+                    server::pad_right(&said(&row.kind), 9),
                     shown(row.artist.as_deref()),
                     shown(row.title.as_deref()),
                     said(&row.reason),

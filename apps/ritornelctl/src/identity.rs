@@ -33,7 +33,10 @@ fn length(ms: u64) -> String {
 
 /// A file's tags on one line.
 fn tags(file: &FileFacts) -> String {
-    let or = |text: &Option<String>| text.clone().unwrap_or_else(|| "?".to_owned());
+    let or = |text: &Option<String>| {
+        text.as_deref()
+            .map_or_else(|| "?".to_owned(), server::safe_text)
+    };
     format!(
         "{} — {} — {} — {}",
         or(&file.title),
@@ -72,7 +75,11 @@ fn render_review(list: &ReviewList) -> String {
     let total: u64 = list.causes.iter().map(|count| count.count).sum();
     let mut text = format!("{total} marked for review.\n");
     for count in &list.causes {
-        text.push_str(&format!("\n{}: {}\n", count.name, count.count));
+        text.push_str(&format!(
+            "\n{}: {}\n",
+            server::safe_text(&count.name),
+            count.count
+        ));
         for review in list
             .reviews
             .iter()
@@ -80,13 +87,13 @@ fn render_review(list: &ReviewList) -> String {
         {
             text.push_str(&format!(
                 "\n  {}\n    this     {}\n",
-                review.file.path,
+                server::safe_text(&review.file.path),
                 tags(&review.file)
             ));
             if let Some(near) = &review.nearest {
                 text.push_str(&format!(
                     "    nearest  {}\n             {}\n             {}",
-                    near.file.path,
+                    server::safe_text(&near.file.path),
                     tags(&near.file),
                     nearest(near)
                 ));

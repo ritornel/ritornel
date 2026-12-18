@@ -238,9 +238,9 @@ fn plural(count: u32, one: &str, many: &str) -> String {
 /// A folder under its root, or the root itself.
 fn place(root: &str, folder: &str) -> String {
     if folder.is_empty() {
-        root.to_owned()
+        server::safe_text(root)
     } else {
-        format!("{root}/{folder}")
+        format!("{}/{}", server::safe_text(root), server::safe_text(folder))
     }
 }
 
@@ -560,12 +560,20 @@ fn render_answer(got: &AnswerGot) -> String {
         };
         text.push_str(&format!(
             "\nSaid {said} to: {} by {} ({})\n",
-            candidate.title.as_deref().unwrap_or("an untitled album"),
-            candidate.artist.as_deref().unwrap_or("?"),
             candidate
-                .mb_release_id
-                .as_ref()
-                .unwrap_or(&candidate.mb_release_group_id)
+                .title
+                .as_deref()
+                .map_or_else(|| "an untitled album".to_owned(), server::safe_text),
+            candidate
+                .artist
+                .as_deref()
+                .map_or_else(|| "?".to_owned(), server::safe_text),
+            server::safe_text(
+                candidate
+                    .mb_release_id
+                    .as_deref()
+                    .unwrap_or(&candidate.mb_release_group_id)
+            )
         ));
     }
     if evidence.candidates.len() > 1 {
@@ -573,11 +581,16 @@ fn render_answer(got: &AnswerGot) -> String {
         for shown in &evidence.candidates {
             text.push_str(&format!(
                 "  {} ({})\n",
-                shown.title.as_deref().unwrap_or("an untitled album"),
                 shown
-                    .mb_release_id
-                    .as_ref()
-                    .unwrap_or(&shown.mb_release_group_id)
+                    .title
+                    .as_deref()
+                    .map_or_else(|| "an untitled album".to_owned(), server::safe_text),
+                server::safe_text(
+                    shown
+                        .mb_release_id
+                        .as_deref()
+                        .unwrap_or(&shown.mb_release_group_id)
+                )
             ));
         }
     }
@@ -590,19 +603,26 @@ fn render_answer(got: &AnswerGot) -> String {
                 .filter(|layout| layout.disc_id == reply.disc_id)
                 .map(|layout| {
                     let ways: Vec<String> = layout.methods.iter().map(method).collect();
-                    format!("{} ({})", layout.folder, ways.join(", "))
+                    format!(
+                        "{} ({})",
+                        server::safe_text(&layout.folder),
+                        ways.join(", ")
+                    )
                 })
                 .collect();
-            text.push_str(&format!("  disc {}: {}\n", reply.disc_id, found.join("; ")));
+            text.push_str(&format!(
+                "  disc {}: {}\n",
+                server::safe_text(&reply.disc_id),
+                found.join("; ")
+            ));
         }
     }
     if !evidence.values.is_empty() {
         text.push_str("On the files:\n");
         for value in &evidence.values {
             text.push_str(&format!(
-                "  {}/{}  {}\n",
-                value.root,
-                value.path,
+                "  {}  {}\n",
+                place(&value.root, &value.path),
                 change_of(value)
             ));
         }
@@ -617,28 +637,38 @@ fn render_answer(got: &AnswerGot) -> String {
 }
 
 fn answer_line(answer: &Answer) -> String {
+    let safe_title = |fallback: &str| {
+        answer
+            .title
+            .as_deref()
+            .map_or_else(|| fallback.to_owned(), server::safe_text)
+    };
     let said = match &answer.verb {
         AnswerVerb::Confirm => match &answer.mb_release_id {
             Some(release) => format!(
-                "yes: edition {} (release {release}), {}",
-                answer.title.as_deref().unwrap_or("an untitled release"),
+                "yes: edition {} (release {}), {}",
+                safe_title("an untitled release"),
+                server::safe_text(release),
                 plural(answer.files, "file", "files")
             ),
             None => format!(
                 "yes: {} ({}), {}",
-                answer.title.as_deref().unwrap_or("an album"),
-                answer.mb_release_group_id.as_deref().unwrap_or("?"),
+                safe_title("an album"),
+                answer
+                    .mb_release_group_id
+                    .as_deref()
+                    .map_or_else(|| "?".to_owned(), server::safe_text),
                 plural(answer.files, "file", "files")
             ),
         },
         AnswerVerb::Decline => format!(
             "no: not {} ({}), {}",
-            answer.title.as_deref().unwrap_or("that album"),
+            safe_title("that album"),
             answer
                 .mb_release_id
                 .as_deref()
                 .or(answer.mb_release_group_id.as_deref())
-                .unwrap_or("?"),
+                .map_or_else(|| "?".to_owned(), server::safe_text),
             plural(answer.files, "file", "files")
         ),
         AnswerVerb::StopAsking => "no: ask no more about these files".to_owned(),
@@ -668,16 +698,19 @@ fn change(change: ProposalChange) -> &'static str {
 
 fn candidate(candidate: &ProposalCandidate) -> String {
     if let Some(release) = &candidate.mb_release_id {
-        let title = candidate.title.as_deref().unwrap_or("an untitled release");
-        let mut about = vec![format!("release {release}")];
-        about.extend(candidate.country.clone());
+        let title = candidate
+            .title
+            .as_deref()
+            .map_or_else(|| "an untitled release".to_owned(), server::safe_text);
+        let mut about = vec![format!("release {}", server::safe_text(release))];
+        about.extend(candidate.country.as_deref().map(server::safe_text));
         about.extend(candidate.first_year.map(|year| year.to_string()));
         if let Some(media) = candidate.media {
             about.push(plural(media, "disc", "discs"));
         }
         return format!(
             "{title} by {} ({}): {}",
-            candidate.artist,
+            server::safe_text(&candidate.artist),
             about.join(", "),
             change(candidate.change)
         );
@@ -685,7 +718,10 @@ fn candidate(candidate: &ProposalCandidate) -> String {
     let year = candidate
         .first_year
         .map_or_else(String::new, |year| format!(" ({year})"));
-    let title = candidate.title.as_deref().unwrap_or("an untitled album");
+    let title = candidate
+        .title
+        .as_deref()
+        .map_or_else(|| "an untitled album".to_owned(), server::safe_text);
     let releases = if candidate.releases == 1 {
         "1 release".to_owned()
     } else {
@@ -693,7 +729,7 @@ fn candidate(candidate: &ProposalCandidate) -> String {
     };
     format!(
         "{title} by {}{year}, {releases}: {}",
-        candidate.artist,
+        server::safe_text(&candidate.artist),
         change(candidate.change)
     )
 }
@@ -751,27 +787,33 @@ fn render_proposal(proposal: &Proposal) -> String {
     }
     text.push_str("\nFiles:\n");
     for file in &proposal.files {
-        text.push_str(&format!("  {file}\n"));
+        text.push_str(&format!("  {}\n", server::safe_text(file)));
     }
     for (number, option) in (1..).zip(&proposal.candidates) {
         text.push_str(&format!(
             "\nCandidate {number}: {}\n  {}\n",
-            option.mb_release_group_id,
+            server::safe_text(&option.mb_release_group_id),
             candidate(option)
         ));
         for value in &option.values {
-            text.push_str(&format!("  {}  {}\n", value.path, change_of(value)));
+            text.push_str(&format!(
+                "  {}  {}\n",
+                server::safe_text(&value.path),
+                change_of(value)
+            ));
         }
     }
     text
 }
 
 fn shape(album: &AlbumShape) -> String {
-    let title = album.title.as_deref().unwrap_or("an untitled album");
-    let artist = album
-        .artist
+    let title = album
+        .title
         .as_deref()
-        .map_or_else(String::new, |artist| format!(" by {artist}"));
+        .map_or_else(|| "an untitled album".to_owned(), server::safe_text);
+    let artist = album.artist.as_deref().map_or_else(String::new, |artist| {
+        format!(" by {}", server::safe_text(artist))
+    });
     let year = album
         .first_year
         .map_or_else(String::new, |year| format!(" ({year})"));
@@ -790,13 +832,14 @@ fn shape(album: &AlbumShape) -> String {
 /// One value as it would change: the field, what it says now if known, and
 /// what it would say.
 fn change_of(value: &FileValue) -> String {
-    let after = value
-        .value
-        .as_deref()
-        .map_or_else(|| "nothing".to_owned(), |value| format!("\"{value}\""));
+    let field = server::safe_text(&value.field);
+    let after = value.value.as_deref().map_or_else(
+        || "nothing".to_owned(),
+        |value| format!("\"{}\"", server::safe_text(value)),
+    );
     match &value.now {
-        Some(now) => format!("{}: \"{now}\" -> {after}", value.field),
-        None => format!("{} = {after}", value.field),
+        Some(now) => format!("{field}: \"{}\" -> {after}", server::safe_text(now)),
+        None => format!("{field} = {after}"),
     }
 }
 
@@ -841,9 +884,8 @@ fn render_preview(shown: &PreviewShown) -> String {
         text.push_str("\nOn the files:\n");
         for value in changing {
             text.push_str(&format!(
-                "  {}/{}  {}\n",
-                value.root,
-                value.path,
+                "  {}  {}\n",
+                place(&value.root, &value.path),
                 change_of(value)
             ));
         }
@@ -863,11 +905,7 @@ fn method(method: &LayoutMethod) -> String {
 }
 
 fn disc(disc: &Disc) -> String {
-    let place = if disc.folder.is_empty() {
-        disc.root.clone()
-    } else {
-        format!("{}/{}", disc.root, disc.folder)
-    };
+    let place = place(&disc.root, &disc.folder);
     let methods: Vec<String> = disc.methods.iter().map(method).collect();
     let tracks = if disc.tracks == 1 {
         "1 track".to_owned()
@@ -883,14 +921,21 @@ fn disc(disc: &Disc) -> String {
     if disc.provisional {
         notes.push("provisional: its CDDB ID disagrees".to_owned());
     }
-    let mut text = format!("{}  {place}\n    {}\n", disc.disc_id, notes.join(", "));
+    let mut text = format!(
+        "{}  {place}\n    {}\n",
+        server::safe_text(&disc.disc_id),
+        notes.join(", ")
+    );
     for file in &disc.files {
         let position = if file.position == 0 {
             "all".to_owned()
         } else {
             file.position.to_string()
         };
-        text.push_str(&format!("    {position:>3}  {}\n", file.path));
+        text.push_str(&format!(
+            "    {position:>3}  {}\n",
+            server::safe_text(&file.path)
+        ));
     }
     text
 }
@@ -968,5 +1013,32 @@ mod tests {
              1  Someone/An Album/01.flac\n      \
              2  Someone/An Album/02.flac\n"
         );
+    }
+
+    #[test]
+    fn disc_escapes_control_and_bidi_characters_in_paths() {
+        let d = Disc {
+            root: "Music\x1b[31m".to_owned(),
+            folder: "Dir\u{202e}\nSub".to_owned(),
+            disc_id: "id".to_owned(),
+            tracks: 1,
+            sectors: 100,
+            methods: vec![LayoutMethod::Log],
+            provisional: false,
+            whole_file: false,
+            matched: true,
+            files: vec![DiscFile {
+                position: 1,
+                path: "Dir/01\x1b[2J\n.flac".to_owned(),
+            }],
+        };
+        let rendered = disc(&d);
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(
+            rendered.contains("Music\\u{1b}[31m/Dir\\u{202e}\\nSub"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Dir/01\\u{1b}[2J\\n.flac"), "{rendered}");
     }
 }

@@ -75,9 +75,10 @@ fn listed(heading: &str, counts: &[Count], whole: u64) -> String {
     }
     let mut text = format!("\n{heading}:\n");
     for count in counts {
+        let name = server::safe_text(&count.name);
         text.push_str(&format!(
-            "  {:<16}{}\n",
-            count.name,
+            "  {}{}\n",
+            server::pad_right(&name, 16),
             share(count.count, whole)
         ));
     }
@@ -138,7 +139,11 @@ fn render_stats(stats: &LibraryStats) -> String {
     if !stats.unreadable_reasons.is_empty() {
         text.push_str("\nWhy files could not be read:\n");
         for reason in &stats.unreadable_reasons {
-            text.push_str(&format!("  {:>6}  {}\n", reason.count, reason.name));
+            text.push_str(&format!(
+                "  {:>6}  {}\n",
+                reason.count,
+                server::safe_text(&reason.name)
+            ));
         }
     }
     text
