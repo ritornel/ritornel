@@ -1250,7 +1250,7 @@ impl LibraryStore {
             .collect();
         match self.write(request(), move |write| {
             let connection = write.connection();
-            let row = target_row(connection, target)?;
+            let row = used_row(connection, target)?;
             let held: Vec<(String, String, u64, Option<i64>)> = {
                 let mut statement = connection.prepare_cached(
                     "SELECT object_key, display_path, size_bytes, mtime_ms FROM device_unmanaged

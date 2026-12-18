@@ -2210,18 +2210,16 @@ impl Core {
         // `writing_both` -> topology lock ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
-                if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
-                    self.writing_both_in(stores, |server, library| {
-                        server
-                            .end_eject(library, command, came_to, stamp_at)
-                            .map_err(stored)
-                    })
+                let paired = matches!(came_to, Some(Eject::Done)) && stamp_at.is_some();
+                let run_end = |library: &LibraryStore| {
+                    server
+                        .end_eject(library, command, came_to, stamp_at)
+                        .map_err(stored)
+                };
+                if paired {
+                    self.writing_both_in(stores, |_, library| run_end(library))
                 } else {
-                    self.library(stores, |library| {
-                        server
-                            .end_eject(library, command, came_to, stamp_at)
-                            .map_err(stored)
-                    })
+                    self.library(stores, |library| run_end(library))
                 }
             };
         let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {

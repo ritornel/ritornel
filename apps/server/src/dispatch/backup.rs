@@ -1,7 +1,7 @@
 //! `server.backup`, and what `server.status` says about backups. See
 //! `crate::backup`.
 
-use std::sync::{Arc, RwLockReadGuard};
+use std::sync::Arc;
 
 use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
@@ -72,16 +72,11 @@ impl Core {
         self.services.backups.as_ref()
     }
 
-    fn enter_paired_write(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        self.services.backups.as_ref().map(Backups::writing_both)
-    }
-
     /// Runs `work` under the paired-database backup guard so no online backup
     /// captures one database's half of a paired `server.db` + `library.db`
-    /// mutation. Every paired write in `apps/server/` routes through this
-    /// entry point (`writing_both*`).
+    /// mutation. Paired writers in `apps/server/` route through `writing_both*`.
     pub(super) fn writing_both_stores<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _both = self.enter_paired_write();
+        let _both = self.services.backups.as_ref().map(Backups::writing_both);
         work()
     }
 

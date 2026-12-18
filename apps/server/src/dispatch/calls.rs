@@ -333,6 +333,38 @@ impl Core {
         })
     }
 
+    /// Records `(name, path)` in `server.db` and runs the paired `library.db`
+    /// write under `writing_both_in`, rolling back a newly inserted root if
+    /// the library write fails. Callers hold `stores.registering`.
+    fn with_root_write(
+        &self,
+        stores: &Stores,
+        method: &'static str,
+        name: &str,
+        path: &str,
+        write_library: impl FnOnce(
+            &LibraryStore,
+        ) -> Result<ritornel_engine::Written, ritornel_engine::Error>,
+    ) -> Result<ritornel_engine::Written, RpcError> {
+        self.writing_both_in(stores, |server, library| {
+            let inserted = server.add_root(name, path).map_err(stored)?;
+            match write_library(library) {
+                Ok(written) => Ok(written),
+                Err(error) => {
+                    if inserted && let Err(rollback) = server.remove_root(name, path) {
+                        tracing::warn!(
+                            %rollback,
+                            root = %name,
+                            method,
+                            "could not roll back newly added root after library write failed"
+                        );
+                    }
+                    Err(in_library(error))
+                }
+            }
+        })
+    }
+
     /// `sources.add`: a named root on this server, and the folder that is
     /// the whole of it.
     ///
@@ -422,8 +454,7 @@ impl Core {
             client: session.client(),
         };
         let (command_id, name, path) = (params.command_id, name, params.path.clone());
-        let written = self.writing_both_in(stores, |server, library| {
-            let inserted = server.add_root(&name, &path).map_err(stored)?;
+        let written = self.with_root_write(stores, SourcesAdd::NAME, &name, &path, |library| {
             let receipt_path = path.clone();
             let receipt = move |source: &ritornel_engine::Source, rev: i64| {
                 let added = SourceAdded {
@@ -439,19 +470,7 @@ impl Core {
                 // result would not read back, and the call would say so.
                 serde_json::to_string(&added).unwrap_or_default()
             };
-            match library.add_source(request, &name, receipt) {
-                Ok(written) => Ok(written),
-                Err(error) => {
-                    if inserted && let Err(rollback) = server.remove_root(&name, &path) {
-                        tracing::warn!(
-                            %rollback,
-                            root = %name,
-                            "could not roll back newly added root after sources.add failed"
-                        );
-                    }
-                    Err(in_library(error))
-                }
-            }
+            library.add_source(request, &name, receipt)
         })?;
         // The library tells subscribers of the write itself, after it
         // commits (`lists::hook`).
@@ -499,7 +518,6 @@ impl Core {
         session: &Session,
         params: &ImportImagesParams,
     ) -> Result<ImagesImported, RpcError> {
-        let _registering = lock(&stores.registering);
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<ImagesImport>(params)?,
@@ -515,7 +533,9 @@ impl Core {
         }
         let name = root(&params.name, &params.path)?;
         // Checked once, before the root is recorded, so a folder refused
-        // leaves its name free and none is refused after.
+        // leaves its name free and none is refused after. Run outside
+        // `stores.registering` so slow or offline picture folders do not stall
+        // `sources.add` or `devices.addFolder`.
         let folder =
             ritornel_engine::check_picture_folder(Path::new(&params.path)).map_err(|error| {
                 RpcError::new(ErrorCode::Invalid, error.to_string()).with_detail("field", "path")
@@ -526,36 +546,26 @@ impl Core {
             client: session.client(),
         };
         let command_id = params.command_id;
-        // As `sources.add` does, so that no backup holds one half of it.
-        let written = self.writing_both_in(stores, |server, library| {
-            let inserted = server.add_root(&name, &params.path).map_err(stored)?;
-            let receipt = move |counts: &ritornel_engine::ImagesImported, rev: i64| {
-                let imported = ImagesImported {
-                    receipt: Receipt::done(command_id, Some(revision(rev))),
-                    artists: counts.artists,
-                    by_mbid: counts.by_mbid,
-                    by_name: counts.by_name,
-                    without: counts.without,
-                    unreadable: counts.unreadable,
-                    dropped: counts.dropped,
-                    ambiguous: counts.ambiguous,
+        // Serialize root registration and rollback with `sources.add` and
+        // `devices.addFolder`, keeping `registering -> writing_both -> library`.
+        let _registering = lock(&stores.registering);
+        let written =
+            self.with_root_write(stores, ImagesImport::NAME, &name, &params.path, |library| {
+                let receipt = move |counts: &ritornel_engine::ImagesImported, rev: i64| {
+                    let imported = ImagesImported {
+                        receipt: Receipt::done(command_id, Some(revision(rev))),
+                        artists: counts.artists,
+                        by_mbid: counts.by_mbid,
+                        by_name: counts.by_name,
+                        without: counts.without,
+                        unreadable: counts.unreadable,
+                        dropped: counts.dropped,
+                        ambiguous: counts.ambiguous,
+                    };
+                    serde_json::to_string(&imported).unwrap_or_default()
                 };
-                serde_json::to_string(&imported).unwrap_or_default()
-            };
-            match library.import_artist_pictures(request, &name, &folder, receipt) {
-                Ok(written) => Ok(written),
-                Err(error) => {
-                    if inserted && let Err(rollback) = server.remove_root(&name, &params.path) {
-                        tracing::warn!(
-                            %rollback,
-                            root = %name,
-                            "could not roll back newly added root after images.import failed"
-                        );
-                    }
-                    Err(in_library(error))
-                }
-            }
-        })?;
+                library.import_artist_pictures(request, &name, &folder, receipt)
+            })?;
         stored_result(ImagesImport::NAME, &written)
     }
 

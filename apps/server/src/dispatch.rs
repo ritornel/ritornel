@@ -2832,15 +2832,17 @@ impl Core {
         // A new library is written to `library.db` and then claimed in
         // `server.db`: a backup waits for both. Acquire `writing_both` before
         // `role_transition` so every paired writer keeps one lock order.
-        enum CreateOutcome {
-            Existing(Arc<LibraryStore>, WriteRequest),
-            Created(LibraryCreated),
-        }
-        let outcome = self.writing_both_stores(|| {
+        let (created, started_new) = self.writing_both_stores(|| {
             let _transition = self.lock_role_transition();
             match self.topology_in(stores) {
                 // Another concurrent `library.create` won while waiting on locks.
-                Topology::Hub(existing) => Ok(CreateOutcome::Existing(existing, request)),
+                Topology::Hub(existing) => {
+                    drop(_transition);
+                    let written = existing
+                        .created_by(request)
+                        .map_err(|error| creation_refused(error, existing.library_id()))?;
+                    Ok((decode_library_created(&written.result_json)?, false))
+                }
                 // A join committed after routing: refuse before touching `library.db`.
                 Topology::Satellite(_) => Err(RpcError::new(
                     ErrorCode::Conflict,
@@ -2861,22 +2863,14 @@ impl Core {
                         state.generation += 1;
                         self.changed(&mut state);
                     }
-                    Ok(CreateOutcome::Created(created))
+                    Ok((created, true))
                 }
             }
         })?;
-        match outcome {
-            CreateOutcome::Existing(existing, request) => {
-                let written = existing
-                    .created_by(request)
-                    .map_err(|error| creation_refused(error, existing.library_id()))?;
-                decode_library_created(&written.result_json)
-            }
-            CreateOutcome::Created(created) => {
-                self.start_discovery();
-                Ok(created)
-            }
+        if started_new {
+            self.start_discovery();
         }
+        Ok(created)
     }
 
     /// Creates the library in `library.db`, or takes up the one an earlier

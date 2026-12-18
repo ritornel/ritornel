@@ -1813,6 +1813,24 @@ fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
     assert_eq!(files.len(), 2);
 }
 
+#[test]
+fn record_sync_unmanaged_rejects_forgotten_target() {
+    let at = rig();
+    let files = vec![ritornel_device::Object {
+        key: ObjectKey::Path(ObjectPath::new("Music/extra.mp3").unwrap()),
+        path: "Music/extra.mp3".to_owned(),
+        bytes: 123,
+        modified_ms: Some(1),
+    }];
+    at.library.record_sync_unmanaged(at.target, &files).unwrap();
+    at.library.forget_sync_target(request(), at.target).unwrap();
+    assert!(matches!(
+        at.library.record_sync_unmanaged(at.target, &files),
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(at.count("SELECT count(*) FROM device_unmanaged"), 0);
+}
+
 mod sync_preview {
     use super::*;
     use ritornel_store::{InvalidationSet, WriteScope};
@@ -2544,5 +2562,48 @@ mod sync_preview {
             Some(Eject::Done)
         );
         assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(12_345));
+
+        // A failing `server.db` update after `library.db` stamped `ejected_at_ms`
+        // also leaves `Begun` retryable so a follow-up `end_eject` completes `Done`.
+        let srv_dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::at(T0));
+        let entropy = Arc::new(CountingEntropy::default());
+        let file_servers =
+            ServerStore::open(&srv_dir.path().join("server.db"), clock, entropy).unwrap();
+        let cmd3 = Command {
+            id: Id::from_bytes([0x49; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject-server-fail"),
+        };
+        file_servers
+            .begin_eject(cmd3, "devices.eject", boot, 3, vec![at.target])
+            .unwrap();
+        let srv_db = rusqlite::Connection::open(srv_dir.path().join("server.db")).unwrap();
+        srv_db
+            .execute_batch(
+                "CREATE TRIGGER fail_receipt_update BEFORE UPDATE ON command_receipt \
+                 BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            file_servers
+                .end_eject(&at.library, cmd3, Some(Eject::Done), Some(23_456))
+                .is_err()
+        );
+        assert!(matches!(
+            file_servers.eject(&cmd3).unwrap(),
+            Some(Eject::Begun { .. })
+        ));
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(23_456));
+
+        srv_db
+            .execute_batch("DROP TRIGGER fail_receipt_update;")
+            .unwrap();
+        assert_eq!(
+            file_servers
+                .end_eject(&at.library, cmd3, Some(Eject::Done), Some(23_456))
+                .unwrap(),
+            Some(Eject::Done)
+        );
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(23_456));
     }
 }
