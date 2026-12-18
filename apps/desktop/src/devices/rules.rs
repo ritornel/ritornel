@@ -793,15 +793,17 @@ impl DevicesPage {
         .track_bounds(self.select_bounds("device-format"))
         .expanded(menu::is_open("device-format", cx))
         .disabled(!may_change)
-        .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
-            page.reveal_and_open(
-                "device-format",
-                *bounds,
-                window,
-                cx,
-                |page, fresh, window, cx| page.open_formats(fresh, window, cx),
-            );
-        }));
+        .on_open(
+            cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
+                page.reveal_and_open(
+                    "device-format",
+                    *bounds,
+                    window,
+                    cx,
+                    move |page, fresh, window, cx| page.open_formats(id, fresh, window, cx),
+                );
+            }),
+        );
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
         if !sizes.contains(&cover) {
@@ -840,26 +842,9 @@ impl DevicesPage {
             move |page, _| when_full_entries(&page.devices, id, full),
             cx,
         );
-        let reserve = self.room_choice(
-            id,
-            Typing::Reserve,
-            settings.reserve_bytes,
-            "1%, or 256 MB",
-            &[GB / 2, GB, 5 * GB, 10 * GB, 20 * GB],
-            may_change,
-            cx,
-        );
-        let limit = (!detail.capabilities.removable).then(|| {
-            self.room_choice(
-                id,
-                Typing::Limit,
-                settings.limit_bytes,
-                "No limit",
-                &[8 * GB, 16 * GB, 32 * GB, 64 * GB, 128 * GB, 256 * GB],
-                may_change,
-                cx,
-            )
-        });
+        let reserve = self.room_choice(id, Typing::Reserve, settings.reserve_bytes, may_change, cx);
+        let limit = (!detail.capabilities.removable)
+            .then(|| self.room_choice(id, Typing::Limit, settings.limit_bytes, may_change, cx));
         // A folder that is always here is synced as the library changes.
         let on_change = settings.on_library_change.map(|now| {
             self.select_button(
@@ -978,14 +963,11 @@ impl DevicesPage {
     }
 
     /// A size that is set from a few, or typed.
-    #[allow(clippy::too_many_arguments)]
     fn room_choice(
         &self,
         id: Id,
         typing: Typing,
         now: Option<u64>,
-        none: &'static str,
-        sizes: &[u64],
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -997,17 +979,26 @@ impl DevicesPage {
                 .child(field)
                 .child(label("GB"));
         }
+        let (control_id, none, sizes): (&'static str, &'static str, &[u64]) =
+            if typing == Typing::Reserve {
+                (
+                    "device-reserve",
+                    "1%, or 256 MB",
+                    &[GB / 2, GB, 5 * GB, 10 * GB, 20 * GB],
+                )
+            } else {
+                (
+                    "device-limit",
+                    "No limit",
+                    &[8 * GB, 16 * GB, 32 * GB, 64 * GB, 128 * GB, 256 * GB],
+                )
+            };
         let said = move |bytes: Option<u64>| bytes.map_or_else(|| none.to_owned(), words::size);
         let mut offered: Vec<Option<u64>> = vec![None];
         offered.extend(sizes.iter().copied().map(Some));
         if !offered.contains(&now) {
             offered.push(now);
         }
-        let control_id = if typing == Typing::Reserve {
-            "device-reserve"
-        } else {
-            "device-limit"
-        };
         div().child(self.select_button(
             control_id,
             said(now),
@@ -1043,13 +1034,14 @@ impl DevicesPage {
     /// where the sizes were read ahead, and otherwise once they are.
     pub(super) fn open_formats(
         &self,
+        id: Id,
         bounds: Bounds<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.devices.read(cx).open_id() else {
+        if !self.is_open(id, cx) {
             return;
-        };
+        }
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {

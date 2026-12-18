@@ -6835,3 +6835,93 @@ fn rules_setting_menu_from_dropped_device_does_not_write_to_newly_selected_devic
     assert_eq!(set["deviceId"], json!(DeviceId::from(id(2))));
     assert_eq!(set["whenFull"], json!("fill"));
 }
+
+#[gpui::test]
+fn deferred_format_menu_from_dropped_device_does_not_open_for_newly_selected_device(
+    cx: &mut TestAppContext,
+) {
+    let a = folder(1, "Device A");
+    let b = folder(2, "Device B");
+    let fake = Fake::with(vec![a, b.clone()]);
+    fake.there().formats = vec![offer(LOSSLESS_CD, true), offer(V0, true)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(440.)),
+    );
+    open.choose(1);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+    assert_eq!(open.look(Devices::open_id), Some(id(1)));
+
+    // Scroll so the Format button itself is clickable inside device-body while its
+    // label above sits above the viewport, causing reveal_and_open to defer across frames.
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let format_bounds = open
+        .cx
+        .debug_bounds("device-format")
+        .unwrap_or_else(|| unreachable!("device-format"));
+    let scroll_to: f32 = (format_bounds.origin.y - body.origin.y - px(4.)).into();
+    assert!(scroll_to > 0., "Format button starts below body top");
+    open.page.update(open.cx, |page, cx| {
+        page.scroll_by_delta(scroll_to, cx);
+    });
+    open.settle();
+    assert!(
+        open.page.read_with(open.cx, |p, _| p.top) > 0.,
+        "device-body must actually scroll before clicking Format"
+    );
+
+    // Click Format on Device A; reveal_and_open scrolls and defers the menu open.
+    open.click("device-format");
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "Format menu must still be deferred across frames"
+    );
+
+    // Before the deferred frames run, a refresh drops Device A and opens Device B on Rules.
+    open.fake.there().devices = vec![b];
+    open.act(Devices::read_list);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert_eq!(open.look(Devices::open_id), Some(id(2)));
+
+    // Run both deferred frames: the stale deferred open from Device A must abort.
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    assert!(open.cx.refresh().is_ok());
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    open.settle();
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "deferred Format open from dropped Device A must not open a menu on Device B"
+    );
+
+    // Calling open_formats directly with Device A's ID while Device B is open also aborts.
+    let page_entity = open.page.clone();
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.open_formats(id(1), format_bounds, window, cx);
+        });
+    });
+    open.settle();
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "open_formats bound to Device A must not open while Device B is selected"
+    );
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    // Positive control: calling open_formats for the currently open Device B opens it.
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.open_formats(id(2), format_bounds, window, cx);
+        });
+    });
+    open.settle();
+    assert!(
+        open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "open_formats bound to Device B opens normally"
+    );
+}

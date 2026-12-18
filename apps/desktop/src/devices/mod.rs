@@ -2213,12 +2213,16 @@ impl DevicesPage {
             return;
         }
         window.refresh();
+        let expected = self.devices.read(cx).open_id();
         let page = cx.entity().downgrade();
         // Frame N+1 paints the scrolled body and updates `cell` via `capture_bounds`;
         // the second `on_next_frame` runs right after Frame N+1 completes.
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, cx| {
                 let _ = page.update(cx, |page, cx| {
+                    if page.devices.read(cx).open_id() != expected {
+                        return;
+                    }
                     let fresh = cell.get().unwrap_or(current);
                     open(page, fresh, window, cx);
                 });
