@@ -388,8 +388,12 @@ pub(super) fn text_members(
             "SELECT id, display_name, display_sort_name FROM artist WHERE listed = 1"
         }
         ListKind::Albums => {
-            "SELECT r.tile_key, r.display_title, ac.display_text
-             FROM release r LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+            "SELECT r.tile_key, r.display_title, ac.display_text, a.display_name
+             FROM release r
+             LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+             LEFT JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
+             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+             LEFT JOIN artist a ON a.id = coalesce(sa.successor_id, acn.artist_id)
              WHERE r.listed = 1"
         }
         ListKind::Tracks => "SELECT rowid, title, artist, album FROM search_text",
@@ -400,12 +404,16 @@ pub(super) fn text_members(
     let mut statement = connection.prepare_cached(sql)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
+        let key: i64 = row.get(0)?;
+        if found.contains(&key) {
+            continue;
+        }
         for col in 1..row.as_ref().column_count() {
             if row
                 .get::<_, Option<String>>(col)?
                 .is_some_and(|s| super::fold::matches(&s, needle))
             {
-                found.insert(row.get(0)?);
+                found.insert(key);
                 break;
             }
         }

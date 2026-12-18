@@ -31,6 +31,68 @@ fn same_ref<T: Copy + Eq>(wanted: Option<Ref<T>>, held: Option<T>) -> bool {
     }
 }
 
+/// Builds the folded `search_text.artist` value for each credit in
+/// `resolution`: the credit's historical display text followed on separate
+/// lines by each credited artist's distinct current display name (following
+/// artist merge successors).
+fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
+    let fold = crate::list::fold::fold;
+    let artist_by_row: HashMap<i64, usize> = resolution
+        .artists
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.r.row().map(|row| (row.raw(), i)))
+        .collect();
+    let artist_successor: HashMap<i64, usize> = resolution
+        .successors
+        .iter()
+        .filter(|s| s.kind == Kind::Artist)
+        .filter_map(|s| {
+            let target = match s.successor {
+                Ref::Row(row) => artist_by_row.get(&row.raw()).copied(),
+                Ref::New(idx) => Some(idx),
+            }?;
+            Some((s.entity.raw(), target))
+        })
+        .collect();
+    let artist_names: Vec<String> = resolution
+        .artists
+        .iter()
+        .map(|a| {
+            let current =
+                a.r.row()
+                    .and_then(|row| artist_successor.get(&row.raw()).copied())
+                    .and_then(|idx| resolution.artists.get(idx))
+                    .unwrap_or(a);
+            fold(&current.name)
+        })
+        .collect();
+
+    resolution
+        .credits
+        .iter()
+        .map(|credit| {
+            let mut text = fold(&credit.text);
+            let mut extras: Vec<&str> = Vec::new();
+            for &(artist_idx, _, _) in &credit.names {
+                let Some(name) = artist_names.get(artist_idx).map(String::as_str) else {
+                    continue;
+                };
+                if !name.is_empty() && name != text && !extras.contains(&name) {
+                    extras.push(name);
+                }
+            }
+            for name in extras {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(name);
+            }
+            text
+        })
+        .collect()
+}
+
 /// Diff between a [`Resolution`] and [`Shown`].
 #[derive(Debug)]
 pub(crate) struct Plan {
@@ -229,6 +291,7 @@ impl Plan {
         let (mut appearances, mut app_tile_dirty, mut search) =
             (Vec::new(), Vec::new(), Vec::new());
         let fold = crate::list::fold::fold;
+        let credit_search = credit_search_artists(&resolution);
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
             if let Some(r) = o.r.row()
@@ -259,8 +322,8 @@ impl Plan {
             let text = (
                 fold(o.title.as_deref().unwrap_or_default()),
                 o.credit
-                    .and_then(|i| resolution.credits.get(i))
-                    .map(|c| fold(&c.text))
+                    .and_then(|i| credit_search.get(i))
+                    .cloned()
                     .unwrap_or_default(),
                 o.release
                     .and_then(|i| resolution.releases.get(i))

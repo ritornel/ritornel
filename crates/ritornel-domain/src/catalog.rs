@@ -28,7 +28,10 @@ use std::hash::Hash;
 ///    split; an album with no album artist keeps its tracks' shared
 ///    credit, artists, IDs and sort name, not one artist of its text, and
 ///    tracks that name different IDs share none.
-pub const CATALOG_VERSION: i64 = 7;
+/// 8: `search_text.artist` includes each credited artist's current display
+///    name (following artist merge successors) beside the credit's display
+///    text so track text search finds renamed artists.
+pub const CATALOG_VERSION: i64 = 8;
 
 use crate::extract::{Facts, parse_date};
 use crate::key::{
