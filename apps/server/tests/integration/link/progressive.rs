@@ -3,7 +3,7 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{LibraryCreateParams, NoParams, PlaybackSeekParams};
 
-use super::cache::{heard, kept, play, resume, state, until, write_track};
+use super::cache::{heard, kept, play, resume, state, until, write_track, write_wav};
 use super::*;
 
 /// How long a slow hub waits before each part of a master, 256 KiB or what is
@@ -195,9 +195,15 @@ async fn a_master_pulled_out_of_order_is_kept_whole() {
 async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
     bounded(async {
         let scratch = Scratch::new();
-        // Far faster than the hub sends it.
-        let (hub, hub_client, desk, mut desk_client) =
-            hub_of_one_track(&scratch, SHORT, Some(PACE * 2), 100).await;
+        // Match the null output's native 48 kHz stereo format so debug playback
+        // skips software resampling and stays far ahead of the hub's paced chunks
+        // (256 KiB / PACE = 1.37x real time vs 8x playback, ~30 chunks total),
+        // while staying above the 30 s play rule so the resumed listen still counts.
+        let seconds = 40;
+        let (hub, hub_client, desk, mut desk_client) = hub_of(&scratch, Some(PACE), 8, |music| {
+            write_wav(&music.join("a.wav"), seconds, 48_000, 2, 100);
+        })
+        .await;
         let port = hub.endpoint().port();
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
@@ -207,6 +213,7 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
         heard(&desk_client, id.into()).await;
         // It waits for more, and says so.
         let waits = until(&desk_client, |state| {
+            assert_ne!(state.status, PlaybackStatus::Stopped, "{state:?}");
             state.status == PlaybackStatus::Buffering && state.position_ms > 0
         })
         .await;
@@ -214,9 +221,13 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
 
         drop(hub_client);
         hub.stop().await.unwrap();
-        let paused = until(&desk_client, |state| state.status == PlaybackStatus::Paused).await;
+        let paused = until(&desk_client, |state| {
+            assert_ne!(state.status, PlaybackStatus::Stopped, "{state:?}");
+            state.status == PlaybackStatus::Paused
+        })
+        .await;
         assert!(paused.position_ms >= waits.position_ms, "{paused:?}");
-        assert!(paused.position_ms < u64::from(SHORT) * 1000);
+        assert!(paused.position_ms < u64::from(seconds) * 1000);
         assert_eq!(
             paused.track.map(|track| track.track_id),
             Some(Into::into(id))
