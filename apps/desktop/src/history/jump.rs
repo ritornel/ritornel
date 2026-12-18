@@ -6,7 +6,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::flow::{CalendarStream, FULL_MONTHS, Shape, Waters, ramp};
+use super::flow::{CalendarStream, FULL_MONTHS, Shape, Stage, Waters, lerp};
 use super::river::RiverHover;
 use super::{HistoryPage, ViewFrame};
 use crate::theme;
@@ -20,18 +20,11 @@ pub(super) fn hover_readout(
     waters: &Waters,
     view: ViewFrame,
 ) -> Option<gpui::Div> {
-    let closed = view.pose.closed;
-    let (top, opacity) = if closed < 0.6 {
-        (theme::space::SM, 1. - ramp(closed, 0.25, 0.55))
-    } else {
-        (
-            view.pose.river + view.pose.axis + theme::space::SM,
-            ramp(closed, 0.68, 0.92),
-        )
-    };
-    if opacity <= 0.02 {
-        return None;
-    }
+    let top = lerp(
+        theme::space::SM,
+        view.pose.river + view.pose.axis + theme::space::SM,
+        Stage::at(view.pose.closed).part(0.45, 0.90).eased().value(),
+    );
     let year = cal.year_at(hover.year_idx)?;
     let spread = cal.flow.spread(&Shape {
         width: view.width,
@@ -75,7 +68,6 @@ pub(super) fn hover_readout(
             .top(px(top))
             .left(px(left))
             .max_w(px(card_w))
-            .opacity(opacity)
             .px(px(theme::space::LG))
             .py(px(theme::space::MD))
             .rounded(px(theme::radius::CARD_SM))

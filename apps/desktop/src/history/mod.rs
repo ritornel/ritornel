@@ -717,16 +717,20 @@ impl HistoryPage {
         };
 
         // Explicit continuous vertical coordinates keep title and controls smooth through fold.
+        // In a year view, shift the title clear of the Lifetime link before lifting it beside it.
         let expanded_row_top = lerp(12., 34., open_eased);
         let compact_row_top = (TITLE_COMPACT - 30.) / 2.;
-        let row_top = lerp(expanded_row_top, compact_row_top, compact);
+        let (back_shift, lift) = if self.selected_year.is_some() {
+            (
+                Stage::at(compact).part(0., 0.45).eased().of(0., 92.),
+                Stage::at(compact).part(0.35, 1.).eased().value(),
+            )
+        } else {
+            (0., compact)
+        };
+        let row_top = lerp(expanded_row_top, compact_row_top, lift);
         let sub_top = row_top + title_h + 2.;
         let back_top = lerp(10., (TITLE_COMPACT - 22.) / 2., compact);
-        let back_shift = if self.selected_year.is_some() {
-            Stage::at(compact).eased().of(0., 84.)
-        } else {
-            0.
-        };
 
         let title_band = div()
             .relative()
@@ -1142,6 +1146,8 @@ impl Render for HistoryPage {
             if animating {
                 window.request_animation_frame();
             }
+            let spacer_h = (pose.open_total - (unfold_top - frame.top).max(0.).min(pose.travel))
+                .max(pose.total());
             return ScrollView::new(
                 "history",
                 self.scroll.clone(),
@@ -1151,7 +1157,7 @@ impl Render for HistoryPage {
                     .w(px(width))
                     .flex()
                     .flex_col()
-                    .child(div().h(px(pose.open_total)).flex_none())
+                    .child(div().h(px(spacer_h)).flex_none())
                     .child(body)
                     .child(div().h(px(56.)).flex_none()),
             )
