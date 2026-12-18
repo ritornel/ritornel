@@ -1522,7 +1522,7 @@ impl Catalog {
             | (Kind::TrackAppearance, "title")
             | (Kind::Release, "album") => {}
             (Kind::Release, "date") | (Kind::ReleaseGroup, "original_date") => {
-                if ritornel_domain::extract::parse_date(value).is_none() {
+                if ritornel_domain::extract::parse_strict_date(value).is_none() {
                     return Err(Error::Invalid(
                         "a date edit must be YYYY, YYYY-MM, or YYYY-MM-DD",
                     ));

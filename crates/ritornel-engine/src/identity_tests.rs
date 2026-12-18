@@ -3377,3 +3377,124 @@ fn nul_in_an_artist_tag_never_reaches_a_key() {
         "0"
     );
 }
+
+#[test]
+fn malformed_release_date_edit_preserves_prior_edit() {
+    use ritornel_domain::library::Kind;
+
+    let mut rig = Rig::new();
+    rig.put(FLAC, "a.flac");
+    rig.scan();
+
+    let pid = |table: &str| -> crate::Id {
+        let table = table.to_owned();
+        rig.library
+            .read(move |c| {
+                Ok(
+                    c.query_row(&format!("SELECT public_uuid FROM {table}"), [], |row| {
+                        Ok(crate::Id::from_bytes(row.get(0)?))
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    let release_id = pid("release");
+    let group_id = pid("release_group");
+
+    let edit = |kind: Kind, entity: crate::Id, field: &str, value: &str| {
+        rig.library.set_metadata_edit(
+            WriteRequest {
+                method: "library.editMetadata",
+                command: None,
+                client: None,
+            },
+            kind,
+            entity,
+            field,
+            value,
+        )
+    };
+
+    // Valid leap-day edits succeed on both date fields.
+    assert!(
+        edit(Kind::Release, release_id, "date", "2024-02-29")
+            .unwrap()
+            .projected
+    );
+    assert!(
+        edit(Kind::ReleaseGroup, group_id, "original_date", "2000-02-29")
+            .unwrap()
+            .projected
+    );
+    assert_eq!(rig.one("SELECT display_date FROM release"), "2024-02-29");
+    assert_eq!(
+        rig.one("SELECT display_first_date FROM release_group"),
+        "2000-02-29"
+    );
+    let decisions_before = rig.one("SELECT count(*) FROM curation_decision");
+
+    let malformed = [
+        "2004-13-01",
+        "2004-00-01",
+        "2004-10-11T00:00:00Z",
+        "2004 extra",
+        "2004-10-11x",
+        " 2004",
+        "2004 ",
+        "2004-1",
+        "2004-",
+        "2004-10-",
+        "2023-02-29",
+        "1900-02-29",
+        "2024-02-30",
+        "2024-04-31",
+        "2024-01-00",
+        "0999",
+        "3000",
+        "+2004",
+        "٢٠٠٤",
+        "2004–10",
+    ];
+    for bad in malformed {
+        for (kind, entity, field) in [
+            (Kind::Release, release_id, "date"),
+            (Kind::ReleaseGroup, group_id, "original_date"),
+        ] {
+            let err = edit(kind, entity, field, bad).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Invalid(_)),
+                "expected Invalid for {field}={bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    // Prior valid edits remain active and untouched.
+    assert_eq!(
+        rig.one("SELECT count(*) FROM curation_decision"),
+        decisions_before
+    );
+    assert_eq!(rig.one("SELECT display_date FROM release"), "2024-02-29");
+    assert_eq!(
+        rig.one("SELECT display_first_date FROM release_group"),
+        "2000-02-29"
+    );
+
+    // Valid reduced-precision edits replace the prior edit cleanly.
+    for value in ["2004-10", "2004"] {
+        assert!(
+            edit(Kind::Release, release_id, "date", value)
+                .unwrap()
+                .projected
+        );
+        assert!(
+            edit(Kind::ReleaseGroup, group_id, "original_date", value)
+                .unwrap()
+                .projected
+        );
+        assert_eq!(rig.one("SELECT display_date FROM release"), value);
+        assert_eq!(
+            rig.one("SELECT display_first_date FROM release_group"),
+            value
+        );
+    }
+}
