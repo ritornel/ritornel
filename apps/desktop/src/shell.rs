@@ -2510,7 +2510,6 @@ impl Render for Shell {
                         cx.listener(|shell, _, window, cx| shell.travel(Next, window, cx)),
                         on_tab,
                         window,
-                        cx,
                     ))
                     .child(div().flex_1().min_h_0().child(content))
                     .child(self.bar.clone()),

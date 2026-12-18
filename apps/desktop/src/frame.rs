@@ -217,7 +217,6 @@ fn navigation_button(
     enabled: bool,
     click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     window: &Window,
-    cx: &App,
 ) -> impl IntoElement {
     let mut button = icon_button(id, id, label)
         .variant(IconVariant::Subtle)
@@ -230,7 +229,7 @@ fn navigation_button(
         button = button.shortcut(key);
     }
     button
-        .into_div(cx)
+        .into_div()
         .mx(px(-6.))
         // The press must not start a window drag.
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -257,7 +256,6 @@ pub(crate) fn title_bar(
     on_forward: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     on_tab: OnTab,
     window: &Window,
-    cx: &App,
 ) -> impl IntoElement {
     // The lit tab wears the accent on its own tint, as a lit button of the
     // player bar does, and the ink where the accent is a grey. Over a
@@ -354,9 +352,7 @@ pub(crate) fn title_bar(
                     left.child(div().w(px(width)).h(px(14.)).mr(px(4.)))
                 })
                 // With no menu bar, the app's menus are a button away.
-                .when(!platform::CHROME.menu_bar, |left| {
-                    left.child(menu_button(cx))
-                })
+                .when(!platform::CHROME.menu_bar, |left| left.child(menu_button()))
                 .child(navigation_button(
                     "back",
                     "Back",
@@ -364,7 +360,6 @@ pub(crate) fn title_bar(
                     can_go_back,
                     on_back,
                     window,
-                    cx,
                 ))
                 .child(navigation_button(
                     "forward",
@@ -373,7 +368,6 @@ pub(crate) fn title_bar(
                     can_go_forward,
                     on_forward,
                     window,
-                    cx,
                 ))
                 .child(
                     div()
@@ -476,7 +470,7 @@ fn connection(
 
 /// The button that opens the app's menus where the system has no menu
 /// bar, as Back is drawn; they open below it on a press, as a menu bar's do.
-fn menu_button(cx: &App) -> impl IntoElement {
+fn menu_button() -> impl IntoElement {
     let at = gpui::point(px(platform::CHROME.padding.0 - 6.), px(TITLE_BAR - 10.));
     icon_button("menus", "menu", "Menu")
         .variant(IconVariant::Subtle)
@@ -488,7 +482,7 @@ fn menu_button(cx: &App) -> impl IntoElement {
                 crate::drawn::app_menus(at, window, cx);
             }
         })
-        .into_div(cx)
+        .into_div()
         .mx(px(-6.))
         .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
             // The press must not start a window drag.
@@ -592,7 +586,7 @@ mod tests {
         fn render(
             &mut self,
             window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
+            _: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
             title_bar(
                 false,
@@ -610,7 +604,6 @@ mod tests {
                 |_, _, _| {},
                 Rc::new(|_, _, _| {}),
                 window,
-                cx,
             )
         }
     }

@@ -945,7 +945,7 @@ impl Render for Speaker {
             speaker_button = speaker_button.icon_color(icon_color);
         }
         let speaker_button = speaker_button
-            .into_div(cx)
+            .into_div()
             .relative()
             .child(capture_bounds(icon_bounds));
 
@@ -964,7 +964,7 @@ impl Render for Speaker {
                 .tooltip_above()
                 .disabled(!answers)
                 .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
-                .into_div(cx)
+                .into_div()
                 .when(!dimmed, |button| button.opacity(1.))
         };
 

@@ -647,7 +647,7 @@ impl PlayerBar {
             button = button.shortcut(key);
         }
         button
-            .into_div(cx)
+            .into_div()
             .when(carrying, |button| button.shadow(ring(0.6)))
             .when(takes, |button| {
                 button.drag_over::<crate::carry::Carried>(move |style, _, _, _| {
@@ -1015,7 +1015,7 @@ impl Render for PlayerBar {
         };
         let repeat_button = transport_toggle("repeat", repeat_label, repeat != Repeat::Off)
             .on_click(act(|player, cx| player.cycle_repeat(cx)))
-            .into_div(cx)
+            .into_div()
             .relative()
             .when(repeat == Repeat::One, |button| {
                 button.child(
@@ -1044,7 +1044,7 @@ impl Render for PlayerBar {
                 .disabled(!on)
                 .shortcut(crate::frame::skip_shortcut(forward))
                 .on_click(act(doing))
-                .into_div(cx)
+                .into_div()
                 .mx(px(-5.5))
         };
         let previous = step("previous", "Previous track", false, |p, cx| {

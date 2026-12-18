@@ -360,7 +360,7 @@ impl Tracks {
             plus = plus.hover_bg(theme::fill2());
         }
         let plus = plus
-            .into_div(cx)
+            .into_div()
             .absolute()
             .top(px(9.))
             .right(px(-4.))

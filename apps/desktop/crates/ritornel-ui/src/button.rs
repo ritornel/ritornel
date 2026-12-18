@@ -8,13 +8,14 @@
 //! AppKit's (`settings/controls.rs`), and the two media roles keep their own
 //! contrast over darkened artwork.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, RenderOnce, Rgba, Role as A11yRole, SharedString,
+    Anchor, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
+    LayoutId, ParentElement, Pixels, Render, RenderOnce, Rgba, Role as A11yRole, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, anchored, div, point,
     prelude::FluentBuilder, px,
 };
@@ -359,26 +360,305 @@ const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(500);
 /// Clearance in points between a bottom-bar button's top edge and its tooltip.
 const TOOLTIP_ABOVE_GAP: f32 = 8.;
 
-/// Shared warm-tooltip state for one GPUI `App` so sweeping across a toolbar row
-/// waits [`TOOLTIP_DELAY`] once, then shows subsequent tooltips right away until
-/// the cooldown expires or a button is clicked.
+/// Shared warm-tooltip state for one GPUI `App`.
+///
+/// Compares `cx.background_executor().now()` when hover begins, so the warm
+/// window needs no background cooldown timer and works with the window idle.
 #[derive(Default)]
 struct TooltipWarm {
-    active: usize,
-    cooldown: Option<gpui::Task<()>>,
-    suppressed: bool,
+    epoch: u64,
+    showing: bool,
+    last_hidden: Option<Instant>,
 }
 
 impl gpui::Global for TooltipWarm {}
 
-fn tooltip_delay(cx: &App) -> Duration {
-    if cx
-        .try_global::<TooltipWarm>()
-        .is_some_and(|w| w.active > 0 || w.cooldown.is_some())
-    {
-        Duration::ZERO
-    } else {
-        TOOLTIP_DELAY
+impl TooltipWarm {
+    fn is_warm(&self, now: Instant) -> bool {
+        self.showing
+            || self
+                .last_hidden
+                .is_some_and(|hidden| now.saturating_duration_since(hidden) < TOOLTIP_WARM_WINDOW)
+    }
+
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.showing = false;
+        self.last_hidden = None;
+    }
+
+    fn show(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.showing = true;
+        self.last_hidden = None;
+        self.epoch
+    }
+
+    fn hide(&mut self, epoch: u64, now: Instant) {
+        if self.epoch == epoch {
+            self.showing = false;
+            self.last_hidden = Some(now);
+        }
+    }
+}
+
+#[derive(Default)]
+enum TriggerPhase {
+    #[default]
+    Idle,
+    Waiting {
+        _task: gpui::Task<()>,
+    },
+    Showing {
+        view: AnyView,
+        mouse: gpui::Point<Pixels>,
+    },
+}
+
+#[derive(Clone, Default)]
+struct TriggerState {
+    phase: Rc<RefCell<TriggerPhase>>,
+    mouse_down: Rc<Cell<bool>>,
+}
+
+/// Overlay child on [`IconButton`] that manages tooltip show/hide timing directly
+/// on mouse events, comparing [`TooltipWarm`] timestamps at hover time rather than
+/// freezing a paint-time delay.
+struct TooltipTrigger {
+    id: ElementId,
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    above: bool,
+}
+
+fn build_icon_tooltip(
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    anchor: Option<Bounds<Pixels>>,
+    cx: &mut App,
+) -> AnyView {
+    let epoch = cx.default_global::<TooltipWarm>().show();
+    cx.new(|cx| {
+        cx.on_release(move |_: &mut IconTooltip, cx| {
+            let now = cx.background_executor().now();
+            cx.default_global::<TooltipWarm>().hide(epoch, now);
+        })
+        .detach();
+        IconTooltip {
+            label,
+            shortcut,
+            anchor,
+        }
+    })
+    .into()
+}
+
+impl Element for TooltipTrigger {
+    type RequestLayoutState = ();
+    type PrepaintState = (Hitbox, TriggerState);
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            inset: gpui::Edges::all(gpui::Length::Definite(px(0.).into())),
+            ..gpui::Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Hitbox, TriggerState) {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let state = global_id.map_or_else(TriggerState::default, |id| {
+            window.with_element_state(id, |prev: Option<TriggerState>, _| {
+                let state = prev.unwrap_or_default();
+                (state.clone(), state)
+            })
+        });
+        let still_hovered = !state.mouse_down.get()
+            && !window.last_input_was_keyboard()
+            && bounds.contains(&window.mouse_position());
+        let active = {
+            let mut phase = state.phase.borrow_mut();
+            match &*phase {
+                TriggerPhase::Showing { view, mouse } if still_hovered => {
+                    Some((view.clone(), *mouse))
+                }
+                TriggerPhase::Showing { .. } => {
+                    *phase = TriggerPhase::Idle;
+                    None
+                }
+                TriggerPhase::Idle | TriggerPhase::Waiting { .. } => None,
+            }
+        };
+        if let Some((view, mouse)) = active {
+            if self.above
+                && let Ok(tip) = view.clone().downcast::<IconTooltip>()
+            {
+                tip.update(cx, |tip, _| tip.anchor = Some(bounds));
+            }
+            let phase_ref = Rc::clone(&state.phase);
+            let down_ref = Rc::clone(&state.mouse_down);
+            window.set_tooltip(gpui::AnyTooltip {
+                view,
+                mouse_position: mouse,
+                check_visible_and_update: Rc::new(move |_, window, _| {
+                    let keep = !down_ref.get()
+                        && !window.last_input_was_keyboard()
+                        && bounds.contains(&window.mouse_position());
+                    if !keep {
+                        *phase_ref.borrow_mut() = TriggerPhase::Idle;
+                    }
+                    keep
+                }),
+            });
+        }
+        (hitbox, state)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        (hitbox, state): &mut (Hitbox, TriggerState),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let current_view = window.current_view();
+        let anchor = self.above.then_some(bounds);
+        let label = self.label.clone();
+        let shortcut = self.shortcut.clone();
+
+        // Any click clears warm state and dismisses/cancels tooltips unconditionally.
+        {
+            let phase_ref = Rc::clone(&state.phase);
+            let down_ref = Rc::clone(&state.mouse_down);
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                if hitbox.is_hovered(window) {
+                    down_ref.set(true);
+                }
+                cx.default_global::<TooltipWarm>().clear();
+                let was_showing = matches!(&*phase_ref.borrow(), TriggerPhase::Showing { .. });
+                *phase_ref.borrow_mut() = TriggerPhase::Idle;
+                if was_showing {
+                    cx.notify(current_view);
+                    window.refresh();
+                }
+            });
+        }
+        {
+            let down_ref = Rc::clone(&state.mouse_down);
+            window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase.capture() && down_ref.replace(false) {
+                    cx.default_global::<TooltipWarm>().clear();
+                }
+            });
+        }
+        {
+            let phase_ref = Rc::clone(&state.phase);
+            window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let was_showing = matches!(&*phase_ref.borrow(), TriggerPhase::Showing { .. });
+                if !matches!(&*phase_ref.borrow(), TriggerPhase::Idle) {
+                    *phase_ref.borrow_mut() = TriggerPhase::Idle;
+                }
+                if was_showing {
+                    cx.notify(current_view);
+                    window.refresh();
+                }
+            });
+        }
+        {
+            let phase_ref = Rc::clone(&state.phase);
+            let down_ref = Rc::clone(&state.mouse_down);
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let hovered = !down_ref.get() && hitbox.is_hovered(window);
+                if !hovered {
+                    let was_showing = matches!(&*phase_ref.borrow(), TriggerPhase::Showing { .. });
+                    if !matches!(&*phase_ref.borrow(), TriggerPhase::Idle) {
+                        *phase_ref.borrow_mut() = TriggerPhase::Idle;
+                    }
+                    if was_showing {
+                        cx.notify(current_view);
+                        window.refresh();
+                    }
+                    return;
+                }
+                if !matches!(&*phase_ref.borrow(), TriggerPhase::Idle) {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                let warm = cx
+                    .try_global::<TooltipWarm>()
+                    .is_some_and(|w| w.is_warm(now));
+                if warm {
+                    let view = build_icon_tooltip(label.clone(), shortcut.clone(), anchor, cx);
+                    *phase_ref.borrow_mut() = TriggerPhase::Showing {
+                        view,
+                        mouse: event.position,
+                    };
+                    cx.notify(current_view);
+                    window.refresh();
+                } else {
+                    let phase_for_task = Rc::clone(&phase_ref);
+                    let down_for_task = Rc::clone(&down_ref);
+                    let (label, shortcut) = (label.clone(), shortcut.clone());
+                    let task = window.spawn(cx, async move |cx| {
+                        cx.background_executor().timer(TOOLTIP_DELAY).await;
+                        let _ = cx.update(|window, cx| {
+                            if down_for_task.get()
+                                || window.last_input_was_keyboard()
+                                || !bounds.contains(&window.mouse_position())
+                            {
+                                *phase_for_task.borrow_mut() = TriggerPhase::Idle;
+                                return;
+                            }
+                            let view = build_icon_tooltip(label, shortcut, anchor, cx);
+                            *phase_for_task.borrow_mut() = TriggerPhase::Showing {
+                                view,
+                                mouse: window.mouse_position(),
+                            };
+                            cx.notify(current_view);
+                            window.refresh();
+                        });
+                    });
+                    *phase_ref.borrow_mut() = TriggerPhase::Waiting { _task: task };
+                }
+            });
+        }
     }
 }
 
@@ -670,7 +950,7 @@ impl IconButton {
 
     /// Builds the configured `Stateful<Div>` for callers that attach extra GPUI hooks (such as
     /// `on_drop`, `capture_bounds`, or row-hover visibility).
-    pub fn into_div(self, cx: &App) -> Stateful<gpui::Div> {
+    pub fn into_div(self) -> Stateful<gpui::Div> {
         const GROUP: &str = "icon-button";
         let selector = self.id.to_string();
         let active = !self.disabled && !self.busy;
@@ -748,12 +1028,6 @@ impl IconButton {
             button = button
                 .keyboard_focus(theme::focus_ring())
                 .active(theme::pressed)
-                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
-                    let state = cx.default_global::<TooltipWarm>();
-                    state.cooldown = None;
-                    state.suppressed = true;
-                    window.refresh();
-                })
                 .when(fade_hover, |b| b.hover(theme::hovered_solid))
                 .when_some(surface_hover, |b, custom| match custom {
                     Some(bg) => b.hover(move |style| style.bg(bg)),
@@ -762,61 +1036,20 @@ impl IconButton {
                 .when_some(self.on_click, StatefulInteractiveElement::on_click);
         }
         if self.expanded != Some(true) {
-            let anchor_bounds = self.tooltip_above.then(|| Rc::new(Cell::new(None)));
-            if let Some(captured) = anchor_bounds.as_ref() {
-                button = button
-                    .relative()
-                    .child(crate::capture_bounds(Rc::clone(captured)));
-            }
-            button = button
-                .tooltip_show_delay(tooltip_delay(cx))
-                .tooltip(move |window, cx| {
-                    let handle = window.window_handle();
-                    let state = cx.default_global::<TooltipWarm>();
-                    state.active += 1;
-                    state.cooldown = None;
-                    state.suppressed = false;
-                    let (label, shortcut) = (tip_label.clone(), tip_key.clone());
-                    let anchor = anchor_bounds.as_ref().and_then(|b| b.get());
-                    cx.new(|cx| {
-                        cx.on_release(move |_: &mut IconTooltip, cx| {
-                            let start_cooldown = {
-                                let state = cx.default_global::<TooltipWarm>();
-                                state.active = state.active.saturating_sub(1);
-                                state.active == 0 && !state.suppressed
-                            };
-                            if start_cooldown {
-                                let cooldown = cx.spawn(async move |cx| {
-                                    cx.background_executor().timer(TOOLTIP_WARM_WINDOW).await;
-                                    cx.update(|cx| {
-                                        let state = cx.default_global::<TooltipWarm>();
-                                        if state.active == 0 {
-                                            state.cooldown = None;
-                                            let _ =
-                                                handle.update(cx, |_, window, _| window.refresh());
-                                        }
-                                    });
-                                });
-                                cx.default_global::<TooltipWarm>().cooldown = Some(cooldown);
-                            }
-                        })
-                        .detach();
-                        IconTooltip {
-                            label,
-                            shortcut,
-                            anchor,
-                        }
-                    })
-                    .into()
-                });
+            button = button.relative().child(TooltipTrigger {
+                id: ElementId::Name("tip".into()),
+                label: tip_label,
+                shortcut: tip_key,
+                above: self.tooltip_above,
+            });
         }
         button.child(glyph)
     }
 }
 
 impl RenderOnce for IconButton {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        crate::reveal_focus(self.into_div(cx))
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        crate::reveal_focus(self.into_div())
     }
 }
 
@@ -1155,39 +1388,37 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn icon_button_exposes_a11y_label_pressed_and_expanded(cx: &mut gpui::TestAppContext) {
+    #[test]
+    fn icon_button_exposes_a11y_label_pressed_and_expanded() {
         use gpui::Element as _;
 
-        cx.update(|cx| {
-            let shuffle_on = icon_button("shuffle", "shuffle", "Shuffle")
-                .variant(IconVariant::Toggle)
-                .lit(true)
-                .shortcut("S")
-                .into_div(cx);
-            let mut node = Default::default();
-            shuffle_on.write_a11y_info(&mut node);
-            assert_eq!(shuffle_on.a11y_role(), Some(A11yRole::Button));
-            assert_eq!(node.label(), Some("Shuffle"));
-            assert_eq!(node.toggled(), Some(gpui::Toggled::True));
+        let shuffle_on = icon_button("shuffle", "shuffle", "Shuffle")
+            .variant(IconVariant::Toggle)
+            .lit(true)
+            .shortcut("S")
+            .into_div();
+        let mut node = Default::default();
+        shuffle_on.write_a11y_info(&mut node);
+        assert_eq!(shuffle_on.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Shuffle"));
+        assert_eq!(node.toggled(), Some(gpui::Toggled::True));
 
-            let shuffle_off = icon_button("shuffle", "shuffle", "Shuffle")
-                .variant(IconVariant::Toggle)
-                .lit(false)
-                .into_div(cx);
-            let mut node = Default::default();
-            shuffle_off.write_a11y_info(&mut node);
-            assert_eq!(node.toggled(), Some(gpui::Toggled::False));
+        let shuffle_off = icon_button("shuffle", "shuffle", "Shuffle")
+            .variant(IconVariant::Toggle)
+            .lit(false)
+            .into_div();
+        let mut node = Default::default();
+        shuffle_off.write_a11y_info(&mut node);
+        assert_eq!(node.toggled(), Some(gpui::Toggled::False));
 
-            let output = icon_button("speaker-icon", "speaker", "Playback output")
-                .expanded(true)
-                .into_div(cx);
-            let mut node = Default::default();
-            output.write_a11y_info(&mut node);
-            assert_eq!(output.a11y_role(), Some(A11yRole::Button));
-            assert_eq!(node.label(), Some("Playback output"));
-            assert_eq!(node.is_expanded(), Some(true));
-        });
+        let output = icon_button("speaker-icon", "speaker", "Playback output")
+            .expanded(true)
+            .into_div();
+        let mut node = Default::default();
+        output.write_a11y_info(&mut node);
+        assert_eq!(output.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Playback output"));
+        assert_eq!(node.is_expanded(), Some(true));
     }
 
     #[gpui::test]
@@ -1538,6 +1769,149 @@ mod tests {
         assert!(
             cx.debug_bounds("icon-tooltip").is_none(),
             "clicking must reset warm delay so pointer nudge does not flash tooltip back"
+        );
+    }
+
+    #[gpui::test]
+    fn warm_tooltip_clears_on_click_and_after_away_period_when_window_is_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::VisualContext as _;
+
+        struct IdleBarHost;
+
+        impl gpui::Render for IdleBarHost {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.))
+                    .p(px(20.))
+                    .child(icon_button("idle-prev", "previous", "Previous track").tooltip_above())
+                    .child(icon_button("idle-play", "play", "Play").tooltip_above())
+                    .child(icon_button("idle-next", "next", "Next track").tooltip_above())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| IdleBarHost);
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(500.), px(200.)));
+        assert!(cx.refresh().is_ok());
+
+        let prev = cx
+            .debug_bounds("idle-prev")
+            .unwrap_or_else(|| unreachable!("idle-prev"));
+        let play = cx
+            .debug_bounds("idle-play")
+            .unwrap_or_else(|| unreachable!("idle-play"));
+        let next = cx
+            .debug_bounds("idle-next")
+            .unwrap_or_else(|| unreachable!("idle-next"));
+
+        let dispatch = |cx: &mut gpui::VisualTestContext, input: gpui::PlatformInput| {
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(input, cx);
+            });
+        };
+        let move_to = |cx: &mut gpui::VisualTestContext, position: gpui::Point<Pixels>| {
+            dispatch(
+                cx,
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::none(),
+                }),
+            );
+        };
+
+        // 1. Warm up tooltips by hovering Play for 700 ms.
+        move_to(cx, play.center());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("icon-tooltip").is_some());
+
+        // 2. Click Play and nudge 4 pt before any redraw re-renders the button
+        //    (matching paused/idle macOS where no animation frame runs between click and nudge).
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: play.center(),
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: play.center(),
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: gpui::point(play.center().x + px(4.), play.center().y),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::none(),
+                }),
+                cx,
+            );
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_none(),
+            "nudging pointer 30 ms after clicking Play must not flash tooltip back while idle"
+        );
+
+        // 3. Re-warm by staying on Play for the rest of TOOLTIP_DELAY, then move away and
+        //    wait 2.7 s with ZERO redraws (simulating paused/stopped playback).
+        cx.background_executor
+            .advance_clock(TOOLTIP_DELAY - Duration::from_millis(30));
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("icon-tooltip").is_some());
+
+        move_to(cx, gpui::point(px(450.), px(20.)));
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("icon-tooltip").is_none());
+
+        // Advance 2.7 s WITHOUT calling cx.refresh() — window is completely idle.
+        cx.background_executor
+            .advance_clock(Duration::from_millis(2700));
+        move_to(cx, prev.center());
+        cx.background_executor
+            .advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_none(),
+            "after 2.7 s away with no redraws, hovering Previous must wait full TOOLTIP_DELAY"
+        );
+
+        // Full 700 ms shows Previous, and sweeping immediately to Next shows Next right away.
+        cx.background_executor
+            .advance_clock(TOOLTIP_DELAY - Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("icon-tooltip").is_some());
+
+        move_to(cx, next.center());
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let next_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("warm sweep from Previous to Next must show at once"));
+        assert!(
+            (f32::from(next_tip.center().x) - f32::from(next.center().x)).abs() <= 2.,
+            "warm tooltip must anchor over Next: tip={next_tip:?} next={next:?}"
         );
     }
 }
