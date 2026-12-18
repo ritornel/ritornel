@@ -31,10 +31,33 @@ fn same_ref<T: Copy + Eq>(wanted: Option<Ref<T>>, held: Option<T>) -> bool {
     }
 }
 
+/// Whether `needle` already appears in `haystack` without splitting a word at
+/// either end, so both substring and short word-start searches already find it.
+fn contains_whole(haystack: &str, needle: &str) -> bool {
+    let left_word = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let right_word = needle
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before_ok = !left_word
+            || haystack
+                .get(..start)
+                .and_then(|before| before.chars().next_back())
+                .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = !right_word
+            || haystack
+                .get(start + needle.len()..)
+                .and_then(|after| after.chars().next())
+                .is_none_or(|c| !c.is_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
 /// Builds the folded `search_text.artist` value for each credit in
 /// `resolution`: the credit's historical display text followed on separate
 /// lines by each credited artist's distinct current display name (following
-/// artist merge successors).
+/// artist merge successors) that is not already present as a whole name.
 fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
     let fold = crate::list::fold::fold;
     let artist_by_row: HashMap<i64, usize> = resolution
@@ -48,10 +71,10 @@ fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
         .iter()
         .filter(|s| s.kind == Kind::Artist)
         .filter_map(|s| {
-            let target = match s.successor {
-                Ref::Row(row) => artist_by_row.get(&row.raw()).copied(),
-                Ref::New(idx) => Some(idx),
-            }?;
+            let Ref::Row(row) = s.successor else {
+                return None;
+            };
+            let target = artist_by_row.get(&row.raw()).copied()?;
             Some((s.entity.raw(), target))
         })
         .collect();
@@ -78,7 +101,7 @@ fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
                 let Some(name) = artist_names.get(artist_idx).map(String::as_str) else {
                     continue;
                 };
-                if !name.is_empty() && name != text && !extras.contains(&name) {
+                if !name.is_empty() && !contains_whole(&text, name) && !extras.contains(&name) {
                     extras.push(name);
                 }
             }

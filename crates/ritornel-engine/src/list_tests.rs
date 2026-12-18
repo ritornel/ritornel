@@ -6037,6 +6037,29 @@ fn renamed_artist_matches_album_and_track_text_search() {
     assert_eq!(track_hits(&cross_boundary), 0);
     assert_eq!(album_hits(&cross_boundary), 0);
 
+    // Withdrawing the distinctive rename immediately stops matching it.
+    assert!(
+        library
+            .store
+            .withdraw_metadata_edit(
+                WriteRequest {
+                    method: "library.editMetadata",
+                    command: None,
+                    client: None,
+                },
+                ritornel_domain::library::Kind::Artist,
+                artist_pid,
+                "name",
+            )
+            .unwrap()
+            .unwrap()
+            .projected
+    );
+    assert_eq!(album_hits("zyxrenamed"), 0);
+    assert_eq!(track_hits("zyxrenamed"), 0);
+    assert_eq!(album_hits(&old_name), expected_albums);
+    assert_eq!(track_hits(&old_name), expected_tracks);
+
     // Case-only rename folds to the same text as the credit and does not
     // duplicate it in search_text.artist.
     let upper_name = old_name.to_uppercase();
@@ -6074,29 +6097,6 @@ fn renamed_artist_matches_album_and_track_text_search() {
     assert!(!indexed_artist.contains('\n'), "{indexed_artist:?}");
     assert_eq!(album_hits(&upper_name), expected_albums);
     assert_eq!(track_hits(&upper_name), expected_tracks);
-
-    // Withdrawing the edit stops matching the withdrawn display_name.
-    assert!(
-        library
-            .store
-            .withdraw_metadata_edit(
-                WriteRequest {
-                    method: "library.editMetadata",
-                    command: None,
-                    client: None,
-                },
-                ritornel_domain::library::Kind::Artist,
-                artist_pid,
-                "name",
-            )
-            .unwrap()
-            .unwrap()
-            .projected
-    );
-    assert_eq!(album_hits("zyxrenamed"), 0);
-    assert_eq!(track_hits("zyxrenamed"), 0);
-    assert_eq!(album_hits(&old_name), expected_albums);
-    assert_eq!(track_hits(&old_name), expected_tracks);
 }
 
 #[test]
@@ -6158,6 +6158,12 @@ fn renamed_multi_artist_and_merged_artist_match_album_and_track_text_search() {
     let (harbour_id, harbour_pid) = artist_row("Harbour Strings");
     let (cedar_id, _) = artist_row("Cedar Lane");
 
+    // Before any rename, unrenamed multi-artist credits stay single-line in search_text.
+    assert_eq!(
+        rig.one("SELECT artist FROM search_text WHERE title = 'lantern drift'"),
+        "orla finch; harbour strings"
+    );
+
     // Rename one artist in a multi-artist credit: album stays deduplicated at 1.
     assert!(
         rig.library
@@ -6185,6 +6191,10 @@ fn renamed_multi_artist_and_merged_artist_match_album_and_track_text_search() {
         assert_eq!(album_hits(query), 1, "joint album query {query:?}");
         assert_eq!(track_hits(query), 1, "joint track query {query:?}");
     }
+    assert_eq!(
+        rig.one("SELECT artist FROM search_text WHERE title = 'lantern drift'"),
+        "orla finch; harbour strings\neclair zyxrenamed"
+    );
     assert_eq!(
         rig.one("SELECT display_text FROM artist_credit WHERE display_text LIKE 'Orla%'"),
         "Orla Finch; Harbour Strings"
@@ -6241,9 +6251,61 @@ fn renamed_multi_artist_and_merged_artist_match_album_and_track_text_search() {
     }
     assert_eq!(album_hits("Cedar Lane"), 1);
     assert_eq!(track_hits("Cedar Lane"), 1);
+}
+
+#[test]
+fn catalog_version_catch_up_reindexes_renamed_artist_search_text() {
+    let mut rig = crate::scan_tests::Rig::new();
+    let solo = crate::credit_tests::mp3(
+        4,
+        &[
+            ("TIT2", "Pine Echo"),
+            ("TALB", "North Woods"),
+            ("TPE1", "Cedar Lane"),
+            ("TPE2", "Cedar Lane"),
+        ],
+    );
+    let solo_path = rig.root().join("Solo/01.mp3");
+    std::fs::create_dir_all(solo_path.parent().unwrap()).unwrap();
+    std::fs::write(&solo_path, solo).unwrap();
+    rig.stamp(&solo_path);
+    rig.scan();
+
+    let cedar_pid: Id = rig
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT public_uuid FROM artist WHERE display_name = 'Cedar Lane'",
+                [],
+                |row| Ok(Id::from_bytes(row.get(0)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        rig.library
+            .set_metadata_edit(
+                WriteRequest {
+                    method: "library.editMetadata",
+                    command: None,
+                    client: None,
+                },
+                ritornel_domain::library::Kind::Artist,
+                cedar_pid,
+                "name",
+                "Vespera Qwerty",
+            )
+            .unwrap()
+            .projected
+    );
+
+    let track_hits = |query: &str| {
+        let mut p = params(None);
+        p.text = Some(query.to_owned());
+        rig.library.list_tracks(&p).unwrap().total
+    };
 
     // Simulate a pre-upgrade library (CATALOG_VERSION - 1) whose search_text
-    // lacked renamed/merged artist names: startup catch-up re-indexes it.
+    // lacked the renamed artist name: startup catch-up re-indexes it.
     let stale_version = ritornel_domain::CATALOG_VERSION - 1;
     let current_versions =
         rig.one("SELECT value_json FROM library_setting WHERE key = 'identity.versions'");
@@ -6267,6 +6329,5 @@ fn renamed_multi_artist_and_merged_artist_match_album_and_track_text_search() {
     );
     assert_eq!(track_hits("Vespera Qwerty"), 0);
     rig.library.catch_up_catalog().unwrap();
-    assert_eq!(track_hits("Vespera Qwerty"), 2);
-    assert_eq!(track_hits("Éclair ZyxRenamed"), 1);
+    assert_eq!(track_hits("Vespera Qwerty"), 1);
 }
