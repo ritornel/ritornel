@@ -169,7 +169,7 @@ pub(super) fn date_jump_popover(
     };
     let has_all_btn = !current.is_lifetime();
     let has_matched = matched.is_some() && !query.is_empty();
-    let chrome_h = 84.
+    let chrome_h = 58.
         + if v20 { 42. } else { 0. }
         + if has_all_btn { 44. } else { 0. }
         + if has_matched { 44. } else { 0. };

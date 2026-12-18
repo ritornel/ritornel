@@ -17,7 +17,7 @@ mod subject;
 mod views;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -174,6 +174,52 @@ impl Pose {
     }
 }
 
+/// Merges `extra` plays into `dst`, deduplicating by `play_id` and keeping
+/// chronological `(played_at_ms, play_id)` order.
+fn merge_plays_sorted(
+    dst: &mut Vec<ritornel_contract::HistoryPlay>,
+    extra: Vec<ritornel_contract::HistoryPlay>,
+) {
+    let mut seen: HashSet<PlayId> = dst.iter().map(|hp| hp.play.play_id).collect();
+    for hp in extra {
+        if seen.insert(hp.play.play_id) {
+            dst.push(hp);
+        }
+    }
+    dst.sort_by_key(|hp| (hp.play.played_at_ms, hp.play.play_id));
+}
+
+/// Fetches any remaining plays on the page-boundary calendar date so a paginated
+/// subject's listening-day row never displays a partial count.
+async fn complete_boundary_day(
+    client: &ritornel_client::Client,
+    subject: &ritornel_contract::HistorySubject,
+    lifetime: bool,
+    plays: &mut Vec<ritornel_contract::HistoryPlay>,
+) {
+    let boundary = if lifetime {
+        plays.first()
+    } else {
+        plays.last()
+    };
+    let Some(day) = boundary.and_then(|hp| hp.play.local_date.as_deref()) else {
+        return;
+    };
+    let day_str = day.to_owned();
+    if let Ok(resp) = client
+        .call::<HistoryPlaysCall>(&HistoryPlaysParams {
+            from_date: Some(day_str.clone()),
+            to_date: Some(day_str),
+            subject: Some(subject.clone()),
+            limit: Some(250),
+            ..Default::default()
+        })
+        .await
+    {
+        merge_plays_sorted(plays, resp.plays);
+    }
+}
+
 /// Active frame state passed to header, hover-readout, and year-jump builders.
 #[derive(Clone, Copy)]
 pub(super) struct ViewFrame {
@@ -257,6 +303,8 @@ pub(crate) struct HistoryPage {
     jump_scroll_target: Option<(i32, u8)>,
     scroll_unfold: Option<Spring>,
     river_bounds: Rc<Cell<Bounds<Pixels>>>,
+    content_origin_y: Rc<Cell<f32>>,
+    pub(super) day_table_y: Rc<Cell<Option<f32>>>,
     pending_top: Option<(f32, u8)>,
     pub(super) thumbs: ImageCache,
     pub(crate) scroll: Entity<ScrollState>,
@@ -410,6 +458,8 @@ impl HistoryPage {
             jump_scroll_target: None,
             scroll_unfold: None,
             river_bounds: Rc::new(Cell::new(Bounds::default())),
+            content_origin_y: Rc::new(Cell::new(0.)),
+            day_table_y: Rc::new(Cell::new(None)),
             pending_top: None,
             thumbs: ImageCache::prune_over(MAX_THUMBS),
             scroll,
@@ -495,10 +545,20 @@ impl HistoryPage {
     /// Captures the live visit (period, subject, screen, scroll position, and Day state).
     pub(crate) fn snapshot_visit(&self, cx: &gpui::App) -> HistoryVisit {
         let dir_loaded = if matches!(self.screen, HistoryScreen::Directory { .. }) {
-            self.dir_read.as_ref().map_or(0, |r| r.items.len())
+            self.dir_read
+                .as_ref()
+                .map_or(0, |r| u32::try_from(r.items.len()).unwrap_or(u32::MAX))
         } else {
             0
         };
+        let subject_plays_loaded =
+            if matches!(self.screen, HistoryScreen::Period) && self.subject.is_some() {
+                self.subject_read
+                    .as_ref()
+                    .map_or(0, |r| u32::try_from(r.plays.len()).unwrap_or(u32::MAX))
+            } else {
+                0
+            };
         HistoryVisit {
             period: self.period,
             subject: self.subject.clone(),
@@ -507,6 +567,7 @@ impl HistoryPage {
             expanded_sessions: self.expanded_sessions.clone(),
             expand_all_sessions: self.expand_all_sessions,
             dir_loaded,
+            subject_plays_loaded,
         }
     }
 
@@ -535,14 +596,25 @@ impl HistoryPage {
             self.pending_top = Some((top, 2));
         }
         match self.screen.clone() {
-            HistoryScreen::Period => self.load_active_view(cx),
+            HistoryScreen::Period => {
+                if let Some(subject) = self.subject.clone() {
+                    self.load_subject_with_min(
+                        subject,
+                        self.period,
+                        visit.subject_plays_loaded as usize,
+                        cx,
+                    );
+                } else {
+                    self.load_active_view(cx);
+                }
+            }
             HistoryScreen::PlayContext { play_id } => self.load_play_context(play_id, cx),
             HistoryScreen::Directory { kind, query, order } => {
                 self.dir_field.update(cx, |field, cx| {
                     field.set_placeholder(kind.placeholder(), cx);
                     field.fill(query, cx);
                 });
-                self.load_directory(kind, order, false, visit.dir_loaded, cx);
+                self.load_directory(kind, order, false, visit.dir_loaded as usize, cx);
             }
         }
         cx.notify();
@@ -1104,7 +1176,7 @@ impl HistoryPage {
         let (from_date, to_date) = period.date_range();
         let artist = subject.as_ref().and_then(HistorySubjectRef::artist_filter);
         let batch = if keep_existing {
-            (target_count as u32).clamp(250, 500)
+            (target_count as u32).clamp(250, 1000)
         } else if target_count > usize::try_from(offset).unwrap_or(0) + 250 {
             500
         } else {
@@ -1121,23 +1193,67 @@ impl HistoryPage {
         };
         let client = Arc::clone(&net.client);
         let handle = net.rt().spawn(async move {
-            match kind {
-                DirectoryKind::Artists => client
-                    .call::<HistoryArtists>(&params)
-                    .await
-                    .ok()
-                    .map(|r| (DirectoryItems::Artists(r.artists), r.total)),
-                DirectoryKind::Albums => client
-                    .call::<HistoryAlbums>(&params)
-                    .await
-                    .ok()
-                    .map(|r| (DirectoryItems::Albums(r.albums), r.total)),
-                DirectoryKind::Songs => client
-                    .call::<HistorySongs>(&params)
-                    .await
-                    .ok()
-                    .map(|r| (DirectoryItems::Songs(r.songs), r.total)),
+            let fetch_page = |p: HeardListParams| {
+                let client = Arc::clone(&client);
+                async move {
+                    match kind {
+                        DirectoryKind::Artists => client
+                            .call::<HistoryArtists>(&p)
+                            .await
+                            .ok()
+                            .map(|r| (DirectoryItems::Artists(r.artists), r.total)),
+                        DirectoryKind::Albums => client
+                            .call::<HistoryAlbums>(&p)
+                            .await
+                            .ok()
+                            .map(|r| (DirectoryItems::Albums(r.albums), r.total)),
+                        DirectoryKind::Songs => client
+                            .call::<HistorySongs>(&p)
+                            .await
+                            .ok()
+                            .map(|r| (DirectoryItems::Songs(r.songs), r.total)),
+                    }
+                }
+            };
+            if !keep_existing {
+                return fetch_page(params).await;
             }
+            // Fetch all pages up to target_count into one buffer before swapping,
+            // so a live reload never shrinks a long list and clamps scroll.
+            let mut acc = match kind {
+                DirectoryKind::Artists => DirectoryItems::Artists(Vec::new()),
+                DirectoryKind::Albums => DirectoryItems::Albums(Vec::new()),
+                DirectoryKind::Songs => DirectoryItems::Songs(Vec::new()),
+            };
+            let mut next_off = 0u32;
+            let total;
+            loop {
+                let remaining = target_count.saturating_sub(acc.len());
+                let lim = (remaining as u32).clamp(1, 1000);
+                let mut page_params = params.clone();
+                page_params.limit = Some(lim);
+                page_params.offset = (next_off > 0).then_some(next_off);
+                let (page_items, page_total) = fetch_page(page_params).await?;
+                let got = page_items.len();
+                match (&mut acc, page_items) {
+                    (DirectoryItems::Artists(dst), DirectoryItems::Artists(src)) => {
+                        dst.extend(src);
+                    }
+                    (DirectoryItems::Albums(dst), DirectoryItems::Albums(src)) => {
+                        dst.extend(src);
+                    }
+                    (DirectoryItems::Songs(dst), DirectoryItems::Songs(src)) => {
+                        dst.extend(src);
+                    }
+                    _ => {}
+                }
+                next_off = acc.len() as u32;
+                if got == 0 || acc.len() >= target_count || (acc.len() as u64) >= page_total {
+                    total = page_total;
+                    break;
+                }
+            }
+            Some((acc, total))
         });
         self.reading_dir = Some(cx.spawn(async move |this, cx| {
             if let Ok(resp) = handle.await {
@@ -1349,19 +1465,36 @@ impl HistoryPage {
         }
     }
 
-    /// Scrolls the Month view down to the Day by day table.
+    /// Scrolls the Month view down to the Day by day section heading.
     pub(super) fn scroll_to_day_table(&mut self, cx: &mut Context<Self>) {
         let max = self.scroll.read(cx).max();
-        if max > 0. {
-            self.scroll.update(cx, |s, _| s.shift(max - s.top()));
-            cx.notify();
+        if max <= 0. {
+            return;
         }
+        let target = if let Some(day_y) = self.day_table_y.get() {
+            let rel = day_y - self.content_origin_y.get();
+            (rel - 72.).clamp(0., max)
+        } else {
+            max
+        };
+        self.scroll.update(cx, |s, _| s.shift(target - s.top()));
+        cx.notify();
     }
 
     fn load_subject(
         &mut self,
         subject: HistorySubjectRef,
         period: HistoryPeriod,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_subject_with_min(subject, period, 0, cx);
+    }
+
+    fn load_subject_with_min(
+        &mut self,
+        subject: HistorySubjectRef,
+        period: HistoryPeriod,
+        min_plays: usize,
         cx: &mut Context<Self>,
     ) {
         if !self.v20 {
@@ -1388,6 +1521,13 @@ impl HistoryPage {
             } => self
                 .calendar()
                 .and_then(|c| c.artist_ref_by_name(artist_name))
+                .filter(|r| {
+                    artist_key.is_empty()
+                        || matches!(
+                            r,
+                            HistorySubjectRef::Artist { key: Some(k), .. } if k == artist_key
+                        )
+                })
                 .or_else(|| {
                     (!artist_key.is_empty()).then(|| HistorySubjectRef::Artist {
                         name: artist_name.clone(),
@@ -1402,6 +1542,8 @@ impl HistoryPage {
             let mut loading_read = SubjectRead::loading(subject.clone(), period);
             loading_read.focal_artist_ref = initial_artist_ref.clone();
             self.subject_read = Some(loading_read);
+        } else if let Some(read) = &mut self.subject_read {
+            read.loading_more_plays = false;
         }
         self.reading_subject_more = None;
         let Some(net) = &self.net else {
@@ -1524,16 +1666,56 @@ impl HistoryPage {
                 if !want_plays {
                     return None;
                 }
-                client
+                let lifetime = period.is_lifetime();
+                let mut page = client
                     .call::<HistoryPlaysCall>(&HistoryPlaysParams {
                         from_date: from_date.clone(),
                         to_date: to_date.clone(),
-                        subject: Some(wire_subject),
+                        subject: Some(wire_subject.clone()),
                         limit: Some(250),
                         ..Default::default()
                     })
                     .await
-                    .ok()
+                    .ok()?;
+                let mut pages = 1usize;
+                while min_plays > page.plays.len() && pages < 20 {
+                    let cursor = if lifetime { page.older } else { page.newer };
+                    let Some(cursor) = cursor else { break };
+                    let Ok(extra) = client
+                        .call::<HistoryPlaysCall>(&HistoryPlaysParams {
+                            from_date: from_date.clone(),
+                            to_date: to_date.clone(),
+                            subject: Some(wire_subject.clone()),
+                            before: lifetime.then_some(cursor),
+                            after: (!lifetime).then_some(cursor),
+                            limit: Some(250),
+                            ..Default::default()
+                        })
+                        .await
+                    else {
+                        break;
+                    };
+                    if lifetime {
+                        page.older = extra.older;
+                    } else {
+                        page.newer = extra.newer;
+                    }
+                    let before_len = page.plays.len();
+                    merge_plays_sorted(&mut page.plays, extra.plays);
+                    pages += 1;
+                    if page.plays.len() == before_len {
+                        break;
+                    }
+                }
+                let has_more = if lifetime {
+                    page.older.is_some()
+                } else {
+                    page.newer.is_some()
+                };
+                if has_more {
+                    complete_boundary_day(&client, &wire_subject, lifetime, &mut page.plays).await;
+                }
+                Some(page)
             };
             let artist_match_fut = async {
                 let target_key = eyebrow_key?;
@@ -1578,11 +1760,14 @@ impl HistoryPage {
                         read.library_album_tile = old.library_album_tile;
                         read.album_tiles = old.album_tiles;
                         read.expanded_days = old.expanded_days;
-                        if plays
-                            .as_ref()
-                            .is_some_and(|p| old.plays.len() > p.plays.len())
+                        if let Some(p) = &plays
+                            && old.plays.len() > p.plays.len()
                         {
-                            read.plays = old.plays;
+                            // Merge the fresh page into the expanded play list so new
+                            // plays appear without discarding loaded extra pages.
+                            let mut merged = old.plays;
+                            merge_plays_sorted(&mut merged, p.plays.clone());
+                            read.plays = merged;
                             read.plays_older = old.plays_older;
                             read.plays_newer = old.plays_newer;
                             keep_loaded_plays = true;
@@ -1647,18 +1832,27 @@ impl HistoryPage {
 
         let client = Arc::clone(&net.client);
         let handle = net.rt().spawn(async move {
-            client
+            let mut extra = client
                 .call::<HistoryPlaysCall>(&HistoryPlaysParams {
                     from_date,
                     to_date,
-                    subject: Some(wire_subject),
+                    subject: Some(wire_subject.clone()),
                     before: lifetime.then_some(cursor),
                     after: (!lifetime).then_some(cursor),
                     limit: Some(250),
                     ..Default::default()
                 })
                 .await
-                .ok()
+                .ok()?;
+            let has_more = if lifetime {
+                extra.older.is_some()
+            } else {
+                extra.newer.is_some()
+            };
+            if has_more {
+                complete_boundary_day(&client, &wire_subject, lifetime, &mut extra.plays).await;
+            }
+            Some(extra)
         });
         self.reading_subject_more = Some(cx.spawn(async move |this, cx| {
             if let Ok(resp) = handle.await {
@@ -1667,15 +1861,13 @@ impl HistoryPage {
                         return;
                     };
                     read.loading_more_plays = false;
-                    if let Some(mut extra) = resp {
+                    if let Some(extra) = resp {
                         if lifetime {
                             read.plays_older = extra.older;
-                            extra.plays.append(&mut read.plays);
-                            read.plays = extra.plays;
                         } else {
                             read.plays_newer = extra.newer;
-                            read.plays.extend(extra.plays);
                         }
+                        merge_plays_sorted(&mut read.plays, extra.plays);
                     }
                     cx.notify();
                 })
@@ -3544,6 +3736,15 @@ impl Render for HistoryPage {
             if animating {
                 window.request_animation_frame();
             }
+            let origin_cell = Rc::clone(&self.content_origin_y);
+            let origin_marker = gpui::canvas(
+                move |bounds, _, _| {
+                    origin_cell.set(f32::from(bounds.origin.y));
+                },
+                |_, (), _, _| {},
+            )
+            .h(px(0.))
+            .w_full();
             return ScrollView::new(
                 "history",
                 self.scroll.clone(),
@@ -3553,6 +3754,7 @@ impl Render for HistoryPage {
                     .w(px(width))
                     .flex()
                     .flex_col()
+                    .child(origin_marker)
                     .child(div().h(px(spacer_h)).flex_none())
                     .child(body)
                     .child(div().h(px(56.)).flex_none()),
@@ -4022,6 +4224,7 @@ mod tests {
             expanded_sessions: vec![0, 2],
             expand_all_sessions: false,
             dir_loaded: 0,
+            subject_plays_loaded: 0,
         };
         page.update(cx, |page, cx| page.restore(visit.clone(), cx));
         page.read_with(cx, |page, cx| {
@@ -4128,7 +4331,7 @@ mod tests {
 
     #[gpui::test]
     fn live_reload_keeps_subject_data_without_blanking(cx: &mut gpui::TestAppContext) {
-        use crate::places::tests::{Answers, hub};
+        use crate::places::tests::{Answers, hub, until};
 
         cx.executor().allow_parking();
         let answers = Answers::default();
@@ -4138,6 +4341,7 @@ mod tests {
                 Ok(serde_json::json!({
                     "plays": 12,
                     "days": 4,
+                    "undated": 0,
                     "buckets": [],
                     "series": [],
                     "libraryRevision": 2
@@ -4160,29 +4364,71 @@ mod tests {
             page.subject = Some(subj.clone());
             let mut existing = SubjectRead::loading(subj.clone(), period);
             existing.loading = false;
+            existing.loading_more_plays = true;
             existing.albums_total = 4;
             page.subject_read = Some(existing);
             page.load_subject(subj.clone(), period, cx);
         });
         // Immediately after starting the background refresh, the existing
-        // subject stays visible rather than blanking to a loading state.
+        // subject stays visible and any cancelled play-more spinner clears.
         page.read_with(cx, |page, _| {
             let read = page.subject_read.as_ref();
-            assert!(read.is_some_and(|r| !r.loading && !r.failed && r.albums_total == 4));
+            assert!(read.is_some_and(|r| {
+                !r.loading && !r.failed && !r.loading_more_plays && r.albums_total == 4
+            }));
+        });
+        // Once the refresh lands, the new span replaces the old one cleanly.
+        until(cx, "subject refresh settled", |cx| {
+            page.read_with(cx, |page, _| {
+                page.subject_read
+                    .as_ref()
+                    .and_then(|r| r.span.as_ref())
+                    .is_some_and(|s| s.plays == 12)
+            })
         });
     }
 
     #[gpui::test]
     fn live_reload_keeps_directory_and_context_without_blanking(cx: &mut gpui::TestAppContext) {
-        use crate::places::tests::{Answers, hub};
+        use crate::places::tests::{Answers, hub, until};
 
         cx.executor().allow_parking();
+        let make_artist = |i: usize| {
+            serde_json::json!({
+                "key": format!("artist-{i}"),
+                "name": format!("Artist {i}"),
+                "plays": 100,
+                "days": 10,
+                "years": 1
+            })
+        };
+        let page1: Vec<_> = (0..1000).map(make_artist).collect();
+        let page2: Vec<_> = (1000..1200).map(make_artist).collect();
         let answers = Answers::default();
+        if let Ok(mut a) = answers.lock() {
+            a.push_back((
+                "history.artists".to_owned(),
+                Ok(serde_json::json!({
+                    "artists": page1,
+                    "total": 1201,
+                    "libraryRevision": 2
+                })),
+            ));
+            a.push_back((
+                "history.artists".to_owned(),
+                Ok(serde_json::json!({
+                    "artists": page2,
+                    "total": 1201,
+                    "libraryRevision": 2
+                })),
+            ));
+        }
         let (net, _asked) = hub(Vec::new(), answers);
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
 
-        // Directory: live reload preserves existing rows while refreshing.
+        // Directory with 1,200 loaded rows refreshes all pages into one buffer
+        // without blanking or shrinking the list mid-reload.
         page.update(cx, |page, cx| {
             page.net = Some(Arc::new(net));
             page.v20 = true;
@@ -4191,15 +4437,27 @@ mod tests {
                 query: String::new(),
                 order: HeardOrder::Plays,
             };
+            let existing: Vec<ritornel_contract::HeardArtist> = (0..1200)
+                .filter_map(|i| serde_json::from_value(make_artist(i)).ok())
+                .collect();
+            assert_eq!(existing.len(), 1200);
             let mut dir = DirectoryRead::loading(DirectoryKind::Artists);
             dir.loading = false;
-            dir.total = 42;
+            dir.total = 1200;
+            dir.items = directory::DirectoryItems::Artists(existing);
             page.dir_read = Some(dir);
             page.load_active_screen(cx);
         });
         page.read_with(cx, |page, _| {
             let dir = page.dir_read.as_ref();
-            assert!(dir.is_some_and(|r| !r.loading && !r.failed && r.total == 42));
+            assert!(dir.is_some_and(|r| !r.loading && !r.failed && r.items.len() == 1200));
+        });
+        until(cx, "directory multi-page live refresh settled", |cx| {
+            page.read_with(cx, |page, _| {
+                page.dir_read
+                    .as_ref()
+                    .is_some_and(|r| r.total == 1201 && r.items.len() == 1200)
+            })
         });
 
         // Context: live reload keeps an already-loaded healthy context on screen.

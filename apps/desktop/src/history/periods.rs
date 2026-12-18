@@ -410,6 +410,7 @@ pub(super) fn render_month(
         return loading_notice(gutter, "Loading month…");
     }
 
+    let day_table_y = std::rc::Rc::clone(&page.day_table_y);
     let HistoryPage {
         period_read: Some(read),
         songs_read,
@@ -493,7 +494,18 @@ pub(super) fn render_month(
         content,
         heading_size,
         cx,
-    );
+    )
+    .map(|tbl| {
+        let marker = gpui::canvas(
+            move |bounds, _, _| {
+                day_table_y.set(Some(f32::from(bounds.origin.y)));
+            },
+            |_, (), _, _| {},
+        )
+        .h(px(0.))
+        .w_full();
+        div().flex().flex_col().child(marker).child(tbl)
+    });
 
     div()
         .px(px(gutter))

@@ -1374,7 +1374,7 @@ fn subject_load_more_plays_btn(
     total_plays: u64,
     cx: &mut Context<HistoryPage>,
 ) -> Option<gpui::Stateful<Div>> {
-    if !read.has_more_plays() {
+    if !read.has_more_plays() || (total_plays > 0 && read.plays.len() as u64 >= total_plays) {
         return None;
     }
     let remaining = total_plays.saturating_sub(read.plays.len() as u64);

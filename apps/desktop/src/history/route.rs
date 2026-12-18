@@ -339,7 +339,9 @@ pub(crate) struct HistoryVisit {
     /// Whether "Show all plays" is active on a multi-session Day view.
     pub expand_all_sessions: bool,
     /// Number of loaded directory rows to restore on Back/Forward.
-    pub dir_loaded: usize,
+    pub dir_loaded: u32,
+    /// Number of loaded subject plays to restore on Back/Forward.
+    pub subject_plays_loaded: u32,
 }
 
 impl HistoryVisit {
