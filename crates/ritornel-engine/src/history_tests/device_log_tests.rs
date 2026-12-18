@@ -1119,6 +1119,110 @@ fn restored_delivery_matches_at_its_own_second_or_its_moved_plays() {
 }
 
 #[test]
+fn restored_device_log_ingested_after_forward_clock_jump_keeps_hold_until_covered() {
+    // Sequence: backup at B; restored hub opens with a lagging clock at B + 1h
+    // and starts an import bounded by that clock; while the import runs, the
+    // hub clock corrects forward to B + 3h and a Rockbox player reconnects with
+    // a play dated B + 2h (already scrobbled by the original hub). Both when
+    // unplanned and when queued as pending, the portable log play must NOT be
+    // exempted as a post-restore capture; the hold stays until a covering
+    // import reconciles it without resending.
+    for plan_before_release in [false, true] {
+        let at = rig();
+        let backup_ms = T0;
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        at.library
+            .write(scoped, move |write| {
+                hold_sending(write.connection(), backup_ms)?;
+                Ok(String::new())
+            })
+            .unwrap();
+
+        let lagging_open_ms = backup_ms + HOUR;
+        at.clock.set(lagging_open_ms);
+        assert!(
+            at.library
+                .history()
+                .opened_restored(Some(at.account))
+                .unwrap()
+                .is_some()
+        );
+
+        // Hub clock corrects forward while the lagging import is in flight, and
+        // the portable player reconnects with a play ended at B + 2h + 4m
+        // (start at B + 2h).
+        let corrected_now_ms = backup_ms + 3 * HOUR;
+        at.clock.set(corrected_now_ms);
+        let played_at_ms = backup_ms + 2 * HOUR;
+        let ended_at_ms = played_at_ms + 240_000;
+        at.read_by(at.target, &line(ended_at_ms, 240_000, KITES), None);
+        if plan_before_release {
+            assert_eq!(
+                at.library
+                    .history()
+                    .plan_deliveries(at.account, lagging_open_ms)
+                    .unwrap(),
+                1
+            );
+        }
+
+        // The lagging import [0, B + 1h + 30m) covers the backup and `since_ms`
+        // but stops before the portable play at B + 2h: the hold must stay.
+        let lagging_read = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: backup_ms + HOUR + 30 * 60_000,
+        };
+        assert!(
+            !at.library
+                .history()
+                .release_hold(at.account, lagging_read)
+                .unwrap(),
+            "plan_before_release={plan_before_release}"
+        );
+        assert!(
+            at.library
+                .history()
+                .held_for_import(at.account)
+                .unwrap()
+                .is_some()
+        );
+
+        // A covering import brings back the echo from Last.fm and releases the
+        // hold, reconciling the portable play as accepted without resending.
+        at.scrobbled(played_at_ms, "Paper Kites");
+        let covering_read = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: corrected_now_ms,
+        };
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, covering_read)
+                .unwrap()
+        );
+        assert!(
+            at.library
+                .history()
+                .held_for_import(at.account)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            at.library.history().delivery_counts(at.account).unwrap(),
+            [("accepted".to_owned(), 1)],
+            "plan_before_release={plan_before_release}"
+        );
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(at.account, lagging_open_ms)
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
 fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() {
     const TOO_OLD: &str = "its play is too old for Last.fm to take";
     const BEFORE: &str = "its play is from before scrobbling was turned on";

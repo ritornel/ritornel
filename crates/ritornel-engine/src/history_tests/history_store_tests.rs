@@ -8573,8 +8573,13 @@ fn release_hold_checks_refreshed_pending_second_and_allows_expired_pending_rows(
         assert!(h.release_hold(account, incremental).unwrap());
         assert!(h.held_for_import(account).unwrap().is_none());
     }
+}
 
-    // 3. Playing music on the restored hub while the first import runs does not
+#[test]
+fn release_hold_exempts_post_restore_captures_but_covers_future_and_pre_backup_captures() {
+    use ritornel_source::Span;
+
+    // 1. Playing music on the restored hub while the first import runs does not
     // block hold release when the import already covered up through the backup.
     {
         let at = library();
@@ -8613,47 +8618,130 @@ fn release_hold_checks_refreshed_pending_second_and_allows_expired_pending_rows(
         );
     }
 
-    // 4. An interrupted first restore sync 2 days after the backup leaves an
-    // unplanned `server_wall` play and a pending delivery from `backup - 12.5d`
-    // older than `SEND_WITHIN_MS` at retry time; the next incremental 14-day
-    // sync still releases the hold instead of wedging.
+    // 2. A capture received after the restore opened but dated in the future
+    // relative to `now_ms` (e.g. a satellite whose accurate clock is ahead of a
+    // lagging hub) still requires coverage.
     {
         let at = library();
         let h = at.library.history();
         let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-        let day = 24 * HOUR;
-        let backup_ms = T0 + 15 * day;
-        let aged_ms = backup_ms - 12 * day - 12 * HOUR;
+        let backup_ms = T0 + HOUR;
+        hold(&at, backup_ms);
+        let opened_ms = backup_ms + HOUR;
+        at.clock.set(opened_ms);
+        assert!(h.opened_restored(Some(account)).unwrap().is_some());
 
-        at.clock.set(aged_ms + MINUTE);
-        let pending_rec = at.listen(0x96, 0, aged_ms, 120_000);
-        at.send(&pending_rec, PlayRule::CURRENT);
-        assert_eq!(h.plan_deliveries(account, aged_ms - MINUTE).unwrap(), 1);
+        let future_play_ms = opened_ms + 30 * MINUTE;
+        at.clock.set(opened_ms + MINUTE);
+        let rec = at.listen(0x98, 0, future_play_ms, 120_000);
+        h.ingest(Observations::Listen {
+            record: &rec,
+            stamps: SendStamps {
+                sent_at_ms: opened_ms + MINUTE,
+                sent_mono_ms: 0,
+                sent_boot: Id::from_bytes([0xef; 16]),
+            },
+        })
+        .unwrap();
 
-        let wall_rec = at.listen(0x97, 1, aged_ms + MINUTE, 120_000);
-        at.library
-            .history()
-            .ingest(Observations::Listen {
-                record: &wall_rec,
-                stamps: SendStamps {
-                    sent_at_ms: aged_ms + 2 * MINUTE,
-                    sent_mono_ms: 0,
-                    sent_boot: Id::from_bytes([0xef; 16]),
+        // Hub clock is still at `opened_ms + 5m < future_play_ms`.
+        at.clock.set(opened_ms + 5 * MINUTE);
+        assert!(
+            !h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: opened_ms + 5 * MINUTE,
                 },
-            })
-            .unwrap();
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
+    }
+
+    // 3. A pre-backup capture already in the backup (`received_at_ms < since_ms`)
+    // whose timestamp falls inside `[since_ms, now_ms]` still requires coverage.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let backup_ms = T0 + HOUR;
+        let opened_ms = backup_ms + HOUR;
+        let pre_backup_future_ms = opened_ms + 30_000;
+
+        at.clock.set(backup_ms - MINUTE);
+        let rec = at.listen(0x99, 0, pre_backup_future_ms, 120_000);
+        h.ingest(Observations::Listen {
+            record: &rec,
+            stamps: SendStamps {
+                sent_at_ms: backup_ms - MINUTE,
+                sent_mono_ms: 0,
+                sent_boot: Id::from_bytes([0xef; 16]),
+            },
+        })
+        .unwrap();
         hold(&at, backup_ms);
 
-        // Restored 2 days later; a retry incremental sync reads [backup - 12d, backup + 2d + 6h),
-        // starting after `aged_ms` (which is now 14.75 days old and unscrobbleable).
-        let retry_now = backup_ms + 2 * day + 6 * HOUR;
-        at.clock.set(retry_now);
+        at.clock.set(opened_ms);
         assert!(h.opened_restored(Some(account)).unwrap().is_some());
-        let retry_incremental = Span {
-            from_ms: backup_ms - 12 * day,
-            to_ms: retry_now,
-        };
-        assert!(h.release_hold(account, retry_incremental).unwrap());
-        assert!(h.held_for_import(account).unwrap().is_none());
+        at.clock.set(opened_ms + 5 * MINUTE);
+        assert!(
+            !h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: opened_ms,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
     }
+}
+
+#[test]
+fn release_hold_does_not_wedge_incremental_retry_after_interrupted_restore_sync() {
+    use ritornel_source::Span;
+
+    // An interrupted first restore sync 2 days after the backup leaves an
+    // unplanned `server_wall` play and a pending delivery from `backup - 12.5d`
+    // older than `SEND_WITHIN_MS` at retry time; the next incremental 14-day
+    // sync still releases the hold instead of wedging.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let day = 24 * HOUR;
+    let backup_ms = T0 + 15 * day;
+    let aged_ms = backup_ms - 12 * day - 12 * HOUR;
+
+    at.clock.set(aged_ms + MINUTE);
+    let pending_rec = at.listen(0x96, 0, aged_ms, 120_000);
+    at.send(&pending_rec, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, aged_ms - MINUTE).unwrap(), 1);
+
+    let wall_rec = at.listen(0x97, 1, aged_ms + MINUTE, 120_000);
+    at.library
+        .history()
+        .ingest(Observations::Listen {
+            record: &wall_rec,
+            stamps: SendStamps {
+                sent_at_ms: aged_ms + 2 * MINUTE,
+                sent_mono_ms: 0,
+                sent_boot: Id::from_bytes([0xef; 16]),
+            },
+        })
+        .unwrap();
+    hold(&at, backup_ms);
+
+    // Restored 2 days later; a retry incremental sync reads [backup - 12d, backup + 2d + 6h),
+    // starting after `aged_ms` (which is now 14.75 days old and unscrobbleable).
+    let retry_now = backup_ms + 2 * day + 6 * HOUR;
+    at.clock.set(retry_now);
+    assert!(h.opened_restored(Some(account)).unwrap().is_some());
+    let retry_incremental = Span {
+        from_ms: backup_ms - 12 * day,
+        to_ms: retry_now,
+    };
+    assert!(h.release_hold(account, retry_incremental).unwrap());
+    assert!(h.held_for_import(account).unwrap().is_none());
 }

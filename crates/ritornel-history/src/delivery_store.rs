@@ -226,6 +226,8 @@ sql_row! {
         sent_at_s: i64 = "d.sent_at_s",
         can_refresh: bool = "peo.role = 'primary' AND d.attempts = 0",
         event_at_ms: Option<i64> = "pe.event_at_ms",
+        is_capture: bool = "o.kind = 'capture'",
+        received_at_ms: i64 = "o.received_at_ms",
         artist: String = "d.artist",
         title: String = "d.title",
         current_artist: Option<String> = "ac.display_text",
@@ -1003,6 +1005,8 @@ struct UnplannedListen {
     play_event_id: i64,
     observation: i64,
     at_ms: i64,
+    is_capture: bool,
+    received_at_ms: i64,
     clock_basis: String,
     time_precision_ms: i64,
     artist: String,
@@ -1042,6 +1046,8 @@ struct UnplannedRow {
     elig: EligiblePlay,
     play_event_id: i64,
     observation: i64,
+    is_capture: bool,
+    received_at_ms: i64,
     time_precision_ms: i64,
     title: Option<String>,
     artist: Option<String>,
@@ -1057,6 +1063,8 @@ impl UnplannedRow {
             elig: EligiblePlay::read(row, 0)?,
             play_event_id: row.get("play_event_id")?,
             observation: row.get(14)?,
+            is_capture: row.get("is_capture")?,
+            received_at_ms: row.get("received_at_ms")?,
             time_precision_ms: row.get(15)?,
             title: row.get(16)?,
             artist: row.get(17)?,
@@ -1084,6 +1092,8 @@ impl UnplannedRow {
             play_event_id: self.play_event_id,
             observation: self.observation,
             at_ms,
+            is_capture: self.is_capture,
+            received_at_ms: self.received_at_ms,
             clock_basis: self.elig.clock_basis,
             time_precision_ms: self.time_precision_ms,
             artist,
@@ -1109,7 +1119,8 @@ fn unplanned_listens(
 ) -> Result<Vec<UnplannedListen>, Error> {
     let mut statement = connection.prepare(&format!(
         "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
-                {NAMES}, pe.track_duration_ms, pe.id AS play_event_id
+                {NAMES}, pe.track_duration_ms, pe.id AS play_event_id,
+                o.kind = 'capture' AS is_capture, o.received_at_ms AS received_at_ms
          FROM play_event pe
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
          JOIN history_observation o ON o.id = peo.observation_id
@@ -2246,7 +2257,8 @@ pub(crate) fn reconcile_late_listens(
             let row = connection
                 .prepare_cached(&format!(
                     "SELECT {ELIGIBLE_COLS}, primary_peo.observation_id, pe.time_precision_ms,
-                            {NAMES}, pe.track_duration_ms, pe.id AS play_event_id
+                            {NAMES}, pe.track_duration_ms, pe.id AS play_event_id,
+                            o.kind = 'capture' AS is_capture, o.received_at_ms AS received_at_ms
                      FROM play_event_observation mine
                      JOIN play_event pe ON pe.id = mine.play_event_id
                      JOIN play_event_observation primary_peo
@@ -2308,6 +2320,7 @@ fn pending_restore_rows(
         connection,
         &format!(
             "FROM history_delivery d
+             JOIN history_observation o ON o.id = d.observation_id
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
@@ -2340,8 +2353,10 @@ fn pending_restore_rows(
 }
 
 /// Whether `read` covered the scrobble-eligible window (`now_ms - SEND_WITHIN_MS`)
-/// through the backup's second and every scrobble-eligible unsent play not
-/// recorded after the restore opened.
+/// through the backup's second and every scrobble-eligible unsent play except
+/// captures received at or after the restore hold began and dated in
+/// `[since_ms, now_ms]`. Portable device logs, pre-backup rows, and future-dated
+/// plays always require import coverage.
 fn read_covers_restore(
     held: Held,
     waiting: &[PendingRestoreRow],
@@ -2357,21 +2372,27 @@ fn read_covers_restore(
     {
         return false;
     }
-    let post_restore = |at_ms: i64| {
-        held.since_ms
-            .is_some_and(|since| at_ms >= since && at_ms <= now_ms)
+    let post_restore = |at_ms: i64, is_capture: bool, received_at_ms: i64| {
+        is_capture
+            && held
+                .since_ms
+                .is_some_and(|since| received_at_ms >= since && at_ms >= since && at_ms <= now_ms)
     };
-    let needs_coverage = |at_ms: i64| at_ms >= eligible_from_ms && !post_restore(at_ms);
+    let needs_coverage = |at_ms: i64, is_capture: bool, received_at_ms: i64| {
+        at_ms >= eligible_from_ms && !post_restore(at_ms, is_capture, received_at_ms)
+    };
     for row in waiting {
         let queued_ms = row.sent_at_s.saturating_mul(1000);
-        if needs_coverage(queued_ms) && !covers_seconds(read, row.sent_at_s, row.sent_at_s) {
+        if needs_coverage(queued_ms, row.is_capture, row.received_at_ms)
+            && !covers_seconds(read, row.sent_at_s, row.sent_at_s)
+        {
             return false;
         }
         if row.can_refresh
             && let Some(event_at_ms) = row.event_at_ms
             && row.current_artist.is_some()
             && row.current_title.is_some()
-            && needs_coverage(event_at_ms)
+            && needs_coverage(event_at_ms, row.is_capture, row.received_at_ms)
         {
             let second = event_at_ms.div_euclid(1000);
             if !covers_seconds(read, second, second) {
@@ -2380,7 +2401,7 @@ fn read_covers_restore(
         }
     }
     for listen in unplanned {
-        if !needs_coverage(listen.at_ms) {
+        if !needs_coverage(listen.at_ms, listen.is_capture, listen.received_at_ms) {
             continue;
         }
         let second = listen.at_ms.div_euclid(1000);
@@ -2525,13 +2546,15 @@ impl crate::History<'_> {
     /// service has: scrobbling for `account` is held back no longer (other
     /// accounts' holds stay untouched), provided `read` covered the backup's
     /// second, the scrobble-eligible lower bound, and every non-expired unsent
-    /// play being reconciled. First, pending deliveries and unplanned listens
-    /// for `account` within `SEND_WITHIN_MS` of the backup are each looked up
-    /// among the returning imports, so every matched play is recorded as
-    /// accepted and joins its echo without being sent again. A bounded
-    /// post-restore window is kept so late-arriving satellite or deferred
-    /// outbox listens still reconcile on ingest. Returns whether `account`'s
-    /// hold was released.
+    /// play being reconciled except captures received at or after the restore
+    /// hold began and dated in `[since_ms, now]`. Portable device logs,
+    /// pre-backup rows, and future-dated plays always require import coverage.
+    /// First, pending deliveries and unplanned listens for `account` within
+    /// `SEND_WITHIN_MS` of the backup are each looked up among the returning
+    /// imports, so every matched play is recorded as accepted and joins its
+    /// echo without being sent again. A bounded post-restore window is kept so
+    /// late-arriving satellite or deferred outbox listens still reconcile on
+    /// ingest. Returns whether `account`'s hold was released.
     pub fn release_hold(&self, account: Id, read: Span) -> Result<bool, Error> {
         self.release_hold_with(account, read, None)
     }
