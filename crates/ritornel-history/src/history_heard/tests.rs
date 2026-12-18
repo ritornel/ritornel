@@ -1817,3 +1817,467 @@ mod scoped {
         }
     }
 }
+
+#[test]
+fn small_days_and_small_counts_preserve_set_and_count_semantics() {
+    use super::{SmallCounts, SmallDays};
+
+    let mut d = SmallDays::default();
+    assert_eq!(d.len(), 0);
+    d.insert(20_260_101);
+    d.insert(20_260_101);
+    assert_eq!(d.len(), 1);
+    d.insert(20_260_102);
+    d.insert(20_260_101);
+    assert_eq!(d.len(), 2);
+    d.insert(20_260_103);
+    d.insert(20_260_102);
+    assert_eq!(d.len(), 3);
+
+    let mut other = SmallDays::default();
+    other.insert(20_260_103);
+    other.insert(20_260_104);
+    d.extend(other);
+    assert_eq!(d.len(), 4);
+
+    let mut small = SmallDays::default();
+    small.insert(20_260_105);
+    small.extend(d);
+    assert_eq!(small.len(), 5);
+
+    let mut c = SmallCounts::<u32>::default();
+    c.add(7);
+    c.add(7);
+    c.add(9);
+    c.add(7);
+    let mut got: Vec<(u32, u64)> = Vec::new();
+    c.for_each(|k, n| got.push((k, n)));
+    got.sort_unstable();
+    assert_eq!(got, [(7, 3), (9, 1)]);
+}
+
+#[test]
+fn lifetime_songs_top_k_paging_matches_full_list_across_all_orders_and_ties() {
+    let rig = rig();
+    rig.record(
+        &["Calla Brandt"],
+        "Glasshouse",
+        &["Amber Drift", "Cedar Line"],
+    );
+    // Construct 8 songs (2 bound, 6 unbound) with deliberate ties in plays,
+    // distinct days, first date, and last date across page boundaries.
+    rig.ingest(vec![
+        scrobble(10, "Calla Brandt", "Glasshouse", "Amber Drift"),
+        scrobble(9, "Calla Brandt", "Glasshouse", "Amber Drift"),
+        scrobble(10, "Calla Brandt", "Glasshouse", "Cedar Line"),
+        scrobble(8, "Calla Brandt", "Glasshouse", "Cedar Line"),
+        scrobble(10, "Odile Castellan", "Harbour", "Night Ferry"),
+        scrobble(9, "Odile Castellan", "Harbour", "night ferry"),
+        scrobble(7, "Odile Castellan", "Harbour", "Night Ferry"),
+        scrobble(10, "Moss Arcade", "Tin Weather", "Bramble"),
+        scrobble(8, "Moss Arcade", "Tin Weather", "Bramble"),
+        scrobble(6, "Wren Hollow", "Fields", "Oak"),
+        scrobble(6, "Wren Hollow", "Fields", "Elm"),
+        scrobble(5, "Wren Hollow", "Fields", "Birch"),
+        scrobble(4, "Sable Creek", "Cove", "Say \"Tide\""),
+    ]);
+
+    for order in [
+        HeardOrder::Plays,
+        HeardOrder::Days,
+        HeardOrder::First,
+        HeardOrder::Last,
+    ] {
+        let full = rig
+            .history()
+            .heard_songs(
+                rig.listener,
+                HeardListParams {
+                    order: Some(order),
+                    limit: Some(100),
+                    ..HeardListParams::default()
+                },
+                rig.today(),
+            )
+            .unwrap();
+        let dated_oracle = rig
+            .history()
+            .heard_songs(
+                rig.listener,
+                HeardListParams {
+                    from_date: Some("2020-01-01".to_owned()),
+                    to_date: Some("2030-01-01".to_owned()),
+                    order: Some(order),
+                    limit: Some(100),
+                    ..HeardListParams::default()
+                },
+                rig.today(),
+            )
+            .unwrap();
+        assert_eq!(
+            full.songs, dated_oracle.songs,
+            "lifetime and inclusive dated history.songs must match (order={order:?})"
+        );
+        assert_eq!(full.total, 8, "order={order:?}");
+        assert_eq!(full.songs.len(), 8);
+
+        for offset in 0..=9 {
+            for limit in [0, 1, 2, 3, 5] {
+                let paged = rig
+                    .history()
+                    .heard_songs(
+                        rig.listener,
+                        HeardListParams {
+                            order: Some(order),
+                            offset: Some(offset),
+                            limit: Some(limit),
+                            ..HeardListParams::default()
+                        },
+                        rig.today(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    paged.total, full.total,
+                    "order={order:?} o={offset} l={limit}"
+                );
+                let start = (offset as usize).min(full.songs.len());
+                let end = (start + limit as usize).min(full.songs.len());
+                assert_eq!(
+                    paged.songs,
+                    full.songs[start..end],
+                    "order={order:?} offset={offset} limit={limit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lifetime_songs_handles_observation_fallback_duets_and_merged_recordings() {
+    let rig = rig();
+    rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide", "Merged Cut"]);
+    rig.ingest(vec![
+        scrobble(5, "Calla Brandt", "Glasshouse", "Low Tide"),
+        scrobble(4, "Calla Brandt", "Glasshouse", "Merged Cut"),
+        scrobble(3, "Alpha Duo", "Split EP", "Joint Track"),
+        scrobble(2, "Beta Solo", "Split EP", "Joint Track"),
+    ]);
+
+    // 1. Add Beta as secondary artist on Alpha's unbound play (higher pa.id)
+    //    so lifetime `SONGS_UNBOUND_ALL` must keep Alpha as primary.
+    // 2. Insert an unbound play with source_item_id = NULL whose primary
+    //    observation is a stream_import, exercising `SONGS_OBS_BY_PLAY`.
+    // 3. Merge "Merged Cut" into "Low Tide" via entity_successor so
+    //    `load_entity_successors` folds both plays under one canonical song.
+    rig.library
+        .write(
+            request("test.songs_edges").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let (c, rev) = (write.connection(), write.rev());
+                let lid: i64 = c.query_row("SELECT id FROM listener LIMIT 1", [], |r| r.get(0))?;
+                let ep: i64 =
+                    c.query_row("SELECT id FROM history_endpoint LIMIT 1", [], |r| r.get(0))?;
+                let alpha_pe: i64 = c.query_row(
+                    "SELECT pa.play_event_id FROM play_event_artist pa
+                     JOIN heard_artist h ON h.id = pa.heard_artist_id
+                     WHERE h.name_key = 'alpha duo'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let beta_ha: i64 = c.query_row(
+                    "SELECT id FROM heard_artist WHERE name_key = 'beta solo'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20261112, ?4, ?5)",
+                    (beta_ha, alpha_pe, lid, T0 - 3 * DAY, rev),
+                )?;
+
+                let obs_uuid = write.new_id()?;
+                c.execute(
+                    "INSERT INTO history_observation
+                       (public_uuid, endpoint_id, listener_id, external_key, kind,
+                        record_version, record, captured_at_ms, received_at_ms, zone_basis,
+                        played_at_ms, ingested_at_revision, rev)
+                     VALUES (?1, ?2, ?3, X'AABBCC', 'stream_import', 1,
+                             '{\"artist\":\"Beta Solo\",\"title\":\"Fallback Stream\"}',
+                             ?4, ?4, 'none', ?4, ?5, ?5)",
+                    (obs_uuid.as_bytes(), ep, lid, T0 - DAY, rev),
+                )?;
+                let obs_id = c.last_insert_rowid();
+                let play_uuid = write.new_id()?;
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, source_item_id, event_at_ms, local_date_ymd,
+                        local_hour, local_dow, time_anchor, clock_basis, zone_basis,
+                        calendar_basis, evidence_class, outcome, counts, count_basis,
+                        play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, NULL, ?3, 20261114, 12, 6, 'end', 'source_utc', 'assumed',
+                             'zone', 'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 0, ?4)",
+                    (play_uuid.as_bytes(), lid, T0 - DAY, rev),
+                )?;
+                let pe_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+                     VALUES (?1, ?2, 'primary', ?3)",
+                    (pe_id, obs_id, rev),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20261114, ?4, ?5)",
+                    (beta_ha, pe_id, lid, T0 - DAY, rev),
+                )?;
+
+                let low_tide: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Low Tide'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let merged_cut: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Merged Cut'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (merged_cut, low_tide, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let songs = rig
+        .history()
+        .heard_songs(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    let dated = rig
+        .history()
+        .heard_songs(
+            rig.listener,
+            HeardListParams {
+                from_date: Some("2020-01-01".to_owned()),
+                to_date: Some("2030-01-01".to_owned()),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(songs.songs, dated.songs);
+
+    let beta_scoped = rig
+        .history()
+        .heard_songs(
+            rig.listener,
+            HeardListParams {
+                artist: Some(ritornel_contract::HistoryArtistParams {
+                    artist_id: None,
+                    key: Some("beta solo".to_owned()),
+                }),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let beta_summary: Vec<(&str, &str, u64)> = beta_scoped
+        .songs
+        .iter()
+        .map(|s| (s.artist_key.as_str(), s.title.as_str(), s.heard.plays))
+        .collect();
+    assert_eq!(
+        beta_summary,
+        [
+            ("beta solo", "Fallback Stream", 1),
+            ("alpha duo", "Joint Track", 1),
+            ("beta solo", "Joint Track", 1),
+        ]
+    );
+
+    let summary: Vec<(&str, &str, u64)> = songs
+        .songs
+        .iter()
+        .map(|s| (s.artist_key.as_str(), s.title.as_str(), s.heard.plays))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("calla brandt", "Low Tide", 2),
+            ("beta solo", "Fallback Stream", 1),
+            ("alpha duo", "Joint Track", 1),
+            ("beta solo", "Joint Track", 1),
+        ]
+    );
+}
+
+#[test]
+fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
+    let rig = rig();
+    rig.record(&["Moss Arcade"], "Tin Weather", &["Paper Kites"]);
+    rig.record(&["Moss Arcade"], "Second Tide", &["Salt Road"]);
+
+    // Play a bound song from each namesake so both library artists have
+    // heard_artist rows sharing the "moss arcade" key, plus an unmatched
+    // scrobble credited to "MOSS ARCADE" and one malformed scrobble_subject.
+    rig.ingest(vec![
+        scrobble(5, "Moss Arcade", "Tin Weather", "Paper Kites"),
+        scrobble(4, "Moss Arcade", "Second Tide", "Salt Road"),
+        scrobble(3, "MOSS ARCADE", "Elsewhere", "Ambiguous Song"),
+        scrobble(2, "Wren Hollow", "Fields", "Recovered Cut"),
+    ]);
+
+    rig.library
+        .write(
+            request("test.namesake_unbound")
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let (c, rev) = (write.connection(), write.rev());
+                let lid: i64 = c.query_row("SELECT id FROM listener LIMIT 1", [], |r| r.get(0))?;
+                let ep: i64 =
+                    c.query_row("SELECT id FROM history_endpoint LIMIT 1", [], |r| r.get(0))?;
+                let mut stmt = c.prepare(
+                    "SELECT h.id
+                     FROM heard_artist h
+                     JOIN artist a ON a.id = h.artist_id
+                     WHERE a.display_name = 'Moss Arcade'
+                     ORDER BY h.id",
+                )?;
+                let namesakes: Vec<i64> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                assert_eq!(namesakes.len(), 2);
+                let second_ha_id = namesakes[1];
+
+                // Insert an unbound play linked explicitly to the SECOND
+                // namesake's library heard_artist row.
+                let obs_uuid = write.new_id()?;
+                c.execute(
+                    "INSERT INTO history_observation
+                       (public_uuid, endpoint_id, listener_id, external_key, kind,
+                        record_version, record, captured_at_ms, received_at_ms, zone_basis,
+                        played_at_ms, ingested_at_revision, rev)
+                     VALUES (?1, ?2, ?3, X'DDEEFF', 'stream_import', 1,
+                             '{\"artist\":\"Moss Arcade\",\"title\":\"Second Solo\"}',
+                             ?4, ?4, 'none', ?4, ?5, ?5)",
+                    (obs_uuid.as_bytes(), ep, lid, T0 - DAY, rev),
+                )?;
+                let obs_id = c.last_insert_rowid();
+                let play_uuid = write.new_id()?;
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, source_item_id, event_at_ms, local_date_ymd,
+                        local_hour, local_dow, time_anchor, clock_basis, zone_basis,
+                        calendar_basis, evidence_class, outcome, counts, count_basis,
+                        play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, NULL, ?3, 20261114, 12, 6, 'end', 'source_utc', 'assumed',
+                             'zone', 'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 0, ?4)",
+                    (play_uuid.as_bytes(), lid, T0 - DAY, rev),
+                )?;
+                let pe_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+                     VALUES (?1, ?2, 'primary', ?3)",
+                    (pe_id, obs_id, rev),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20261114, ?4, ?5)",
+                    (second_ha_id, pe_id, lid, T0 - DAY, rev),
+                )?;
+
+                // Corrupt one scrobble_subject provider_key to ensure lifetime
+                // reads fall back to SONGS_OBS_BY_PLAY rather than dropping it.
+                c.execute(
+                    "UPDATE source_item
+                     SET provider_key = 'not-json'
+                     WHERE item_kind = 'scrobble_subject'
+                       AND provider_key LIKE '%Recovered Cut%'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let second_artist_id: ritornel_contract::ArtistId = rig
+        .library
+        .read(|c| {
+            let uuid: [u8; 16] = c.query_row(
+                "SELECT a.public_uuid
+                 FROM heard_artist h
+                 JOIN artist a ON a.id = h.artist_id
+                 WHERE a.display_name = 'Moss Arcade'
+                 ORDER BY h.id
+                 LIMIT 1 OFFSET 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(Id::from_bytes(uuid).into())
+        })
+        .unwrap();
+
+    // Verify UnboundNamed actually borrows unescaped JSON titles without allocating.
+    let parsed: super::UnboundNamed<'_> =
+        serde_json::from_str(r#"{"artist":"A","title":"Plain Title"}"#).unwrap();
+    assert!(matches!(
+        parsed.title.as_ref().map(|b| &b.0),
+        Some(std::borrow::Cow::Borrowed("Plain Title"))
+    ));
+
+    let lifetime = rig
+        .history()
+        .heard_songs(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    let dated = rig
+        .history()
+        .heard_songs(
+            rig.listener,
+            HeardListParams {
+                from_date: Some("2020-01-01".to_owned()),
+                to_date: Some("2030-01-01".to_owned()),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(lifetime.songs, dated.songs);
+
+    for (label, list) in [("lifetime", &lifetime.songs), ("dated", &dated.songs)] {
+        let ambiguous = list
+            .iter()
+            .find(|s| s.title == "Ambiguous Song")
+            .unwrap_or_else(|| panic!("{label}: missing Ambiguous Song: {list:?}"));
+        assert_eq!(ambiguous.artist_id, None, "{label}: {ambiguous:?}");
+        assert_eq!(
+            ambiguous.artist_name, "MOSS ARCADE",
+            "{label}: {ambiguous:?}"
+        );
+
+        let second_solo = list
+            .iter()
+            .find(|s| s.title == "Second Solo")
+            .unwrap_or_else(|| panic!("{label}: missing Second Solo: {list:?}"));
+        assert_eq!(
+            second_solo.artist_id,
+            Some(second_artist_id),
+            "{label}: {second_solo:?}"
+        );
+        assert_eq!(
+            second_solo.artist_name, "Moss Arcade",
+            "{label}: {second_solo:?}"
+        );
+
+        assert!(
+            list.iter().any(|s| s.title == "Recovered Cut"),
+            "{label}: malformed subject key should fall back to observation: {list:?}"
+        );
+    }
+}

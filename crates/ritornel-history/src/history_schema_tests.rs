@@ -462,6 +462,41 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_counted",
         ),
         (
+            "SONGS_BOUND_ALL",
+            crate::history_heard::SONGS_BOUND_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL",
+            crate::history_heard::SONGS_UNBOUND_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SCROBBLE_SUBJECTS_SQL",
+            crate::history_heard::SCROBBLE_SUBJECTS_SQL,
+            "source_item_live_key",
+        ),
+        (
+            "SONGS_OBS_BY_PLAY",
+            crate::history_heard::SONGS_OBS_BY_PLAY,
+            "play_members",
+        ),
+        (
+            "SONGS_DATED_ALL",
+            crate::history_heard::SONGS_DATED_ALL,
+            "counted_date",
+        ),
+        (
+            "SONGS_ARTIST_ALL",
+            crate::history_heard::SONGS_ARTIST_ALL,
+            "play_event_artist_listed",
+        ),
+        (
+            "SONGS_ARTIST_DATED",
+            crate::history_heard::SONGS_ARTIST_DATED,
+            "play_event_artist_listed",
+        ),
+        (
             "ARTIST_SCOPED_PLAYS_ALL",
             crate::history_heard::ARTIST_SCOPED_PLAYS_ALL,
             "play_event_artist_listed",
@@ -595,7 +630,8 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
                     "{name} used TEMP B-TREE (analyzed={analyzed}): {steps:?}\n{sql}"
                 );
                 assert!(
-                    !step.starts_with("SCAN "),
+                    !step.starts_with("SCAN ")
+                        || (sql.contains("json_each(") && step.starts_with("SCAN json_each ")),
                     "{name} performed full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
                 );
             }
