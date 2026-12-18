@@ -1,0 +1,34 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.50588,0.52941,0.96078,1.00000",
+      "srgb:0.23137,0.25098,0.69804,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "dots-and-bar.svg",
+          "name": "dots-and-bar"
+        }
+      ],
+      "name": "dots-and-bar"
+    },
+    {
+      "layers": [
+        {
+          "image-name": "thick-bar.svg",
+          "name": "thick-bar",
+          "opacity": 0.62
+        }
+      ],
+      "name": "thick-bar"
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>ritornel-desktop</string>
 	<key>CFBundleIconFile</key>
-	<string>icon.icns</string>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.ritornel.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>
