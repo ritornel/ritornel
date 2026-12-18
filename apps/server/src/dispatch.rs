@@ -1363,6 +1363,14 @@ impl Core {
         lock(&self.sessions).open.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_transport_for_test(
+        &self,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        lock(&self.sessions).transports.spawn(task);
+    }
+
     /// Ends every transport and player actor at once, without waiting for any.
     /// It is what is left to do for a server that is dropped and was never stopped.
     pub(crate) fn abandon(&self) {
