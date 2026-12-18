@@ -932,6 +932,7 @@ impl Render for Speaker {
         // already wears, it takes the ground a control on a ground takes.
         let mut speaker_button = icon_button("speaker-icon", "speaker", "Playback output")
             .icon_size(15.)
+            .tooltip_above()
             .expanded(open)
             .lit(open)
             .fill(if shown.tint > 0. {
@@ -960,6 +961,7 @@ impl Render for Speaker {
                 .square(side)
                 .icon_size(side)
                 .radius(theme::radius::SM)
+                .tooltip_above()
                 .disabled(!answers)
                 .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
                 .into_div()

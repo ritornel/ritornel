@@ -633,6 +633,7 @@ impl PlayerBar {
         let player = self.player.clone();
         let mut button = icon_button("up-next", "upNext", "Up next")
             .size(IconSize::Md)
+            .tooltip_above()
             .expanded(open)
             .lit(open)
             .on_click(cx.listener(|bar, _, _, cx| {
@@ -993,6 +994,7 @@ impl Render for PlayerBar {
         let transport_toggle = |id: &'static str, label: &'static str, lit: bool| {
             let mut button = icon_button(id, id, label)
                 .icon_size(16.)
+                .tooltip_above()
                 .lit(lit)
                 .disabled(!on);
             if !lit {
@@ -1038,6 +1040,7 @@ impl Render for PlayerBar {
                 .icon_size(17.)
                 .icon_color(theme::ink())
                 .hover_fade()
+                .tooltip_above()
                 .disabled(!on)
                 .shortcut(crate::frame::skip_shortcut(forward))
                 .on_click(act(doing))
@@ -1059,6 +1062,7 @@ impl Render for PlayerBar {
         .square(34.)
         .icon_size(13.)
         .shape(IconShape::Circle)
+        .tooltip_above()
         .disabled(!on)
         .shortcut("Space")
         .on_click(act(Player::toggle));
@@ -1093,6 +1097,7 @@ impl Render for PlayerBar {
 
         let mut lean_back = icon_button("lean-back", "leanBack", "Lean back")
             .size(IconSize::Md)
+            .tooltip_above()
             .disabled(!on)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)));
         if let Some(key) = crate::frame::shortcut(&crate::frame::LeanBack, window) {

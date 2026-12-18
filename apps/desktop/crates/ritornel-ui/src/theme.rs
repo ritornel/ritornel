@@ -752,6 +752,19 @@ pub mod elevation {
         vec![css_shadow(10., 30., rgba(0x00000059))]
     }
 
+    /// Subtle help-tag shadow and hairline under a hover tooltip.
+    pub fn tooltip() -> Vec<BoxShadow> {
+        let (cast, edge) = if dark() {
+            (css_shadow(3., 10., rgba(0x00000059)), rgba(0xffffff16))
+        } else {
+            (css_shadow(2., 8., rgba(0x1c223018)), rgba(0x1c22301a))
+        };
+        vec![
+            cast,
+            BoxShadow::new(px(0.), px(0.), Hsla::from(edge)).spread_radius(px(1.)),
+        ]
+    }
+
     /// Outer shadow for a docked side sheet (Up next when shifting the page).
     pub fn sheet_docked() -> BoxShadow {
         css_shadow(10., 30., rgba(0x00000033))
