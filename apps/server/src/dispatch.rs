@@ -957,17 +957,7 @@ impl Core {
         uplink: &Arc<crate::uplink::Uplink>,
         sessions: &[Arc<Session>],
     ) {
-        let targets: Vec<&Arc<Session>> = sessions
-            .iter()
-            .filter(|session| {
-                !session.is_closed()
-                    && session
-                        .subscriptions()
-                        .get(&None)
-                        .is_some_and(|topics| topics.contains(&Topic::Servers))
-            })
-            .collect();
-        if targets.is_empty() {
+        if sessions.is_empty() {
             return;
         }
         let mut state = lock(&self.topology);
@@ -978,12 +968,8 @@ impl Core {
         {
             return;
         }
-        if !state.sync_hub() {
-            state.revision += 1;
-        }
-        let event = Event::Servers(self.servers_event_for(&state));
-        drop(state);
-        for session in targets {
+        let event = self.servers_change(&mut state);
+        for session in sessions {
             session.publish(event.clone());
         }
     }
@@ -1454,14 +1440,20 @@ impl Core {
         registry.map_err(Error::Library)
     }
 
+    /// Counts a change to this server's status and builds the `servers` event
+    /// carrying it.
+    fn servers_change(&self, state: &mut TopologyState) -> Event {
+        if !state.sync_hub() {
+            state.revision += 1;
+        }
+        Event::Servers(self.servers_event_for(state))
+    }
+
     /// Counts a change to this server's status and sends the new status to
     /// every session that subscribed to the `servers` topic. The event is a
     /// hint sent after the commit.
     fn changed(&self, state: &mut TopologyState) {
-        if !state.sync_hub() {
-            state.revision += 1;
-        }
-        let event = Event::Servers(self.servers_event_for(state));
+        let event = self.servers_change(state);
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }

@@ -9,8 +9,8 @@ use std::time::Duration;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{JobsCancel, JobsGet, JobsList as JobsListCall};
 use ritornel_client::contract::{
-    DevicesEvent, Event, Id, Job, JobCancelParams, JobDetail, JobGetParams, JobId, JobsList,
-    NoParams, ServerRole, Topic,
+    DevicesEvent, ErrorReason, Event, Id, Job, JobCancelParams, JobDetail, JobGetParams, JobId,
+    JobsList, NoParams, ServerRole, Topic,
 };
 use ritornel_client::local;
 
@@ -41,6 +41,17 @@ pub(crate) fn progress<T>(
 /// event stream drops and misses the final event).
 const RECONCILE_EVERY: Duration = Duration::from_secs(5);
 
+/// How long [`wait`] keeps retrying reconciliation polls while a satellite's
+/// hub is transiently unreachable before surfacing the error.
+const HUB_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+
+fn is_hub_unreachable(error: &ritornel_client::Error) -> bool {
+    matches!(
+        error,
+        ritornel_client::Error::Call(rpc) if rpc.reason() == Some(ErrorReason::HubUnreachable)
+    )
+}
+
 /// Subscribe before reading the job so even a job that has already ended is observed.
 pub(crate) async fn wait(
     client: &mut Client,
@@ -49,46 +60,57 @@ pub(crate) async fn wait(
     mut device_changed: impl FnMut(&DevicesEvent),
 ) -> Result<Job, ritornel_client::Error> {
     client.subscribe(&[Topic::Jobs, Topic::Servers]).await?;
-    let mut job = client
-        .call::<JobsGet>(&JobGetParams { job_id: id.into() })
-        .await?
-        .job;
+    let params = JobGetParams { job_id: id.into() };
+    let mut job = client.call::<JobsGet>(&params).await?.job;
     progress(&job);
     let mut reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
+    let mut unreachable_since = None;
     while !job.state.ended() {
-        let next = tokio::time::timeout_at(reconcile_at, server::next_event(client)).await;
-        let refreshed = match next {
-            Ok(Ok(Some(Event::Jobs(event)))) if event.job.job_id == id.into() => Some(event.job),
-            // A satellite can lose its uplink while our local connection
-            // stays open. Reconcile when it reports a change in reachability
-            // or restored upstream subscriptions.
-            Ok(Ok(Some(Event::Servers(event))))
+        let event = match tokio::time::timeout_at(reconcile_at, server::next_event(client)).await {
+            Ok(next) => next?,
+            Err(_) => None,
+        };
+        let should_poll = match event {
+            Some(Event::Jobs(event)) if event.job.job_id == id.into() => {
+                job = event.job;
+                progress(&job);
+                reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
+                unreachable_since = None;
+                false
+            }
+            Some(Event::Devices(event)) => {
+                device_changed(&event);
+                false
+            }
+            // A satellite can lose its uplink while our local connection stays
+            // open. Reconcile when it reports a change in reachability or
+            // restored upstream subscriptions.
+            Some(Event::Servers(event))
                 if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
             {
-                Some(
-                    client
-                        .call::<JobsGet>(&JobGetParams { job_id: id.into() })
-                        .await?
-                        .job,
-                )
+                true
             }
-            Ok(Ok(Some(Event::Devices(event)))) => {
-                device_changed(&event);
-                None
-            }
-            Ok(Ok(Some(_))) => None,
-            Ok(Ok(None)) | Err(_) => Some(
-                client
-                    .call::<JobsGet>(&JobGetParams { job_id: id.into() })
-                    .await?
-                    .job,
-            ),
-            Ok(Err(error)) => return Err(error),
+            Some(_) => false,
+            None => true,
         };
-        if let Some(updated) = refreshed {
-            job = updated;
-            progress(&job);
-            reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
+        if should_poll {
+            match client.call::<JobsGet>(&params).await {
+                Ok(detail) => {
+                    job = detail.job;
+                    progress(&job);
+                    reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
+                    unreachable_since = None;
+                }
+                Err(error) if is_hub_unreachable(&error) => {
+                    let now = tokio::time::Instant::now();
+                    let since = *unreachable_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= HUB_RECOVERY_WINDOW {
+                        return Err(error);
+                    }
+                    reconcile_at = now + RECONCILE_EVERY;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(job)
@@ -221,7 +243,9 @@ pub(crate) mod tests {
     /// The responses and notifications a wait receives after subscribing.
     pub(crate) enum Frame {
         Snapshot(JobState),
+        SnapshotError(ritornel_client::contract::RpcError),
         Event(Value),
+        AfterEvent(Duration, Value),
     }
 
     pub(crate) async fn scripted_wait(
@@ -233,24 +257,50 @@ pub(crate) mod tests {
         let (replies, incoming) = mpsc::channel(4);
         let mut client = Client::over_memory(outgoing, incoming);
         let serve = async move {
-            let mut answer = async |method: &str, params: Value, result: Value| {
+            let mut answer_raw = async |method: &str, params: Value, reply_body: Value| {
                 let call: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
                 assert_eq!(call["method"], method);
                 assert_eq!(call["params"], params);
-                let reply = json!({"jsonrpc": "2.0", "id": call["id"], "result": result});
+                let mut reply = reply_body;
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = call["id"].clone();
                 replies.send(reply.to_string()).await.unwrap();
             };
             let topics = json!({"topics": ["jobs", "servers"]});
-            answer("events.subscribe", topics.clone(), topics).await;
+            answer_raw(
+                "events.subscribe",
+                topics.clone(),
+                json!({"result": topics}),
+            )
+            .await;
             for frame in frames {
                 match frame {
                     Frame::Snapshot(state) => {
                         let result = json!({"job": Job { state, ..job() }, "failedItems": []});
-                        answer("jobs.get", json!({"jobId": JobId::from(id)}), result).await;
+                        answer_raw(
+                            "jobs.get",
+                            json!({"jobId": JobId::from(id)}),
+                            json!({"result": result}),
+                        )
+                        .await;
+                    }
+                    Frame::SnapshotError(error) => {
+                        answer_raw(
+                            "jobs.get",
+                            json!({"jobId": JobId::from(id)}),
+                            json!({"error": error}),
+                        )
+                        .await;
                     }
                     Frame::Event(params) => {
                         let frame = json!({"jsonrpc": "2.0", "method": "event", "params": params});
                         replies.send(frame.to_string()).await.unwrap();
+                    }
+                    Frame::AfterEvent(delay, params) => {
+                        // sleep: advances the paused tokio clock between scripted events.
+                        tokio::time::sleep(delay).await;
+                        let frame = json!({"jsonrpc": "2.0", "method": "event", "params": params});
+                        let _ = replies.send(frame.to_string()).await;
                     }
                 }
             }
@@ -260,7 +310,7 @@ pub(crate) mod tests {
             assert_eq!(job.job_id, id);
             states.push(job.state);
         };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (result, ()) = tokio::time::timeout(HUB_RECOVERY_WINDOW + RECONCILE_EVERY * 2, async {
             tokio::join!(wait(&mut client, id.into(), observe, device_changed), serve)
         })
         .await
@@ -360,55 +410,86 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unrelated_events_do_not_starve_timeout_reconcile() {
-        let id = job().job_id;
         let unrelated = Job {
             job_id: Id::from_bytes([42; 16]).into(),
             ..job()
         };
-        let (outgoing, mut requests) = mpsc::channel::<String>(4);
-        let (replies, incoming) = mpsc::channel(4);
-        let mut client = Client::over_memory(outgoing, incoming);
-        let serve = async move {
-            let mut answer = async |method: &str, params: Value, result: Value| {
-                let call: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
-                assert_eq!(call["method"], method);
-                assert_eq!(call["params"], params);
-                let reply = json!({"jsonrpc": "2.0", "id": call["id"], "result": result});
-                replies.send(reply.to_string()).await.unwrap();
-            };
-            let topics = json!({"topics": ["jobs", "servers"]});
-            answer("events.subscribe", topics.clone(), topics).await;
-            let running =
-                json!({"job": Job { state: JobState::Running, ..job() }, "failedItems": []});
-            answer("jobs.get", json!({"jobId": JobId::from(id)}), running).await;
-            // Stream unrelated job events faster than `RECONCILE_EVERY` under the
-            // paused clock; the deadline must still fire and poll `jobs.get`.
-            for _ in 0..3 {
-                // sleep: advances the paused tokio clock to emit events inside `RECONCILE_EVERY`.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let frame = json!({
-                    "jsonrpc": "2.0",
-                    "method": "event",
-                    "params": {"topic": "jobs", "job": unrelated},
-                });
-                if replies.send(frame.to_string()).await.is_err() {
-                    break;
-                }
-            }
-            let done = json!({"job": job(), "failedItems": []});
-            answer("jobs.get", json!({"jobId": JobId::from(id)}), done).await;
-        };
-        let mut states = Vec::new();
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(
-                wait(&mut client, id.into(), |j| states.push(j.state), |_| {}),
-                serve
-            )
-        })
-        .await
-        .expect("unrelated events must not starve job reconciliation");
+        let noise = json!({"topic": "jobs", "job": unrelated});
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                Frame::AfterEvent(Duration::from_secs(2), noise.clone()),
+                Frame::AfterEvent(Duration::from_secs(2), noise.clone()),
+                Frame::AfterEvent(Duration::from_secs(2), noise),
+                Frame::Snapshot(JobState::Succeeded),
+            ],
+            |_| {},
+        )
+        .await;
         assert_eq!(result.unwrap(), job());
         assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    fn hub_unreachable() -> ritornel_client::contract::RpcError {
+        ritornel_client::contract::RpcError::new(
+            ritornel_client::contract::ErrorCode::Unavailable,
+            "hub is temporarily away",
+        )
+        .with_reason(ErrorReason::HubUnreachable)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_hub_unreachable_during_reconcile_recovers() {
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                Frame::SnapshotError(hub_unreachable()),
+                Frame::SnapshotError(hub_unreachable()),
+                Frame::Snapshot(JobState::Succeeded),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prolonged_hub_unreachable_fails_after_recovery_window() {
+        // 1 initial Running + 7 retries at 5s intervals (0s..=30s unreachable window).
+        let mut frames = vec![Frame::Snapshot(JobState::Running)];
+        for _ in 0..7 {
+            frames.push(Frame::SnapshotError(hub_unreachable()));
+        }
+        let (result, states) = scripted_wait(frames, |_| {}).await;
+        assert!(matches!(
+            result,
+            Err(ritornel_client::Error::Call(rpc))
+                if rpc.reason() == Some(ErrorReason::HubUnreachable)
+        ));
+        assert_eq!(states, [JobState::Running]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_rpc_error_during_reconcile_fails_immediately() {
+        let missing = ritornel_client::contract::RpcError::new(
+            ritornel_client::contract::ErrorCode::NotFound,
+            "no such job",
+        );
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                Frame::SnapshotError(missing),
+            ],
+            |_| {},
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ritornel_client::Error::Call(rpc))
+                if rpc.kind() == ritornel_client::contract::ErrorCode::NotFound
+        ));
+        assert_eq!(states, [JobState::Running]);
     }
 
     #[test]

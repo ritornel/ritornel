@@ -1046,11 +1046,13 @@ impl Uplink {
         }
     }
 
-    /// Subscribes each session that follows the hub's events but is not
-    /// subscribed at the hub: its connection closed, or none could be
-    /// opened or subscribed. A connection is opened where there is none.
-    /// One the hub does not answer for yet waits for the next try.
-    /// Returns the sessions whose upstream subscriptions were re-established.
+    /// Subscribes each session that follows the hub's events after its upstream
+    /// connection was lost or could not be subscribed. A connection is opened
+    /// where there is none. One the hub does not answer for yet waits for the
+    /// next try. Returns each session whose reconnect and subscribe pass
+    /// completed without a transport error (including sessions where the hub
+    /// refused an individual topic, so permanent refusals are not retried in a
+    /// loop).
     pub(crate) async fn restore_async(&self) -> Vec<Arc<Session>> {
         // Draining before awaiting is safe while this future is only dropped
         // when the server is stopping or this uplink has ended: after a
@@ -1135,10 +1137,12 @@ impl Uplink {
     }
 }
 
-/// The sessions that follow the hub's events but are not subscribed at the
-/// hub. They are subscribed when the hub begins to answer again, or at the
-/// next check while it answers, never at once: a hub that closes each new
-/// connection is not dialled in a loop.
+/// The sessions that follow the hub's events and need their upstream
+/// subscriptions restored and/or a downstream reconcile nudge after a hub
+/// connection drop (including when a forwarded retry opened a replacement
+/// connection before the old relay exited). They are restored when the hub
+/// begins to answer again, or at the next check while it answers, never at
+/// once: a hub that closes each new connection is not dialled in a loop.
 #[derive(Debug, Default)]
 struct Cut {
     sessions: Mutex<HashMap<u64, Weak<Session>>>,
@@ -1278,7 +1282,9 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
                 tokio::select! {
                     changed = changes.changed() => {
                         if changed.is_err() { return; }
-                        // Subscribe before telling clients the hub is back.
+                        // Subscribe before telling clients the hub is back;
+                        // `notify_hub_changed` broadcasts `servers` to every
+                        // open session, so no per-session reconcile is needed.
                         let _ = restore(&uplink).await;
                         notify_hub_changed(&core, &uplink).await;
                     }
