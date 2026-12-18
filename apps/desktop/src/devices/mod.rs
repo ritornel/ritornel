@@ -384,7 +384,7 @@ impl DevicesPage {
             )
             .await;
             let _ = devices.update(cx, |devices, cx| match chosen {
-                Ok(Some(path)) => devices.add_folder(path.display().to_string(), purpose, cx),
+                Ok(Some(path)) => devices.add_folder(path, purpose, cx),
                 Ok(None) => {}
                 Err(error) => devices.chooser_failed(&error, cx),
             });

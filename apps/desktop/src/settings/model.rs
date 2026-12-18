@@ -784,7 +784,7 @@ impl Model {
             )
             .await;
             let _ = model.update(cx, |model, cx| match path {
-                Ok(Some(path)) => { model.add_folder(path.display().to_string(), cx).detach(); }
+                Ok(Some(path)) => { model.add_folder(path, cx).detach(); }
                 Ok(None) => {}
                 Err(error) => {
                     model.problems.insert(Group::Library, format!(
@@ -923,7 +923,7 @@ impl Model {
             .await;
             let _ = model.update(cx, |model, cx| match path {
                 Ok(Some(path)) => {
-                    model.import_pictures(Some(path.display().to_string()), cx);
+                    model.import_pictures(Some(path), cx);
                 }
                 Ok(None) => {}
                 Err(error) => {
