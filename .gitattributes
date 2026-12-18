@@ -14,3 +14,6 @@
 /crates/ritornel-contract/src/swift-support.swift text eol=lf
 /crates/ritornel-contract/src/ts-support.ts text eol=lf
 /crates/ritornel-contract/src/ts-frames.ts text eol=lf
+# Desktop app icon SVGs are compared byte for byte across platforms.
+/apps/desktop/bundle/*.svg text eol=lf
+/apps/desktop/bundle/hicolor/**/*.svg text eol=lf linguist-generated

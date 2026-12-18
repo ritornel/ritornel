@@ -223,6 +223,7 @@ jobs:
           python scripts/check-budgets.py --summary-out "$GITHUB_STEP_SUMMARY"
       - run: mise run clippy-config
       - run: mise run schema-check
+      - run: mise run icons-check
       - run: mise run pr-summary-tests
       - run: python scripts/check-shipped-server-tests.py
       - run: |
