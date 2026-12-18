@@ -8438,9 +8438,10 @@ mod failed_call_says {
                 .unwrap();
             assert_eq!(rig.queue()[1].2.as_deref(), Some("missing"));
 
-            // Restore track 1 (short drain or 3 ms audible decode failure) and
-            // jump back to entry 0 so gapless lookahead prepares entry 1.
-            rig.fake.track(file(1), 3);
+            // Restore track 1 (3 ms drain, or 10 ms track cutting audibly at
+            // 3 ms) and jump back to entry 0 so gapless lookahead prepares it.
+            rig.fake
+                .track(file(1), if cut_ms.is_some() { 10 } else { 3 });
             if let Some(ms) = cut_ms {
                 rig.fake.cut(file(1), ms);
             }
@@ -8449,7 +8450,17 @@ mod failed_call_says {
                 .jump(jump_zero, entries[0].0, &rig.server, Some(&rig.library))
                 .unwrap();
 
-            let _ = seek_rewritten(&mut rig, entries[0].0, 239_995, 10);
+            let done = seek_rewritten(&mut rig, entries[0].0, 239_995, 10);
+            let expected_failed = if cut_ms.is_some() {
+                vec![entries[0].0, entries[1].0]
+            } else {
+                vec![entries[0].0]
+            };
+            assert_eq!(
+                failed_entries(&done.events),
+                expected_failed,
+                "cut_ms={cut_ms:?}"
+            );
             let live_queue = rig.queue();
             assert_eq!(live_queue[0].2.as_deref(), Some("file_changed"));
             assert_eq!(live_queue[1].2, None, "cut_ms={cut_ms:?}");
@@ -8460,6 +8471,15 @@ mod failed_call_says {
             assert_eq!(persisted[0].failed_reason.as_deref(), Some("file_changed"));
             assert_eq!(persisted[1].failed_reason, None, "cut_ms={cut_ms:?}");
             assert_eq!(persisted[2].failed_reason, None);
+            let staged = rig.staged();
+            assert_eq!(
+                staged[1].ended.as_ref().unwrap().end_reason,
+                if cut_ms.is_some() {
+                    EndReason::Error
+                } else {
+                    EndReason::Finished
+                }
+            );
         }
     }
 }
