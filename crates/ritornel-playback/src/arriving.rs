@@ -56,8 +56,8 @@ pub struct Arriving {
 struct State {
     /// What has come, as ranges that do not touch, by their starts.
     here: BTreeMap<u64, u64>,
-    /// Where each reader that waits does.
-    waiting: BTreeMap<u64, u64>,
+    /// Where each reader that waits does, and how far it needs bytes to go on.
+    waiting: BTreeMap<u64, (u64, u64)>,
     readers: u64,
     /// Where the last read ended.
     read_to: u64,
@@ -202,8 +202,13 @@ impl Arriving {
             let end = state.here_after(start).unwrap_or(self.len);
             (start < self.len).then_some(start..end)
         };
-        let waits = state.waiting.values().filter_map(|at| gap(*at)).next_back();
-        if let Some(wanted) = waits {
+        let unsatisfied = state
+            .waiting
+            .values()
+            .filter(|&&(at, enough)| state.missing_from(at) < enough.min(self.len))
+            .filter_map(|&(at, _)| gap(at))
+            .next_back();
+        if let Some(wanted) = unsatisfied {
             let follows =
                 wanted.start == 0 || state.missing_from(wanted.start - 1) > wanted.start - 1;
             if follows {
@@ -217,7 +222,34 @@ impl Arriving {
                 wanted.start..wanted.end.min(wanted.start + self.block),
             ));
         }
-        Ok(gap(state.read_to).or_else(|| gap(0)))
+        // A satisfied waiter has not woken up to advance `read_to` yet; follow
+        // its position in one-block steps so an imminent seek jump can still
+        // drain and reuse the connection.
+        let satisfied = state
+            .waiting
+            .values()
+            .filter_map(|&(at, _)| gap(at))
+            .next_back();
+        if let Some(range) = satisfied {
+            return Ok(Some(range.start..range.end.min(range.start + self.block)));
+        }
+        let Some(range) = gap(state.read_to).or_else(|| gap(0)) else {
+            return Ok(None);
+        };
+        let from_island =
+            state
+                .here
+                .range(..range.start)
+                .next_back()
+                .is_some_and(|(&start, &end)| {
+                    start > 0
+                        && end == range.start
+                        && state.read_to < start.saturating_add(self.block)
+                });
+        if from_island {
+            return Ok(Some(range.start..range.end.min(range.start + self.block)));
+        }
+        Ok(Some(range))
     }
 
     /// Whether a fetch that has reached `at` on its way to `end` is to be left
@@ -226,9 +258,10 @@ impl Arriving {
         let Ok(state) = self.lock() else {
             return false;
         };
-        state.waiting.values().any(|wanted| {
-            let missing = state.missing_from(*wanted);
-            missing < self.len && !(at..end.min(at.saturating_add(NEAR))).contains(&missing)
+        state.waiting.values().any(|&(wanted, enough)| {
+            let missing = state.missing_from(wanted);
+            missing < enough.min(self.len)
+                && !(at..end.min(at.saturating_add(NEAR))).contains(&missing)
         })
     }
 
@@ -277,11 +310,11 @@ impl Arriving {
             if reader.is_none() {
                 let number = state.readers;
                 state.readers += 1;
-                state.waiting.insert(number, at);
-                reader = Some(number);
                 if wait.playing.get().is_some() {
                     enough = at.saturating_add(self.lead);
                 }
+                state.waiting.insert(number, (at, enough));
+                reader = Some(number);
                 self.asked.notify_one();
             }
             wait.starves(state.cut_off.as_deref());
@@ -471,9 +504,9 @@ impl Arriving {
         let Ok(state) = self.state.lock() else {
             return false;
         };
-        state.waiting.values().any(|at| {
+        state.waiting.values().any(|&(at, _)| {
             let wanted = at.saturating_add(bytes).min(self.len);
-            state.missing_from(*at) < wanted
+            state.missing_from(at) < wanted
         })
     }
 }
@@ -491,7 +524,12 @@ mod tests {
 
     /// As a reader at `at` waits: what is fetched then.
     fn asked_at(arriving: &Arriving, at: u64) -> Option<Range<u64>> {
-        arriving.state.lock().unwrap().waiting.insert(7, at);
+        arriving
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(7, (at, at + 1));
         let next = arriving.next().unwrap();
         arriving.state.lock().unwrap().waiting.clear();
         next
@@ -533,13 +571,33 @@ mod tests {
             Some(far + BLOCK..len - TAIL)
         );
         // One that waits for what is nearly here goes on.
-        arriving.state.lock().unwrap().waiting.insert(7, 1000);
+        arriving
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(7, (1000, 1001));
         assert!(!arriving.is_wanted_elsewhere(900, len));
         assert!(arriving.is_wanted_elsewhere(2000, len));
         assert!(arriving.is_wanted_elsewhere(0, 1000));
         arriving.state.lock().unwrap().waiting.clear();
-        // With none waiting, what follows what was read last, then the rest.
+        // A satisfied search waiter does not trigger an unbounded range or
+        // pull an unrelated fetch away before the reader wakes.
+        arriving
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(7, (far, far + 1));
+        assert!(!arriving.is_wanted_elsewhere(0, 1000));
+        assert_eq!(arriving.next().unwrap(), Some(far + BLOCK..far + 2 * BLOCK));
+        arriving.state.lock().unwrap().waiting.clear();
+        // With none waiting inside a single search block, keep to one block
+        // until reading advances past it; then fetch the rest and what was
+        // passed over.
         arriving.state.lock().unwrap().read_to = far + 10;
+        assert_eq!(arriving.next().unwrap(), Some(far + BLOCK..far + 2 * BLOCK));
+        arriving.state.lock().unwrap().read_to = far + BLOCK;
         assert_eq!(arriving.next().unwrap(), Some(far + BLOCK..len - TAIL));
         arriving.arrived(far + BLOCK..len);
         assert_eq!(arriving.next().unwrap(), Some(1000..far));
