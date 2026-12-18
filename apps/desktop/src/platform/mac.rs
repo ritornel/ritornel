@@ -116,6 +116,8 @@ thread_local! {
     /// The app's Quit flag, as `defer_native_quit` is given it.
     static QUITTING: std::cell::RefCell<std::rc::Rc<std::cell::Cell<bool>>> =
         std::cell::RefCell::default();
+    /// Whether the app currently displays a custom album-cover Dock icon.
+    static CUSTOM_DOCK_ICON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the app is quitting: AppKit work queued for a window
@@ -148,6 +150,7 @@ pub(crate) fn defer_native_quit(
     let stop = stop.clone();
     let replying = std::cell::Cell::new(false);
     let should_terminate = block2::RcBlock::new(move |_: &AnyObject, app: &NSApplication| {
+        set_dock_icon(None);
         if stop.peek().is_some() {
             return NSApplicationTerminateReply::TerminateNow;
         }
@@ -272,6 +275,83 @@ pub(crate) fn install_dock_menu(
         app.setDelegate(None);
         app.setDelegate(Some(&delegate));
     }
+}
+
+/// Sets the macOS Dock icon from premultiplied RGBA pixels, or restores the
+/// bundle's default application icon when `icon` is `None`.
+pub(crate) fn set_dock_icon(icon: Option<&super::DockIconRgba>) {
+    use objc2::AnyThread;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSApplication, NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSImage,
+    };
+    use objc2_foundation::NSSize;
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    let Some(icon) = icon else {
+        if CUSTOM_DOCK_ICON.replace(false) {
+            // SAFETY: Passing `None` on the main thread restores the bundle's
+            // default application icon.
+            unsafe { app.setApplicationIconImage(None) };
+        }
+        return;
+    };
+    if quitting() {
+        return;
+    }
+    let (Ok(width), Ok(height)) = (isize::try_from(icon.width), isize::try_from(icon.height))
+    else {
+        return;
+    };
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return;
+    };
+    let Some(expected) = (row_bytes as usize).checked_mul(height as usize) else {
+        return;
+    };
+    if width <= 0 || height <= 0 || icon.rgba.len() != expected {
+        return;
+    }
+    // SAFETY: Passing null planes instructs AppKit to allocate and own the
+    // pixel buffer for `width x height` premultiplied 8-bpc RGBA.
+    let Some(rep) = (unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            NSBitmapFormat::empty(),
+            row_bytes,
+            32,
+        )
+    }) else {
+        return;
+    };
+    let dst = rep.bitmapData();
+    if dst.is_null() || rep.bytesPerRow() != row_bytes {
+        return;
+    }
+    // SAFETY: `rep` owns a writable buffer of `expected` bytes (`row_bytes * height`)
+    // and `icon.rgba` has exact length `expected`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(icon.rgba.as_ptr(), dst, expected);
+    }
+    let image = NSImage::initWithSize(
+        NSImage::alloc(),
+        NSSize::new(f64::from(icon.width), f64::from(icon.height)),
+    );
+    image.addRepresentation(&rep);
+    // SAFETY: `image` is a valid `NSImage` on the main thread.
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+    CUSTOM_DOCK_ICON.set(true);
 }
 
 /// The accent chosen in System Settings › Appearance, read now and again

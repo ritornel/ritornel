@@ -45,8 +45,8 @@ pub(crate) use system::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, HAS_DOCK, KEYS, MONO_FONT, SERVER_APART,
     SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
     forget_main_window, give_back, hold_appearance, install_dock_menu, key_text, locale,
-    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
-    started_here, stop_server, swiped,
+    main_window, memory_line, pop_up_menu, scroll_details, set_dock_icon, settings_dir, start,
+    start_server, started_here, stop_server, swiped,
 };
 
 /// Asks for a folder with the system's picker, refusing paths that are not
@@ -114,6 +114,14 @@ pub(crate) fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File>
 
 #[cfg(windows)]
 pub(crate) use windows::{create_log_dir, open_log};
+
+/// Premultiplied 8-bit RGBA bitmap sized for the macOS Dock icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DockIconRgba {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 /// One line of the system's context menu. Its actions are numbered in
 /// order, those in a submenu where the submenu stands, and the number of
@@ -364,6 +372,10 @@ mod fallback {
         _on_choose: impl Fn(usize) + 'static,
     ) {
     }
+
+    /// Sets a custom Dock icon, or restores the default app icon when `None`.
+    /// No-op on systems without a macOS Dock icon.
+    pub(crate) fn set_dock_icon(_icon: Option<&super::DockIconRgba>) {}
 
     /// Whether the server the app starts outlives it. Here it does not:
     /// the launcher holds it by a pipe and it stops when the app ends,

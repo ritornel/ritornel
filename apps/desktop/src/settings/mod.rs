@@ -833,6 +833,18 @@ mod tests {
             before,
             "Tab #5 + Space must land directly on the Letters switch in Settings",
         );
+        if crate::platform::HAS_DOCK {
+            assert!(!cx.update(|_, cx| crate::remember::looks(cx).dock_cover));
+            press(cx, "tab"); // Volume slider pop-up
+            press(cx, "tab"); // Album cover as icon switch
+            press(cx, "space");
+            assert!(
+                cx.update(|_, cx| crate::remember::looks(cx).dock_cover),
+                "Space on the Dock cover switch must toggle dock_cover",
+            );
+            press(cx, "space");
+            assert!(!cx.update(|_, cx| crate::remember::looks(cx).dock_cover));
+        }
         // B2: Pressing Right while the Letters switch has focus unmounts that
         // switch, and on_focus_lost restores Settings focus so Left still works.
         press(cx, "right");

@@ -213,7 +213,7 @@ fn main() {
         platform::defer_native_quit(&stop, quitting.clone(), move || {
             native.spawn(async |cx| cx.update(close_windows)).detach();
         });
-        dock::install(player.clone(), cx);
+        dock::install(link.clone(), player.clone(), cx);
         install_quit(stop, quitting, cx);
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
@@ -322,6 +322,7 @@ fn install_quit(stop: link::ServerStop, quitting: Rc<Cell<bool>>, cx: &mut App) 
         if requested.replace(true) {
             return;
         }
+        platform::set_dock_icon(None);
         close_windows(cx);
         let stop = on_action.clone();
         cx.spawn(async move |cx| {
@@ -331,6 +332,7 @@ fn install_quit(stop: link::ServerStop, quitting: Rc<Cell<bool>>, cx: &mut App) 
         .detach();
     });
     cx.on_app_quit(move |_| {
+        platform::set_dock_icon(None);
         // An OS shutdown can overtake explicit Quit. Its final callback must
         // finish any requested stop before the platform terminates the process.
         if stop.peek().is_none() && (quitting.get() || !platform::SERVER_APART) {

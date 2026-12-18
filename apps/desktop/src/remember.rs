@@ -41,6 +41,9 @@ pub(crate) struct Remembered {
     /// When the bar shows a volume slider: "remote", "always" or "never",
     /// as Settings › Appearance chooses.
     pub volume_control: String,
+    /// Whether the macOS Dock icon shows the current album cover while a song
+    /// is loaded. Off by default.
+    pub dock_cover: bool,
 }
 
 impl Default for Remembered {
@@ -54,6 +57,7 @@ impl Default for Remembered {
             settings_section: "library".to_owned(),
             play_on: None,
             volume_control: "remote".to_owned(),
+            dock_cover: false,
         }
     }
 }
@@ -125,6 +129,9 @@ fn read_from(read: &Value) -> Remembered {
     {
         remembered.volume_control = control.to_owned();
     }
+    if let Some(dock_cover) = read.get("dockCover").and_then(Value::as_bool) {
+        remembered.dock_cover = dock_cover;
+    }
     remembered
 }
 
@@ -158,6 +165,7 @@ fn written(remembered: &Remembered) -> Value {
         "settingsSection": remembered.settings_section,
         "playOn": remembered.play_on,
         "volumeControl": remembered.volume_control,
+        "dockCover": remembered.dock_cover,
     })
 }
 
@@ -169,6 +177,8 @@ pub(crate) struct Looks {
     pub letters: bool,
     /// When the player bar shows a volume slider.
     pub volume: VolumeControl,
+    /// Whether the macOS Dock icon shows the playing album's cover.
+    pub dock_cover: bool,
 }
 
 impl Looks {
@@ -178,6 +188,7 @@ impl Looks {
         Self {
             letters: remembered.letters,
             volume: VolumeControl::named(&remembered.volume_control),
+            dock_cover: remembered.dock_cover,
         }
     }
 }
@@ -189,6 +200,7 @@ pub(crate) fn looks(cx: &App) -> Looks {
     cx.try_global::<Looks>().copied().unwrap_or(Looks {
         letters: true,
         volume: VolumeControl::Remote,
+        dock_cover: false,
     })
 }
 
@@ -213,6 +225,18 @@ pub(crate) fn set_volume_control(volume: VolumeControl, cx: &mut App) {
     });
     let mut remembered = load();
     remembered.volume_control = volume.name().to_owned();
+    save(&remembered);
+}
+
+/// Turns the album-cover Dock icon on or off: remembered, and followed at once
+/// by the Dock controller.
+pub(crate) fn set_dock_cover(on: bool, cx: &mut App) {
+    cx.set_global(Looks {
+        dock_cover: on,
+        ..looks(cx)
+    });
+    let mut remembered = load();
+    remembered.dock_cover = on;
     save(&remembered);
 }
 
@@ -333,5 +357,16 @@ mod tests {
         assert_eq!(read_from(&parsed), remembered);
         assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn dock_cover_defaults_off_and_round_trips() {
+        assert!(!Remembered::default().dock_cover);
+        let enabled = Remembered {
+            dock_cover: true,
+            ..Remembered::default()
+        };
+        assert_eq!(read_from(&written(&enabled)), enabled);
+        assert!(!read_from(&json!({ "dockCover": "yes" })).dock_cover);
     }
 }
