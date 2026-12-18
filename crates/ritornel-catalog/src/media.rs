@@ -120,26 +120,46 @@ pub(crate) fn embedded_picture(root: &Path, rel: &str, hash: &[u8]) -> Option<Ve
     ritornel_audio::embedded_picture(probe(Box::new(file), &hint).ok()?.as_mut(), hash)
 }
 
+/// What reading one folder image found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FolderImageRead {
+    /// The image was read and is within [`MAX_PICTURE_BYTES`].
+    Read(FolderImage),
+    /// The image is gone, is no longer a regular file under the root, or grew
+    /// past [`MAX_PICTURE_BYTES`].
+    Absent,
+    /// The image could not be opened or read (permission denied, a lock, or
+    /// another transient I/O error).
+    Unavailable(String),
+}
+
 /// A folder's own image, the file at `rel` under `root`, read whole to hash
 /// it, as [`read_under`](crate::walk::read_under) reads it. One larger than
-/// [`MAX_PICTURE_BYTES`] is left out, as a picture that large in a file is,
-/// and no more of it than that is read.
-pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> Option<FolderImage> {
+/// [`MAX_PICTURE_BYTES`] is [`FolderImageRead::Absent`], as a picture that
+/// large in a file is, and no more of it than that is read.
+pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> FolderImageRead {
     folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES)
 }
 
 /// [`read_folder_image`], with `cap` as the largest image kept.
-fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> Option<FolderImage> {
+fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImageRead {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let bytes = crate::walk::read_under(root, rel, cap as u64).ok()?;
-    if bytes.len() > cap {
-        return None;
+    match crate::walk::read_under(root, rel, cap as u64) {
+        Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
+        Ok(bytes) => FolderImageRead::Read(FolderImage {
+            name: name.to_owned(),
+            mtime_ms,
+            picture: picture(&bytes, None, None, None),
+        }),
+        Err(error)
+            if crate::platform::entry_missing(&error)
+                || crate::platform::met_a_link(&error)
+                || error.kind() == std::io::ErrorKind::InvalidInput =>
+        {
+            FolderImageRead::Absent
+        }
+        Err(error) => FolderImageRead::Unavailable(error.to_string()),
     }
-    Some(FolderImage {
-        name: name.to_owned(),
-        mtime_ms,
-        picture: picture(&bytes, None, None, None),
-    })
 }
 
 /// Reads the audio of the file at `rel` under `root` into `payload`: the
@@ -295,16 +315,28 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
-        let kept = folder_image(root, "cover.png", 5, 16).expect("at the cap, it is kept");
+        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16) else {
+            panic!("at the cap, it is kept");
+        };
         assert_eq!((kept.name.as_str(), kept.mtime_ms), ("cover.png", 5));
         assert_eq!(kept.picture.size, 16);
         assert_eq!(
             kept.picture.hash,
             blake3::hash(&[7; 16]).to_hex().to_string()
         );
-        assert_eq!(folder_image(root, "cover.png", 5, 15), None);
+        assert_eq!(
+            folder_image(root, "cover.png", 5, 15),
+            FolderImageRead::Absent
+        );
         // The cap a scan reads with is the one embedded pictures have.
-        assert!(read_folder_image(root, "cover.png", 5).is_some());
+        assert!(matches!(
+            read_folder_image(root, "cover.png", 5),
+            FolderImageRead::Read(_)
+        ));
+        assert_eq!(
+            read_folder_image(root, "missing.png", 5),
+            FolderImageRead::Absent
+        );
     }
 
     #[test]

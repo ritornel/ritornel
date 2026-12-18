@@ -2910,3 +2910,212 @@ fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
         }
     }
 }
+
+/// Holds a file unreadable while leaving its directory entry listable and
+/// stat-able, restoring access on drop.
+struct UnreadableFile {
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    _lock: std::fs::File,
+}
+
+impl UnreadableFile {
+    /// Returns `None` if the OS user (for example Unix root) still reads mode `0o000`.
+    fn block(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(path).is_ok() {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                return None;
+            }
+            Some(Self {
+                path: path.to_owned(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            Some(Self { _lock: lock })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnreadableFile {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[test]
+fn unreadable_cover_retains_artwork_and_retries_without_rehashing_audio() {
+    fn png(width: u8, height: u8) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
+        png
+    }
+
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "b.flac");
+    rig.put("Tin Weather/02.mp3", "a.retagged.mp3");
+    let cover = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&cover, png(30, 20)).unwrap();
+    rig.stamp(&cover);
+    rig.scan();
+
+    let cover_width = "SELECT coalesce(p.width, 0) FROM release r
+                       LEFT JOIN image p ON p.id = r.display_image_id";
+    assert_eq!(rig.one(cover_width), "30");
+    let revisions_before = rig.one("SELECT count(*) FROM source_item_revision");
+    let rev_before = rig.revision();
+
+    // Replace the cover with a new image and block reading it for two scans.
+    std::fs::write(&cover, png(40, 40)).unwrap();
+    rig.stamp(&cover);
+    let Some(blocked) = UnreadableFile::block(&cover) else {
+        return;
+    };
+
+    for attempt in 1..=2 {
+        let summary = rig.scan();
+        assert_eq!(
+            (summary.unchanged, summary.changed, summary.bytes_read),
+            (2, 0, 0),
+            "unreadable cover scan {attempt}: {summary:?}"
+        );
+        assert_eq!(
+            rig.revision(),
+            rev_before,
+            "unreadable cover scan {attempt} advanced library revision"
+        );
+        assert_eq!(
+            rig.one("SELECT count(*) FROM source_item_revision"),
+            revisions_before
+        );
+        assert_eq!(
+            rig.one(cover_width),
+            "30",
+            "prior cover must remain intact during transient read failure"
+        );
+    }
+
+    // Recovery: the cover becomes readable again and updates without rehashing
+    // the unchanged audio files.
+    drop(blocked);
+    let recovered = rig.scan();
+    assert_eq!(
+        (recovered.unchanged, recovered.changed, recovered.bytes_read),
+        (0, 2, 0),
+        "recovery scan should update artwork without rehashing audio: {recovered:?}"
+    );
+    assert_eq!(rig.one(cover_width), "40");
+    let rev_after = rig.revision();
+
+    // Steady state stays quiet.
+    let steady = rig.scan();
+    assert_eq!(
+        (steady.unchanged, steady.changed, steady.bytes_read),
+        (2, 0, 0)
+    );
+    assert_eq!(rig.revision(), rev_after);
+
+    // Genuine cover removal clears the artwork without rehashing audio.
+    std::fs::remove_file(&cover).unwrap();
+    let removed = rig.scan();
+    assert_eq!(
+        (removed.unchanged, removed.changed, removed.bytes_read),
+        (0, 2, 0),
+        "cover removal should update revisions without rehashing audio: {removed:?}"
+    );
+    assert_eq!(rig.one(cover_width), "0");
+}
+
+#[test]
+fn unreadable_new_cover_does_not_rehash_unchanged_audio_and_loads_on_recovery() {
+    fn png(width: u8, height: u8) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
+        png
+    }
+
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "b.flac");
+    rig.scan();
+    let cover_width = "SELECT coalesce(p.width, 0) FROM release r
+                       LEFT JOIN image p ON p.id = r.display_image_id";
+    assert_eq!(rig.one(cover_width), "0");
+    let rev_before = rig.revision();
+
+    // Place a brand-new unreadable cover beside the already-scanned album.
+    let cover = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&cover, png(32, 32)).unwrap();
+    rig.stamp(&cover);
+    let Some(blocked) = UnreadableFile::block(&cover) else {
+        return;
+    };
+
+    for attempt in 1..=2 {
+        let summary = rig.scan();
+        assert_eq!(
+            (summary.unchanged, summary.changed, summary.bytes_read),
+            (1, 0, 0),
+            "unreadable new cover scan {attempt}: {summary:?}"
+        );
+        assert_eq!(rig.revision(), rev_before);
+        assert_eq!(rig.one(cover_width), "0");
+    }
+
+    // Recovery attaches the cover without rehashing the unchanged audio file.
+    drop(blocked);
+    let recovered = rig.scan();
+    assert_eq!(
+        (recovered.unchanged, recovered.changed, recovered.bytes_read),
+        (0, 1, 0),
+        "recovery scan: {recovered:?}"
+    );
+    assert_eq!(rig.one(cover_width), "32");
+}
+
+#[test]
+fn audio_update_during_unreadable_cover_retains_prior_artwork() {
+    fn png(width: u8, height: u8) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
+        png
+    }
+
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "a.flac");
+    let cover = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&cover, png(24, 24)).unwrap();
+    rig.stamp(&cover);
+    rig.scan();
+    let cover_width = "SELECT coalesce(p.width, 0) FROM release r
+                       LEFT JOIN image p ON p.id = r.display_image_id";
+    assert_eq!(rig.one(cover_width), "24");
+
+    // Retag the audio file while the cover is temporarily unreadable.
+    rig.put("Tin Weather/01.flac", "a.retagged.flac");
+    let Some(blocked) = UnreadableFile::block(&cover) else {
+        return;
+    };
+    let summary = rig.scan();
+    assert_eq!(summary.changed, 1);
+    assert!(summary.bytes_read > 0);
+    assert_eq!(
+        rig.one(cover_width),
+        "24",
+        "audio retag must keep prior cover when cover read transiently fails"
+    );
+    drop(blocked);
+}
