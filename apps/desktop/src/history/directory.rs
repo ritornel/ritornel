@@ -51,6 +51,14 @@ impl DirectoryItems {
             Self::Songs(v) => v.len(),
         }
     }
+
+    pub(super) fn kind(&self) -> DirectoryKind {
+        match self {
+            Self::Artists(_) => DirectoryKind::Artists,
+            Self::Albums(_) => DirectoryKind::Albums,
+            Self::Songs(_) => DirectoryKind::Songs,
+        }
+    }
 }
 
 /// Active directory snapshot held by [`HistoryPage`].

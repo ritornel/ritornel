@@ -275,6 +275,8 @@ impl HistoryPage {
                     page.net = Some(Arc::clone(net));
                     page.revision = 0;
                     page.forget_reads(true);
+                    page.dir_read = None;
+                    page.context_read = None;
                     if let Some(read) = &mut page.read {
                         read.extras = Extras::default();
                     }
@@ -1012,17 +1014,27 @@ impl HistoryPage {
             return;
         };
         let has_query = !query.trim().is_empty();
-        if has_query
-            && let Some(read) = &self.dir_read
-            && !read.loading
-            && !read.loading_more
-            && !read.searching_all
-            && (read.items.len() as u64) < read.total
-            && read.items.len() < DIR_SEARCH_CAP
-        {
-            let target = (read.total as usize).min(DIR_SEARCH_CAP);
-            self.load_directory(kind, order, true, target, cx);
+        if has_query {
+            if let Some(read) = &self.dir_read
+                && !read.loading
+                && !read.loading_more
+                && !read.searching_all
+                && (read.items.len() as u64) < read.total
+                && read.items.len() < DIR_SEARCH_CAP
+            {
+                let target = (read.total as usize).min(DIR_SEARCH_CAP);
+                self.load_directory(kind, order, true, target, cx);
+            } else {
+                self.enrich_directory(cx);
+            }
         } else {
+            if let Some(read) = &mut self.dir_read
+                && read.searching_all
+            {
+                read.searching_all = false;
+                read.loading_more = false;
+                self.reading_dir = None;
+            }
             self.enrich_directory(cx);
         }
     }
@@ -1035,6 +1047,18 @@ impl HistoryPage {
         min_count: usize,
         cx: &mut Context<Self>,
     ) {
+        self.load_directory_inner(kind, order, append, min_count, false, cx);
+    }
+
+    fn load_directory_inner(
+        &mut self,
+        kind: DirectoryKind,
+        order: HeardOrder,
+        append: bool,
+        min_count: usize,
+        preserve: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.v20 {
             self.reading_dir = None;
             self.enriching_dir = None;
@@ -1042,6 +1066,12 @@ impl HistoryPage {
             return;
         }
         let target_count = min_count.max(if append { 0 } else { 250 });
+        let keep_existing = preserve
+            && !append
+            && self
+                .dir_read
+                .as_ref()
+                .is_some_and(|r| r.items.kind() == kind && !r.loading && !r.failed);
         let offset = if append {
             let Some(read) = &mut self.dir_read else {
                 return;
@@ -1052,13 +1082,15 @@ impl HistoryPage {
             read.loading_more = true;
             read.searching_all = target_count > read.items.len() + 250;
             read.items.len() as u32
+        } else if keep_existing {
+            0
         } else {
             self.dir_read = Some(DirectoryRead::loading(kind));
             self.enriching_dir = None;
             0
         };
         let Some(net) = &self.net else {
-            if let Some(read) = &mut self.dir_read {
+            if !keep_existing && let Some(read) = &mut self.dir_read {
                 read.loading = false;
                 read.loading_more = false;
                 read.searching_all = false;
@@ -1071,7 +1103,9 @@ impl HistoryPage {
         let subject = self.subject.clone();
         let (from_date, to_date) = period.date_range();
         let artist = subject.as_ref().and_then(HistorySubjectRef::artist_filter);
-        let batch = if target_count > usize::try_from(offset).unwrap_or(0) + 250 {
+        let batch = if keep_existing {
+            (target_count as u32).clamp(250, 500)
+        } else if target_count > usize::try_from(offset).unwrap_or(0) + 250 {
             500
         } else {
             250
@@ -1150,9 +1184,11 @@ impl HistoryPage {
                             read.searching_all = false;
                         }
                         page.enrich_directory(cx);
-                    } else {
+                    } else if !keep_existing {
                         read.searching_all = false;
                         read.failed = true;
+                    } else {
+                        read.searching_all = false;
                     }
                     if continue_target > 0 {
                         page.load_directory(kind, order, true, continue_target, cx);
@@ -1272,14 +1308,22 @@ impl HistoryPage {
         }
     }
 
-    /// Reloads whichever screen is currently visible (Period/Subject, Directory, or PlayContext).
+    /// Reloads whichever screen is currently visible without blanking loaded Directory or Context.
     fn load_active_screen(&mut self, cx: &mut Context<Self>) {
         match self.screen.clone() {
             HistoryScreen::Period => self.load_active_view(cx),
-            HistoryScreen::PlayContext { play_id } => self.load_play_context(play_id, cx),
+            HistoryScreen::PlayContext { play_id } => {
+                let already_loaded = self
+                    .context_read
+                    .as_ref()
+                    .is_some_and(|r| r.focal_play_id == play_id && !r.loading && !r.failed);
+                if !already_loaded {
+                    self.load_play_context(play_id, cx);
+                }
+            }
             HistoryScreen::Directory { kind, order, .. } => {
                 let loaded = self.dir_read.as_ref().map_or(0, |r| r.items.len());
-                self.load_directory(kind, order, false, loaded, cx);
+                self.load_directory_inner(kind, order, false, loaded, true, cx);
             }
         }
     }
@@ -1316,7 +1360,7 @@ impl HistoryPage {
 
     fn load_subject(
         &mut self,
-        mut subject: HistorySubjectRef,
+        subject: HistorySubjectRef,
         period: HistoryPeriod,
         cx: &mut Context<Self>,
     ) {
@@ -1327,46 +1371,41 @@ impl HistoryPage {
             self.subject_read = None;
             return;
         }
-        // Upgrade artist_id immediately from the river stream when known.
-        if let HistorySubjectRef::Artist {
-            ref name,
-            ref mut artist_id,
-            ref mut key,
-        } = subject
-            && artist_id.is_none()
-            && let Some(HistorySubjectRef::Artist {
-                artist_id: Some(found_id),
-                key: found_key,
-                ..
-            }) = self.calendar().and_then(|c| c.artist_ref_by_name(name))
-        {
-            *artist_id = Some(found_id);
-            if key.is_none() {
-                *key = found_key;
-            }
-            if self.subject.is_some() {
-                self.subject = Some(subject.clone());
-            }
-        }
         let same = self
             .subject_read
             .as_ref()
             .is_some_and(|r| r.subject == subject && r.period == period && !r.loading);
         let initial_artist_ref = match &subject {
-            HistorySubjectRef::Album { artist_name, .. }
-            | HistorySubjectRef::Song { artist_name, .. } => self
+            HistorySubjectRef::Album {
+                artist_name,
+                artist_key,
+                ..
+            }
+            | HistorySubjectRef::Song {
+                artist_name,
+                artist_key,
+                ..
+            } => self
                 .calendar()
-                .and_then(|c| c.artist_ref_by_name(artist_name)),
+                .and_then(|c| c.artist_ref_by_name(artist_name))
+                .or_else(|| {
+                    (!artist_key.is_empty()).then(|| HistorySubjectRef::Artist {
+                        name: artist_name.clone(),
+                        artist_id: None,
+                        key: Some(artist_key.clone()),
+                    })
+                }),
             HistorySubjectRef::Artist { .. } => None,
         };
         if !same {
+            self.enriching_subject = None;
             let mut loading_read = SubjectRead::loading(subject.clone(), period);
             loading_read.focal_artist_ref = initial_artist_ref.clone();
             self.subject_read = Some(loading_read);
         }
         self.reading_subject_more = None;
         let Some(net) = &self.net else {
-            if let Some(read) = &mut self.subject_read {
+            if !same && let Some(read) = &mut self.subject_read {
                 read.loading = false;
                 read.failed = true;
             }
@@ -1397,23 +1436,26 @@ impl HistoryPage {
             } => Some((*recording_id, artist_key.clone(), title_key.clone())),
             _ => None,
         };
-        let eyebrow_artist_lookup = match &subject {
-            HistorySubjectRef::Album {
-                artist_name,
-                artist_key,
+        // Resolve the hub's exact HeardArtist record (opaque key + optional library artist_id)
+        // for Album/Track eyebrows when the calendar didn't already carry an artist_id.
+        let need_eyebrow_lookup = matches!(
+            &subject,
+            HistorySubjectRef::Album { .. } | HistorySubjectRef::Song { .. }
+        ) && !matches!(
+            initial_artist_ref,
+            Some(HistorySubjectRef::Artist {
+                artist_id: Some(_),
                 ..
+            })
+        );
+        let eyebrow_key = match &subject {
+            HistorySubjectRef::Album { artist_key, .. }
+            | HistorySubjectRef::Song { artist_key, .. }
+                if need_eyebrow_lookup && !artist_key.is_empty() =>
+            {
+                Some(artist_key.clone())
             }
-            | HistorySubjectRef::Song {
-                artist_name,
-                artist_key,
-                ..
-            } => Some((artist_name.clone(), artist_key.clone())),
-            HistorySubjectRef::Artist {
-                name,
-                artist_id: None,
-                key,
-            } => Some((name.clone(), key.clone().unwrap_or_default())),
-            HistorySubjectRef::Artist { .. } => None,
+            _ => None,
         };
 
         let song_artist_key = song_match_info.as_ref().map(|(_, k, _)| k.clone());
@@ -1494,32 +1536,21 @@ impl HistoryPage {
                     .ok()
             };
             let artist_match_fut = async {
-                let (a_name, a_key) = eyebrow_artist_lookup?;
-                let res = client
-                    .call::<LibrarySearch>(&SearchParams {
-                        text: a_name.clone(),
-                        limit: Some(6),
+                let target_key = eyebrow_key?;
+                let list = client
+                    .call::<HistoryArtists>(&HeardListParams {
+                        order: Some(HeardOrder::Plays),
+                        limit: Some(100),
+                        from_date: from_date.clone(),
+                        to_date: to_date.clone(),
+                        ..Default::default()
                     })
                     .await
-                    .ok();
-                let lib_id = res.and_then(|s| {
-                    s.artists.into_iter().find_map(|a| {
-                        a.name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&a_name))
-                            .then_some(a.artist_id)
-                    })
-                });
-                let resolved_key = if !a_key.is_empty() { Some(a_key) } else { None };
-                if lib_id.is_some() || resolved_key.is_some() {
-                    Some(HistorySubjectRef::Artist {
-                        name: a_name,
-                        artist_id: lib_id,
-                        key: resolved_key,
-                    })
-                } else {
-                    None
-                }
+                    .ok()?;
+                list.artists
+                    .iter()
+                    .find(|a| a.key == target_key)
+                    .map(HistorySubjectRef::from_artist)
             };
             let (span, albums, songs, plays, matched_artist) =
                 tokio::join!(span_fut, albums_fut, songs_fut, plays_fut, artist_match_fut,);
@@ -1532,29 +1563,30 @@ impl HistoryPage {
                         .subject_read
                         .take()
                         .filter(|r| r.subject == subject && r.period == period);
-                    let mut final_subject = subject.clone();
-                    if let (
-                        HistorySubjectRef::Artist {
-                            artist_id: dst_id, ..
-                        },
-                        Some(HistorySubjectRef::Artist {
-                            artist_id: Some(found_id),
-                            ..
-                        }),
-                    ) = (&mut final_subject, &matched_artist)
-                        && dst_id.is_none()
+                    if span.is_none()
+                        && plays.is_none()
+                        && prev.as_ref().is_some_and(|old| !old.loading)
                     {
-                        *dst_id = Some(*found_id);
-                        if page.subject.as_ref() == Some(&subject) {
-                            page.subject = Some(final_subject.clone());
-                        }
+                        page.subject_read = prev;
+                        cx.notify();
+                        return;
                     }
-                    let mut read = SubjectRead::loading(final_subject, period);
+                    let mut read = SubjectRead::loading(subject.clone(), period);
+                    let mut keep_loaded_plays = false;
                     if let Some(old) = prev {
                         read.art = old.art;
                         read.library_album_tile = old.library_album_tile;
                         read.album_tiles = old.album_tiles;
                         read.expanded_days = old.expanded_days;
+                        if plays
+                            .as_ref()
+                            .is_some_and(|p| old.plays.len() > p.plays.len())
+                        {
+                            read.plays = old.plays;
+                            read.plays_older = old.plays_older;
+                            read.plays_newer = old.plays_newer;
+                            keep_loaded_plays = true;
+                        }
                     }
                     read.focal_artist_ref = matched_artist.or(initial_artist_ref);
                     read.failed = span.is_none() && plays.is_none();
@@ -1576,7 +1608,7 @@ impl HistoryPage {
                             read.songs_total = sg.total;
                         }
                     }
-                    if let Some(p) = plays {
+                    if !keep_loaded_plays && let Some(p) = plays {
                         read.plays = p.plays;
                         read.plays_older = p.older;
                         read.plays_newer = p.newer;
@@ -1657,6 +1689,7 @@ impl HistoryPage {
             return;
         };
         let subject = read.subject.clone();
+        let period = read.period;
         let album_targets: Vec<ReleaseGroupId> = read
             .albums
             .iter()
@@ -1719,10 +1752,14 @@ impl HistoryPage {
             }
             (main_art, tiles)
         });
+        let expected_subject = read.subject.clone();
         self.enriching_subject = Some(cx.spawn(async move |this, cx| {
             if let Ok((main_art, tiles)) = handle.await {
                 this.update(cx, |page, cx| {
-                    if let Some(read) = &mut page.subject_read {
+                    if let Some(read) = &mut page.subject_read
+                        && read.subject == expected_subject
+                        && read.period == period
+                    {
                         if let Some((art, lib_tile)) = main_art {
                             read.art = art;
                             read.library_album_tile = lib_tile;
@@ -1812,7 +1849,6 @@ impl HistoryPage {
                     ..Default::default()
                 })
                 .await
-                .ok()
         });
         self.reading_context = Some(cx.spawn(async move |this, cx| {
             if let Ok(resp) = handle.await {
@@ -1820,13 +1856,20 @@ impl HistoryPage {
                     if page.context_epoch != epoch {
                         return;
                     }
-                    let Some(page_data) = resp else {
-                        if let Some(r) = &mut page.context_read {
-                            r.loading = false;
-                            r.failed = true;
+                    let page_data = match resp {
+                        Ok(data) => data,
+                        Err(err) => {
+                            if let Some(r) = &mut page.context_read {
+                                r.loading = false;
+                                r.failed = !matches!(
+                                    err,
+                                    ritornel_client::Error::Call(ref rpc)
+                                        if rpc.kind() == ritornel_contract::ErrorCode::NotFound
+                                );
+                            }
+                            cx.notify();
+                            return;
                         }
-                        cx.notify();
-                        return;
                     };
                     let mut read = ContextRead::loading(play_id);
                     read.plays = page_data.plays;
@@ -4085,6 +4128,23 @@ mod tests {
 
     #[gpui::test]
     fn live_reload_keeps_subject_data_without_blanking(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub};
+
+        cx.executor().allow_parking();
+        let answers = Answers::default();
+        if let Ok(mut a) = answers.lock() {
+            a.push_back((
+                "history.span".to_owned(),
+                Ok(serde_json::json!({
+                    "plays": 12,
+                    "days": 4,
+                    "buckets": [],
+                    "series": [],
+                    "libraryRevision": 2
+                })),
+            ));
+        }
+        let (net, _asked) = hub(Vec::new(), answers);
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
         let subj = HistorySubjectRef::Artist {
@@ -4094,6 +4154,7 @@ mod tests {
         };
         let period = HistoryPeriod::Month(2024, 11);
         page.update(cx, |page, cx| {
+            page.net = Some(Arc::new(net));
             page.v20 = true;
             page.period = period;
             page.subject = Some(subj.clone());
@@ -4103,9 +4164,57 @@ mod tests {
             page.subject_read = Some(existing);
             page.load_subject(subj.clone(), period, cx);
         });
+        // Immediately after starting the background refresh, the existing
+        // subject stays visible rather than blanking to a loading state.
         page.read_with(cx, |page, _| {
             let read = page.subject_read.as_ref();
-            assert!(read.is_some_and(|r| !r.loading && r.albums_total == 4));
+            assert!(read.is_some_and(|r| !r.loading && !r.failed && r.albums_total == 4));
+        });
+    }
+
+    #[gpui::test]
+    fn live_reload_keeps_directory_and_context_without_blanking(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub};
+
+        cx.executor().allow_parking();
+        let answers = Answers::default();
+        let (net, _asked) = hub(Vec::new(), answers);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
+
+        // Directory: live reload preserves existing rows while refreshing.
+        page.update(cx, |page, cx| {
+            page.net = Some(Arc::new(net));
+            page.v20 = true;
+            page.screen = HistoryScreen::Directory {
+                kind: DirectoryKind::Artists,
+                query: String::new(),
+                order: HeardOrder::Plays,
+            };
+            let mut dir = DirectoryRead::loading(DirectoryKind::Artists);
+            dir.loading = false;
+            dir.total = 42;
+            page.dir_read = Some(dir);
+            page.load_active_screen(cx);
+        });
+        page.read_with(cx, |page, _| {
+            let dir = page.dir_read.as_ref();
+            assert!(dir.is_some_and(|r| !r.loading && !r.failed && r.total == 42));
+        });
+
+        // Context: live reload keeps an already-loaded healthy context on screen.
+        page.update(cx, |page, cx| {
+            let pid = PlayId::from(Id::from_bytes([99; 16]));
+            page.screen = HistoryScreen::PlayContext { play_id: pid };
+            let mut ctx_read = ContextRead::loading(pid);
+            ctx_read.loading = false;
+            ctx_read.needs_center = false;
+            page.context_read = Some(ctx_read);
+            page.load_active_screen(cx);
+        });
+        page.read_with(cx, |page, _| {
+            let ctx_read = page.context_read.as_ref();
+            assert!(ctx_read.is_some_and(|r| !r.loading && !r.failed && !r.needs_center));
         });
     }
 }

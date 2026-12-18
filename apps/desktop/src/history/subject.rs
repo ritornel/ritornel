@@ -1343,12 +1343,14 @@ fn render_listening_days(
         .map_or(plays.len() as u64, |s| s.plays.max(plays.len() as u64));
     let caption = if read.has_more_plays() && (plays.len() as u64) < total_plays {
         format!(
-            "Showing {} of {} · Choose a time for surrounding songs",
+            "{} of {}",
             thousands(plays.len() as u64),
             plural(total_plays, "play")
         )
-    } else {
+    } else if width >= 540. {
         "Choose a time to see the surrounding songs".to_owned()
+    } else {
+        "Choose a time for context".to_owned()
     };
     let more_btn = subject_load_more_plays_btn(read, total_plays, cx);
 
