@@ -105,10 +105,16 @@ enum Message {
 #[derive(Debug)]
 pub(crate) struct MediaSession {
     send: Sender<Message>,
-    /// Set as the session stops, so that the thread does not work through
-    /// what is queued before the stop, opening the controls again.
+    key_stop: Sender<Option<(Instant, Key)>>,
+    /// Set as the session stops, so that the session thread does not work
+    /// through what is queued before the stop, opening the controls again.
     stopping: Arc<AtomicBool>,
+    /// Set as the key worker stops (including on macOS where the session
+    /// thread stays tied to the main run loop), so no further key presses
+    /// dispatch playback commands during shutdown.
+    keys_stopping: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    keys_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MediaSession {
@@ -127,16 +133,18 @@ impl MediaSession {
         open: impl Fn(Keys, &Handle) -> Option<C> + Send + 'static,
     ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::channel();
-        let (press, pressed) = mpsc::channel::<(Instant, Key)>();
+        let (press, pressed) = mpsc::channel::<Option<(Instant, Key)>>();
+        let key_stop = press.clone();
         let stopping = Arc::new(AtomicBool::new(false));
+        let keys_stopping = Arc::new(AtomicBool::new(false));
         let keys: Keys = Arc::new(move |key| {
-            let _ = press.send((Instant::now(), key));
+            let _ = press.send(Some((Instant::now(), key)));
         });
-        std::thread::Builder::new()
+        let keys_thread = std::thread::Builder::new()
             .name("ritornel-media-keys".to_owned())
             .spawn({
-                let (core, stopping) = (core.clone(), Arc::clone(&stopping));
-                move || carry_out(&core, &pressed, &stopping)
+                let (core, keys_stopping) = (core.clone(), Arc::clone(&keys_stopping));
+                move || carry_out(&core, &pressed, &keys_stopping)
             })?;
         let thread = std::thread::Builder::new()
             .name("ritornel-media-session".to_owned())
@@ -159,8 +167,11 @@ impl MediaSession {
             })?;
         Ok(Self {
             send,
+            key_stop,
             stopping,
+            keys_stopping,
             thread: Mutex::new(Some(thread)),
+            keys_thread: Mutex::new(Some(keys_thread)),
         })
     }
 
@@ -186,30 +197,49 @@ impl MediaSession {
         let _ = self.send.send(message);
     }
 
-    /// Stops the thread and waits for it, which takes the player off the
-    /// session bus. The server does this while its runtime still runs,
-    /// where the session is served from it (`Server::stop`). Each wait on
-    /// the bus is bounded: an attempt to connect, and each update.
+    /// Stops and joins the media-key worker thread without stopping the
+    /// platform session thread, so no further OS key presses can dispatch
+    /// playback commands during shutdown.
+    pub(crate) fn stop_keys(&self) {
+        self.keys_stopping.store(true, Ordering::Release);
+        let _ = self.key_stop.send(None);
+        let keys_thread = lock(&self.keys_thread).take();
+        if let Some(keys_thread) = keys_thread {
+            let _ = keys_thread.join();
+        }
+    }
+
+    /// Stops both threads and waits for them, which takes the player off the
+    /// session bus and drains any in-flight media-key command. The server
+    /// does this while its runtime still runs, where the session is served
+    /// from it (`Server::stop`). Each wait on the session bus is bounded; the
+    /// key-worker join waits for any already-started key command to finish
+    /// (with local audio opens cancelled ahead of joining).
     pub(crate) fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
+        self.keys_stopping.store(true, Ordering::Release);
+        let _ = self.key_stop.send(None);
         self.send(Message::Stop);
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             let _ = thread.join();
         }
+        self.stop_keys();
     }
 }
 
 impl Drop for MediaSession {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.keys_stopping.store(true, Ordering::Release);
+        let _ = self.key_stop.send(None);
         self.send(Message::Stop);
     }
 }
 
-/// Carries out each key in turn, until the controls that send them go.
-fn carry_out(core: &Weak<Core>, pressed: &Receiver<(Instant, Key)>, stopping: &AtomicBool) {
-    while let Ok((at, key)) = pressed.recv() {
+/// Carries out each key in turn, until shutdown or the controls drop.
+fn carry_out(core: &Weak<Core>, pressed: &Receiver<Option<(Instant, Key)>>, stopping: &AtomicBool) {
+    while let Ok(Some((at, key))) = pressed.recv() {
         let Some(core) = core.upgrade() else { return };
         if stopping.load(Ordering::Acquire) {
             return;
@@ -585,5 +615,70 @@ mod tests {
             url,
             "file:///Users/a/Library/Application%20Support/Ritornel/cache/x-512.jpg"
         );
+    }
+
+    #[test]
+    fn stop_joins_media_key_worker_before_returning() {
+        struct NotifyControls(Sender<()>);
+        impl Controls for NotifyControls {
+            fn set_track(&mut self, _: &PlayerState, _: Option<&Path>) {}
+            fn set_state(&mut self, _: &PlayerState) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (core, _scratch) = crate::testing::core();
+        let (keys_tx, keys_rx) = mpsc::channel();
+        let (shown_tx, shown_rx) = mpsc::channel();
+        let session = MediaSession::start_on(Arc::downgrade(&core), rt.handle().clone(), {
+            move |keys: Keys, _: &Handle| {
+                let _ = keys_tx.send(keys);
+                Some(NotifyControls(shown_tx.clone()))
+            }
+        })
+        .unwrap();
+        // Wait until `ritornel-media-session` finishes showing the state so it
+        // exits immediately on `stop()`, isolating `ritornel-media-keys`.
+        session.show(Some(&test_state("Song", Status::Playing, 0)));
+        let keys = keys_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("media session did not open controls");
+        shown_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("media session did not finish showing initial state");
+        // Stall `core.stores` so `core.media_key` enters in-flight and blocks on its RPC.
+        let stall = core.stall();
+        keys(Key::Pause);
+        let wait_core = Arc::clone(&core);
+        let entered = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                let mut rx = wait_core.in_flight_rx();
+                let _ = rx.wait_for(|&c| c > 0).await;
+            })
+            .await
+        });
+        assert!(entered.is_ok(), "media-key worker did not enter media_key");
+
+        let session = Arc::new(session);
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stop_session = Arc::clone(&session);
+        let stopper = std::thread::spawn(move || {
+            stop_session.stop();
+            let _ = stopped_tx.send(());
+        });
+        assert!(
+            stopped_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "MediaSession::stop returned while ritornel-media-keys was still in flight"
+        );
+        drop(stall);
+        stopped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("MediaSession::stop did not finish after media-key worker unblocked");
+        stopper.join().unwrap();
     }
 }

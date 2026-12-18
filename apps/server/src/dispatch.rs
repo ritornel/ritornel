@@ -727,6 +727,11 @@ impl Core {
         self.in_flight.receiver_count() > 0
     }
 
+    #[cfg(all(test, feature = "media-session"))]
+    pub(crate) fn in_flight_rx(&self) -> tokio_watch::Receiver<usize> {
+        self.in_flight.subscribe()
+    }
+
     pub(super) fn cache_bytes(&self) -> u64 {
         self.services.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES)
     }
