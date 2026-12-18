@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Context, Global, Pixels, Point, Window};
+use gpui::{App, Bounds, Context, Global, Pixels, Point, Window};
 use ritornel_contract::{AlbumRef, Credit, Id, PlayContext, PlaySource, QueuePlace, TrackSummary};
 
 use crate::platform::MenuItem;
@@ -83,7 +83,7 @@ pub(crate) fn record_menu(
     // After the frame that draws the ring.
     window.on_next_frame(move |_, cx| {
         cx.spawn(async move |cx| {
-            let chosen = crate::platform::pop_up_menu(handle, plain(items), None, at, cx).await;
+            let chosen = crate::platform::pop_up_menu(handle, plain(items), None, at, 0., cx).await;
             let item = chosen.and_then(|index| items.iter().flatten().nth(index).copied());
             let _ = wall.update(cx, |wall, cx| {
                 wall.menu_open = None;
@@ -116,7 +116,7 @@ pub(crate) async fn choose(
             checked: checked == Some(index),
         })
         .collect();
-    crate::platform::pop_up_menu(window, items, checked, at, cx).await
+    crate::platform::pop_up_menu(window, items, checked, at, 0., cx).await
 }
 
 /// A tile's items as the system's menu takes them.
@@ -273,6 +273,51 @@ pub(crate) fn fill(shown: f32) -> gpui::Rgba {
     }
 }
 
+/// Action index of the first checked top-level item, matching the platform
+/// menu's numbering (which skips separators and counts actions inside submenus).
+pub(crate) fn checked_action(items: &[MenuItem]) -> Option<usize> {
+    fn count(items: &[MenuItem]) -> usize {
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => 0,
+                MenuItem::Action { .. } => 1,
+                MenuItem::Submenu { items, .. } => count(items),
+            })
+            .sum()
+    }
+    let mut index = 0;
+    for item in items {
+        match item {
+            MenuItem::Separator => {}
+            MenuItem::Action { checked, .. } => {
+                if *checked {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            MenuItem::Submenu { items, .. } => index += count(items),
+        }
+    }
+    None
+}
+
+struct Placement {
+    under: Option<usize>,
+    at: Point<Pixels>,
+    min_width: f32,
+}
+
+fn prepare(entries: Vec<Option<Entry>>) -> Option<(Vec<MenuItem>, Vec<Option<Run>>)> {
+    let entries = tidy(entries);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let items = native(entries, &mut runs);
+    Some((items, runs))
+}
+
 /// Pops up `entries` at `at` in the window, the thing `key` names marked
 /// while it is open (`popup` and `menu`). Opened after the frame that
 /// draws the mark; the item chosen runs once it has closed.
@@ -283,13 +328,73 @@ pub(crate) fn popup(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let entries = tidy(entries);
-    if entries.is_empty() {
+    let Some((items, runs)) = prepare(entries) else {
         return;
+    };
+    let at = Placement {
+        under: None,
+        at,
+        min_width: 0.,
+    };
+    present_menu(key, items, runs, at, window, cx);
+}
+
+pub(crate) struct PreparedSelect {
+    pub items: Vec<MenuItem>,
+    pub runs: Vec<Option<Run>>,
+    pub checked: Option<usize>,
+}
+
+pub(crate) fn prepare_select(entries: Vec<Option<Entry>>) -> Option<PreparedSelect> {
+    let (items, mut runs) = prepare(entries)?;
+    let checked = checked_action(&items);
+    if let Some(slot) = checked.and_then(|index| runs.get_mut(index)) {
+        *slot = None;
     }
-    let mut runs = Vec::new();
-    let items = native(entries, &mut runs);
+    Some(PreparedSelect {
+        items,
+        runs,
+        checked,
+    })
+}
+
+/// Pops up `entries` anchored to a `Select` control's measured `bounds`,
+/// aligning its checked item over the control, matching at least the control's
+/// width, and dismissing any active transient popover first. Choosing the
+/// already-checked item closes the menu without running its callback.
+pub(crate) fn select(
+    key: impl Into<String>,
+    entries: Vec<Option<Entry>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    ritornel_ui::OverlayHost::dismiss(window, cx);
+    let Some(prepared) = prepare_select(entries) else {
+        return;
+    };
+    let at = Placement {
+        under: prepared.checked,
+        at: crate::controls::menu_anchor(
+            bounds,
+            window.viewport_size(),
+            prepared.checked.is_some(),
+        ),
+        min_width: f32::from(bounds.size.width),
+    };
+    present_menu(key.into(), prepared.items, prepared.runs, at, window, cx);
+}
+
+fn present_menu(
+    key: String,
+    items: Vec<MenuItem>,
+    mut runs: Vec<Option<Run>>,
+    place: Placement,
+    window: &mut Window,
+    cx: &mut App,
+) {
     crate::debug(format_args!("menu: {key}: {}", described(&items)));
+    let close_key = key.clone();
     cx.set_global(Marked {
         key: Some(key),
         since: Some(std::time::Instant::now()),
@@ -299,15 +404,25 @@ pub(crate) fn popup(
     let handle = window.window_handle();
     window.on_next_frame(move |_, cx| {
         cx.spawn(async move |cx| {
-            let chosen = crate::platform::pop_up_menu(handle, items, None, at, cx).await;
+            let chosen = crate::platform::pop_up_menu(
+                handle,
+                items,
+                place.under,
+                place.at,
+                place.min_width,
+                cx,
+            )
+            .await;
             let run = chosen
                 .and_then(|index| runs.get_mut(index))
                 .and_then(Option::take);
             let _ = handle.update(cx, |_, window, cx| {
                 let marked = cx.global_mut::<Marked>();
-                marked.open = false;
-                marked.since = Some(std::time::Instant::now());
-                window.refresh();
+                if marked.key.as_deref() == Some(close_key.as_str()) {
+                    marked.open = false;
+                    marked.since = Some(std::time::Instant::now());
+                    window.refresh();
+                }
                 if let Some(run) = run {
                     run(window, cx);
                 }
@@ -762,5 +877,41 @@ mod tests {
         let items = native(tidy(menu), &mut runs);
         assert_eq!(runs.len(), 4);
         assert_eq!(described(&items), "Go to Album, Rating (★★ | None), After");
+    }
+
+    #[test]
+    fn prepare_select_drops_callback_only_for_already_checked_action() {
+        let entries = vec![
+            Some(Entry::Action {
+                text: "Note".to_owned(),
+                enabled: false,
+                checked: false,
+                run: Box::new(|_, _| {}),
+            }),
+            SEPARATOR,
+            Some(Entry::Action {
+                text: "Ask first".to_owned(),
+                enabled: true,
+                checked: true,
+                run: Box::new(|_, _| {}),
+            }),
+            Some(Entry::Action {
+                text: "Fill".to_owned(),
+                enabled: true,
+                checked: false,
+                run: Box::new(|_, _| {}),
+            }),
+        ];
+        let prepared = prepare_select(entries).unwrap_or_else(|| unreachable!("non-empty menu"));
+        assert_eq!(prepared.checked, Some(1));
+        assert_eq!(described(&prepared.items), "Note (off) | ✓Ask first, Fill");
+        assert!(
+            prepared.runs.get(1).is_some_and(Option::is_none),
+            "checked action callback must be cleared"
+        );
+        assert!(
+            prepared.runs.get(2).is_some_and(Option::is_some),
+            "unchecked action callback must remain"
+        );
     }
 }

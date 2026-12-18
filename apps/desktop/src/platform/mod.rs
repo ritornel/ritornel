@@ -342,9 +342,10 @@ mod fallback {
         items: Vec<super::MenuItem>,
         under: Option<usize>,
         at: Point<Pixels>,
+        min_width: f32,
         cx: &mut AsyncApp,
     ) -> Option<usize> {
-        crate::drawn::pop_up(window, items, under, at, cx).await
+        crate::drawn::pop_up(window, items, under, at, min_width, cx).await
     }
 
     /// Puts away the menu open, for a script.

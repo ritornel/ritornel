@@ -3408,18 +3408,6 @@ impl Wall {
     }
 }
 
-/// Platform menus number actions only, even across a separator.
-fn checked_action(items: &[crate::platform::MenuItem]) -> Option<usize> {
-    use crate::platform::MenuItem;
-    items
-        .iter()
-        .filter_map(|item| match item {
-            MenuItem::Action { checked, .. } => Some(*checked),
-            _ => None,
-        })
-        .position(|checked| checked)
-}
-
 impl Wall {
     fn header_items(&self, menu: HeaderMenu) -> (Vec<crate::platform::MenuItem>, Vec<Choice>) {
         use crate::platform::MenuItem;
@@ -3539,6 +3527,8 @@ impl Wall {
             scroll_start: self.scroll_start(),
         }
         .render(rail, top, |menu, label| {
+            let bounds = Rc::new(Cell::new(None));
+            let captured = Rc::clone(&bounds);
             menu.button(
                 label,
                 if menu == HeaderMenu::Filters {
@@ -3547,21 +3537,35 @@ impl Wall {
                     self.header_menu
                 },
             )
+            .relative()
+            .when(menu != HeaderMenu::Filters, |button| {
+                button.child(ritornel_ui::capture_bounds(captured))
+            })
             .on_click(cx.listener(
                 move |wall, event: &gpui::ClickEvent, window, cx| {
                     if menu == HeaderMenu::Filters {
                         return wall.toggle_filters(cx);
                     }
+                    ritornel_ui::OverlayHost::dismiss(window, cx);
                     let (items, choices) = wall.header_items(menu);
+                    let checked = crate::menu::checked_action(&items);
+                    let rect = bounds.get().unwrap_or_else(|| {
+                        Bounds::new(event.position(), gpui::size(px(0.), px(0.)))
+                    });
+                    let at = ritornel_ui::controls::menu_anchor(
+                        rect,
+                        window.viewport_size(),
+                        checked.is_some(),
+                    );
+                    let min_width = f32::from(rect.size.width);
                     wall.header_menu = Some(menu);
                     cx.notify();
                     let serial = wall.visit_serial;
                     let handle = window.window_handle();
-                    let at = event.position();
                     cx.spawn(async move |wall, cx| {
-                        let checked = checked_action(&items);
                         let index =
-                            crate::platform::pop_up_menu(handle, items, checked, at, cx).await;
+                            crate::platform::pop_up_menu(handle, items, checked, at, min_width, cx)
+                                .await;
                         let _ = wall.update(cx, |wall, cx| {
                             if serial != wall.visit_serial {
                                 return;
@@ -5450,7 +5454,7 @@ mod tests {
                 checked: true,
             },
         ];
-        assert_eq!(checked_action(&items), Some(1));
+        assert_eq!(crate::menu::checked_action(&items), Some(1));
     }
 
     #[gpui::test]

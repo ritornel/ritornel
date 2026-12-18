@@ -270,77 +270,79 @@ impl RenderOnce for Button {
                 .justify_center()
                 .child(working())
         });
-        div()
-            .id(id)
-            .debug_selector(|| selector.clone())
-            .relative()
-            .h(px(height))
-            .pl(px(pad))
-            .pr(px(right))
-            .rounded(px(radius))
-            .when(role == Role::MediaOptions, |b| {
-                b.aria_expanded(self.menu_open)
-                    .when(self.menu_open, |b| b.opacity(theme::PRESSED))
-                    .rounded_l(px(0.))
-                    .border_l_1()
-                    .border_color(theme::on_media::divider())
-            })
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(7.))
-            .whitespace_nowrap()
-            .text_size(px(text))
-            .font_weight(theme::text::WEIGHT_SEMIBOLD)
-            .text_color(words)
-            .when_some(ground, |button, ground| {
-                // Fade the fill outside the trailing curve with the adjoining
-                // control. The round end underneath stays intact throughout.
-                button.bg(ground).when(self.joined > 0., |b| {
-                    b.child(
+        crate::reveal_focus(
+            div()
+                .id(id)
+                .debug_selector(|| selector.clone())
+                .relative()
+                .h(px(height))
+                .pl(px(pad))
+                .pr(px(right))
+                .rounded(px(radius))
+                .when(role == Role::MediaOptions, |b| {
+                    b.aria_expanded(self.menu_open)
+                        .when(self.menu_open, |b| b.opacity(theme::PRESSED))
+                        .rounded_l(px(0.))
+                        .border_l_1()
+                        .border_color(theme::on_media::divider())
+                })
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(7.))
+                .whitespace_nowrap()
+                .text_size(px(text))
+                .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                .text_color(words)
+                .when_some(ground, |button, ground| {
+                    // Fade the fill outside the trailing curve with the adjoining
+                    // control. The round end underneath stays intact throughout.
+                    button.bg(ground).when(self.joined > 0., |b| {
+                        b.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(radius))
+                                .h_full()
+                                .bg(ground)
+                                .opacity(self.joined),
+                        )
+                    })
+                })
+                .when_some(edge, |button, edge| button.border_1().border_color(edge))
+                .when(self.disabled, |button| button.opacity(theme::DISABLED))
+                .role(A11yRole::Button)
+                .aria_label(self.label.clone())
+                .when(!busy && !self.disabled, |button| {
+                    button
+                        .keyboard_focus(match role {
+                            Role::Primary | Role::MediaPrimary | Role::MediaOptions => words,
+                            _ => theme::focus_ring(),
+                        })
+                        .hover(move |style| match role {
+                            // Darker in the light and lighter in the dark, away
+                            // from its words, rather than fading toward the page.
+                            Role::Primary => style.bg(theme::primary_hover()),
+                            Role::Secondary => theme::hovered_on_fill(style),
+                            Role::MediaPrimary | Role::MediaOptions => theme::hovered_solid(style),
+                            Role::Quiet => theme::hovered(style),
+                            Role::Destructive => style.bg(theme::fail_hover()),
+                        })
+                        .active(theme::pressed)
+                        .when_some(self.on_click, |button, on_click| button.on_click(on_click))
+                })
+                .children(glyph)
+                .when(closed == 0., |button| {
+                    button.child(
                         div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .w(px(radius))
-                            .h_full()
-                            .bg(ground)
-                            .opacity(self.joined),
+                            .opacity(shown)
+                            .when(over.is_some(), |label| label.invisible())
+                            .child(self.label.clone()),
                     )
                 })
-            })
-            .when_some(edge, |button, edge| button.border_1().border_color(edge))
-            .when(self.disabled, |button| button.opacity(theme::DISABLED))
-            .role(A11yRole::Button)
-            .aria_label(self.label.clone())
-            .when(!busy && !self.disabled, |button| {
-                button
-                    .keyboard_focus(match role {
-                        Role::Primary | Role::MediaPrimary | Role::MediaOptions => words,
-                        _ => theme::focus_ring(),
-                    })
-                    .hover(move |style| match role {
-                        // Darker in the light and lighter in the dark, away
-                        // from its words, rather than fading toward the page.
-                        Role::Primary => style.bg(theme::primary_hover()),
-                        Role::Secondary => theme::hovered_on_fill(style),
-                        Role::MediaPrimary | Role::MediaOptions => theme::hovered_solid(style),
-                        Role::Quiet => theme::hovered(style),
-                        Role::Destructive => style.bg(theme::fail_hover()),
-                    })
-                    .active(theme::pressed)
-                    .when_some(self.on_click, |button, on_click| button.on_click(on_click))
-            })
-            .children(glyph)
-            .when(closed == 0., |button| {
-                button.child(
-                    div()
-                        .opacity(shown)
-                        .when(over.is_some(), |label| label.invisible())
-                        .child(self.label.clone()),
-                )
-            })
-            .children(over)
+                .children(over),
+        )
     }
 }
 
@@ -705,7 +707,7 @@ impl IconButton {
 
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.into_div()
+        crate::reveal_focus(self.into_div())
     }
 }
 

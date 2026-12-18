@@ -4,10 +4,9 @@
 
 use std::time::Duration;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    Bounds, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
@@ -23,8 +22,8 @@ use super::model::{Devices, Open, ShownRule, View};
 use super::rows::{self, Row};
 use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, setting_entries, words};
 use crate::button::{Button, Role, icon_button};
-use crate::controls;
-use crate::menu::Entry;
+use crate::controls::Select;
+use crate::menu::{self, Entry};
 use crate::theme;
 use crate::words::plural;
 
@@ -285,7 +284,7 @@ impl DevicesPage {
         } else {
             "No rules yet. Add a rule, an artist, an album or a track."
         };
-        view = view.child(
+        view = view.child(ritornel_ui::reveal_focus(
             rows::bar()
                 .child(label(said).debug_selector(|| "rules-said".into()))
                 .child(div().flex_1())
@@ -296,7 +295,7 @@ impl DevicesPage {
                     may_change_rules,
                     cx,
                 )),
-        );
+        ));
         if may_change && !may_change_rules {
             view = view.child(
                 rows::line("Rules can’t be changed here until the app is updated.")
@@ -330,7 +329,7 @@ impl DevicesPage {
                 empty.push(self.add_button(role, text, Role::Quiet, may_change_rules, cx));
                 continue;
             }
-            view = view.child(
+            view = view.child(ritornel_ui::reveal_focus(
                 div()
                     .mt(px(14.))
                     .flex()
@@ -346,7 +345,7 @@ impl DevicesPage {
                     .child(label(what))
                     .child(div().flex_1())
                     .child(self.add_button(role, "Add", Role::Secondary, may_change_rules, cx)),
-            );
+            ));
             view = view.children(typing);
             for rule in rows {
                 view = view.child(self.rule_row(open, rule, None, may_change_rules, cx));
@@ -449,11 +448,12 @@ impl DevicesPage {
         place: Option<(usize, usize)>,
         may_change: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> gpui::AnyElement {
         let ShownRule::Read(spec, read) = rule else {
             return numbered(Row::new(words::UNREADABLE_RULE), place)
                 .draw()
-                .debug_selector(|| "rule-unreadable".into());
+                .debug_selector(|| "rule-unreadable".into())
+                .into_any_element();
         };
         let read = *read;
         let id = spec.sync_rule_id;
@@ -500,12 +500,17 @@ impl DevicesPage {
             .size(bytes.unwrap_or_default())
             .end(dots, DOTS);
         let row = numbered(row, place);
-        match cut {
-            Some(cut) => row.about_with(div().truncate().text_color(theme::need_text()).child(cut)),
-            None => row,
-        }
-        .draw()
-        .debug_selector(|| "rule-row".into())
+        ritornel_ui::reveal_focus(
+            match cut {
+                Some(cut) => {
+                    row.about_with(div().truncate().text_color(theme::need_text()).child(cut))
+                }
+                None => row,
+            }
+            .draw()
+            .debug_selector(|| "rule-row".into()),
+        )
+        .into_any_element()
     }
 
     /// What a rule's dots offer.
@@ -682,36 +687,38 @@ impl DevicesPage {
         let none = !found.text.is_empty() && found.hits.is_empty() && found.failed.is_none();
         let rows = found.hits.iter().enumerate().map(|(at, hit)| {
             let kept = hit.clone();
-            div()
-                .id(("found", at))
-                .debug_selector(move || format!("found-{at}"))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(32.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .keyboard_button(hit.name.clone(), theme::focus_ring())
-                .hover(theme::hovered)
-                .active(theme::pressed)
-                .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.5))
-                        .child(hit.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(180.))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(theme::dim())
-                        .child(hit.about.clone()),
-                )
+            ritornel_ui::reveal_focus(
+                div()
+                    .id(("found", at))
+                    .debug_selector(move || format!("found-{at}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .keyboard_button(hit.name.clone(), theme::focus_ring())
+                    .hover(theme::hovered)
+                    .active(theme::pressed)
+                    .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .child(hit.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(theme::dim())
+                            .child(hit.about.clone()),
+                    ),
+            )
         });
         let note = match (&found.failed, none) {
             (Some(why), _) => Some((why.clone(), theme::fail_text())),
@@ -725,7 +732,7 @@ impl DevicesPage {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
+                .child(ritornel_ui::reveal_focus(
                     div()
                         .flex()
                         .items_center()
@@ -735,7 +742,7 @@ impl DevicesPage {
                             icon_button("find-close", "close", "Close search")
                                 .on_click(cx.listener(|page, _, _, cx| page.stop_typing(cx))),
                         ),
-                )
+                ))
                 .children(rows)
                 .children(note.map(|(text, color)| {
                     div()
@@ -768,15 +775,18 @@ impl DevicesPage {
         let full = settings.when_full;
         let id3v1 = settings.id3v1;
         let purpose = settings.folder_purpose;
-        fn field(text: &'static str, control: impl IntoElement) -> Div {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(label(text))
-                .child(control)
+        fn field(text: &'static str, control: impl IntoElement) -> gpui::AnyElement {
+            ritornel_ui::reveal_focus(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(label(text))
+                    .child(control),
+            )
+            .into_any_element()
         }
-        let formats = controls::pop_up(
+        let formats = Select::new(
             "device-format",
             if open.formats_awaited() {
                 "Working out sizes…".to_owned()
@@ -784,21 +794,26 @@ impl DevicesPage {
                 words::open_format(&format)
             },
             244.,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                if may_change {
-                    page.open_formats(event.position(), window, cx);
-                }
-            }),
         )
-        .debug_selector(|| "device-format".into())
-        .when(!may_change, |control| control.opacity(theme::DISABLED));
+        .track_bounds(self.select_bounds("device-format"))
+        .expanded(menu::is_open("device-format", cx))
+        .disabled(!may_change)
+        .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
+            page.reveal_and_open(
+                "device-format",
+                *bounds,
+                window,
+                cx,
+                |page, fresh, window, cx| page.open_formats(fresh, window, cx),
+            );
+        }));
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
         if !sizes.contains(&cover) {
             sizes.push(cover);
         }
         let embedded_art = detail.capabilities.embedded_cover;
-        let covers = self.menu_pop_up(
+        let covers = self.select_button(
             "device-covers",
             words::cover(cover, embedded_art),
             172.,
@@ -821,7 +836,7 @@ impl DevicesPage {
             },
             cx,
         );
-        let fulls = self.menu_pop_up(
+        let fulls = self.select_button(
             "device-full",
             words::when_full(full),
             146.,
@@ -858,7 +873,7 @@ impl DevicesPage {
         });
         // A folder that is always here is synced as the library changes.
         let on_change = settings.on_library_change.map(|now| {
-            self.menu_pop_up(
+            self.select_button(
                 "device-on-change",
                 words::on_library_change(now),
                 112.,
@@ -885,7 +900,7 @@ impl DevicesPage {
         // What a folder is made for sets its format and covers to begin
         // with, so it is chosen beside them.
         let made_for = (detail.device.kind == DeviceKind::Folder).then(|| {
-            self.menu_pop_up(
+            self.select_button(
                 "device-purpose",
                 purpose.map_or("Nothing in particular", words::purpose),
                 if purpose.is_some() { 138. } else { 190. },
@@ -954,9 +969,11 @@ impl DevicesPage {
                     .children(made_for.map(|c| field("Made for", c)))
                     .child(field("Format", formats))
                     .child(field("Album art", covers))
-                    .children(
-                        id3.map(|toggle| div().h(px(30.)).flex().items_center().child(toggle)),
-                    ),
+                    .children(id3.map(|toggle| {
+                        ritornel_ui::reveal_focus(
+                            div().h(px(30.)).flex().items_center().child(toggle),
+                        )
+                    })),
             )
             .child(
                 row()
@@ -965,31 +982,6 @@ impl DevicesPage {
                     .child(field("When space runs out", fulls))
                     .children(on_change.map(|c| field("When library changes", c))),
             )
-    }
-
-    /// A pop-up whose menu is built lazily when clicked while `may_change` holds.
-    pub(super) fn menu_pop_up(
-        &self,
-        id: &'static str,
-        text: impl Into<SharedString>,
-        width: f32,
-        may_change: bool,
-        build: impl Fn(&mut Self, &mut Context<Self>) -> Vec<Option<Entry>> + 'static,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        controls::pop_up(
-            id,
-            text,
-            width,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                if may_change {
-                    let entries = build(page, cx);
-                    crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
-                }
-            }),
-        )
-        .debug_selector(move || id.into())
-        .when(!may_change, |control| control.opacity(theme::DISABLED))
     }
 
     /// A size that is set from a few, or typed.
@@ -1021,7 +1013,7 @@ impl DevicesPage {
         } else {
             "device-limit"
         };
-        div().child(self.menu_pop_up(
+        div().child(self.select_button(
             id,
             said(now),
             142.,
@@ -1052,7 +1044,12 @@ impl DevicesPage {
 
     /// Opens the menu of formats, each with what it would come to: at once
     /// where the sizes were read ahead, and otherwise once they are.
-    pub(super) fn open_formats(&self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn open_formats(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
@@ -1062,7 +1059,7 @@ impl DevicesPage {
                 });
                 let entries = format_entries(&devices, &offers, now.as_ref());
                 let _ = handle.update(cx, |_, window, cx| {
-                    crate::menu::popup("device-format".to_owned(), entries, at, window, cx);
+                    menu::select("device-format", entries, bounds, window, cx);
                 });
             });
         });
@@ -1124,7 +1121,7 @@ const DOTS: f32 = 28.;
 /// counted once, before anything is cut for room, in line with their sizes.
 /// Beside it, what does not fit, and `review`, the way to what a sync would
 /// now do.
-fn wanted(plan: &SyncPlan, review: Option<Button>) -> Div {
+fn wanted(plan: &SyncPlan, review: Option<Button>) -> impl IntoElement {
     let wanted = &plan.wanted;
     let sub = if wanted.albums > 0 || wanted.tracks == 0 {
         format!(
@@ -1163,12 +1160,14 @@ fn wanted(plan: &SyncPlan, review: Option<Button>) -> Div {
     } else {
         row
     };
-    div()
-        .debug_selector(|| "wanted".into())
-        .mt(px(6.))
-        .border_t_1()
-        .border_color(theme::line())
-        .child(row.draw())
+    ritornel_ui::reveal_focus(
+        div()
+            .debug_selector(|| "wanted".into())
+            .mt(px(6.))
+            .border_t_1()
+            .border_color(theme::line())
+            .child(row.draw()),
+    )
 }
 
 /// Adds a rule after those of its role.

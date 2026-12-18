@@ -18,6 +18,7 @@ use super::model::{Devices, Open, Rows, Shown, Whose};
 use super::rows::{self, Row};
 use super::{DevicesPage, label, words};
 use crate::button::{Button, Role};
+use crate::controls::Select;
 use crate::marks::said;
 use crate::settings::words::{Clock, when};
 use crate::theme::{self, Status};
@@ -206,7 +207,7 @@ impl DevicesPage {
             && open.shown != Shown::Kind(SyncActionKind::Conflict)
             && open.whose().is_some();
         let groups =
-            grouped.then(|| self.group_pop_up("device-group", open.rows.by, Devices::group, cx));
+            grouped.then(|| self.group_select("device-group", open.rows.by, Devices::group, cx));
         // Leaving retags for another day is a choice about this list: it is
         // made here, as the filters are, and kept no longer than the plan.
         let skip = (retags > 0 && !running).then(|| {
@@ -231,7 +232,7 @@ impl DevicesPage {
                 label(format!("{}{left}", plural(all, "change")))
                     .debug_selector(|| "changes-count".into())
             });
-            view = view.child(
+            view = view.child(ritornel_ui::reveal_focus(
                 rows::bar()
                     .flex_wrap()
                     .children(chips)
@@ -239,7 +240,7 @@ impl DevicesPage {
                     .child(div().flex_1())
                     .children(skip)
                     .children(groups.filter(|_| !none)),
-            );
+            ));
         }
         if let Some(problem) = &open.rows.problem {
             let message = match open.whose() {
@@ -269,7 +270,7 @@ impl DevicesPage {
             );
         }
         if open.shown == Shown::Kind(SyncActionKind::Conflict) {
-            view = view.child(self.for_all(model, rows, cx));
+            view = view.child(ritornel_ui::reveal_focus(self.for_all(model, rows, cx)));
         }
         view.child(self.rows(model, open, detail, rows, clock, cx))
     }
@@ -388,7 +389,7 @@ impl DevicesPage {
             Some(state) => row.about_with(state),
             None => row.about(why),
         };
-        group_button(
+        ritornel_ui::reveal_focus(group_button(
             row,
             format!("group-{id}"),
             label,
@@ -397,19 +398,19 @@ impl DevicesPage {
                 page.devices
                     .update(cx, |devices, cx| devices.toggle_group(&id, cx));
             }),
-        )
+        ))
         .into_any_element()
     }
 
-    /// The pop-up that switches what a list is grouped by.
-    pub(super) fn group_pop_up(
+    /// The select that switches what a list is grouped by.
+    pub(super) fn group_select(
         &self,
         id: &'static str,
         by: DeviceGroupBy,
         on_pick: fn(&mut Devices, DeviceGroupBy, &mut Context<Devices>),
         cx: &Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        self.menu_pop_up(
+    ) -> Select {
+        self.select_button(
             id,
             words::group_by(by),
             116.,
@@ -500,7 +501,7 @@ impl DevicesPage {
                 cx,
             ));
         }
-        whole.into_any_element()
+        ritornel_ui::reveal_focus(whole).into_any_element()
     }
 }
 

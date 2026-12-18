@@ -23,7 +23,8 @@ mod thumbs;
 mod tiles;
 mod words;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,9 @@ use ritornel_ui::{
     AnchorPlacement, InteractiveExt as _, OutsideDismiss, OverlayAnchor, OverlayHost,
     capture_bounds, popover, step_focus,
 };
+
+use crate::controls::Select;
+use crate::menu;
 
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
@@ -101,6 +105,9 @@ enum Typing {
     Find(DeviceRole),
 }
 
+/// Shared window-bounds cell updated on every paint.
+type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
+
 pub(crate) struct DevicesPage {
     devices: Entity<Devices>,
     /// The window's own focus, given back when a field is done with.
@@ -134,6 +141,13 @@ pub(crate) struct DevicesPage {
     /// How tall the part shown is, and how much of it there is room for.
     height: Rc<Cell<f32>>,
     room: Rc<Cell<f32>>,
+    /// Last measured window bounds of the scrollable body viewport.
+    body_bounds: BoundsCell,
+    /// Persistent per-select bounds cells updated on every paint so menus open
+    /// with freshly painted post-scroll window bounds.
+    select_bounds: Rc<RefCell<HashMap<&'static str, BoundsCell>>>,
+    /// Last focus handle revealed by `autoscroll_on_focus`.
+    revealed: Rc<RefCell<Option<FocusHandle>>>,
     /// What time it is, which a test moves.
     clock: Rc<dyn Fn() -> Clock>,
     /// Until when a device is said to be safe to unplug, and what draws the
@@ -194,6 +208,9 @@ impl DevicesPage {
             elastic: crate::elastic::Elastic::default(),
             height: Rc::new(Cell::new(0.)),
             room: Rc::new(Cell::new(0.)),
+            body_bounds: Rc::default(),
+            select_bounds: Rc::default(),
+            revealed: Rc::default(),
             clock: Rc::new(crate::away::clock),
             safe: None,
             _devices: heard,
@@ -1983,11 +2000,13 @@ impl Render for DevicesPage {
         self.want_thumbs(net.as_ref(), cx);
 
         let (height, room) = (Rc::clone(&self.height), Rc::clone(&self.room));
+        let body_bounds = Rc::clone(&self.body_bounds);
         let start = Rc::new(Cell::new(0f32));
         let from = Rc::clone(&start);
+        let page_ref = cx.entity().downgrade();
         // The part shown scrolls under the header, which stays where it is.
         let list = body.map(|body| {
-            div()
+            let scroll_box = div()
                 .debug_selector(|| "device-body".into())
                 .relative()
                 .flex_1()
@@ -1997,7 +2016,10 @@ impl Render for DevicesPage {
                 .overflow_hidden()
                 .child(
                     canvas(
-                        move |bounds, _, _| room.set(f32::from(bounds.size.height)),
+                        move |bounds, _, _| {
+                            room.set(f32::from(bounds.size.height));
+                            body_bounds.set(Some(bounds));
+                        },
                         |_, (), _, _| {},
                     )
                     .absolute()
@@ -2019,7 +2041,24 @@ impl Render for DevicesPage {
                         .child(body)
                         .child(div().h(px(48.)).flex_none())
                         .child(measure_y(move |y| height.set(y - start.get()))),
-                )
+                );
+            ritornel_ui::autoscroll_on_focus(
+                Rc::clone(&self.revealed),
+                scroll_box,
+                move |viewport, target, window, _| {
+                    let delta = ritornel_ui::reveal_delta(viewport, target, 0., 12.);
+                    if delta != 0. {
+                        let page_ref = page_ref.clone();
+                        window.on_next_frame(move |window, cx| {
+                            let _ = page_ref.update(cx, |page, cx| {
+                                if page.scroll_by_delta(delta, cx) != 0. {
+                                    window.refresh();
+                                }
+                            });
+                        });
+                    }
+                },
+            )
         });
         let page = ritornel_ui::tab_group(
             2,
@@ -2085,6 +2124,108 @@ const HEAD_BOTTOM: f32 = 14.;
 const BODY_TOP: f32 = 10.;
 
 impl DevicesPage {
+    /// Scrolls the body by `delta` (clamped within scrollable range) and
+    /// returns the actual delta applied.
+    fn scroll_by_delta(&mut self, delta: f32, cx: &mut Context<Self>) -> f32 {
+        let next = (self.top + delta).clamp(0., self.most());
+        let applied = next - self.top;
+        if applied.abs() > 0.5 {
+            self.top = next;
+            self.elastic.reset();
+            cx.notify();
+            applied
+        } else {
+            0.
+        }
+    }
+
+    /// Persistent bounds cell for one `Select` control on this page.
+    pub(super) fn select_bounds(&self, id: &'static str) -> BoundsCell {
+        Rc::clone(
+            self.select_bounds
+                .borrow_mut()
+                .entry(id)
+                .or_insert_with(|| Rc::new(Cell::new(None))),
+        )
+    }
+
+    /// A `Select` wired to one `id` for its open state (`aria_expanded`), disabled
+    /// state, persistent bounds tracking, off-screen reveal, and lazy menu build.
+    pub(super) fn select_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        width: f32,
+        enabled: bool,
+        build: impl Fn(&mut Self, &mut Context<Self>) -> Vec<Option<Entry>> + 'static,
+        cx: &Context<Self>,
+    ) -> Select {
+        let build = Rc::new(build);
+        Select::new(id, label, width)
+            .track_bounds(self.select_bounds(id))
+            .expanded(menu::is_open(id, cx))
+            .disabled(!enabled)
+            .on_open(
+                cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
+                    let build = Rc::clone(&build);
+                    page.reveal_and_open(
+                        id,
+                        *bounds,
+                        window,
+                        cx,
+                        move |page, fresh, window, cx| {
+                            let entries = build(page, cx);
+                            menu::select(id, entries, fresh, window, cx);
+                        },
+                    );
+                }),
+            )
+    }
+
+    /// Ensures a `Select` control and the field label above it are scrolled
+    /// inside `device-body`, waiting for the post-scroll paint when scrolling
+    /// occurred so `open` receives the control's freshly painted window bounds.
+    pub(super) fn reveal_and_open(
+        &mut self,
+        id: &'static str,
+        fallback: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, Bounds<Pixels>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        // Reserve room above the control for its label and 6 pt gap.
+        const FIELD_LABEL_HEIGHT: f32 = 24.;
+        let cell = self.select_bounds(id);
+        let current = cell.get().unwrap_or(fallback);
+        let applied = self.body_bounds.get().map_or(0., |viewport| {
+            let target = Bounds::new(
+                gpui::point(current.origin.x, current.origin.y - px(FIELD_LABEL_HEIGHT)),
+                gpui::size(
+                    current.size.width,
+                    current.size.height + px(FIELD_LABEL_HEIGHT),
+                ),
+            );
+            let delta = ritornel_ui::reveal_delta(viewport, target, 0., 12.);
+            self.scroll_by_delta(delta, cx)
+        });
+        if applied == 0. {
+            open(self, current, window, cx);
+            return;
+        }
+        window.refresh();
+        let page = cx.entity().downgrade();
+        // Frame N+1 paints the scrolled body and updates `cell` via `capture_bounds`;
+        // the second `on_next_frame` runs right after Frame N+1 completes.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    let fresh = cell.get().unwrap_or(current);
+                    open(page, fresh, window, cx);
+                });
+            });
+        });
+    }
+
     /// Draws the page again at `until`, when the first device that was just
     /// ejected stops being said to be safe to unplug, so that it stops by
     /// itself.
