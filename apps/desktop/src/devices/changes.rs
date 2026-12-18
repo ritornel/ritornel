@@ -416,6 +416,7 @@ impl DevicesPage {
             words::group_by(by),
             116.,
             true,
+            Self::reveal_select,
             move |page, _| {
                 super::setting_entries(
                     &page.devices,

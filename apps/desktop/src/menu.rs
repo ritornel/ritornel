@@ -83,7 +83,7 @@ pub(crate) fn record_menu(
     // After the frame that draws the ring.
     window.on_next_frame(move |_, cx| {
         cx.spawn(async move |cx| {
-            let chosen = crate::platform::pop_up_menu(handle, plain(items), None, at, cx).await;
+            let chosen = crate::platform::pop_up_menu(handle, plain(items), None, at, 0., cx).await;
             let item = chosen.and_then(|index| items.iter().flatten().nth(index).copied());
             let _ = wall.update(cx, |wall, cx| {
                 wall.menu_open = None;
@@ -116,7 +116,7 @@ pub(crate) async fn choose(
             checked: checked == Some(index),
         })
         .collect();
-    crate::platform::pop_up_menu(window, items, checked, at, cx).await
+    crate::platform::pop_up_menu(window, items, checked, at, 0., cx).await
 }
 
 /// A tile's items as the system's menu takes them.
@@ -302,6 +302,22 @@ pub(crate) fn checked_action(items: &[MenuItem]) -> Option<usize> {
     None
 }
 
+struct Placement {
+    under: Option<usize>,
+    at: Point<Pixels>,
+    min_width: f32,
+}
+
+fn prepare(entries: Vec<Option<Entry>>) -> Option<(Vec<MenuItem>, Vec<Option<Run>>)> {
+    let entries = tidy(entries);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let items = native(entries, &mut runs);
+    Some((items, runs))
+}
+
 /// Pops up `entries` at `at` in the window, the thing `key` names marked
 /// while it is open (`popup` and `menu`). Opened after the frame that
 /// draws the mark; the item chosen runs once it has closed.
@@ -312,18 +328,20 @@ pub(crate) fn popup(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let entries = tidy(entries);
-    if entries.is_empty() {
+    let Some((items, runs)) = prepare(entries) else {
         return;
-    }
-    let mut runs = Vec::new();
-    let items = native(entries, &mut runs);
-    present_menu(key, items, runs, None, at, window, cx);
+    };
+    let at = Placement {
+        under: None,
+        at,
+        min_width: 0.,
+    };
+    present_menu(key, items, runs, at, window, cx);
 }
 
 /// Pops up `entries` anchored to a `Select` control's measured `bounds`,
-/// aligning its checked item over the control and dismissing any active
-/// transient popover first.
+/// aligning its checked item over the control, matching at least the control's
+/// width, and dismissing any active transient popover first.
 pub(crate) fn select(
     key: impl Into<String>,
     entries: Vec<Option<Entry>>,
@@ -332,24 +350,27 @@ pub(crate) fn select(
     cx: &mut App,
 ) {
     ritornel_ui::OverlayHost::dismiss(window, cx);
-    let entries = tidy(entries);
-    if entries.is_empty() {
+    let Some((items, runs)) = prepare(entries) else {
         return;
-    }
-    let mut runs = Vec::new();
-    let items = native(entries, &mut runs);
+    };
     let checked = checked_action(&items);
-    let at = crate::controls::menu_anchor(bounds, window.viewport_size(), checked.is_some());
-    present_menu(key.into(), items, runs, checked, at, window, cx);
+    let at = Placement {
+        under: checked,
+        at: crate::controls::menu_anchor(bounds, window.viewport_size(), checked.is_some()),
+        min_width: f32::from(bounds.size.width),
+    };
+    present_menu(key.into(), items, runs, at, window, cx);
 }
 
 /// A `Select` wired to one `id` for its open state (`aria_expanded`), disabled
-/// state, and lazy bounds-anchored menu.
+/// state, and lazy bounds-anchored menu. `prepare` may scroll the control into
+/// view and return its adjusted window bounds before opening.
 pub(crate) fn select_button<V: 'static>(
     id: &'static str,
     label: impl Into<SharedString>,
     width: f32,
     enabled: bool,
+    prepare: fn(&mut V, Bounds<Pixels>, &mut Context<V>) -> Bounds<Pixels>,
     build: impl Fn(&mut V, &mut Context<V>) -> Vec<Option<Entry>> + 'static,
     cx: &Context<V>,
 ) -> crate::controls::Select {
@@ -358,8 +379,9 @@ pub(crate) fn select_button<V: 'static>(
         .disabled(!enabled)
         .on_open(
             cx.listener(move |view, bounds: &Bounds<Pixels>, window, cx| {
+                let bounds = prepare(view, *bounds, cx);
                 let entries = build(view, cx);
-                select(id, entries, *bounds, window, cx);
+                select(id, entries, bounds, window, cx);
             }),
         )
 }
@@ -368,8 +390,7 @@ fn present_menu(
     key: String,
     items: Vec<MenuItem>,
     mut runs: Vec<Option<Run>>,
-    under: Option<usize>,
-    at: Point<Pixels>,
+    place: Placement,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -384,7 +405,15 @@ fn present_menu(
     let handle = window.window_handle();
     window.on_next_frame(move |_, cx| {
         cx.spawn(async move |cx| {
-            let chosen = crate::platform::pop_up_menu(handle, items, under, at, cx).await;
+            let chosen = crate::platform::pop_up_menu(
+                handle,
+                items,
+                place.under,
+                place.at,
+                place.min_width,
+                cx,
+            )
+            .await;
             let run = chosen
                 .and_then(|index| runs.get_mut(index))
                 .and_then(Option::take);

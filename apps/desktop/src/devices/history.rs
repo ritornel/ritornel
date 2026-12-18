@@ -134,7 +134,7 @@ impl DevicesPage {
                         cx,
                     )
                 }))
-                .child(
+                .child(ritornel_ui::reveal_focus(
                     div()
                         .flex()
                         .items_center()
@@ -145,6 +145,7 @@ impl DevicesPage {
                             remind(remind_after),
                             138.,
                             may_change,
+                            Self::reveal_select,
                             move |page, _| {
                                 setting_entries(
                                     &page.devices,
@@ -164,7 +165,7 @@ impl DevicesPage {
                             },
                             cx,
                         )),
-                ),
+                )),
         );
         let scrobble_capable = detail.capabilities.scrobble;
         if !scrobble_capable && import {

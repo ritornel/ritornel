@@ -3557,13 +3557,15 @@ impl Wall {
                         window.viewport_size(),
                         checked.is_some(),
                     );
+                    let min_width = f32::from(rect.size.width);
                     wall.header_menu = Some(menu);
                     cx.notify();
                     let serial = wall.visit_serial;
                     let handle = window.window_handle();
                     cx.spawn(async move |wall, cx| {
                         let index =
-                            crate::platform::pop_up_menu(handle, items, checked, at, cx).await;
+                            crate::platform::pop_up_menu(handle, items, checked, at, min_width, cx)
+                                .await;
                         let _ = wall.update(cx, |wall, cx| {
                             if serial != wall.visit_serial {
                                 return;

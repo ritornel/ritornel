@@ -23,7 +23,7 @@ mod thumbs;
 mod tiles;
 mod words;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,10 @@ pub(crate) struct DevicesPage {
     /// How tall the part shown is, and how much of it there is room for.
     height: Rc<Cell<f32>>,
     room: Rc<Cell<f32>>,
+    /// Last measured window bounds of the scrollable body viewport.
+    body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Last focus handle revealed by `autoscroll_on_focus`.
+    revealed: Rc<RefCell<Option<FocusHandle>>>,
     /// What time it is, which a test moves.
     clock: Rc<dyn Fn() -> Clock>,
     /// Until when a device is said to be safe to unplug, and what draws the
@@ -194,6 +198,8 @@ impl DevicesPage {
             elastic: crate::elastic::Elastic::default(),
             height: Rc::new(Cell::new(0.)),
             room: Rc::new(Cell::new(0.)),
+            body_bounds: Rc::default(),
+            revealed: Rc::default(),
             clock: Rc::new(crate::away::clock),
             safe: None,
             _devices: heard,
@@ -1983,11 +1989,13 @@ impl Render for DevicesPage {
         self.want_thumbs(net.as_ref(), cx);
 
         let (height, room) = (Rc::clone(&self.height), Rc::clone(&self.room));
+        let body_bounds = Rc::clone(&self.body_bounds);
         let start = Rc::new(Cell::new(0f32));
         let from = Rc::clone(&start);
+        let page_ref = cx.entity().downgrade();
         // The part shown scrolls under the header, which stays where it is.
         let list = body.map(|body| {
-            div()
+            let scroll_box = div()
                 .debug_selector(|| "device-body".into())
                 .relative()
                 .flex_1()
@@ -1997,7 +2005,10 @@ impl Render for DevicesPage {
                 .overflow_hidden()
                 .child(
                     canvas(
-                        move |bounds, _, _| room.set(f32::from(bounds.size.height)),
+                        move |bounds, _, _| {
+                            room.set(f32::from(bounds.size.height));
+                            body_bounds.set(Some(bounds));
+                        },
                         |_, (), _, _| {},
                     )
                     .absolute()
@@ -2019,7 +2030,19 @@ impl Render for DevicesPage {
                         .child(body)
                         .child(div().h(px(48.)).flex_none())
                         .child(measure_y(move |y| height.set(y - start.get()))),
-                )
+                );
+            ritornel_ui::autoscroll_on_focus(
+                Rc::clone(&self.revealed),
+                scroll_box,
+                move |viewport, target, _, cx| {
+                    let delta = ritornel_ui::reveal_delta(viewport, target, 0., 12.);
+                    if delta != 0. {
+                        let _ = page_ref.update(cx, |page, cx| {
+                            page.scroll_by_delta(delta, cx);
+                        });
+                    }
+                },
+            )
         });
         let page = ritornel_ui::tab_group(
             2,
@@ -2085,6 +2108,53 @@ const HEAD_BOTTOM: f32 = 14.;
 const BODY_TOP: f32 = 10.;
 
 impl DevicesPage {
+    /// Scrolls the body by `delta` (clamped within scrollable range) and
+    /// returns the actual delta applied.
+    fn scroll_by_delta(&mut self, delta: f32, cx: &mut Context<Self>) -> f32 {
+        let next = (self.top + delta).clamp(0., self.most());
+        let applied = next - self.top;
+        if applied.abs() > 0.5 {
+            self.top = next;
+            self.elastic.reset();
+            cx.notify();
+            applied
+        } else {
+            0.
+        }
+    }
+
+    /// Ensures a `Select` control and the field label above it are scrolled
+    /// inside `device-body` before opening its menu, returning the adjusted
+    /// window bounds where the control will appear on the next frame.
+    pub(super) fn reveal_select(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Bounds<Pixels> {
+        // Reserve room above the control for its label and 6 pt gap.
+        const FIELD_LABEL_HEIGHT: f32 = 24.;
+        let Some(viewport) = self.body_bounds.get() else {
+            return bounds;
+        };
+        let target = Bounds::new(
+            gpui::point(bounds.origin.x, bounds.origin.y - px(FIELD_LABEL_HEIGHT)),
+            gpui::size(
+                bounds.size.width,
+                bounds.size.height + px(FIELD_LABEL_HEIGHT),
+            ),
+        );
+        let delta = ritornel_ui::reveal_delta(viewport, target, 0., 12.);
+        let applied = self.scroll_by_delta(delta, cx);
+        if applied == 0. {
+            bounds
+        } else {
+            Bounds::new(
+                gpui::point(bounds.origin.x, bounds.origin.y - px(applied)),
+                bounds.size,
+            )
+        }
+    }
+
     /// Draws the page again at `until`, when the first device that was just
     /// ejected stops being said to be safe to unplug, so that it stops by
     /// itself.

@@ -761,13 +761,16 @@ impl DevicesPage {
         let full = settings.when_full;
         let id3v1 = settings.id3v1;
         let purpose = settings.folder_purpose;
-        fn field(text: &'static str, control: impl IntoElement) -> Div {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(label(text))
-                .child(control)
+        fn field(text: &'static str, control: impl IntoElement) -> gpui::AnyElement {
+            ritornel_ui::reveal_focus(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(label(text))
+                    .child(control),
+            )
+            .into_any_element()
         }
         let formats = Select::new(
             "device-format",
@@ -781,7 +784,8 @@ impl DevicesPage {
         .expanded(menu::is_open("device-format", cx))
         .disabled(!may_change)
         .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
-            page.open_formats(*bounds, window, cx);
+            let bounds = page.reveal_select(*bounds, cx);
+            page.open_formats(bounds, window, cx);
         }));
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
@@ -794,6 +798,7 @@ impl DevicesPage {
             words::cover(cover, embedded_art),
             172.,
             may_change,
+            Self::reveal_select,
             move |page, _| {
                 setting_entries(
                     &page.devices,
@@ -817,6 +822,7 @@ impl DevicesPage {
             words::when_full(full),
             146.,
             may_change,
+            Self::reveal_select,
             move |page, _| {
                 setting_entries(
                     &page.devices,
@@ -854,6 +860,7 @@ impl DevicesPage {
                 words::on_library_change(now),
                 112.,
                 may_change,
+                Self::reveal_select,
                 move |page, _| {
                     setting_entries(
                         &page.devices,
@@ -881,6 +888,7 @@ impl DevicesPage {
                 purpose.map_or("Nothing in particular", words::purpose),
                 if purpose.is_some() { 138. } else { 190. },
                 may_change,
+                Self::reveal_select,
                 move |page, _| {
                     let mut entries = vec![
                         super::menu_note("Also sets format and album art"),
@@ -992,6 +1000,7 @@ impl DevicesPage {
             said(now),
             142.,
             may_change,
+            Self::reveal_select,
             move |page, cx| {
                 let mut entries = setting_entries(
                     &page.devices,

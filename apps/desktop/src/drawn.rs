@@ -134,6 +134,7 @@ pub(crate) struct Popup {
     window: AnyWindowHandle,
     items: Vec<Item>,
     at: Point<Pixels>,
+    min_width: f32,
     /// The row lit at each level open, the menu's own first: a level after
     /// it is a submenu open from the row lit before it.
     trail: Vec<Option<usize>>,
@@ -158,13 +159,14 @@ pub(crate) async fn pop_up(
     items: Vec<MenuItem>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     cx: &mut gpui::AsyncApp,
 ) -> Option<usize> {
     let (answer, chosen) = oneshot::channel();
     let items = items.into_iter().map(Item::from).collect();
     window
         .update(cx, |_, window, cx| {
-            open(items, under, at, answer, window, cx)
+            open(items, under, at, min_width, answer, window, cx)
         })
         .ok()?;
     chosen.await.ok().flatten()
@@ -175,6 +177,7 @@ fn open(
     items: Vec<Item>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     answer: oneshot::Sender<Option<usize>>,
     window: &mut Window,
     cx: &mut App,
@@ -213,6 +216,7 @@ fn open(
             window: handle,
             items,
             at,
+            min_width,
             trail: vec![lit],
             focus,
             restore,
@@ -265,7 +269,7 @@ pub(crate) fn app_menus(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
         })
         .collect();
     let (answer, chosen) = oneshot::channel();
-    open(items, None, at, answer, window, cx);
+    open(items, None, at, 0., answer, window, cx);
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
         let Ok(Some(number)) = chosen.await else {
@@ -486,11 +490,16 @@ impl Popup {
             .map(|(row, item)| Self::row(depth, row, item, lit == Some(row), ticks, cx));
         let drawn = Rc::clone(&self.drawn);
         let tall = f32::from(window.viewport_size().height) - 16.;
+        let min_w = if depth == 0 {
+            180_f32.max(self.min_width)
+        } else {
+            180.
+        };
         theme::card(10.)
             .relative()
             .occlude()
-            .min_w(px(180.))
-            .max_w(px(420.))
+            .min_w(px(min_w))
+            .max_w(px(420_f32.max(min_w)))
             .child(
                 div()
                     .id(("menu-level", depth))
@@ -735,7 +744,7 @@ mod tests {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let chosen = self.chosen;
                 let label = LABELS.get(chosen).copied().unwrap_or("");
-                let select = Select::new("order-select", label, 148.)
+                let select = Select::new("order-select", label, 240.)
                     .expanded(self.open)
                     .on_open(
                         cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
@@ -753,9 +762,11 @@ mod tests {
                             let checked = crate::menu::checked_action(&items);
                             let at =
                                 menu_anchor(*bounds, window.viewport_size(), checked.is_some());
+                            let min_width = f32::from(bounds.size.width);
                             let handle = window.window_handle();
                             cx.spawn(async move |host, cx| {
-                                let picked = pop_up(handle, items, checked, at, cx).await;
+                                let picked =
+                                    pop_up(handle, items, checked, at, min_width, cx).await;
                                 let _ = host.update(cx, |host, cx| {
                                     host.open = false;
                                     if let Some(index) = picked {
@@ -837,6 +848,10 @@ mod tests {
         assert!(
             (f32::from(menu.left()) - (f32::from(trigger.left()) - PAD)).abs() <= 2.,
             "drawn menu must anchor to trigger left edge: menu={menu:?} trigger={trigger:?}"
+        );
+        assert!(
+            menu.size.width >= trigger.size.width,
+            "drawn menu must be at least as wide as its trigger: menu={menu:?} trigger={trigger:?}"
         );
         assert!(
             f32::from(menu.top()) >= ritornel_ui::EDGE_MARGIN,

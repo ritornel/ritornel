@@ -6428,3 +6428,79 @@ fn keyboard_icon_card_selects_on_return_without_reopening_and_closes_on_competin
         "opening Search via OverlayHost must close open Devices card"
     );
 }
+
+#[gpui::test]
+fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
+    cx: &mut TestAppContext,
+) {
+    // Two devices show the left device column, and 860x440 matches the shell's
+    // content viewport inside an 860x560 window (minus title bar and player bar).
+    let fake = Fake::with(vec![folder(1, "Pocket DAP"), folder(2, "Other Folder")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(440.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let initial_full = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert!(
+        initial_full.bottom() > body.bottom(),
+        "precondition: lower select starts off-screen at 860x560: \
+         body={body:?} select={initial_full:?}"
+    );
+    assert_eq!(open.page.read_with(open.cx, |p, _| p.top), 0.);
+
+    // Step Tab through the page until focus reaches the lower Format and storage row;
+    // autoscroll_on_focus must bring the focused select and its label into device-body.
+    for _ in 0..24 {
+        open.cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.refresh();
+        });
+        open.settle();
+        if open.page.read_with(open.cx, |p, _| p.top) > 0. {
+            break;
+        }
+    }
+    let scrolled_top = open.page.read_with(open.cx, |p, _| p.top);
+    assert!(
+        scrolled_top > 0.,
+        "tabbing to off-screen rules fields must scroll device-body"
+    );
+
+    // Even if scrolled manually back to top, reveal_select scrolls the select and its
+    // label back into device-body and shifts the menu anchor bounds to match.
+    open.page.update(open.cx, |page, cx| {
+        page.top = 0.;
+        cx.notify();
+    });
+    open.settle();
+    let offscreen = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert!(offscreen.bottom() > body.bottom());
+    let adjusted = open
+        .page
+        .update(open.cx, |page, cx| page.reveal_select(offscreen, cx));
+    open.settle();
+    assert!(
+        adjusted.bottom() <= body.bottom(),
+        "adjusted menu anchor must sit inside device-body: body={body:?} adjusted={adjusted:?}"
+    );
+    assert!(
+        adjusted.top() - gpui::px(24.) >= body.top(),
+        "field label above select must stay inside device-body: \
+         body={body:?} adjusted={adjusted:?}"
+    );
+}

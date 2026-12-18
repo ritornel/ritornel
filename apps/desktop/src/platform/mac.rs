@@ -253,13 +253,22 @@ pub(crate) async fn pop_up_menu(
     items: Vec<super::MenuItem>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     cx: &mut AsyncApp,
 ) -> Option<usize> {
     let view = window
         .update(cx, |_, window, _| view(window))
         .ok()
         .flatten()?;
-    super::mac_menu::pop_up(view, items, under, f32::from(at.x), f32::from(at.y)).await
+    super::mac_menu::pop_up(
+        view,
+        items,
+        under,
+        f32::from(at.x),
+        f32::from(at.y),
+        min_width,
+    )
+    .await
 }
 
 #[cfg(feature = "dev-tools")]
