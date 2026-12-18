@@ -523,19 +523,26 @@ impl<'a> Run<'a> {
     /// Opens the run, carries it out and closes it. `None` where a test ended
     /// it as a crash would.
     fn carry_out(mut self) -> Option<(DeviceOutcome, Option<String>)> {
-        let opened = self.library(|_, library| {
-            library.open_sync_run(OpenRun {
-                run: self.run,
-                command: step_command(self.job.public_id, 0),
-                job: self.job.public_id,
-                target: self.device.id,
-                host: self.core.server_id(),
-                plan_revision: self.params.plan_revision,
-                begin_again: self.params.begin_again,
-                accept_cut: self.params.accept_cut,
-                skip_retags: self.params.skip_retags,
+        // Guard opening the run under `writing_both` so an online backup that
+        // snapshotted `server.db` before this sync job was queued cannot
+        // capture a `sync_run` row referencing a missing `jobId`.
+        let opened = self
+            .core
+            .writing_both(|_, library| {
+                library.open_sync_run(OpenRun {
+                    run: self.run,
+                    command: step_command(self.job.public_id, 0),
+                    job: self.job.public_id,
+                    target: self.device.id,
+                    host: self.core.server_id(),
+                    plan_revision: self.params.plan_revision,
+                    begin_again: self.params.begin_again,
+                    accept_cut: self.params.accept_cut,
+                    skip_retags: self.params.skip_retags,
+                })
             })
-        });
+            .ok_or(Ended::CutOff)
+            .and_then(|res| res.map_err(Ended::from));
         if let Err(failed) = opened {
             let why = match failed {
                 Ended::Failed(_, Some(why)) => why,

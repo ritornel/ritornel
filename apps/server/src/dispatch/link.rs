@@ -29,7 +29,6 @@ use tracing::{error, info, warn};
 
 use super::{Core, Stores, Topology, failed, fingerprint, lock};
 use crate::Error;
-use crate::backup::Backups;
 use crate::link::{self, INVITE_LIFE, Peer};
 use crate::session::{Session, SessionGrant};
 use crate::uplink::Uplink;
@@ -335,26 +334,32 @@ impl Core {
         let _one_at_a_time = lock(&self.naming);
         // Its name is kept in `server.db` and in `library.db`: a backup
         // waits for both.
-        let _both = self.backups().map(Backups::writing_both);
-        let relabelled = stores
-            .server
-            .relabel_link_session(peer, &name)
-            .unwrap_or_else(|error| {
-                warn!(%error, satellite = %peer, "a satellite's new name could not be kept");
-                false
-            });
-        let registered = self.library_in(stores).is_some_and(|library| {
-            let known = library.server_name(peer);
-            if matches!(&known, Ok(Some(known)) if *known == name) {
-                return false;
-            }
-            match known.and_then(|_| library.register_server(peer, &name, session.client())) {
-                Ok(()) => true,
-                Err(error) => {
-                    warn!(%error, satellite = %peer, "a satellite's new name could not be kept in the library");
+        let (relabelled, registered) = self.writing_both_stores(|| {
+            let relabelled = stores
+                .server
+                .relabel_link_session(peer, &name)
+                .unwrap_or_else(|error| {
+                    warn!(%error, satellite = %peer, "a satellite's new name could not be kept");
                     false
+                });
+            let registered = self.library_in(stores).is_some_and(|library| {
+                let known = library.server_name(peer);
+                if matches!(&known, Ok(Some(known)) if *known == name) {
+                    return false;
                 }
-            }
+                match known.and_then(|_| library.register_server(peer, &name, session.client())) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            satellite = %peer,
+                            "a satellite's new name could not be kept in the library"
+                        );
+                        false
+                    }
+                }
+            });
+            (relabelled, registered)
         });
         if relabelled || registered {
             self.player_renamed(peer, &name);
@@ -508,68 +513,72 @@ impl Core {
             .ok_or_else(|| refused(503, "the server is stopping"))?;
         // The satellite is registered in `library.db` and its session kept
         // in `server.db`: a backup waits for both.
-        let _both = self.backups().map(Backups::writing_both);
-        let Some(library) = self.library_in(stores) else {
-            return Err(refused(409, "this server is not a library's hub"));
-        };
-        let failed = |error: ritornel_engine::Error| {
-            warn!(%error, "a satellite could not be linked");
-            refused(500, "the hub could not record the link")
-        };
-        // Serialize key checks, invite redemption, SQLite issuance, and
-        // in-memory publication so concurrent joins or re-pairings cannot race.
-        let _linking = self.linking(&stores.server);
-        // Check peer key conflict before spending the invite or touching the
-        // peer registry.
-        if stores
-            .server
-            .peer_public_key(asked.server_id.into())
-            .map_err(failed)?
-            .is_some_and(|known| known != key)
-        {
-            return Err(refused(
-                409,
-                "a server of this ID is linked already, with another key",
-            ));
-        }
-        let Some(grant) = self.invites.redeem(&secret) else {
-            warn!(peer = %asked.server_id, "a satellite offered a secret that is no open invite's");
-            return Err(refused(403, "no such invite"));
-        };
-        // The library first: a satellite registered with no session can
-        // join again, and a session with no registry row would deliver
-        // listens the library refuses. It has no session to be named by yet.
-        library
-            .register_server(asked.server_id.into(), &name, None)
-            .map_err(failed)?;
-        let meta = library.meta().map_err(failed)?;
-        let (session, token) = match stores.server.issue_link_session(
-            asked.server_id.into(),
-            key,
-            &name,
-            grant.role.clone(),
-            grant.permissions,
-        ) {
-            Ok(issued) => issued,
-            Err(ritornel_engine::Error::Invalid(why)) => return Err(refused(409, why)),
-            Err(error) => return Err(failed(error)),
-        };
-        // What the satellite held before stays until it uses this one
-        // (`link_confirm`), so a join it cannot finish costs it nothing.
-        self.link_sessions.add(
-            token.hash(),
-            Peer {
-                server: asked.server_id.into(),
-                session,
-                grant,
-            },
-        );
-        self.linked_server_called(asked.server_id.into());
-        info!(satellite = %asked.server_id, name = %name, "a satellite joined");
-        Ok(LinkGranted {
-            token: SecretString::new(token.expose()),
-            library_id: meta.library_id.into(),
-            epoch: meta.hub_epoch,
+        self.writing_both_stores(|| {
+            let Some(library) = self.library_in(stores) else {
+                return Err(refused(409, "this server is not a library's hub"));
+            };
+            let failed = |error: ritornel_engine::Error| {
+                warn!(%error, "a satellite could not be linked");
+                refused(500, "the hub could not record the link")
+            };
+            // Serialize key checks, invite redemption, SQLite issuance, and
+            // in-memory publication so concurrent joins or re-pairings cannot race.
+            let _linking = self.linking(&stores.server);
+            // Check peer key conflict before spending the invite or touching the
+            // peer registry.
+            if stores
+                .server
+                .peer_public_key(asked.server_id.into())
+                .map_err(failed)?
+                .is_some_and(|known| known != key)
+            {
+                return Err(refused(
+                    409,
+                    "a server of this ID is linked already, with another key",
+                ));
+            }
+            let Some(grant) = self.invites.redeem(&secret) else {
+                warn!(
+                    peer = %asked.server_id,
+                    "a satellite offered a secret that is no open invite's"
+                );
+                return Err(refused(403, "no such invite"));
+            };
+            // The library first: a satellite registered with no session can
+            // join again, and a session with no registry row would deliver
+            // listens the library refuses. It has no session to be named by yet.
+            library
+                .register_server(asked.server_id.into(), &name, None)
+                .map_err(failed)?;
+            let meta = library.meta().map_err(failed)?;
+            let (session, token) = match stores.server.issue_link_session(
+                asked.server_id.into(),
+                key,
+                &name,
+                grant.role.clone(),
+                grant.permissions,
+            ) {
+                Ok(issued) => issued,
+                Err(ritornel_engine::Error::Invalid(why)) => return Err(refused(409, why)),
+                Err(error) => return Err(failed(error)),
+            };
+            // What the satellite held before stays until it uses this one
+            // (`link_confirm`), so a join it cannot finish costs it nothing.
+            self.link_sessions.add(
+                token.hash(),
+                Peer {
+                    server: asked.server_id.into(),
+                    session,
+                    grant,
+                },
+            );
+            self.linked_server_called(asked.server_id.into());
+            info!(satellite = %asked.server_id, name = %name, "a satellite joined");
+            Ok(LinkGranted {
+                token: SecretString::new(token.expose()),
+                library_id: meta.library_id.into(),
+                epoch: meta.hub_epoch,
+            })
         })
     }
 

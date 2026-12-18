@@ -133,7 +133,6 @@ mod enabled {
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 
     use super::*;
-    use crate::backup::Backups;
     use crate::dispatch::calls::job_for;
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
@@ -530,9 +529,8 @@ mod enabled {
                     self.blocking_stores(move |core, stores| {
                         // The account in `library.db` and the session in
                         // `server.db`: a backup waits for both.
-                        let _both = core.backups().map(Backups::writing_both);
-                        core.library(stores, |library| {
-                            keep_session(stores.server(), library, &account, client, command)
+                        core.writing_both_in(stores, |server, library| {
+                            keep_session(server, library, &account, client, command)
                                 .map_err(refused)
                         })
                     })
