@@ -1769,13 +1769,9 @@ impl LibraryStore {
                 // copy of the values it carried, so one with an error code this
                 // server does not know is kept as well.
                 let known_codes = serde_json::to_string(SyncActionErrorCode::WORDS)?;
-                // Prune non-done rows from earlier runs first while all `done`
-                // rows remain visible so a settled retry `Add` from an earlier
-                // cut-off run retires its consumed `OldGone` `replace` carry
-                // before the `done` row itself is pruned.
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
-                     WHERE device_id = ?1 AND run_id <> ?2 AND state NOT IN ('issued', 'done')
+                     WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'
                        AND NOT (state = 'conflict'
                                 AND EXISTS (SELECT 1 FROM device_object so
                                             WHERE so.id = earlier.object_id
@@ -1817,18 +1813,40 @@ impl LibraryStore {
                                            OR (earlier.kind = 'add'
                                                AND later.kind = 'add'
                                                AND later.state = 'failed'
-                                               AND later.issued_at_ms IS NOT NULL))))",
-                    params![target, row, known_codes],
-                )?;
-                connection.execute(
-                    "DELETE FROM sync_action AS earlier
-                     WHERE device_id = ?1 AND run_id <> ?2 AND state = 'done'
+                                               AND later.issued_at_ms IS NOT NULL))))
                        AND NOT (earlier.carry_play_count IS NOT NULL
-                                AND earlier.kind = 'replace'
-                                AND EXISTS (SELECT 1 FROM device_object so
-                                            WHERE so.id = earlier.object_id
-                                              AND so.ended_at_ms IS NULL))",
-                    params![target, row],
+                                AND earlier.state = 'done'
+                                AND ((earlier.kind = 'replace'
+                                      AND EXISTS (SELECT 1 FROM device_object so
+                                                  WHERE so.id = earlier.object_id
+                                                    AND so.ended_at_ms IS NULL))
+                                     OR (earlier.kind IN ('replace', 'add')
+                                         AND earlier.object_key IS NOT NULL
+                                         AND EXISTS (
+                                             SELECT 1 FROM sync_run sr
+                                             JOIN device_epoch se
+                                               ON se.id = sr.epoch_id AND se.ended_at_ms IS NULL
+                                             JOIN device_object so_new
+                                               ON so_new.device_id = earlier.device_id
+                                              AND so_new.epoch_id = sr.epoch_id
+                                              AND so_new.object_key = earlier.object_key
+                                              AND so_new.ended_at_ms IS NULL
+                                             WHERE sr.id = earlier.run_id
+                                               AND NOT EXISTS (
+                                                   SELECT 1 FROM device_counter_snapshot dcs
+                                                   WHERE dcs.device_object_id = so_new.id))
+                                         AND NOT EXISTS (
+                                             SELECT 1 FROM sync_action later
+                                             JOIN sync_run sr_later ON sr_later.id = later.run_id
+                                             JOIN sync_run sr_earlier
+                                               ON sr_earlier.id = earlier.run_id
+                                             WHERE later.device_id = ?1
+                                               AND later.id > earlier.id
+                                               AND sr_later.epoch_id = sr_earlier.epoch_id
+                                               AND later.object_key = earlier.object_key
+                                               AND later.kind IN ('add', 'replace', 'remove')
+                                               AND later.state = 'done'))))",
+                    params![target, row, known_codes],
                 )?;
             }
             Ok(String::new())

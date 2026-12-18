@@ -236,7 +236,6 @@ ritornel_store::sql_row! {
     struct AncestorObject {
         id: i64 = "o.id",
         epoch_id: i64 = "o.epoch_id",
-        source_item_id: i64 = "o.source_item_id",
         object_key: String = "o.object_key",
         written_at_ms: i64 = "o.written_at_ms",
         last_observed_at_ms: Option<i64> = "o.last_observed_at_ms",
@@ -247,7 +246,7 @@ ritornel_store::sql_row! {
 }
 
 struct InheritedPredecessor {
-    predecessor: AncestorObject,
+    predecessor_key: String,
     baseline: PreviousSnapshot,
     carried: PreviousSnapshot,
 }
@@ -283,6 +282,57 @@ fn object_has_read_snapshot_after(
         .query_row((object_id, endpoint_id, after_snapshot_id), |row| {
             row.get(0)
         })?)
+}
+
+fn isolated_action_carry(
+    connection: &Connection,
+    target_row: i64,
+    epoch_id: i64,
+    object_key: &str,
+) -> Result<Option<(u32, u16)>, Error> {
+    struct Row {
+        kind: String,
+        reason: String,
+        choice: Option<String>,
+        plays: Option<i64>,
+        rating: Option<i64>,
+    }
+    let row: Option<Row> = connection
+        .prepare_cached(
+            "SELECT sa.kind, sa.reason, sa.choice,
+                    sa.carry_play_count, sa.carry_raw_device_rating
+             FROM sync_action sa
+             JOIN sync_run sr ON sr.id = sa.run_id
+             WHERE sa.device_id = ?1
+               AND sr.epoch_id = ?2
+               AND sa.object_key = ?3
+               AND sa.kind IN ('add', 'replace')
+               AND sa.state = 'done'
+             ORDER BY sa.id DESC LIMIT 1",
+        )?
+        .query_row((target_row, epoch_id, object_key), |row| {
+            Ok(Row {
+                kind: row.get("kind")?,
+                reason: row.get("reason")?,
+                choice: row.get("choice")?,
+                plays: row.get("carry_play_count")?,
+                rating: row.get("carry_raw_device_rating")?,
+            })
+        })
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let is_isolated_carry = row.kind == "add"
+        || row.reason == "changed_on_device"
+        || row.choice.as_deref() == Some("keep_library");
+    if !is_isolated_carry {
+        return Ok(None);
+    }
+    Ok(row
+        .plays
+        .and_then(|p| u32::try_from(p).ok())
+        .zip(row.rating.and_then(|r| u16::try_from(r).ok())))
 }
 
 fn replace_action_carry(
@@ -390,7 +440,7 @@ fn unread_predecessor_baseline(
                     base.at_ms = base.at_ms.max(written.snapshot.at_ms);
                 }
                 return Ok(Some(InheritedPredecessor {
-                    predecessor: prev,
+                    predecessor_key: prev.object_key,
                     baseline: base,
                     carried: written.snapshot,
                 }));
@@ -644,6 +694,7 @@ struct ChangedEntry<'a> {
     previous: Option<PreviousSnapshot>,
     backfill_written: Option<PreviousSnapshot>,
     pending_inherited: Option<InheritedPredecessor>,
+    add_carried_love: bool,
     live: LiveObject,
 }
 
@@ -746,7 +797,7 @@ impl ToIngest {
                     self.record_snapshot(batch.write, batch.endpoint, batch.read_id, entry)?;
                 self.record_deltas(&mut batch, snapshot_id, entry)?;
                 if let Some(inherited) = &entry.pending_inherited {
-                    self.record_inherited_deltas(&mut batch, snapshot_id, inherited)?;
+                    self.record_inherited_deltas(&mut batch, snapshot_id, entry, inherited)?;
                 }
             }
 
@@ -863,15 +914,16 @@ impl ToIngest {
         for (object_key, play_count, rating, live) in live_entries {
             let direct =
                 previous_snapshot_stored(connection, endpoint, live.epoch_id, object_key, live.id)?;
-            let resolved = match direct {
+            let (resolved, written_carry_rev) = match direct {
                 Some(stored) if stored.is_read => {
-                    let pending_inherited = match earliest_written_snapshot(
+                    let written = earliest_written_snapshot(
                         connection,
                         endpoint,
                         live.epoch_id,
                         object_key,
                         live.id,
-                    )? {
+                    )?;
+                    let pending_inherited = match written {
                         Some(written) => unread_predecessor_baseline(
                             connection,
                             endpoint,
@@ -883,12 +935,21 @@ impl ToIngest {
                         )?,
                         None => None,
                     };
-                    ResolvedBaseline {
-                        previous: Some(stored.snapshot),
-                        must_snapshot: pending_inherited.is_some(),
-                        backfill_written: None,
-                        pending_inherited,
-                    }
+                    let written_carry_rev = written
+                        .filter(|w| {
+                            self.heart_rating
+                                .is_some_and(|h| w.snapshot.rating == h.get())
+                        })
+                        .map(|w| w.rev);
+                    (
+                        ResolvedBaseline {
+                            previous: Some(stored.snapshot),
+                            must_snapshot: pending_inherited.is_some(),
+                            backfill_written: None,
+                            pending_inherited,
+                        },
+                        written_carry_rev,
+                    )
                 }
                 Some(stored) => {
                     let inherited = unread_predecessor_baseline(
@@ -900,23 +961,68 @@ impl ToIngest {
                         stored,
                         stored.rev,
                     )?;
-                    ResolvedBaseline {
-                        previous: Some(inherited.map_or(stored.snapshot, |inh| inh.baseline)),
-                        must_snapshot: false,
-                        backfill_written: None,
-                        pending_inherited: None,
-                    }
+                    let written_carry_rev = (inherited.is_none()
+                        && self
+                            .heart_rating
+                            .is_some_and(|h| stored.snapshot.rating == h.get()))
+                    .then_some(stored.rev);
+                    (
+                        ResolvedBaseline {
+                            previous: Some(inherited.map_or(stored.snapshot, |inh| inh.baseline)),
+                            must_snapshot: false,
+                            backfill_written: None,
+                            pending_inherited: None,
+                        },
+                        written_carry_rev,
+                    )
                 }
-                None => unseeded_predecessor_baseline(
-                    connection,
-                    target.row,
-                    endpoint,
-                    live,
-                    (object_key, play_count, rating),
-                    &present_counters,
-                )?,
+                None => {
+                    let resolved = unseeded_predecessor_baseline(
+                        connection,
+                        target.row,
+                        endpoint,
+                        live,
+                        (object_key, play_count, rating),
+                        &present_counters,
+                    )?;
+                    let written_carry_rev = resolved
+                        .previous
+                        .filter(|prev| self.heart_rating.is_some_and(|h| prev.rating == h.get()))
+                        .map(|_| 0);
+                    (resolved, written_carry_rev)
+                }
+            };
+            // If an `old_remains` replacement carried a heart while its live
+            // predecessor is now observed unhearted, record the carried love
+            // unless the lineage already holds a love or a clear since write.
+            let add_carried_love = match (self.heart_rating, written_carry_rev) {
+                (Some(heart_rating), Some(after_rev))
+                    if rating == heart_rating.get()
+                        && resolved.pending_inherited.is_none()
+                        && resolved
+                            .previous
+                            .is_some_and(|prev| prev.rating == heart_rating.get())
+                        && live.replaces_object_id.is_some()
+                        && has_unhearted_live_predecessor(
+                            connection,
+                            live,
+                            heart_rating.get(),
+                            &present_counters,
+                        )? =>
+                {
+                    !lineage_has_love_or_clear_after(
+                        connection,
+                        target,
+                        endpoint,
+                        &live,
+                        heart_rating,
+                        after_rev,
+                    )?
+                }
+                _ => false,
             };
             let unchanged = !resolved.must_snapshot
+                && !add_carried_love
                 && resolved
                     .previous
                     .is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
@@ -928,6 +1034,7 @@ impl ToIngest {
                     previous: resolved.previous,
                     backfill_written: resolved.backfill_written,
                     pending_inherited: resolved.pending_inherited,
+                    add_carried_love,
                     live,
                 });
             }
@@ -1006,10 +1113,52 @@ impl ToIngest {
             .max(entry.live.last_observed_at_ms.unwrap_or(i64::MIN)),
         };
         let not_before_ms = baseline_at.min(self.read_at_ms);
-        let not_after_ms = self.read_at_ms;
-        for offset in 0..delta {
-            let ordinal = prev_count.saturating_add(offset);
-            let ext_key = source_key(batch.read_id, entry.object_key, ordinal);
+        self.insert_counter_observations(
+            batch,
+            snapshot_id,
+            entry,
+            entry.object_key,
+            prev_count..prev_count.saturating_add(delta),
+            (not_before_ms, self.read_at_ms),
+        )
+    }
+
+    fn record_inherited_deltas(
+        &self,
+        batch: &mut IngestBatch<'_, '_>,
+        snapshot_id: i64,
+        entry: &ChangedEntry<'_>,
+        inherited: &InheritedPredecessor,
+    ) -> Result<(), Error> {
+        let prev_count = inherited.baseline.play_count;
+        let carried_count = inherited.carried.play_count;
+        let delta = carried_count.saturating_sub(prev_count);
+        if delta == 0 || delta > MAX_PLAUSIBLE_DELTA {
+            return Ok(());
+        }
+        let not_before_ms = inherited.baseline.at_ms.min(self.read_at_ms);
+        self.insert_counter_observations(
+            batch,
+            snapshot_id,
+            entry,
+            &inherited.predecessor_key,
+            prev_count..prev_count.saturating_add(delta),
+            (not_before_ms, self.read_at_ms),
+        )
+    }
+
+    fn insert_counter_observations(
+        &self,
+        batch: &mut IngestBatch<'_, '_>,
+        snapshot_id: i64,
+        entry: &ChangedEntry<'_>,
+        ext_key_object: &str,
+        ordinals: std::ops::Range<u32>,
+        (not_before_ms, not_after_ms): (i64, i64),
+    ) -> Result<(), Error> {
+        let connection = batch.write.connection();
+        for ordinal in ordinals {
+            let ext_key = source_key(batch.read_id, ext_key_object, ordinal);
             let obs_id = crate::history_store::obs_uuid(connection, batch.endpoint, &ext_key)?;
             let record = serde_json::to_string(&CounterRecord {
                 device_read_id: batch.read_id,
@@ -1044,65 +1193,6 @@ impl ToIngest {
                     RECORD_VERSION,
                     record,
                 ])?;
-            let observation_id = connection.last_insert_rowid();
-            batch.observations.insert(observation_id);
-            batch.done.plays += 1;
-        }
-        Ok(())
-    }
-
-    fn record_inherited_deltas(
-        &self,
-        batch: &mut IngestBatch<'_, '_>,
-        snapshot_id: i64,
-        inherited: &InheritedPredecessor,
-    ) -> Result<(), Error> {
-        let prev_count = inherited.baseline.play_count;
-        let carried_count = inherited.carried.play_count;
-        let delta = carried_count.saturating_sub(prev_count);
-        if delta == 0 || delta > MAX_PLAUSIBLE_DELTA {
-            return Ok(());
-        }
-        let connection = batch.write.connection();
-        let not_before_ms = inherited.baseline.at_ms.min(self.read_at_ms);
-        let not_after_ms = self.read_at_ms;
-        for offset in 0..delta {
-            let ordinal = prev_count.saturating_add(offset);
-            let ext_key = source_key(batch.read_id, &inherited.predecessor.object_key, ordinal);
-            let obs_id = crate::history_store::obs_uuid(connection, batch.endpoint, &ext_key)?;
-            let record = serde_json::to_string(&CounterRecord {
-                device_read_id: batch.read_id,
-                device_counter_snapshot_id: snapshot_id,
-                object_key: inherited.predecessor.object_key.clone(),
-                play_ordinal: ordinal.into(),
-                play_count: carried_count.into(),
-                raw_device_rating: inherited.carried.rating.into(),
-                not_before_at_ms: not_before_ms,
-                not_after_at_ms: not_after_ms,
-            })?;
-            connection
-                .prepare_cached(
-                    "INSERT INTO history_observation
-                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_ms, received_at_ms, zone_basis, device_read_id,
-                        device_object_id, ingested_at_revision, record_version, record, rev)
-                     VALUES (?1, ?2, ?3, 'device_counter', ?4, ?5, ?6, ?7, 'none', ?8, ?9,
-                             ?10, ?11, ?12, ?10)",
-                )?
-                .execute(params![
-                    obs_id,
-                    batch.endpoint,
-                    ext_key,
-                    inherited.predecessor.source_item_id,
-                    batch.target.listener,
-                    self.read_at_ms,
-                    batch.write.now_ms(),
-                    batch.read_id,
-                    inherited.predecessor.id,
-                    batch.write.rev(),
-                    RECORD_VERSION,
-                    record,
-                ])?;
             batch.observations.insert(connection.last_insert_rowid());
             batch.done.plays += 1;
         }
@@ -1123,19 +1213,10 @@ impl ToIngest {
         let inherited_add = entry.pending_inherited.as_ref().is_some_and(|inh| {
             inh.baseline.rating != heart && inh.carried.rating == heart && entry.rating == heart
         });
-        if !direct_add && !inherited_add {
+        if !direct_add && !inherited_add && !entry.add_carried_love {
             return Ok(());
         }
-        let item_id = if direct_add {
-            entry.live.source_item_id
-        } else {
-            entry
-                .pending_inherited
-                .as_ref()
-                .map_or(entry.live.source_item_id, |inh| {
-                    inh.predecessor.source_item_id
-                })
-        };
+        let item_id = entry.live.source_item_id;
         batch
             .write
             .connection()
@@ -1175,9 +1256,10 @@ impl ToIngest {
         let prev_count = entry.previous.map_or(0, |prev| prev.play_count);
         let prev_rating = entry.previous.map_or(0, |prev| prev.rating);
         let direct_clear = prev_rating == heart && entry.rating != heart;
-        let inherited_clear = entry.pending_inherited.as_ref().is_some_and(|inh| {
-            inh.baseline.rating == heart && inh.carried.rating != heart && entry.rating != heart
-        });
+        let inherited_clear = entry
+            .pending_inherited
+            .as_ref()
+            .is_some_and(|inh| inh.baseline.rating == heart && entry.rating != heart);
         if !direct_clear && !inherited_clear {
             return Ok(());
         }
@@ -1238,6 +1320,18 @@ fn unseeded_predecessor_baseline(
     let mut child_key = object_key.to_owned();
     let mut child_written_at_ms = live.written_at_ms;
     let mut next_id = live.replaces_object_id;
+    if next_id.is_none()
+        && let Some((plays, carried_rating)) =
+            isolated_action_carry(connection, target_row, live.epoch_id, object_key)?
+    {
+        return Ok(carried(
+            plays,
+            carried_rating,
+            live.written_at_ms,
+            true,
+            false,
+        ));
+    }
     while let Some(prev_id) = next_id {
         if prev_id >= cur_id {
             break;
@@ -1293,12 +1387,13 @@ fn unseeded_predecessor_baseline(
                 &prev.object_key,
                 prev.id,
             )? {
-                return Ok(ResolvedBaseline {
-                    previous: Some(prev_snap),
-                    must_snapshot: true,
-                    backfill_written: None,
-                    pending_inherited: None,
-                });
+                return Ok(carried(
+                    prev_snap.play_count.min(play_count),
+                    prev_snap.rating,
+                    prev_snap.at_ms,
+                    true,
+                    false,
+                ));
             }
             return Ok(empty);
         }
@@ -1311,6 +1406,68 @@ fn unseeded_predecessor_baseline(
         }
     }
     Ok(empty)
+}
+
+fn has_unhearted_live_predecessor(
+    connection: &Connection,
+    live: LiveObject,
+    heart: u16,
+    present_counters: &BTreeMap<i64, (u32, u16)>,
+) -> Result<bool, Error> {
+    let mut cur_id = live.id;
+    let mut next_id = live.replaces_object_id;
+    while let Some(prev_id) = next_id {
+        if prev_id >= cur_id {
+            break;
+        }
+        cur_id = prev_id;
+        let Some(prev) = ancestor_object(connection, live.epoch_id, prev_id)? else {
+            break;
+        };
+        if prev.end_reason.is_none() {
+            return Ok(present_counters
+                .get(&prev.id)
+                .is_some_and(|&(_, prev_rating)| prev_rating != heart));
+        }
+        if prev.end_reason.as_deref() == Some("replaced") {
+            next_id = prev.replaces_object_id;
+        } else {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+fn lineage_has_love_or_clear_after(
+    connection: &Connection,
+    target: &Target,
+    endpoint: i64,
+    live: &LiveObject,
+    heart_rating: NonZeroU16,
+    after_rev: i64,
+) -> Result<bool, Error> {
+    let lineage = love_lineage_items(connection, target.row, endpoint, live, heart_rating)?;
+    for item_id in lineage {
+        let latest: Option<(bool, i64)> = connection
+            .prepare_cached(
+                "SELECT cleared, rev FROM listener_rating
+                 WHERE listener_id = ?1
+                   AND endpoint_id = ?2
+                   AND kind = 'love'
+                   AND source_item_id = ?3
+                 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row(params![target.listener, endpoint, item_id], |row| {
+                Ok((row.get("cleared")?, row.get("rev")?))
+            })
+            .optional()?;
+        if let Some((cleared, rev)) = latest
+            && (!cleared || rev > after_rev)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Collects `live.source_item_id` plus any predecessor `source_item_id` in

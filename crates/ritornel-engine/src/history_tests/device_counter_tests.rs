@@ -3261,6 +3261,30 @@ fn partial_read_recovers_inherited_plays_and_love_when_old_copy_closes() {
         at.clock.set(T0 + 5 * HOUR);
         let again = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
         assert_eq!((again.plays, again.loves), (0, 0));
+
+        // Exported observations for the recovery read match the replacement's
+        // object key and snapshot counters consistently.
+        let out = Scratch::new();
+        let exported = at
+            .library
+            .history()
+            .export_record(out.path(), T0 + 5 * HOUR)
+            .unwrap();
+        assert_eq!(exported.plays, 6);
+        let new_key = ObjectKey::Persistent(NEW).to_storage();
+        let obs_text = std::fs::read_to_string(out.path().join("observations.jsonl")).unwrap();
+        let recovered_obs: Vec<serde_json::Value> = obs_text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|v| v["capturedAtMs"] == T0 + 4 * HOUR)
+            .collect();
+        assert_eq!(recovered_obs.len(), 3);
+        for obs in recovered_obs {
+            assert_eq!(obs["deviceCounter"]["objectKey"], new_key);
+            assert_eq!(obs["deviceCounter"]["file"]["objectKey"], new_key);
+            assert_eq!(obs["deviceCounter"]["playCount"], 6);
+            assert_eq!(obs["deviceCounter"]["rawDeviceRating"], TEST_HEART_RATING);
+        }
     }
 
     // Variant 2: first-ever enable (no endpoint before resume), B advances to
@@ -3749,5 +3773,219 @@ fn divergent_hearts_on_coexisting_copies_are_order_independent() {
         let done = at.ingest(&[counters(old_key, 2, 0), counters(new_key, 2, 0)]);
         assert_eq!((done.plays, done.loves), (0, 1));
         assert!(!at.is_loved(), "old={old_key:#x} new={new_key:#x}");
+
+        // Inverse divergent-heart direction: A unhearted, B stays hearted.
+        // Regardless of key order, the carried heart on B must be recorded.
+        let at = rig();
+        let old = at.sync_add(1, true, old_key, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(old_key, 2, 0)]).plays, 2);
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (new_key, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let done = at.ingest(&[
+            counters(old_key, 5, 0),
+            counters(new_key, 5, TEST_HEART_RATING),
+        ]);
+        assert_eq!(
+            (done.plays, done.loves),
+            (3, 1),
+            "old={old_key:#x} new={new_key:#x}"
+        );
+        assert!(at.is_loved(), "old={old_key:#x} new={new_key:#x}");
+
+        // Subsequent idle read stays silent and keeps the love; unhearting B
+        // afterward clears the love cleanly.
+        at.clock.set(T0 + 4 * HOUR);
+        let idle = at.ingest(&[
+            counters(old_key, 5, 0),
+            counters(new_key, 5, TEST_HEART_RATING),
+        ]);
+        assert_eq!((idle.plays, idle.loves), (0, 0));
+        at.clock.set(T0 + 5 * HOUR);
+        let cleared = at.ingest(&[counters(old_key, 5, 0), counters(new_key, 5, 0)]);
+        assert_eq!((cleared.plays, cleared.loves), (0, 1));
+        assert!(!at.is_loved(), "old={old_key:#x} new={new_key:#x}");
     }
+}
+
+#[test]
+fn conflict_override_before_first_enable_does_not_import_unverified_counters() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    const OTHER: u128 = 0x3333_0001;
+
+    // Variant 1: completed changed_on_device replace before any endpoint exists.
+    {
+        let at = rig();
+        at.set_read_plays(false);
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.sync_replace_with_reason(
+            2,
+            (old, Reason::ChangedOnDevice),
+            at.first(),
+            (NEW, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            false,
+        );
+        // An unrelated run completing must not prune the carried baseline before
+        // first enable snapshots NEW.
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_add_item(3, false, at.second(), OTHER, [0xb1; 32], None);
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let first = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!((first.plays, first.loves), (0, 0));
+        assert!(!at.is_loved());
+        assert_eq!(at.recording_plays(), 0);
+
+        at.clock.set(T0 + 4 * HOUR);
+        let next = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((next.plays, next.loves), (1, 0));
+        assert!(!at.is_loved());
+    }
+
+    // Variant 2: OldGone changed_on_device replace completed via retry Add
+    // before any endpoint exists.
+    {
+        let at = rig();
+        at.set_read_plays(false);
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        let replace = at.replace_action(2, old, at.first(), Reason::ChangedOnDevice, [0xa2; 32]);
+        at.issue_and_cut_off(2, replace, Some((5, TEST_HEART_RATING)));
+        let doubts = at
+            .library
+            .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+            .unwrap();
+        at.library
+            .sync_settle(
+                at.target,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![DoubtFound {
+                    row: doubts[0].row,
+                    new: None,
+                    metadata_unverified: false,
+                    old: None,
+                }],
+            )
+            .unwrap();
+
+        at.clock.set(T0 + 2 * HOUR);
+        let carry = at
+            .library
+            .pending_replace_carry(at.target, at.appearance_pid)
+            .unwrap();
+        assert_eq!(carry, Some((5, TEST_HEART_RATING)));
+        at.sync_add_item(3, false, at.first(), NEW, [0xa2; 32], carry);
+        at.clock.set(T0 + 3 * HOUR);
+        at.sync_add_item(4, false, at.second(), OTHER, [0xb1; 32], None);
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 4 * HOUR);
+        let first = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!((first.plays, first.loves), (0, 0));
+        assert!(!at.is_loved());
+
+        at.clock.set(T0 + 5 * HOUR);
+        let next = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((next.plays, next.loves), (1, 0));
+    }
+}
+
+#[test]
+fn deferred_unheart_clears_after_partial_read_once_missing_predecessor_closes() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    let initial = at.ingest(&[counters(OLD, 2, TEST_HEART_RATING)]);
+    assert_eq!((initial.plays, initial.loves), (2, 1));
+    assert!(at.is_loved());
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_replace_settled(
+        2,
+        old,
+        at.first(),
+        (NEW, [0xa2; 32]),
+        Some((5, TEST_HEART_RATING)),
+        true,
+    );
+
+    // Partial read sees only unhearted NEW at (6, 0) while OLD is still open
+    // and unobserved, so OLD protects the love during this read.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let partial = at.ingest(&[counters(NEW, 6, 0)]);
+    assert_eq!((partial.plays, partial.loves), (1, 0));
+    assert!(at.is_loved());
+
+    // Once OLD is confirmed missing, the next read of unchanged NEW recovers
+    // OLD's 3 plays AND clears the deferred love.
+    at.clock.set(T0 + 4 * HOUR);
+    at.close_object(old, EndReason::Missing);
+    let recovered = at.ingest(&[counters(NEW, 6, 0)]);
+    assert_eq!((recovered.plays, recovered.loves), (3, 1));
+    assert!(!at.is_loved());
+    assert_eq!(at.recording_plays(), 6);
+
+    at.clock.set(T0 + 5 * HOUR);
+    let idle = at.ingest(&[counters(NEW, 6, 0)]);
+    assert_eq!((idle.plays, idle.loves), (0, 0));
+    assert!(!at.is_loved());
+}
+
+#[test]
+fn first_enable_partial_read_of_old_copy_preserves_new_copy_play_after_cleanup() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    const OTHER: u128 = 0x3333_0001;
+    let at = rig();
+    at.set_read_plays(false);
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(2, old, at.first(), (NEW, [0xa2; 32]), Some((5, 0)), true);
+
+    // Partial first read observes only OLD at 6 (creating endpoint and
+    // snapshotting OLD; NEW still has no snapshot).
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let read_old = at.ingest(&[counters(OLD, 6, 0)]);
+    assert_eq!((read_old.plays, read_old.loves), (6, 0));
+
+    // Disable reads, remove OLD, and complete an unrelated sync run; cleanup
+    // must keep the done Replace carry while live NEW has no snapshot yet.
+    at.set_read_plays(false);
+    at.clock.set(T0 + 3 * HOUR);
+    at.close_object(old, EndReason::Removed);
+    at.sync_add_item(3, false, at.second(), OTHER, [0xb1; 32], None);
+
+    // Re-enable reads and observe NEW at 6: compares against carried 5 and
+    // records NEW's independent play (total 7).
+    at.set_read_plays(true);
+    at.clock.set(T0 + 4 * HOUR);
+    let read_new = at.ingest(&[counters(NEW, 6, 0)]);
+    assert_eq!((read_new.plays, read_new.loves), (1, 0));
+    assert_eq!(at.recording_plays(), 7);
+
+    at.clock.set(T0 + 5 * HOUR);
+    let idle = at.ingest(&[counters(NEW, 6, 0)]);
+    assert_eq!((idle.plays, idle.loves), (0, 0));
 }

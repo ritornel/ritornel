@@ -1927,7 +1927,7 @@ impl InDoubt {
                             appearance,
                             Some(self.row),
                         )?
-                        .and_then(|pending| pending.object_id.filter(|_| pending.trust_predecessor))
+                        .and_then(|pending| pending.object_id)
                     }
                     _ => self.object.filter(|_| !overrules_conflict),
                 };
@@ -1991,7 +1991,6 @@ impl InDoubt {
 struct PendingReplace {
     carry: (u32, u16),
     object_id: Option<i64>,
-    trust_predecessor: bool,
 }
 
 /// Resolves any pending delete-first `OldGone` replace carry and deleted
@@ -2086,8 +2085,7 @@ fn pending_replace_state(
                 row.reason != "changed_on_device" && row.choice.as_deref() != Some("keep_library");
             return Ok(Some(PendingReplace {
                 carry,
-                object_id: row.object_id,
-                trust_predecessor: trust,
+                object_id: row.object_id.filter(|_| trust),
             }));
         }
         break;
@@ -2095,7 +2093,6 @@ fn pending_replace_state(
     Ok(failed_add_carry.map(|carry| PendingReplace {
         carry,
         object_id: None,
-        trust_predecessor: true,
     }))
 }
 
