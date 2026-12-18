@@ -2304,13 +2304,13 @@ impl Core {
                 })
             }
             MethodId::LinkManage => {
-                self.run_stored::<methods::LinkManage>(external, params, |stores, params| {
-                    self.link_manage(stores, session, &params)
+                self.run_with_handles::<methods::LinkManage>(external, params, |handles, params| {
+                    self.link_manage(handles, session, &params)
                 })
             }
             MethodId::LinkStatusCall => {
                 self.run_stored::<methods::LinkStatusCall>(external, params, |stores, _| {
-                    self.link_status(stores)
+                    self.link_status(stores.server())
                 })
             }
             MethodId::LinkTracksCall => {
@@ -2490,6 +2490,26 @@ impl Core {
             let (handles, slot) = self.player_target(external)?;
             work(self, &handles, &slot, &params)
         })
+    }
+
+    /// Clones active store handles under a brief read lock, releasing
+    /// `Core.stores` and `Core.topology` before running slow network or disk
+    /// work for one typed method.
+    fn run_with_handles<M: Method>(
+        &self,
+        external: Option<Id>,
+        params: Option<Value>,
+        work: impl FnOnce(&StoreHandles, M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
+        let handles = self
+            .store_handles()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        if let Some(id) = external
+            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
+        {
+            return answer;
+        }
+        run::<M>(params, |params| work(&handles, params))
     }
 
     /// Acquires the stores lock (which shutdown waits on) and runs `work` for
@@ -3215,6 +3235,78 @@ mod tests {
         assert!(is_slow_call(methods::LastfmSignInFinish::NAME));
         assert!(is_slow_call(methods::LinkManage::NAME));
         assert!(is_slow_call(methods::PlayersListCall::NAME));
+    }
+
+    #[test]
+    fn link_manage_does_not_hold_stores_read_lock_across_network() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().to_path_buf()).unwrap();
+        let store = Arc::new(
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap(),
+        );
+        let (identity, issued) = store.ensure_identity("Test").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let invite = ritornel_contract::InviteLink {
+            hub: Id::from_bytes([0x5a; 16]).into(),
+            key: [0x22; 32],
+            secret: [0x33; 32],
+            routes: vec![addr.to_string()],
+        }
+        .to_string();
+        let join_core = Arc::clone(&core);
+        let join_session = Arc::clone(&session);
+        let join_worker = std::thread::spawn(move || {
+            let params = serde_json::to_value(ritornel_contract::LinkManageParams::Join {
+                command_id: CommandId::from(Id::from_bytes([0x5b; 16])),
+                link: ritornel_contract::SecretUrl::new(invite),
+            })
+            .unwrap();
+            call(
+                &join_core,
+                &join_session,
+                methods::LinkManage::NAME,
+                Some(params),
+            )
+        });
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("link.manage did not dial the hub route");
+        let write_guard = core.stores.try_write();
+        assert!(
+            write_guard.is_ok(),
+            "Core.stores read lock must not be held while link.manage waits on network I/O"
+        );
+        drop(write_guard);
+        let _ = release_tx.send(());
+        let _ = join_worker.join();
+        let _ = peer.join();
     }
 
     #[test]
@@ -5238,7 +5330,8 @@ mod tests {
         let topics = json!({ "topics": ["playback"] });
         call(&core, &session, "events.subscribe", Some(topics)).unwrap();
 
-        let left = core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())));
+        let left = core
+            .with_stores(|s| core.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(())));
         assert!(left.unwrap().is_err());
 
         let said = playback_said(&session);
