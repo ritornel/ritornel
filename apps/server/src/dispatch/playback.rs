@@ -1833,6 +1833,12 @@ impl Core {
         on: &Slot,
         params: &PlaybackJumpParams,
     ) -> Result<PlaybackChanged, RpcError> {
+        if let Some(answer) =
+            self.precheck_player::<PlaybackJump>(handles, on, params.command_id.into(), params)?
+        {
+            return Ok(answer);
+        }
+        self.ensure_satellite_listener(handles)?;
         let entry = params.entry_id;
         self.command::<PlaybackJump>(
             handles,

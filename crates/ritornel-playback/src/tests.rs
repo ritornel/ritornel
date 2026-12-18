@@ -7457,6 +7457,404 @@ fn failed_auto_advance_keeps_auto_advance_start_reason() {
     );
 }
 
+#[test]
+fn jump_resolves_listener_after_library_creation() {
+    let clock = Arc::new(FixedClock::at(T0));
+    let hub_clock = Arc::new(FixedClock::at(T0));
+    let keeper = Arc::new(FixedTimekeeper::new(1_000_000, Some("America/New_York")));
+    let entropy = Arc::new(CountingEntropy::default());
+    let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (identity, _) = server.ensure_identity("desk").unwrap();
+    let fake = Fake::default();
+    fake.clocked(keeper.clone());
+    let run = id(0xb1);
+    let (mut player, crashed) = Player::restore(
+        setup(&identity, run, &clock, &keeper, &entropy),
+        fake.renderer(),
+        &server,
+        None,
+    )
+    .unwrap();
+    assert!(crashed.is_empty());
+
+    let (library, _) = LibraryStore::create_in_memory(
+        &identity,
+        WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        },
+        |_| String::new(),
+        hub_clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    server.claim_library(library.library_id()).unwrap();
+    server.add_root("music", ROOT).unwrap();
+    let (tracks, _) = catalog(&library, identity.server_id, &ALBUM);
+    for track in &ALBUM {
+        fake.track(
+            format!("{ROOT}/{}", track.file),
+            u64::try_from(track.length_ms).unwrap(),
+        );
+    }
+
+    let add_req = Request {
+        command: Command {
+            id: id(1),
+            fingerprint: Fingerprint::of("queue.edit", &[1]),
+        },
+        method: "queue.edit",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    player
+        .add(
+            add_req,
+            None,
+            super::AddTracks {
+                known: false,
+                tracks: vec![tracks[0], tracks[1]],
+                place: super::Place::End,
+                context: (ContextKind::Manual, None),
+                actor: server.local_session().unwrap(),
+                play_if_empty: false,
+            },
+            &server,
+            Some(&library),
+        )
+        .unwrap();
+    assert_eq!(player.status(), Status::Stopped);
+    let entries = player.window(super::Order::Queue, 0, usize::MAX).entries;
+    assert_eq!(entries.len(), 2);
+
+    let jump_req = Request {
+        command: Command {
+            id: id(2),
+            fingerprint: Fingerprint::of("playback.jump", &[2]),
+        },
+        method: "playback.jump",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    let done = player
+        .jump(jump_req, entries[1].0, &server, Some(&library))
+        .unwrap();
+    assert!(!done.replayed);
+    assert_eq!(player.status(), Status::Playing);
+    assert_eq!(
+        player.state().current.as_ref().map(|c| c.entry_id),
+        Some(entries[1].0)
+    );
+    assert_eq!(
+        playback_session(&server, identity.server_id)
+            .unwrap()
+            .listener,
+        library.first_listener().unwrap()
+    );
+}
+
+#[test]
+fn jump_preserves_queue_and_current_entry_when_listener_missing() {
+    struct NoListener<'a>(&'a LibraryStore);
+    impl Catalog for NoListener<'_> {
+        fn track(&self, appearance: Id) -> Result<Option<super::TrackDisplay>, crate::Error> {
+            self.0.track(appearance)
+        }
+        fn tracks(
+            &self,
+            appearances: &[Id],
+        ) -> Result<Vec<Option<super::TrackDisplay>>, crate::Error> {
+            self.0.tracks(appearances)
+        }
+        fn copies(&self, appearance: Id, server: Id) -> Result<Vec<super::Copy>, crate::Error> {
+            self.0.copies(appearance, server)
+        }
+        fn could_not_play(&self, source_item: Id, revision_number: i64) {
+            self.0.could_not_play(source_item, revision_number);
+        }
+        fn first_listener(&self) -> Result<Option<Id>, crate::Error> {
+            Ok(None)
+        }
+        fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, crate::Error> {
+            self.0.unknown_appearance(appearances)
+        }
+        fn said_again(&self, track: &mut super::TrackDisplay) -> Result<(), crate::Error> {
+            self.0.said_again(track)
+        }
+        fn release_tracks(
+            &self,
+            release: Id,
+        ) -> Result<Option<Vec<super::TrackDisplay>>, crate::Error> {
+            self.0.release_tracks(release)
+        }
+    }
+
+    let clock = Arc::new(FixedClock::at(T0));
+    let hub_clock = Arc::new(FixedClock::at(T0));
+    let keeper = Arc::new(FixedTimekeeper::new(1_000_000, Some("America/New_York")));
+    let entropy = Arc::new(CountingEntropy::default());
+    let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (identity, _) = server.ensure_identity("desk").unwrap();
+    let fake = Fake::default();
+    fake.clocked(keeper.clone());
+    let (mut player, _) = Player::restore(
+        setup(&identity, id(0xb2), &clock, &keeper, &entropy),
+        fake.renderer(),
+        &server,
+        None,
+    )
+    .unwrap();
+
+    let (library, _) = LibraryStore::create_in_memory(
+        &identity,
+        WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        },
+        |_| String::new(),
+        hub_clock,
+        entropy,
+    )
+    .unwrap();
+    server.claim_library(library.library_id()).unwrap();
+    server.add_root("music", ROOT).unwrap();
+    let (tracks, _) = catalog(&library, identity.server_id, &ALBUM);
+    for track in &ALBUM {
+        fake.track(
+            format!("{ROOT}/{}", track.file),
+            u64::try_from(track.length_ms).unwrap(),
+        );
+    }
+
+    let add_req = Request {
+        command: Command {
+            id: id(1),
+            fingerprint: Fingerprint::of("queue.edit", &[1]),
+        },
+        method: "queue.edit",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    player
+        .add(
+            add_req,
+            None,
+            super::AddTracks {
+                known: false,
+                tracks: vec![tracks[0], tracks[1]],
+                place: super::Place::End,
+                context: (ContextKind::Manual, None),
+                actor: server.local_session().unwrap(),
+                play_if_empty: false,
+            },
+            &server,
+            Some(&library),
+        )
+        .unwrap();
+    let before_entries = player.window(super::Order::Queue, 0, usize::MAX).entries;
+    let before_state = player.state();
+
+    let jump_req = Request {
+        command: Command {
+            id: id(2),
+            fingerprint: Fingerprint::of("playback.jump", &[2]),
+        },
+        method: "playback.jump",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    let result = player.jump(
+        jump_req,
+        before_entries[1].0,
+        &server,
+        Some(&NoListener(&library)),
+    );
+    assert!(matches!(result, Err(crate::Error::NoLibrary)), "{result:?}");
+    assert_eq!(
+        player.window(super::Order::Queue, 0, usize::MAX).entries,
+        before_entries
+    );
+    assert_eq!(player.state().current, before_state.current);
+    assert_eq!(player.state().status, Status::Stopped);
+    assert_eq!(
+        playback_session(&server, identity.server_id)
+            .unwrap()
+            .listener,
+        None
+    );
+
+    // Jumping to an unknown entry also preserves current and queue.
+    let bad_req = Request {
+        command: Command {
+            id: id(3),
+            fingerprint: Fingerprint::of("playback.jump", &[3]),
+        },
+        method: "playback.jump",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    let missing = player.jump(bad_req, id(0xee), &server, Some(&library));
+    assert!(matches!(missing, Err(crate::Error::NotFound(_))));
+    assert_eq!(player.state().current, before_state.current);
+    assert_eq!(
+        player.window(super::Order::Queue, 0, usize::MAX).entries,
+        before_entries
+    );
+}
+
+#[test]
+fn skip_resolves_listener_while_buffering_handoff() {
+    let mut rig = Rig::new();
+    let (mut player, _) = Player::restore(
+        setup(
+            &rig.identity,
+            id(0xb3),
+            &rig.clock,
+            &rig.keeper,
+            &rig.entropy,
+        ),
+        rig.fake.renderer(),
+        &rig.server,
+        None,
+    )
+    .unwrap();
+    let _ = player.leave_library(&rig.server, None).unwrap();
+
+    let (e0, e1, e2) = (id(0x31), id(0x32), id(0x33));
+    let movement = ritornel_contract::PlaybackMoveParams {
+        command_id: id(0x41).into(),
+        from_player_id: id(0x42).into(),
+        to_player_id: rig.identity.server_id.into(),
+        entry_id: e0.into(),
+    };
+    let snapshot = ritornel_contract::HandoffSnapshot {
+        entries: [
+            (e0, rig.tracks[0]),
+            (e1, rig.tracks[1]),
+            (e2, rig.tracks[2]),
+        ]
+        .into_iter()
+        .map(|(entry_id, track_id)| ritornel_contract::HandoffEntry {
+            entry_id: entry_id.into(),
+            track_id: track_id.into(),
+            shuffle_position: None,
+            context: ritornel_contract::PlayContext::of(
+                ritornel_contract::ContextKind::Manual,
+                None,
+            ),
+        })
+        .collect(),
+        entry_id: e0.into(),
+        position_ms: 0,
+        playing: true,
+        shuffle: false,
+        repeat: ritornel_contract::Repeat::Off,
+        observation_id: None,
+        listener_id: None,
+        queue_revision: 1,
+    };
+    let mut events = Vec::new();
+    player
+        .handoff(
+            ritornel_contract::LinkHandoffParams::Load {
+                movement,
+                handoff_id: id(0x43).into(),
+                snapshot: Some(snapshot),
+            },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(player.status(), Status::Buffering);
+
+    // Skipping before tick resolves the listener instead of failing with NoLibrary.
+    let skip_req = rig.request("playback.skip");
+    player
+        .skip(
+            skip_req,
+            e0,
+            Direction::Next,
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap();
+    assert_eq!(player.status(), Status::Playing);
+    assert_eq!(
+        player.state().current.as_ref().map(|c| c.entry_id),
+        Some(e1)
+    );
+}
+
+#[test]
+fn remove_resolves_listener_while_buffering_handoff() {
+    let mut rig = Rig::new();
+    let (mut player, _) = Player::restore(
+        setup(
+            &rig.identity,
+            id(0xb4),
+            &rig.clock,
+            &rig.keeper,
+            &rig.entropy,
+        ),
+        rig.fake.renderer(),
+        &rig.server,
+        None,
+    )
+    .unwrap();
+    let _ = player.leave_library(&rig.server, None).unwrap();
+
+    let (e0, e1) = (id(0x51), id(0x52));
+    let movement = ritornel_contract::PlaybackMoveParams {
+        command_id: id(0x61).into(),
+        from_player_id: id(0x62).into(),
+        to_player_id: rig.identity.server_id.into(),
+        entry_id: e0.into(),
+    };
+    let snapshot = ritornel_contract::HandoffSnapshot {
+        entries: [(e0, rig.tracks[0]), (e1, rig.tracks[1])]
+            .into_iter()
+            .map(|(entry_id, track_id)| ritornel_contract::HandoffEntry {
+                entry_id: entry_id.into(),
+                track_id: track_id.into(),
+                shuffle_position: None,
+                context: ritornel_contract::PlayContext::of(
+                    ritornel_contract::ContextKind::Manual,
+                    None,
+                ),
+            })
+            .collect(),
+        entry_id: e0.into(),
+        position_ms: 0,
+        playing: true,
+        shuffle: false,
+        repeat: ritornel_contract::Repeat::Off,
+        observation_id: None,
+        listener_id: None,
+        queue_revision: 1,
+    };
+    let mut events = Vec::new();
+    player
+        .handoff(
+            ritornel_contract::LinkHandoffParams::Load {
+                movement,
+                handoff_id: id(0x63).into(),
+                snapshot: Some(snapshot),
+            },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(player.status(), Status::Buffering);
+
+    // Removing the current entry before tick resolves the listener and plays the next.
+    let rem_req = rig.request("queue.edit");
+    player
+        .remove(rem_req, None, &[e0], &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(player.status(), Status::Playing);
+    assert_eq!(
+        player.state().current.as_ref().map(|c| c.entry_id),
+        Some(e1)
+    );
+}
+
 /// What a call said before it failed is said by settling the player.
 mod failed_call_says {
     use super::super::PlayerEvent;

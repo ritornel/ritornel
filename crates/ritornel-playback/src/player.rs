@@ -1967,12 +1967,15 @@ impl Player {
 
     /// Takes the library's first listener as the one listening, if there
     /// is none yet: whoever plays is heard as someone.
-    fn find_listener(&mut self, server: &ServerStore, library: &dyn Catalog) -> Result<(), Error> {
+    pub(super) fn find_listener(
+        &mut self,
+        server: &ServerStore,
+        library: &dyn Catalog,
+    ) -> Result<(), Error> {
         if self.listener.is_none() {
-            self.listener = library.first_listener()?;
-            if let Some(listener) = self.listener {
-                set_listener(server, self.setup.player_id, listener)?;
-            }
+            let listener = library.first_listener()?.ok_or_else(no_library)?;
+            set_listener(server, self.setup.player_id, listener)?;
+            self.listener = Some(listener);
         }
         Ok(())
     }
@@ -2379,20 +2382,25 @@ impl Player {
         let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
             let library = library.ok_or(no_library())?;
-            self.begin_run();
             let before = match self.repeat {
                 Repeat::All => self.queue.before(index).or_else(|| self.queue.last()),
                 Repeat::Off | Repeat::One => self.queue.before(index),
             };
             match (direction, before) {
                 (Direction::Next, _) => {
+                    let target = self.queue.after(index);
+                    let wraps = target.is_none() && self.repeat == Repeat::All;
+                    if (target.is_some() || wraps) && self.status().wants_sound() {
+                        self.find_listener(server, library)?;
+                    }
+                    self.begin_run();
                     self.fetched.clear();
                     self.leave(server, EndReason::Next);
-                    match self.queue.after(index) {
+                    match target {
                         Some(next) => {
                             self.go_to(next, StartReason::UserPick, server, library)?;
                         }
-                        None if self.repeat == Repeat::All => {
+                        None if wraps => {
                             self.wrap(StartReason::UserPick, server, library)?;
                         }
                         None => {
@@ -2404,11 +2412,16 @@ impl Player {
                     if self.position() <= RESTART_AFTER_MS
                         && !self.restarted.contains(&command) =>
                 {
+                    if self.status().wants_sound() {
+                        self.find_listener(server, library)?;
+                    }
+                    self.begin_run();
                     self.fetched.clear();
                     self.leave(server, EndReason::Previous);
                     self.go_to(before, StartReason::UserPick, server, library)?;
                 }
                 (Direction::Previous, _) => {
+                    self.begin_run();
                     restarting = true;
                     self.fetched.clear();
                     let cut = EndReason::Previous;
