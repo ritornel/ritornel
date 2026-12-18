@@ -18,9 +18,14 @@ use std::collections::{BTreeMap, HashMap};
 use ritornel_contract::{
     AlbumRef, AlbumTile, HistoryOf, Phrase, RecordPlayed, YearPlays, YearSpan,
 };
+use ritornel_domain::history::{PlayDisposition, classify_play};
+use ritornel_store::HistorySnapshotToken;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::history_heard::{library_artists, only, record_named, records_of};
+use crate::history_heard::{
+    canonical_artist_by_uuid, canonical_group_by_ref, library_artists, only, record_named,
+    records_of,
+};
 use crate::{Error, Id};
 
 const DAY_MS: i64 = 86_400_000;
@@ -122,7 +127,10 @@ impl Facts {
         if self.last.is_none_or(|last| (at, date) > last) {
             self.last = Some((at, date));
         }
-        let Some(date) = date else {
+        let PlayDisposition::Dated {
+            local_date: date, ..
+        } = classify_play(true, false, at_ms, date, today.now_ms)
+        else {
             return;
         };
         let year = year_of(date);
@@ -520,26 +528,19 @@ impl crate::History<'_> {
         album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Option<AlbumTile>>, Error>,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
-            let key: Option<i64> = connection
-                .query_row(
-                    "SELECT coalesce(s.successor_id, a.id) FROM artist a
-                     LEFT JOIN entity_successor s ON s.entity_id = a.id
-                     WHERE a.public_uuid = ?1",
-                    [artist.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            key.map(|key| {
-                history_of(
-                    connection,
-                    listener,
-                    key,
-                    ARTIST_PLAYS,
-                    today,
-                    Some(&album_tiles),
-                )
-            })
-            .transpose()
+            let _whole = HistorySnapshotToken::take(connection)?;
+            canonical_artist_by_uuid(connection, artist)?
+                .map(|key| {
+                    history_of(
+                        connection,
+                        listener,
+                        key,
+                        ARTIST_PLAYS,
+                        today,
+                        Some(&album_tiles),
+                    )
+                })
+                .transpose()
         })
     }
 
@@ -553,28 +554,8 @@ impl crate::History<'_> {
         today: Today,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
-            let group: Option<i64> = match album {
-                AlbumRef::ReleaseGroup { id } => connection
-                    .query_row(
-                        "SELECT coalesce(s.successor_id, g.id) FROM release_group g
-                         LEFT JOIN entity_successor s ON s.entity_id = g.id
-                         WHERE g.public_uuid = ?1",
-                        [id.as_bytes()],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                AlbumRef::Release { id } => connection
-                    .query_row(
-                        "SELECT c.release_group_id FROM release r
-                         LEFT JOIN entity_successor s ON s.entity_id = r.id
-                         JOIN release c ON c.id = coalesce(s.successor_id, r.id)
-                         WHERE r.public_uuid = ?1",
-                        [id.as_bytes()],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-            };
-            group
+            let _whole = HistorySnapshotToken::take(connection)?;
+            canonical_group_by_ref(connection, album)?
                 .map(|group| history_of(connection, listener, group, ALBUM_PLAYS, today, None))
                 .transpose()
         })
@@ -599,6 +580,7 @@ impl crate::History<'_> {
         album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Option<AlbumTile>>, Error>,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             if let Some(artist) = only(library_artists(connection)?.get(&key)) {
                 return history_of(
                     connection,
@@ -637,6 +619,7 @@ impl crate::History<'_> {
         today: Today,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             let artist = only(library_artists(connection)?.get(&artist_key));
             if let Some(artist) = artist
                 && let Some(group) = record_named(Some(&records_of(connection, artist)?), &key)
