@@ -22,7 +22,7 @@ use ritornel_engine::{
     ListenRecord, SendStamps, SessionToken,
 };
 use ritornel_playback::{
-    Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_to,
+    Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_with,
     reschedule_transient_deliveries,
 };
 use tracing::{error, info, warn};
@@ -1461,7 +1461,7 @@ impl Core {
             taken_by_hub(record, serde_json::from_value(answer)?)
         };
         Some(
-            deliver_listens_to(
+            deliver_listens_with(
                 &stores.server,
                 &Destination {
                     library,
@@ -1471,6 +1471,7 @@ impl Core {
                 after_ingest,
                 HUB_BACKOFF_MS,
                 &|| uplink.stopped(),
+                &|listen_id| self.forget_live_resumes(listen_id),
             )
             .inspect(|done| {
                 for (listen, reason) in &done.quarantined {
@@ -1535,6 +1536,7 @@ impl Core {
 mod tests {
     use super::*;
     use ritornel_contract::PlayerId;
+    use ritornel_playback::deliver_listens_to;
     use serde_json::json;
 
     /// Whether a link carries the call named `method` with `params`. A

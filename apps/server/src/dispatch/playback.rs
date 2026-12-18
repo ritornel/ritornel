@@ -703,6 +703,20 @@ impl Core {
         &self.pulls
     }
 
+    /// Clears in-memory resume and unsaved continuation references to
+    /// `listen_id` across every live player here before `server.db` removes or
+    /// quarantines the listen. Does not lock `self.stores` or `self.topology`.
+    pub(crate) fn forget_live_resumes(&self, listen_id: Id) {
+        for slot in self.players_here() {
+            let Ok(mut guard) = slot.lock_player() else {
+                continue;
+            };
+            if let Some(player) = guard.as_mut() {
+                player.forget_resume(listen_id);
+            }
+        }
+    }
+
     /// The master the player waits for, with the hub to pull it from:
     /// none on a hub, or while the player waits for nothing. The player is
     /// let go before the pull, so it answers meanwhile.

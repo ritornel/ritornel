@@ -846,6 +846,97 @@ fn resume_whose_id_another_endpoint_holds_is_forgotten() {
 }
 
 #[test]
+fn forgetting_a_resume_clears_in_memory_pointer_before_next_resume() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let listen = rig.staged()[0].started.listen_id;
+    rig.restart(0xb1);
+    rig.player.forget_resume(listen);
+    rig.resume();
+    rig.pass(1_000);
+    let again = rig.staged().last().unwrap().clone();
+    assert_eq!(again.started.continues, None);
+    assert_eq!(
+        again.started.start_reason,
+        ritornel_domain::history::StartReason::UserPick
+    );
+}
+
+#[test]
+fn forgetting_a_resume_clears_paused_held_and_unsaved_continuations() {
+    // 1. PausedHeld: resume, pause before first frame, idle-close output,
+    // forget the superseded predecessor, then reopen and play.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let first = rig.staged()[0].started.listen_id;
+    rig.restart(0xb2);
+    rig.resume();
+    // Pause before any frame of the resumed span is rendered, then idle-close.
+    rig.pause();
+    rig.keeper.advance(super::CLOSE_OUTPUT_AFTER_MS + 1);
+    rig.tick();
+    rig.player.forget_resume(first);
+    rig.resume();
+    rig.pass(1_000);
+    let reopened = rig.staged().last().unwrap().clone();
+    assert_eq!(reopened.started.continues, None);
+
+    // 2. Unsaved Recorder open listen: resume, hear audio while saving fails,
+    // forget the predecessor, then let the save succeed.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let first = rig.staged()[0].started.listen_id;
+    rig.restart(0xb3);
+    rig.player = rig.player.with_save_failure(Some(0));
+    rig.resume();
+    rig.pass(1_000);
+    rig.player.forget_resume(first);
+    rig.player = rig.player.with_save_failure(None);
+    rig.stop();
+    let saved = rig.staged().last().unwrap().clone();
+    assert_eq!(saved.started.continues, None);
+}
+
+#[test]
+fn handoff_take_replay_strips_forgotten_observation_id() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let listen = rig.staged()[0].started.listen_id;
+    rig.restart(0xb4);
+    let take = LinkHandoffParams::Take {
+        movement: PlaybackMoveParams {
+            command_id: id(0xd1).into(),
+            from_player_id: rig.identity.server_id.into(),
+            to_player_id: id(0xa9).into(),
+            entry_id: rig.entry().into(),
+        },
+    };
+    let HandoffResult::Taken { snapshot } = rig
+        .player
+        .handoff(take.clone(), &rig.server, &mut Vec::new())
+        .unwrap()
+    else {
+        panic!("expected Taken snapshot");
+    };
+    assert_eq!(snapshot.observation_id, Some(listen.into()));
+
+    rig.player.forget_resume(listen);
+    let HandoffResult::Taken { snapshot: replayed } = rig
+        .player
+        .handoff(take, &rig.server, &mut Vec::new())
+        .unwrap()
+    else {
+        panic!("expected Taken snapshot on replay");
+    };
+    assert_eq!(replayed.observation_id, None);
+}
+
+#[test]
 fn a_crash_delivered_and_not_yet_removed_is_continued_at_the_next_start() {
     // The run ends between the library's commit and the removal here, so
     // the next finds the listen staged and the library holding that record.

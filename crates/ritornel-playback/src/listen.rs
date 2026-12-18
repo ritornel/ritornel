@@ -272,6 +272,18 @@ impl Recorder {
         self.changed |= self.open.is_some();
     }
 
+    /// Clears `continues` on any queued, open, or unsaved listen naming
+    /// `listen_id`.
+    pub(crate) fn forget_continuation(&mut self, listen_id: Id) {
+        let spans = self.spans.values_mut().map(|span| &mut span.listen);
+        let listens = self.closed.iter_mut().chain(&mut self.open);
+        for started in spans.chain(listens.map(|listen| &mut listen.started)) {
+            if started.continues == Some(listen_id) {
+                started.continues = None;
+            }
+        }
+    }
+
     /// The listen open, if one is.
     pub(crate) fn open(&self) -> Option<&Listen> {
         self.open.as_ref()

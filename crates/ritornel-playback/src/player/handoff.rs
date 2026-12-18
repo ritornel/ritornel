@@ -47,7 +47,17 @@ impl Player {
                 let command = step(movement, 1, "link.handoff.take")?;
                 if server.stored_result(command)?.is_some() {
                     match taken(server, self.setup.player_id, command)? {
-                        Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot) => {
+                        Some(HandoffResult::Taken { mut snapshot })
+                            if self.still_taken(&snapshot) =>
+                        {
+                            // A staged resume pointer cleared by delivery after
+                            // the initial take must not be handed to a destination
+                            // on replay.
+                            if snapshot.observation_id.map(Id::from)
+                                != self.open_listen().or(self.resume_listen)
+                            {
+                                snapshot.observation_id = None;
+                            }
                             HandoffResult::Taken { snapshot }
                         }
                         _ => return Err(Error::Invalid("the source changed after it was taken")),

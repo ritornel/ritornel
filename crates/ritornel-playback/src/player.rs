@@ -1087,6 +1087,33 @@ impl Player {
         }
     }
 
+    /// Forgets a staged resume pointer and any unsaved continuation naming
+    /// `listen_id` after the destination rejected or superseded it.
+    pub fn forget_resume(&mut self, listen_id: Id) {
+        if self.resume_listen == Some(listen_id) {
+            self.resume_listen = None;
+        }
+        self.recorder.forget_continuation(listen_id);
+        match &mut self.phase {
+            Phase::Playing(a) | Phase::PausedLoaded(a, _) => {
+                if a.loaded.copy.listen.continues == Some(listen_id) {
+                    a.loaded.copy.listen.continues = None;
+                }
+                if let NextTrack::Loaded(_, next, _) = &mut a.next
+                    && next.copy.listen.continues == Some(listen_id)
+                {
+                    next.copy.listen.continues = None;
+                }
+            }
+            Phase::PausedHeld(copy, ..) => {
+                if copy.listen.continues == Some(listen_id) {
+                    copy.listen.continues = None;
+                }
+            }
+            Phase::Unloaded(_) => {}
+        }
+    }
+
     /// The state, whole.
     pub fn state(&self) -> PlayerState {
         let copy = self.phase.track_copy();
