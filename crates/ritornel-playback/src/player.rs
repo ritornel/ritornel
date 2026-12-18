@@ -169,6 +169,20 @@ enum Advance {
     Stop,
 }
 
+/// Terminal outcome left on the active track (including a gaplessly joined
+/// track) when `leave_with` unloads the renderer.
+enum LeftRunOut {
+    None,
+    Drained {
+        heard: bool,
+    },
+    Failed {
+        message: String,
+        heard: bool,
+        copy: Option<(Id, i64)>,
+    },
+}
+
 /// Which way a skip goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -1517,14 +1531,14 @@ impl Player {
 
     /// Like [`Self::leave`], but when `only_span` is `Some`, stamps `reason`
     /// only onto that span so a healthy track joined while unloading keeps its
-    /// own noted end reason rather than inheriting an error. Returns whether a
-    /// loaded span had already drained before leaving.
+    /// own noted end reason rather than inheriting an error. Returns whether
+    /// the track active after unloading had already run out (drained or failed).
     fn leave_with(
         &mut self,
         server: &ServerStore,
         only_span: Option<u64>,
         reason: EndReason,
-    ) -> bool {
+    ) -> LeftRunOut {
         let before = self.recorder.last_closed();
         match only_span {
             Some(span) => self.recorder.note_span(span, reason),
@@ -1534,10 +1548,19 @@ impl Player {
             self.renderer.unload();
             self.take_in();
         }
-        let drained = self
+        let copy = self
             .phase
-            .active()
-            .is_some_and(|a| matches!(a.ran_out, Some((End::Drained, _))));
+            .track_copy()
+            .map(|copy| (copy.listen.source_item, copy.listen.source_revision));
+        let ran_out = match self.phase.active_mut().and_then(|a| a.ran_out.take()) {
+            Some((End::Drained, heard)) => LeftRunOut::Drained { heard },
+            Some((End::Failed(message), heard)) => LeftRunOut::Failed {
+                message,
+                heard,
+                copy,
+            },
+            _ => LeftRunOut::None,
+        };
         let pos = self.position();
         // A listen held open across a closed output ends now.
         let now = (self.setup.clock.now_ms(), self.setup.timekeeper.mono_ms());
@@ -1553,7 +1576,7 @@ impl Player {
             None => {}
         }
         self.save(server);
-        drained
+        ran_out
     }
 
     /// Opens the current entry at the current position and plays it. An
@@ -2848,10 +2871,15 @@ impl Player {
         }
     }
 
-    /// The track in hand cannot be played on: what it played is counted
-    /// and its listen ends as an error, the entry is marked with why, and
-    /// the player moves on. Where the output is what failed, the track is
-    /// not to blame, and the player waits on it instead.
+    /// The track in hand cannot be played on: what it played is counted and its
+    /// listen ends as an error (or as finished if playback crossed a gapless
+    /// boundary before the error took effect), the failing entry is marked with
+    /// why, and the player moves on. When playback has already crossed into a
+    /// different healthy entry, that entry stays loaded (or restarts from 0 if
+    /// unloading interrupted it) without inheriting the error; a joined track
+    /// that shares the failed file is revalidated before being kept, and a
+    /// joined track's own drain or decoder failure is preserved. Where the
+    /// output is what failed, no track is blamed and the player waits on it.
     fn fail_track(
         &mut self,
         server: &ServerStore,
@@ -2870,45 +2898,90 @@ impl Player {
         }
         let failed_entry = self.entry().map(|entry| entry.entry_id);
         let failed_span = self.phase.loaded().map(|loaded| loaded.span);
+        let failed_path = self.phase.track_copy().map(|copy| copy.path.clone());
         if failure.reason == "unreadable" {
             self.blame_copy(library);
         }
+        let mut joined_failure = None;
         if failed_span.is_some() {
             self.take_in();
             // If playback already crossed gaplessly into a different healthy
             // entry before the failed call returned, keep that track loaded
-            // and attach the error only to the entry that failed.
+            // and attach the error only to the entry that failed. Revalidate a
+            // joined entry that shares the failed file path before keeping it.
             if self.entry().map(|entry| entry.entry_id) != failed_entry
                 && let Some(active) = self.phase.active()
-                && Some(active.loaded.span) != failed_span
                 && active.loaded.ended.is_none()
                 && active.ran_out.is_none()
             {
-                let active_span = active.loaded.span;
-                self.recorder.clear_note(active_span);
-                self.save(server);
-                if let Some(entry_id) = failed_entry {
-                    self.report_failure_for(
-                        server,
-                        entry_id,
-                        failure.to_string(),
-                        Some(failure.reason),
-                    )?;
+                let same_file = failed_path
+                    .as_deref()
+                    .is_some_and(|path| path == active.loaded.copy.path.as_path());
+                let check = if same_file {
+                    self.renderer.check_unchanged(active.loaded.span)
+                } else {
+                    Ok(())
+                };
+                match check {
+                    Ok(()) => {
+                        self.save(server);
+                        if let Some(entry_id) = failed_entry {
+                            self.report_failure_for(
+                                server,
+                                entry_id,
+                                failure.to_string(),
+                                Some(failure.reason),
+                            )?;
+                        }
+                        self.failures_in_a_row += 1;
+                        self.try_prepare_next(server, library);
+                        return Ok(());
+                    }
+                    Err(error) if error.is_output() => {
+                        self.save(server);
+                        if let Some(entry_id) = failed_entry {
+                            self.report_failure_for(
+                                server,
+                                entry_id,
+                                failure.to_string(),
+                                Some(failure.reason),
+                            )?;
+                        }
+                        return self.lose_output(server, &error);
+                    }
+                    Err(error) if error.is_cancelled() => {
+                        self.save(server);
+                        if let Some(entry_id) = failed_entry {
+                            self.report_failure_for(
+                                server,
+                                entry_id,
+                                failure.to_string(),
+                                Some(failure.reason),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        if error.reason == "unreadable" {
+                            self.blame_copy(library);
+                        }
+                        joined_failure = Some(error);
+                    }
                 }
-                self.failures_in_a_row += 1;
-                self.try_prepare_next(server, library);
-                return Ok(());
             }
         }
-        let protect_next = self.phase.active().is_some_and(|a| {
-            matches!(
-                &a.next,
-                NextTrack::Loaded(entry_id, _, _)
-                    if Some(*entry_id) != failed_entry && self.queue.index_of(*entry_id).is_some()
-            )
-        });
+        let protect_next = joined_failure.is_none()
+            && self.phase.active().is_some_and(|a| {
+                matches!(
+                    &a.next,
+                    NextTrack::Loaded(entry_id, loaded, _)
+                        if Some(*entry_id) != failed_entry
+                            && self.queue.index_of(*entry_id).is_some()
+                            && failed_path.as_deref() != Some(loaded.copy.path.as_path())
+                )
+            });
         let only_span = protect_next.then_some(failed_span).flatten();
-        let drained_after_join = self.leave_with(server, only_span, EndReason::Error);
+        let ran_out = self.leave_with(server, only_span, EndReason::Error);
         let joined_other = self.entry().map(|entry| entry.entry_id) != failed_entry;
         if wants_sound && !self.status().wants_sound() {
             let pos = self.position();
@@ -2922,19 +2995,40 @@ impl Player {
             self.report_failure_for(server, entry_id, failure.to_string(), Some(failure.reason))?;
         }
         if joined_other {
-            if drained_after_join {
-                return self.advance(true, server, library);
+            if let Some(error) = joined_failure {
+                self.failures_in_a_row += 1;
+                self.report_failure(server, error.to_string(), Some(error.reason))?;
+                return self.advance(false, server, library);
             }
-            self.failures_in_a_row += 1;
-            if self.failures_in_a_row < FAILURES_BEFORE_STOP
-                && let (Some(index), Some(library)) = (self.current, library)
-            {
-                self.go_to(index, StartReason::AutoAdvance, server, library)?;
-            } else {
-                self.stop_here(server)?;
+            match ran_out {
+                LeftRunOut::Drained { heard } => {
+                    return self.advance(heard, server, library);
+                }
+                LeftRunOut::Failed {
+                    message,
+                    heard,
+                    copy,
+                } => {
+                    if let (Some((source_item, source_revision)), Some(library)) = (copy, library) {
+                        library.could_not_play(source_item, source_revision);
+                    }
+                    self.failures_in_a_row += 1;
+                    self.report_failure(server, message, (!heard).then_some("unreadable"))?;
+                    return self.advance(false, server, library);
+                }
+                LeftRunOut::None => {
+                    self.failures_in_a_row += 1;
+                    if self.failures_in_a_row < FAILURES_BEFORE_STOP
+                        && let (Some(index), Some(library)) = (self.current, library)
+                    {
+                        self.go_to(index, StartReason::AutoAdvance, server, library)?;
+                    } else {
+                        self.stop_here(server)?;
+                    }
+                    self.changed();
+                    return Ok(());
+                }
             }
-            self.changed();
-            return Ok(());
         }
         self.advance(false, server, library)
     }
