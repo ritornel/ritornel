@@ -1136,25 +1136,6 @@ impl Core {
     /// is told so whoever answers it.
     fn on_the_hub<M: Method>(
         &self,
-        stores: &Stores,
-        params: Option<Value>,
-        work: impl FnOnce(&Shown<'_>, M::Params) -> Result<M::Result, RpcError>,
-    ) -> Result<Value, RpcError> {
-        run::<M>(params, |params| {
-            self.ensure_hub()?;
-            self.library(stores, |library| {
-                let at = Shown {
-                    core: self,
-                    server: stores.server(),
-                    library,
-                };
-                work(&at, params)
-            })
-        })
-    }
-
-    fn on_the_hub_with_handles<M: Method>(
-        &self,
         handles: &StoreHandles,
         params: Option<Value>,
         work: impl FnOnce(&Shown<'_>, M::Params) -> Result<M::Result, RpcError>,
@@ -1171,85 +1152,92 @@ impl Core {
         })
     }
 
-    /// Slow `devices.*` calls (`eject`, `forget`) that run on cloned store
-    /// handles without holding `Core.stores` read-locked across OS or claim waits.
-    pub(super) fn devices_call_unlocked(
-        &self,
-        handles: &StoreHandles,
-        session: &Session,
-        method: super::DeviceMethod,
-        params: Option<Value>,
-    ) -> Result<Value, RpcError> {
-        use super::DeviceMethod;
-        match method {
-            DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(handles, p)),
-            DeviceMethod::Forget => {
-                let both = self.backups().map(Backups::writing_both);
-                self.on_the_hub_with_handles::<DevicesForget>(handles, params, |at, p| {
-                    self.devices_forget(at, both, session, p)
-                })
-            }
-            _ => unreachable!("only eject and forget route through devices_call_unlocked"),
-        }
-    }
-
-    /// Any `devices.*` call, on the hub it is answered by.
+    /// Any `devices.*` call, on the hub it is answered by. Slow OS/claim calls
+    /// (`eject`, `forget`) run on cloned store handles without keeping
+    /// `Core.stores` read-locked.
     pub(super) fn devices_call(
         &self,
-        stores: &Stores,
         session: &Session,
         method: super::DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         use super::DeviceMethod;
-        let show_paths = session.has(&Permission::FoldersManage);
+        let stopping = || RpcError::new(ErrorCode::Unavailable, "the server is stopping");
         match method {
-            DeviceMethod::List => {
-                self.on_the_hub::<DevicesList>(stores, params, |at, _| self.devices_list(at))
+            DeviceMethod::Eject => {
+                let handles = self.store_handles().ok_or_else(stopping)?;
+                return run::<DevicesEject>(params, |p| self.devices_eject(&handles, p));
             }
-            DeviceMethod::Get => self.on_the_hub::<DevicesGet>(stores, params, |at, p| {
-                self.devices_get(at, p, show_paths)
-            }),
-            DeviceMethod::Formats => self
-                .on_the_hub::<DevicesFormats>(stores, params, |at, p| self.devices_formats(at, p)),
-            DeviceMethod::Actions => self.on_the_hub::<DevicesActions>(stores, params, |at, p| {
-                self.devices_actions(at, &p, show_paths)
-            }),
-            DeviceMethod::Music => {
-                self.on_the_hub::<DevicesMusic>(stores, params, |at, p| self.devices_music(at, &p))
+            DeviceMethod::Forget => {
+                let handles = self.store_handles().ok_or_else(stopping)?;
+                let both = self.backups().map(Backups::writing_both);
+                return self.on_the_hub::<DevicesForget>(&handles, params, |at, p| {
+                    self.devices_forget(at, both, session, p)
+                });
             }
-            DeviceMethod::Unmanaged => {
-                self.on_the_hub::<DevicesUnmanaged>(stores, params, |at, p| {
-                    self.devices_unmanaged(at, p)
-                })
-            }
-            DeviceMethod::Plays => {
-                self.on_the_hub::<DevicesPlays>(stores, params, |at, p| self.devices_plays(at, p))
-            }
-            DeviceMethod::Set => self.on_the_hub::<DevicesSet>(stores, params, |at, p| {
-                self.devices_set(at, session, &p)
-            }),
-            DeviceMethod::AddFolder => {
-                // Before the library, as `sources.add` takes the two: one
-                // folder is registered at a time, for a device or as a
-                // source, and what it is checked against stays so until it
-                // is recorded.
-                let registering = lock(&stores.registering);
-                let _both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
-                    self.devices_add_folder(at, &registering, session, &p)
-                })
-            }
-            DeviceMethod::Resolve => self.on_the_hub::<DevicesResolve>(stores, params, |at, p| {
-                self.devices_resolve(at, session, &p)
-            }),
-            DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
-                self.devices_sync(at, stores, session, p, show_paths)
-            }),
-            DeviceMethod::Eject | DeviceMethod::Forget => {
-                unreachable!("eject and forget route through devices_call_unlocked")
-            }
+            _ => {}
         }
+        self.with_stores(|stores| {
+            let handles = self.store_handles_in(stores);
+            let show_paths = session.has(&Permission::FoldersManage);
+            match method {
+                DeviceMethod::List => {
+                    self.on_the_hub::<DevicesList>(&handles, params, |at, _| self.devices_list(at))
+                }
+                DeviceMethod::Get => self.on_the_hub::<DevicesGet>(&handles, params, |at, p| {
+                    self.devices_get(at, p, show_paths)
+                }),
+                DeviceMethod::Formats => {
+                    self.on_the_hub::<DevicesFormats>(&handles, params, |at, p| {
+                        self.devices_formats(at, p)
+                    })
+                }
+                DeviceMethod::Actions => {
+                    self.on_the_hub::<DevicesActions>(&handles, params, |at, p| {
+                        self.devices_actions(at, &p, show_paths)
+                    })
+                }
+                DeviceMethod::Music => {
+                    self.on_the_hub::<DevicesMusic>(&handles, params, |at, p| {
+                        self.devices_music(at, &p)
+                    })
+                }
+                DeviceMethod::Unmanaged => {
+                    self.on_the_hub::<DevicesUnmanaged>(&handles, params, |at, p| {
+                        self.devices_unmanaged(at, p)
+                    })
+                }
+                DeviceMethod::Plays => {
+                    self.on_the_hub::<DevicesPlays>(&handles, params, |at, p| {
+                        self.devices_plays(at, p)
+                    })
+                }
+                DeviceMethod::Set => self.on_the_hub::<DevicesSet>(&handles, params, |at, p| {
+                    self.devices_set(at, session, &p)
+                }),
+                DeviceMethod::AddFolder => {
+                    // Before the library, as `sources.add` takes the two: one
+                    // folder is registered at a time, for a device or as a
+                    // source, and what it is checked against stays so until it
+                    // is recorded.
+                    let registering = lock(&stores.registering);
+                    let _both = self.backups().map(Backups::writing_both);
+                    self.on_the_hub::<DevicesAddFolder>(&handles, params, |at, p| {
+                        self.devices_add_folder(at, &registering, session, &p)
+                    })
+                }
+                DeviceMethod::Resolve => {
+                    self.on_the_hub::<DevicesResolve>(&handles, params, |at, p| {
+                        self.devices_resolve(at, session, &p)
+                    })
+                }
+                DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(&handles, params, |at, p| {
+                    self.devices_sync(at, stores, session, p, show_paths)
+                }),
+                DeviceMethod::Eject | DeviceMethod::Forget => unreachable!(),
+            }
+        })
+        .ok_or_else(stopping)?
     }
 
     fn target(&self, at: &Shown<'_>, id: Id) -> Result<SyncTarget, RpcError> {

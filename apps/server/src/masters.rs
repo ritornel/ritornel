@@ -633,6 +633,12 @@ async fn write_range(
         if let Err(error) = writer.write_all(&chunk).await {
             return (arrived_bytes, Err(Failed::Refused(error.to_string())));
         }
+        // `tokio::fs::File::write_all` returns once bytes are queued to its
+        // blocking pool; flush before publishing `arrived` so readers on the
+        // separate `Arriving` descriptor never observe unwritten zero bytes.
+        if let Err(error) = writer.flush().await {
+            return (arrived_bytes, Err(Failed::Refused(error.to_string())));
+        }
         if to < end {
             master.arriving.arrived(at..to);
             arrived_bytes += to - at;
@@ -1033,6 +1039,7 @@ mod tests {
                 assert_eq!(bytes, 4);
                 assert!(matches!(result, Ok(true)));
                 assert_eq!(arriving.next().unwrap(), None);
+                assert_eq!(std::fs::read(&master.part).unwrap(), b"abcd");
             } else {
                 assert_eq!(bytes, 0);
                 assert!(matches!(result, Err(Failed::Lost { .. })));

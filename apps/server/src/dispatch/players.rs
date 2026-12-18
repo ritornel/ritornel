@@ -10,6 +10,7 @@ use ritornel_contract::{
     PlaybackStatus, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
     SetMediaTargetParams,
 };
+use ritornel_engine::ServerStore;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tracing::error;
@@ -678,7 +679,7 @@ impl Core {
     /// Forgets the player of the satellite `peer`, which is no longer linked:
     /// its presence, and that it announced a player. One that has been linked
     /// again meanwhile is left as it is.
-    pub(super) fn player_unlinked(&self, stores: &Stores, peer: Id) {
+    pub(super) fn player_unlinked(&self, server: &ServerStore, peer: Id) {
         {
             // A hello under way has registered by now, and one after this
             // finds its session closed.
@@ -686,7 +687,7 @@ impl Core {
             if self.link_sessions.of(peer) > 0 {
                 return;
             }
-            if let Err(error) = stores.server.set_peer_player(peer, false) {
+            if let Err(error) = server.set_peer_player(peer, false) {
                 error!(%error, satellite = %peer, "an unlinked satellite's player could not be forgotten");
             }
             lock(&self.players.peers).remove(&peer);

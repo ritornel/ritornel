@@ -724,47 +724,42 @@ impl Core {
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
             // linked elsewhere, meanwhile.
-            let linked = self
-                .with_stores(|stores| {
-                    let link_up = || -> Result<bool, RpcError> {
-                        let Some(_) = stores.server.link_to_hub(&link, command).map_err(
-                            |error| match error {
-                                ritornel_engine::Error::Invalid(_) => RpcError::new(
-                                    ErrorCode::Conflict,
-                                    "this server is linked to another hub, or that hub now holds \
-                                     another library: unlink it first, with `ritornelctl link \
-                                     unlink`",
-                                )
-                                .with_reason(ErrorReason::AnotherLibrary),
-                                error => failed(Error::Store(error)),
-                            },
-                        )?
-                        else {
-                            // Carried out by another call meanwhile.
-                            return Ok(false);
-                        };
-                        info!(
-                            hub = %link.hub,
-                            library_id = %link.library_id,
-                            %address,
-                            again,
-                            "linked to a hub"
-                        );
-                        Ok(true)
-                    };
-                    if again {
-                        let linked = link_up()?;
-                        if linked {
-                            self.follow_hub(link.clone(), name, runtime);
-                        }
-                        Ok(linked)
-                    } else {
-                        self.take_library(stores, link_up, || {
-                            self.follow_hub(link.clone(), name, runtime);
-                        })
-                    }
-                })
-                .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))??;
+            let link_up = || -> Result<bool, RpcError> {
+                let Some(_) = server
+                    .link_to_hub(&link, command)
+                    .map_err(|error| match error {
+                        ritornel_engine::Error::Invalid(_) => RpcError::new(
+                            ErrorCode::Conflict,
+                            "this server is linked to another hub, or that hub now holds \
+                                 another library: unlink it first, with `ritornelctl link unlink`",
+                        )
+                        .with_reason(ErrorReason::AnotherLibrary),
+                        error => failed(Error::Store(error)),
+                    })?
+                else {
+                    // Carried out by another call meanwhile.
+                    return Ok(false);
+                };
+                info!(
+                    hub = %link.hub,
+                    library_id = %link.library_id,
+                    %address,
+                    again,
+                    "linked to a hub"
+                );
+                Ok(true)
+            };
+            let linked = if again {
+                let linked = link_up()?;
+                if linked {
+                    self.follow_hub(link.clone(), name, runtime);
+                }
+                linked
+            } else {
+                self.take_library(server, link_up, || {
+                    self.follow_hub(link.clone(), name, runtime);
+                })?
+            };
             if !linked {
                 return self.link_status(server);
             }
@@ -853,10 +848,7 @@ impl Core {
             if role == ServerRole::Satellite {
                 self.leave_hub(server, server_id, command)?;
             } else if let Some(satellite) = server_id {
-                self.with_stores(|stores| self.unlink_satellite(stores, satellite, command))
-                    .ok_or_else(|| {
-                        RpcError::new(ErrorCode::Unavailable, "the server is stopping")
-                    })??;
+                self.unlink_satellite(server, satellite, command)?;
             } else if role == ServerRole::Hub {
                 return Err(
                     RpcError::new(ErrorCode::Invalid, "name the satellite to unlink")
@@ -890,33 +882,27 @@ impl Core {
         // The player lets go of the hub's library before the link is removed,
         // so that each listen it was recording is marked as that library's
         // with the rest.
-        let left = self
-            .with_stores(|stores| {
-                self.leave_library(stores, held.library_id, || {
-                    let Some(_) = stores
-                        .server
-                        .unlink_from_hub(command)
-                        .map_err(|error| failed(Error::Store(error)))?
-                    else {
-                        // Carried out by another call meanwhile.
-                        return Ok(None);
-                    };
-                    // Detach the uplink and publish `Unassigned` atomically
-                    // before `uplink.end()` waits on active holders;
-                    // `role_transition` remains held across teardown so
-                    // `library.create` cannot overtake.
-                    let mut state = lock(&self.topology);
-                    let Topology::Satellite(uplink) =
-                        std::mem::replace(&mut state.topology, Topology::Unassigned)
-                    else {
-                        unreachable!("leave_hub runs only on a satellite under role_transition");
-                    };
-                    state.generation += 1;
-                    self.changed(&mut state);
-                    Ok(Some(uplink))
-                })
-            })
-            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))??;
+        let left = self.leave_library(server, held.library_id, || {
+            let Some(_) = server
+                .unlink_from_hub(command)
+                .map_err(|error| failed(Error::Store(error)))?
+            else {
+                // Carried out by another call meanwhile.
+                return Ok(None);
+            };
+            // Detach the uplink and publish `Unassigned` atomically before
+            // `uplink.end()` waits on active holders; `role_transition`
+            // remains held across teardown so `library.create` cannot overtake.
+            let mut state = lock(&self.topology);
+            let Topology::Satellite(uplink) =
+                std::mem::replace(&mut state.topology, Topology::Unassigned)
+            else {
+                unreachable!("leave_hub runs only on a satellite under role_transition");
+            };
+            state.generation += 1;
+            self.changed(&mut state);
+            Ok(Some(uplink))
+        })?;
         let Some(uplink) = left else {
             return Ok(());
         };
@@ -932,13 +918,13 @@ impl Core {
     /// On a hub, ends the link of `satellite`.
     fn unlink_satellite(
         &self,
-        stores: &Stores,
+        server: &ServerStore,
         satellite: Id,
         command: Command,
     ) -> Result<(), RpcError> {
         {
-            let _linking = self.linking(&stores.server);
-            match stores.server.unlink_satellite(satellite, command) {
+            let _linking = self.linking(server);
+            match server.unlink_satellite(satellite, command) {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(()),
                 Err(ritornel_engine::Error::NotFound(_)) => {
@@ -953,13 +939,13 @@ impl Core {
             self.close_linked(&ended);
         }
         info!(%satellite, "a satellite was unlinked");
-        self.satellite_unlinked(stores, satellite);
+        self.satellite_unlinked(server, satellite);
         Ok(())
     }
 
     /// Forgets what this hub keeps of a satellite only while it is linked.
-    fn satellite_unlinked(&self, stores: &Stores, satellite: Id) {
-        self.player_unlinked(stores, satellite);
+    fn satellite_unlinked(&self, server: &ServerStore, satellite: Id) {
+        self.player_unlinked(server, satellite);
         let now = self.clock.now_ms();
         let mut awake = lock(&self.awake);
         awake.activity.forget(satellite);
@@ -999,7 +985,7 @@ impl Core {
         if let Some(stores) = stores.as_ref()
             && self.link_sessions.of(peer.server) == 0
         {
-            self.satellite_unlinked(stores, peer.server);
+            self.satellite_unlinked(stores.server(), peer.server);
         }
     }
 

@@ -2506,18 +2506,7 @@ impl Core {
         method: DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        #[cfg(feature = "portable-sync")]
-        if matches!(method, DeviceMethod::Eject | DeviceMethod::Forget) {
-            let handles = self
-                .store_handles()
-                .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-            return self.devices_call_unlocked(&handles, session, method, params);
-        }
-        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-        let stores = stores
-            .as_ref()
-            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-        self.devices_call(stores, session, method, params)
+        self.devices_call(session, method, params)
     }
 
     fn run_hello(&self, session: &Session, params: Option<Value>) -> Result<Value, RpcError> {
@@ -5171,7 +5160,8 @@ mod tests {
         let topics = json!({ "topics": ["playback"] });
         call(&core, &session, "events.subscribe", Some(topics)).unwrap();
 
-        let left = core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())));
+        let left = core
+            .with_stores(|s| core.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(())));
         assert!(left.unwrap().is_err());
 
         let said = playback_said(&session);

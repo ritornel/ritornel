@@ -60,13 +60,22 @@ async fn probe_encoders() -> Vec<EncoderId> {
 pub(crate) const DEFAULT_NAME: &str = "Ritornel server";
 
 /// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`].
-/// After a clean stop the shutdown steps are idempotent no-ops.
+/// Clean shutdown disarms this guard once ingress and player teardown have run
+/// so a timed-out disposal cannot re-block on `dispose_gate`.
 #[derive(Debug)]
-struct Transports(Arc<Core>);
+struct Transports(Option<Arc<Core>>);
+
+impl Transports {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for Transports {
     fn drop(&mut self) {
-        self.0.abandon();
+        if let Some(core) = self.0.take() {
+            core.abandon();
+        }
     }
 }
 
@@ -372,15 +381,16 @@ impl Server {
         bounds: Bounds,
         run: Run,
     ) -> Result<Self, Error> {
-        let dir = held.dir();
         let tickets = Tickets::new(Arc::clone(&entropy), bounds.ticket_life);
-        let (prepared, run) = {
-            let dir = dir.clone();
+        // Move `held` into each blocking startup step so cancelling `start_run`
+        // never releases `server.lock` while a blocking worker still writes to
+        // the data directory.
+        let (prepared, held, run) = {
             let clock = Arc::clone(&clock);
             let entropy = Arc::clone(&entropy);
             run_blocking(move || {
-                let prepared = prepare_stores(&dir, &clock, &entropy, &run)?;
-                Ok::<_, Error>((prepared, run))
+                let prepared = prepare_stores(held.dir(), &clock, &entropy, &run)?;
+                Ok::<_, Error>((prepared, held, run))
             })
             .await??
         };
@@ -399,79 +409,79 @@ impl Server {
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
         #[cfg(feature = "transcode")]
-        let transcodes = {
-            let transcode_pool = {
+        let (transcodes, held) = {
+            let (transcode_pool, held) = {
                 let store = Arc::clone(&store);
-                let dir = dir.clone();
                 let budget = run.transcode.budget;
                 let workers = run.transcode.workers;
-                run_blocking(move || -> Result<TranscodePool, Error> {
-                    let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, budget)?;
-                    Ok(TranscodePool::new(
-                        store.inner_arc(),
-                        transcode_cache,
-                        workers,
-                    )?)
+                run_blocking(move || -> Result<(TranscodePool, HeldDir), Error> {
+                    let transcode_cache =
+                        TranscodeCache::open(&store, &held.dir().cache()?, budget)?;
+                    let pool = TranscodePool::new(store.inner_arc(), transcode_cache, workers)?;
+                    Ok((pool, held))
                 })
                 .await??
             };
-            Arc::new(Transcodes {
-                pool: Arc::new(transcode_pool),
-                config: run.transcode,
-                encoders: probe_encoders().await,
-                origins: run.origins,
-            })
-        };
-        #[cfg(any(test, feature = "test-hooks"))]
-        let musicbrainz_url = run.musicbrainz_url.as_deref();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let musicbrainz_url = None;
-        let stores = OpenedStores::new(store, library);
-        let core = Core::new(
-            stores,
-            &identity,
-            dir,
-            verifier,
-            clock,
-            entropy,
-            CoreServices {
-                bounds,
-                private_port: listen.is_private().then_some(endpoint.port()),
-                audio_telemetry,
-                #[cfg(any(test, feature = "test-hooks"))]
-                fail_after_ingest: run.playback.fail_after_ingest,
-                #[cfg(any(test, feature = "test-hooks"))]
-                audio_pace: run.audio_pace,
-                lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
-                catalogue: crate::dispatch::catalogue(musicbrainz_url),
-                watch: Some(crate::watch::Watching::new(run.watch)),
-                backups: Some(crate::backup::Backups::new(run.backup_dir)),
-                #[cfg(feature = "transcode")]
-                transcodes: Some(Arc::downgrade(&transcodes)),
-                cache_bytes: run.cache_bytes,
-                start_up: crate::dispatch::StartUp {
-                    listen,
-                    log_level: run.log_level.unwrap_or(tracing::Level::INFO),
+            (
+                Arc::new(Transcodes {
+                    pool: Arc::new(transcode_pool),
+                    config: run.transcode,
+                    encoders: probe_encoders().await,
                     origins: run.origins,
+                }),
+                held,
+            )
+        };
+        let stores = OpenedStores::new(store, library);
+        #[cfg(feature = "transcode")]
+        let transcodes_weak = Arc::downgrade(&transcodes);
+        let (core, player, scan_settings, held) = run_blocking(move || {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let musicbrainz_url = run.musicbrainz_url.as_deref();
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let musicbrainz_url = None;
+            let dir = held.dir();
+            let core = Core::new(
+                stores,
+                &identity,
+                dir,
+                verifier,
+                clock,
+                entropy,
+                CoreServices {
+                    bounds,
+                    private_port: listen.is_private().then_some(endpoint.port()),
+                    audio_telemetry,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    fail_after_ingest: run.playback.fail_after_ingest,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    audio_pace: run.audio_pace,
+                    lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
+                    catalogue: crate::dispatch::catalogue(musicbrainz_url),
+                    watch: Some(crate::watch::Watching::new(run.watch)),
+                    backups: Some(crate::backup::Backups::new(run.backup_dir)),
+                    #[cfg(feature = "transcode")]
+                    transcodes: Some(transcodes_weak),
+                    cache_bytes: run.cache_bytes,
+                    start_up: crate::dispatch::StartUp {
+                        listen,
+                        log_level: run.log_level.unwrap_or(tracing::Level::INFO),
+                        origins: run.origins,
+                    },
+                    #[cfg(any(feature = "upnp", feature = "portable-sync"))]
+                    external_start: Some((endpoint, boot_id)),
+                    external_players: run.external_players,
+                    keep_awake: run.keep_awake,
+                    #[cfg(feature = "portable-sync")]
+                    devices: run.devices,
                 },
-                #[cfg(any(feature = "upnp", feature = "portable-sync"))]
-                external_start: Some((endpoint, boot_id)),
-                external_players: run.external_players,
-                keep_awake: run.keep_awake,
-                #[cfg(feature = "portable-sync")]
-                devices: run.devices,
-            },
-        )?;
-        {
-            let tidy_core = Arc::clone(&core);
-            let player = run_blocking(move || {
-                tidy_core.tidy_audio_cache(player.as_ref());
-                player
-            })
-            .await?;
-            if let Some(player) = player {
-                core.set_player(player);
-            }
+            )?;
+            core.tidy_audio_cache(player.as_ref());
+            Ok::<_, Error>((core, player, run.scan, held))
+        })
+        .await??;
+        if let Some(player) = player {
+            core.set_player(player);
         }
         // Before a move left unfinished is taken up again: it may be theirs.
         core.start_external_players()?;
@@ -491,7 +501,8 @@ impl Server {
         // the server left open is closed first.
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Tending::start(Arc::clone(&core)).map_err(Error::Runtime)?;
-        let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
+        let worker =
+            Worker::start(Arc::clone(&core), boot_id, scan_settings).map_err(Error::Runtime)?;
         let playback =
             playback::Workers::start(Arc::clone(&core), boot_id).map_err(Error::Runtime)?;
         let scrobbler = crate::lastfm::Scrobbler::start(Arc::clone(&core));
@@ -503,17 +514,21 @@ impl Server {
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
-        let server_json = {
-            let path = dir.server_json();
+        let (server_json, held) = {
             let local_endpoint = listening.local_endpoint();
-            let server_id = identity.server_id;
-            run_blocking(move || ServerJson::publish(&path, local_endpoint, server_id)).await??
+            let server_id = core.server_id();
+            run_blocking(move || {
+                let published =
+                    ServerJson::publish(&held.dir().server_json(), local_endpoint, server_id)?;
+                Ok::<_, Error>((published, held))
+            })
+            .await??
         };
         drop(steps);
         Ok(Self {
             #[cfg(feature = "transcode")]
             transcodes,
-            transports: Transports(Arc::clone(&core)),
+            transports: Transports(Some(Arc::clone(&core))),
             worker,
             playback,
             scrobbler,
@@ -688,11 +703,13 @@ impl Server {
     /// closes its databases, which empties their logs, then removes
     /// `server.json`.
     ///
-    /// When this returns nothing of the server is running. A connection,
-    /// transport, actor, disposal, or in-flight call that has not ended by
-    /// itself within its phase's stop grace is bounded so shutdown still
-    /// completes; closing the database then fails cleanly if an orphaned
-    /// holder still retains a store handle.
+    /// When this returns nothing of the server is running. Connections,
+    /// transports, background tasks, player actors, and player disposals that
+    /// have not ended by themselves within their phase's stop grace are
+    /// bounded so shutdown proceeds. The one thing waited for without a bound
+    /// is an in-flight call that has started: closing the databases waits for
+    /// it to finish so active backups, exports, or writes complete cleanly and
+    /// `HeldDir` never releases `server.lock` while a writer holds handles.
     pub async fn stop(mut self) -> Result<(), Error> {
         // Phase 1 — Ingress: stop accepting new connections and close client
         // sessions before tearing down external renderers, keeping active
@@ -732,9 +749,9 @@ impl Server {
 
         // Phase 2 — Control & background work: give phase 2 its own stop-grace
         // budget so an expired phase 1 deadline cannot collapse background,
-        // actor, disposal, or in-flight waits to zero, while keeping stuck
-        // waits bounded. Stop OS media controls/keys before pausing playback so
-        // no late key press can race `playback.stop()` or `deliver_final()`.
+        // local actor, or disposal waits to zero. Stop OS media controls/keys
+        // before pausing playback so no late key press can race
+        // `playback.stop()` or `deliver_final()`.
         let phase2_by = tokio::time::Instant::now() + self.bounds.stop_grace;
         let phase2_remaining = || phase2_by.saturating_duration_since(tokio::time::Instant::now());
         if !crate::transport::end_within(&mut self.background, phase2_remaining()).await {
@@ -770,7 +787,10 @@ impl Server {
         {
             warn!("local player disposals did not finish within stop grace");
         }
-        drop(self.transports);
+        // Ingress, transports, and players are torn down; disarm the abandon
+        // guard so dropping it cannot re-block on `dispose_gate` after a
+        // timed-out disposal wait.
+        self.transports.disarm();
         // What tells each device to stop has had its grace from phase 1.
         for mut task in external_devices {
             if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
@@ -793,12 +813,10 @@ impl Server {
         // The scrobbler ends after the batch it is sending, before the stores
         // close (see `lastfm::Turn`).
         self.scrobbler.stop().await;
-        if tokio::time::timeout_at(phase2_by, self.core.wait_in_flight())
-            .await
-            .is_err()
-        {
-            warn!("detached in-flight calls did not finish within stop grace");
-        }
+        // Wait for every started RPC/hub call before closing stores so slow
+        // handle-based calls (backups, exports, links, ejects) finish cleanly
+        // and `HeldDir` never releases `server.lock` while a writer runs.
+        self.core.wait_in_flight().await;
 
         // Phase 3 — Media & storage: every task holding a transcode lease or
         // store reference has been joined, so closing the pool releases its
@@ -1859,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_bounds_stuck_disposal_and_in_flight_waits() {
+    fn a_stop_bounds_stuck_disposals_and_completes_cleanly() {
         watched(|| async {
             let scratch = Scratch::new();
             let bounds = Bounds {
@@ -1869,14 +1887,54 @@ mod tests {
             let server = start_with(&scratch, bounds).await;
             let core = Arc::clone(server.core());
             let _disposal = core.enter_disposal();
-            let _in_flight = core.enter_in_flight();
 
             let started = std::time::Instant::now();
             let stopped = tokio::time::timeout(Duration::from_millis(800), server.stop()).await;
             let elapsed = started.elapsed();
+            let result = stopped.unwrap_or_else(|_| {
+                panic!("Server::stop hung past 800ms with stuck disposal (elapsed {elapsed:?})")
+            });
             assert!(
-                stopped.is_ok(),
-                "Server::stop hung past 800ms with stuck guards (elapsed {elapsed:?})"
+                result.is_ok(),
+                "Server::stop should succeed cleanly after bounded disposal wait: {result:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stop_waits_for_slow_handle_call_past_stop_grace() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let bounds = Bounds {
+                stop_grace: Duration::from_millis(30),
+                ..Bounds::default()
+            };
+            let server = start_with(&scratch, bounds).await;
+            let core = Arc::clone(server.core());
+            let in_flight = core.enter_in_flight();
+            let handles = core.store_handles().expect("stores open");
+
+            let mut stop_task = tokio::spawn(server.stop());
+            while !core.waiting_in_flight() {
+                tokio::task::yield_now().await;
+            }
+            // Remain in flight past twice `stop_grace` to prove shutdown waits
+            // for cloned-handle calls rather than failing `close_store`.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+                    .await
+                    .is_err(),
+                "Server::stop must not abort wait_in_flight while slow call holds store handles"
+            );
+            drop(handles);
+            drop(in_flight);
+            let result = tokio::time::timeout(Duration::from_secs(5), stop_task)
+                .await
+                .expect("Server::stop should finish once slow handle call ends")
+                .unwrap();
+            assert!(
+                result.is_ok(),
+                "Server::stop must close stores cleanly after waiting for slow call: {result:?}"
             );
         });
     }

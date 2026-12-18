@@ -8,7 +8,7 @@ use ritornel_contract::methods::{self, Method};
 use ritornel_engine::{LibraryStore, ServerStore};
 use serde_json::Value;
 
-use super::{Core, Stores, read_params};
+use super::{Core, read_params};
 use crate::session::Session;
 
 fn unavailable<M: Method>(params: Option<Value>) -> Result<Value, RpcError> {
@@ -38,11 +38,16 @@ impl Core {
 
     pub(super) fn devices_call(
         &self,
-        _stores: &Stores,
         _session: &Session,
         method: super::DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
+        if self.store_handles().is_none() {
+            return Err(RpcError::new(
+                ritornel_contract::ErrorCode::Unavailable,
+                "the server is stopping",
+            ));
+        }
         use super::DeviceMethod;
         match method {
             DeviceMethod::List => unavailable::<methods::DevicesList>(params),
