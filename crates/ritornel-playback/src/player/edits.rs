@@ -388,6 +388,7 @@ impl Player {
             .queue
             .index_of(entry)
             .ok_or(Error::NotFound("no such entry in the queue"))?;
+        self.find_listener(server, library)?;
         self.fetched.clear();
         self.leave(server, EndReason::Jump);
         self.current = Some(index);
@@ -519,6 +520,13 @@ impl Player {
             next.map(|entry| entry.row),
             next.map(|entry| entry.entry_id),
         );
+        if on_it
+            && next.is_some()
+            && self.status().wants_sound()
+            && let Some(library) = library
+        {
+            self.find_listener(server, library)?;
+        }
         if on_it {
             self.leave(server, EndReason::Removed);
         }
