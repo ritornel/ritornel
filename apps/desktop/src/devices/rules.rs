@@ -303,7 +303,9 @@ impl DevicesPage {
                     .debug_selector(|| "rules-locked".into()),
             );
         }
-        view = view.children(self.finder(DeviceRole::InOrder, width, cx));
+        if may_change_rules {
+            view = view.children(self.finder(DeviceRole::InOrder, width, cx));
+        }
         for (at, rule) in in_order.iter().enumerate() {
             let place = Some((at, in_order.len()));
             view = view.child(self.rule_row(open, rule, place, may_change_rules, cx));
@@ -319,7 +321,11 @@ impl DevicesPage {
             (DeviceRole::Exclude, "Exclude", "never on it"),
         ] {
             let rows = of(role);
-            let typing = self.finder(role, width, cx);
+            let typing = if may_change_rules {
+                self.finder(role, width, cx)
+            } else {
+                None
+            };
             if rows.is_empty() && typing.is_none() {
                 empty.push(self.add_button(role, text, Role::Quiet, may_change_rules, cx));
                 continue;

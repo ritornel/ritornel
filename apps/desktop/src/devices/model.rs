@@ -1025,6 +1025,12 @@ impl Devices {
         self.sets.contains_key(&id)
     }
 
+    /// The live session's client, for tests that push events onto it.
+    #[cfg(test)]
+    pub(crate) fn client(&self) -> Option<Arc<ritornel_client::Client>> {
+        self.net.as_ref().map(|net| Arc::clone(&net.client))
+    }
+
     /// Whether a change of settings is yet to be answered.
     #[cfg(test)]
     pub(crate) fn changing(&self) -> bool {
@@ -1080,18 +1086,36 @@ impl Devices {
             .collect()
     }
 
+    /// Whether the authoritative hub for this session speaks a contract
+    /// version newer than this build, so whole-list rule replacement could
+    /// strip fields this version cannot read.
+    fn hub_is_newer(&self) -> bool {
+        self.net
+            .as_ref()
+            .and_then(|net| net.client.descriptor())
+            .is_some_and(|desc| desc.hub_is_newer())
+    }
+
     /// Its rules as they are shown, to change and send back whole, or `None`
-    /// while it holds one this version cannot read: the list is sent whole,
-    /// so it is not changed over one.
+    /// while it holds one this version cannot read or the authoritative hub
+    /// speaks a newer contract: the list is sent whole, so it is not changed
+    /// over rules or fields this build may not know.
     pub(crate) fn rule_specs(&self) -> Option<Vec<SyncRuleSpec>> {
+        if self.hub_is_newer() {
+            return None;
+        }
         let open = self.open.as_ref()?;
         let changed = self.sets.get(&open.id).and_then(|sets| sets.rules.clone());
         changed.or_else(|| open.detail.as_ref()?.rule_specs())
     }
 
     /// Whether [`Self::rule_specs`] has the rules to change: it holds none
-    /// this version cannot read.
+    /// this version cannot read, and the authoritative hub does not speak a
+    /// newer contract version.
     pub(crate) fn rules_readable(&self) -> bool {
+        if self.hub_is_newer() {
+            return false;
+        }
         let Some(open) = &self.open else {
             return false;
         };
@@ -1182,6 +1206,13 @@ impl Devices {
             if let Some(open) = &mut self.open {
                 open.read_here = false;
                 open.live = None;
+            }
+        }
+        if self.hub_is_newer() {
+            for sets in self.sets.values_mut() {
+                sets.queue.retain(|params| params.rules.is_none());
+                sets.rules = None;
+                sets.rules_revision = None;
             }
         }
         if began || back {
@@ -2526,11 +2557,20 @@ impl Devices {
 
     /// Sends a device's next change, if none of its is on its way.
     fn send_next(&mut self, id: Id, cx: &mut Context<Self>) {
+        let newer = self.hub_is_newer();
         let Some(sets) = self.sets.get_mut(&id).filter(|sets| !sets.sending) else {
             return;
         };
-        let Some(mut params) = sets.queue.pop_front() else {
-            return;
+        let mut params = loop {
+            let Some(next) = sets.queue.pop_front() else {
+                return;
+            };
+            if newer && next.rules.is_some() {
+                sets.rules = None;
+                sets.rules_revision = None;
+                continue;
+            }
+            break next;
         };
         sets.sending = true;
         self.send::<DevicesSet>(
