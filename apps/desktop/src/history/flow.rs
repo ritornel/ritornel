@@ -1138,6 +1138,7 @@ mod tests {
                 },
             ],
             artists: ["Alder", "Briony", "Corin"].map(str::to_owned).to_vec(),
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 7,
         }
@@ -1170,6 +1171,7 @@ mod tests {
                 most: vec![vec![0]],
             }],
             artists: vec!["Solo".to_owned()],
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 1,
         };
@@ -1225,6 +1227,7 @@ mod tests {
                 },
             ],
             artists: Vec::new(),
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 1,
         })
@@ -1289,6 +1292,7 @@ mod tests {
             total: vec![0, 0, 0],
             layers: vec![],
             artists: vec![],
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 1,
         };
@@ -1325,6 +1329,7 @@ mod tests {
                 },
             ],
             artists: vec!["Roots".to_owned(), "Fresh".to_owned()],
+            artist_refs: None,
             days_left_out: 0,
             library_revision: 1,
         })

@@ -530,12 +530,12 @@ impl HistoryPage {
             let artists_p = HeardListParams {
                 order: Some(HeardOrder::Plays),
                 limit: Some(TOP_ARTISTS),
-                offset: None,
+                ..Default::default()
             };
             let albums_p = HeardListParams {
                 order: Some(HeardOrder::Plays),
                 limit: Some(TOP_ALBUMS),
-                offset: None,
+                ..Default::default()
             };
             let (stream, artists, albums, day) = tokio::join!(
                 client.call::<HistoryStreamCall>(&NoParams {}),

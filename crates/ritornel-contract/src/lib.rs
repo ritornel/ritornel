@@ -97,11 +97,13 @@ pub use event::{
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
     DEFAULT_HEARD, Fact, FactKind, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
-    HeardListParams, HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryExportParams,
-    HistoryExported, HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
-    HistoryStream, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome,
-    PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory,
-    RecordingHistoryParams, StreamLayer, YearPlays, YearSpan,
+    HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
+    HistoryExportParams, HistoryExported, HistoryOf, HistoryPlay, HistoryPlays, HistoryPlaysParams,
+    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySpan, HistorySpanParams,
+    HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase,
+    Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
+    RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket, SpanGranularity,
+    SpanLayerPlays, SpanSeries, StreamArtistRef, StreamLayer, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
@@ -201,7 +203,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 19;
+pub const CONTRACT_VERSION: u32 = 20;
 
 /// The oldest contract version this build accepts from a peer.
 ///

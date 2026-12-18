@@ -2242,6 +2242,21 @@ impl Core {
                     self.history_stream(stores)
                 })
             }
+            MethodId::HistorySpanCall => {
+                self.run_stored::<methods::HistorySpanCall>(external, params, |stores, params| {
+                    self.history_span(stores, &params)
+                })
+            }
+            MethodId::HistorySongs => {
+                self.run_stored::<methods::HistorySongs>(external, params, |stores, params| {
+                    self.history_songs(stores, &params)
+                })
+            }
+            MethodId::HistoryPlaysCall => {
+                self.run_stored::<methods::HistoryPlaysCall>(external, params, |stores, params| {
+                    self.history_plays(stores, &params)
+                })
+            }
             MethodId::HistoryRebuild => {
                 self.run_stored::<methods::HistoryRebuild>(external, params, |stores, params| {
                     self.history_rebuild(stores, session, &params)

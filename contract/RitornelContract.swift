@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 19
+public let CONTRACT_VERSION = 20
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -304,10 +304,13 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historyArtists = "history.artists"
     case historyExport = "history.export"
     case historyOnThisDay = "history.onThisDay"
+    case historyPlays = "history.plays"
     case historyRebuild = "history.rebuild"
     case historyRecent = "history.recent"
     case historyRecording = "history.recording"
     case historySetTimeZones = "history.setTimeZones"
+    case historySongs = "history.songs"
+    case historySpan = "history.span"
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
     case imagesFolders = "images.folders"
@@ -471,10 +474,13 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historySongs: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
+    .historySpan: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
@@ -1326,13 +1332,21 @@ public enum HardwareKind: String, Codable, Hashable, Sendable {
 }
 
 public struct HeardListParams: Codable, Hashable, Sendable {
+    public var artist: HistoryArtistParams?
+    public var fromDate: String?
     public var limit: Int64?
     public var offset: Int64?
     public var order: HeardOrder?
-    public init(limit: Int64? = nil, offset: Int64? = nil, order: HeardOrder? = nil) {
+    public var toDate: String?
+    public var when: HistoryWhen?
+    public init(artist: HistoryArtistParams? = nil, fromDate: String? = nil, limit: Int64? = nil, offset: Int64? = nil, order: HeardOrder? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
+        self.artist = artist
+        self.fromDate = fromDate
         self.limit = limit
         self.offset = offset
         self.order = order
+        self.toDate = toDate
+        self.when = when
     }
 }
 
@@ -1340,6 +1354,7 @@ public enum HeardOrder: String, Codable, Hashable, Sendable {
     case plays = "plays"
     case first = "first"
     case last = "last"
+    case days = "days"
 }
 
 public struct HelloParams: Codable, Hashable, Sendable {
@@ -1388,6 +1403,27 @@ public struct HistoryExportParams: Codable, Hashable, Sendable {
     }
 }
 
+public struct HistoryPlaysParams: Codable, Hashable, Sendable {
+    public var after: PlayCursor?
+    public var aroundPlayId: RitornelID<IDKinds.play>?
+    public var before: PlayCursor?
+    public var fromDate: String?
+    public var limit: Int64?
+    public var subject: HistorySubject?
+    public var toDate: String?
+    public var when: HistoryWhen?
+    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, fromDate: String? = nil, limit: Int64? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
+        self.after = after
+        self.aroundPlayId = aroundPlayId
+        self.before = before
+        self.fromDate = fromDate
+        self.limit = limit
+        self.subject = subject
+        self.toDate = toDate
+        self.when = when
+    }
+}
+
 public struct HistoryRebuildParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public var dryRun: Bool
@@ -1414,6 +1450,92 @@ public struct HistoryRecentParams: Codable, Hashable, Sendable {
     public init(before: PlayCursor? = nil, limit: Int64? = nil) {
         self.before = before
         self.limit = limit
+    }
+}
+
+public struct HistorySpanParams: Codable, Hashable, Sendable {
+    public var by: SpanGranularity
+    public var fromDate: String?
+    public var subject: HistorySubject?
+    public var toDate: String?
+    public var when: HistoryWhen?
+    public init(by: SpanGranularity, fromDate: String? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
+        self.by = by
+        self.fromDate = fromDate
+        self.subject = subject
+        self.toDate = toDate
+        self.when = when
+    }
+}
+
+public enum HistorySubject: Codable, Hashable, Sendable {
+    public struct Artist: Codable, Hashable, Sendable {
+        public var artistId: RitornelID<IDKinds.artist>?
+        public var key: String?
+        public init(artistId: RitornelID<IDKinds.artist>? = nil, key: String? = nil) {
+            self.artistId = artistId
+            self.key = key
+        }
+    }
+    case artist(Artist)
+    public struct Album: Codable, Hashable, Sendable {
+        public var artistKey: String?
+        public var key: String?
+        public var ref: AlbumRef?
+        public init(artistKey: String? = nil, key: String? = nil, ref: AlbumRef? = nil) {
+            self.artistKey = artistKey
+            self.key = key
+            self.ref = ref
+        }
+    }
+    case album(Album)
+    public struct Song: Codable, Hashable, Sendable {
+        public var artistKey: String?
+        public var recordingId: RitornelID<IDKinds.recording>?
+        public var titleKey: String?
+        public init(artistKey: String? = nil, recordingId: RitornelID<IDKinds.recording>? = nil, titleKey: String? = nil) {
+            self.artistKey = artistKey
+            self.recordingId = recordingId
+            self.titleKey = titleKey
+        }
+    }
+    case song(Song)
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "artist": self = .artist(try Artist(from: decoder))
+        case "album": self = .album(try Album(from: decoder))
+        case "song": self = .song(try Song(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .artist(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist", forKey: .tag)
+        case let .album(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album", forKey: .tag)
+        case let .song(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("song", forKey: .tag)
+        }
+    }
+}
+
+public struct HistoryWhen: Codable, Hashable, Sendable {
+    public var fromHour: Int64?
+    public var toHour: Int64?
+    public var weekdays: [Weekday]?
+    public init(fromHour: Int64? = nil, toHour: Int64? = nil, weekdays: [Weekday]? = nil) {
+        self.fromHour = fromHour
+        self.toHour = toHour
+        self.weekdays = weekdays
     }
 }
 
@@ -3077,6 +3199,11 @@ public struct SourcesItemsParams: Codable, Hashable, Sendable {
     }
 }
 
+public enum SpanGranularity: String, Codable, Hashable, Sendable {
+    case month = "month"
+    case day = "day"
+}
+
 public struct SpotifyStream: Codable, Hashable, Sendable {
     public var album: String?
     public var artist: String
@@ -3409,6 +3536,16 @@ public struct WatchingParams: Codable, Hashable, Sendable {
         self.commandId = commandId
         self.on = on
     }
+}
+
+public enum Weekday: String, Codable, Hashable, Sendable {
+    case sunday = "sunday"
+    case monday = "monday"
+    case tuesday = "tuesday"
+    case wednesday = "wednesday"
+    case thursday = "thursday"
+    case friday = "friday"
+    case saturday = "saturday"
 }
 
 public enum ToServer {
@@ -5987,15 +6124,17 @@ public enum HealthStatus: String, Codable, Hashable, Sendable {
 public struct HeardAlbum: Codable, Hashable, Sendable {
     public var artistKey: String
     public var artistName: String
+    public var days: Int64?
     public var firstPlayedDate: String?
     public var key: String
     public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
     public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
-    public init(artistKey: String, artistName: String, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
+    public init(artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
         self.artistKey = artistKey
         self.artistName = artistName
+        self.days = days
         self.firstPlayedDate = firstPlayedDate
         self.key = key
         self.lastPlayedDate = lastPlayedDate
@@ -6018,13 +6157,15 @@ public struct HeardAlbums: Codable, Hashable, Sendable {
 
 public struct HeardArtist: Codable, Hashable, Sendable {
     public var artistId: RitornelID<IDKinds.artist>?
+    public var days: Int64?
     public var firstPlayedDate: String?
     public var key: String
     public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
-    public init(artistId: RitornelID<IDKinds.artist>? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64) {
+    public init(artistId: RitornelID<IDKinds.artist>? = nil, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64) {
         self.artistId = artistId
+        self.days = days
         self.firstPlayedDate = firstPlayedDate
         self.key = key
         self.lastPlayedDate = lastPlayedDate
@@ -6040,6 +6181,44 @@ public struct HeardArtists: Codable, Hashable, Sendable {
     public init(artists: [HeardArtist], libraryRevision: Int64, total: Int64) {
         self.artists = artists
         self.libraryRevision = libraryRevision
+        self.total = total
+    }
+}
+
+public struct HeardSong: Codable, Hashable, Sendable {
+    public var albums: [SongAlbum]
+    public var artistId: RitornelID<IDKinds.artist>?
+    public var artistKey: String
+    public var artistName: String
+    public var days: Int64?
+    public var firstPlayedDate: String?
+    public var lastPlayedDate: String?
+    public var plays: Int64
+    public var recordingId: RitornelID<IDKinds.recording>?
+    public var title: String
+    public var titleKey: String
+    public init(albums: [SongAlbum], artistId: RitornelID<IDKinds.artist>? = nil, artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, plays: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, title: String, titleKey: String) {
+        self.albums = albums
+        self.artistId = artistId
+        self.artistKey = artistKey
+        self.artistName = artistName
+        self.days = days
+        self.firstPlayedDate = firstPlayedDate
+        self.lastPlayedDate = lastPlayedDate
+        self.plays = plays
+        self.recordingId = recordingId
+        self.title = title
+        self.titleKey = titleKey
+    }
+}
+
+public struct HeardSongs: Codable, Hashable, Sendable {
+    public var libraryRevision: Int64
+    public var songs: [HeardSong]
+    public var total: Int64
+    public init(libraryRevision: Int64, songs: [HeardSong], total: Int64) {
+        self.libraryRevision = libraryRevision
+        self.songs = songs
         self.total = total
     }
 }
@@ -6094,6 +6273,54 @@ public struct HistoryOf: Codable, Hashable, Sendable {
     }
 }
 
+public struct HistoryPlay: Codable, Hashable, Sendable {
+    public var captures: [PlayedCapture]
+    public var clockBasis: String
+    public var counts: Bool
+    public var durationMs: Int64?
+    public var excluded: Bool
+    public var localDate: String?
+    public var localHour: Int64?
+    public var outcome: PlayOutcome
+    public var playId: RitornelID<IDKinds.play>
+    public var playedAtMs: Int64?
+    public var playedMs: Int64?
+    public var sessionStart: Bool
+    public var track: PlayedTrack
+    public var utcOffsetMinutes: Int64?
+    public var zoneName: String?
+    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
+        self.captures = captures
+        self.clockBasis = clockBasis
+        self.counts = counts
+        self.durationMs = durationMs
+        self.excluded = excluded
+        self.localDate = localDate
+        self.localHour = localHour
+        self.outcome = outcome
+        self.playId = playId
+        self.playedAtMs = playedAtMs
+        self.playedMs = playedMs
+        self.sessionStart = sessionStart
+        self.track = track
+        self.utcOffsetMinutes = utcOffsetMinutes
+        self.zoneName = zoneName
+    }
+}
+
+public struct HistoryPlays: Codable, Hashable, Sendable {
+    public var libraryRevision: Int64
+    public var newer: PlayCursor?
+    public var older: PlayCursor?
+    public var plays: [HistoryPlay]
+    public init(libraryRevision: Int64, newer: PlayCursor? = nil, older: PlayCursor? = nil, plays: [HistoryPlay]) {
+        self.libraryRevision = libraryRevision
+        self.newer = newer
+        self.older = older
+        self.plays = plays
+    }
+}
+
 public struct HistoryRebuilt: Codable, Hashable, Sendable {
     public var after: Int64
     public var before: Int64
@@ -6117,7 +6344,29 @@ public struct HistoryRebuilt: Codable, Hashable, Sendable {
     }
 }
 
+public struct HistorySpan: Codable, Hashable, Sendable {
+    public var buckets: [SpanBucket]
+    public var days: Int64
+    public var firstPlayedDate: String?
+    public var lastPlayedDate: String?
+    public var libraryRevision: Int64
+    public var plays: Int64
+    public var series: [SpanSeries]
+    public var undated: Int64
+    public init(buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
+        self.buckets = buckets
+        self.days = days
+        self.firstPlayedDate = firstPlayedDate
+        self.lastPlayedDate = lastPlayedDate
+        self.libraryRevision = libraryRevision
+        self.plays = plays
+        self.series = series
+        self.undated = undated
+    }
+}
+
 public struct HistoryStream: Codable, Hashable, Sendable {
+    public var artistRefs: [StreamArtistRef]?
     public var artists: [String]
     public var daysLeftOut: Int64
     public var fromMonth: String?
@@ -6125,7 +6374,8 @@ public struct HistoryStream: Codable, Hashable, Sendable {
     public var libraryRevision: Int64
     public var months: Int64
     public var total: [Int64]
-    public init(artists: [String], daysLeftOut: Int64, fromMonth: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
+    public init(artistRefs: [StreamArtistRef]? = nil, artists: [String], daysLeftOut: Int64, fromMonth: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
+        self.artistRefs = artistRefs
         self.artists = artists
         self.daysLeftOut = daysLeftOut
         self.fromMonth = fromMonth
@@ -8078,6 +8328,21 @@ public struct SocketTicket: Codable, Hashable, Sendable {
     }
 }
 
+public struct SongAlbum: Codable, Hashable, Sendable {
+    public var artistKey: String
+    public var key: String
+    public var name: String
+    public var plays: Int64
+    public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
+    public init(artistKey: String, key: String, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
+        self.artistKey = artistKey
+        self.key = key
+        self.name = name
+        self.plays = plays
+        self.releaseGroupId = releaseGroupId
+    }
+}
+
 public struct Source: Codable, Hashable, Sendable {
     public var kind: SourceKind
     public var name: String
@@ -8136,6 +8401,52 @@ public struct SourcesList: Codable, Hashable, Sendable {
     public var sources: [Source]
     public init(sources: [Source]) {
         self.sources = sources
+    }
+}
+
+public struct SpanBucket: Codable, Hashable, Sendable {
+    public var layers: [SpanLayerPlays]
+    public var period: String
+    public var plays: Int64
+    public init(layers: [SpanLayerPlays], period: String, plays: Int64) {
+        self.layers = layers
+        self.period = period
+        self.plays = plays
+    }
+}
+
+public struct SpanLayerPlays: Codable, Hashable, Sendable {
+    public var plays: Int64
+    public var series: Int64
+    public init(plays: Int64, series: Int64) {
+        self.plays = plays
+        self.series = series
+    }
+}
+
+public struct SpanSeries: Codable, Hashable, Sendable {
+    public var artistKey: String?
+    public var key: String?
+    public var name: String
+    public var plays: Int64
+    public var recordingId: RitornelID<IDKinds.recording>?
+    public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
+    public init(artistKey: String? = nil, key: String? = nil, name: String, plays: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
+        self.artistKey = artistKey
+        self.key = key
+        self.name = name
+        self.plays = plays
+        self.recordingId = recordingId
+        self.releaseGroupId = releaseGroupId
+    }
+}
+
+public struct StreamArtistRef: Codable, Hashable, Sendable {
+    public var artistId: RitornelID<IDKinds.artist>?
+    public var key: String?
+    public init(artistId: RitornelID<IDKinds.artist>? = nil, key: String? = nil) {
+        self.artistId = artistId
+        self.key = key
     }
 }
 

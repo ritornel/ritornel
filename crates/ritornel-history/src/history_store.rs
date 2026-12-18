@@ -1497,8 +1497,9 @@ pub(crate) fn derived_where(
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
                        WHERE play_event_id = pe.id ORDER BY observation_id)),
-                (SELECT group_concat(link, ',' ORDER BY link)
-                 FROM (SELECT concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
+                (SELECT group_concat(link, ',' ORDER BY link_id)
+                 FROM (SELECT l.id AS link_id,
+                              concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
                                                  'a' || h.artist_id),
                                         quote(l.spelling), l.listener_id, l.counted,
                                         quote(l.local_date_ymd), quote(l.event_at_ms)) AS link
@@ -2276,6 +2277,17 @@ fn play_rows(
     filter: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<PlayRow>, Error> {
+    Ok(play_rows_with_duration(connection, filter, params)?
+        .into_iter()
+        .map(|(play, _)| play)
+        .collect())
+}
+
+fn play_rows_with_duration(
+    connection: &Connection,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<(PlayRow, Option<i64>)>, Error> {
     // A play that is not bound shows the appearance its first listen
     // queued, and one another service reported shows what it named.
     let mut statement = connection.prepare_cached(&format!(
@@ -2283,7 +2295,8 @@ fn play_rows(
                 pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_uuid, r.public_uuid,
                 coalesce(shown.display_title, r.display_title), ac.display_text,
                 rel.display_title, pe.played_ms, pe.track_duration_ms, pe.outcome, pe.counts,
-                pe.excluded, po.kind, po.record
+                pe.excluded, po.kind, po.record,
+                coalesce(pe.track_duration_ms, shown.display_duration_ms) AS session_duration_ms
          FROM play_event pe
          LEFT JOIN history_observation po ON po.id = (
            SELECT peo.observation_id FROM play_event_observation peo
@@ -2299,12 +2312,14 @@ fn play_rows(
          {filter}"
     ))?;
     let mut queued = connection.prepare_cached(
-        "SELECT ta.display_title, ac.display_text, rel.display_title FROM track ta
+        "SELECT ta.display_title AS title, ac.display_text AS artist,
+                rel.display_title AS album, ta.display_duration_ms AS duration_ms
+         FROM track ta
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          WHERE ta.public_uuid = ?1",
     )?;
-    let mut found: Vec<(i64, PlayRow)> = Vec::new();
+    let mut found: Vec<(i64, PlayRow, Option<i64>)> = Vec::new();
     let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
         let id = |column: usize| -> rusqlite::Result<Option<Id>> {
@@ -2330,32 +2345,39 @@ fn play_rows(
             excluded: row.get(17)?,
             listens: Vec::new(),
         };
+        let mut session_duration: Option<i64> = row.get("session_duration_ms")?;
         let kind: Option<String> = row.get(18)?;
         let shown = match kind.as_deref() {
             Some("capture") if play.recording.is_none() && play.title.is_none() => {
                 let record: ListenRecord = record_of(row, 19)?;
                 queued
                     .query_row([record.track_id.as_bytes()], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        Ok((
+                            row.get("title")?,
+                            row.get("artist")?,
+                            row.get("album")?,
+                            row.get("duration_ms")?,
+                        ))
                     })
                     .optional()?
             }
             Some("scrobble_import" | "stream_import") => {
                 let named: Named = record_of(row, 19)?;
-                Some((named.title, named.artist, named.album))
+                Some((named.title, named.artist, named.album, None))
             }
             _ => None,
         };
-        if let Some((title, artist, album)) = shown {
+        if let Some((title, artist, album, queued_dur)) = shown {
             play.title = play.title.or(title);
             play.artist = play.artist.or(artist);
             play.album = play.album.or(album);
+            session_duration = session_duration.or(queued_dur);
         }
-        found.push((row.get(0)?, play));
+        found.push((row.get(0)?, play, session_duration));
     }
     let mut behind = connection.prepare_cached(PLAY_LISTEN_MEMBERS)?;
     let mut plays = Vec::with_capacity(found.len());
-    for (event, mut play) in found {
+    for (event, mut play, session_duration) in found {
         let mut ordered: Vec<_> = behind
             .query_map([event], |row| {
                 let record: ListenRecord = record_of(row, 2)?;
@@ -2385,9 +2407,28 @@ fn play_rows(
             ordered.sort_by_key(|(k, _)| *k);
         }
         play.listens = ordered.into_iter().map(|(_, r)| r).collect();
-        plays.push(play);
+        plays.push((play, session_duration));
     }
     Ok(plays)
+}
+
+/// Hydrates `play_event` rows by primary key in the exact order of `ids`,
+/// returning each [`PlayRow`] alongside its effective track duration
+/// (`coalesce(pe.track_duration_ms, shown.display_duration_ms)`) for session
+/// grouping.
+pub(crate) fn hydrate_plays(
+    connection: &Connection,
+    ids: &[i64],
+) -> Result<Vec<(PlayRow, Option<i64>)>, Error> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.extend(play_rows_with_duration(
+            connection,
+            "WHERE pe.id = ?1",
+            &[&id],
+        )?);
+    }
+    Ok(out)
 }
 
 pub(crate) const RECENT_FIRST: &str =
@@ -2804,61 +2845,74 @@ impl crate::History<'_> {
         after: Option<PlayCursor>,
     ) -> Result<Vec<PlayRow>, Error> {
         let listener_bytes = listener.as_bytes();
-        self.read_snapshot(|connection| match after {
-            None => play_rows(
-                connection,
-                RECENT_FIRST,
-                &[&listener_bytes.as_slice(), &limit],
-            ),
-            Some(PlayCursor {
-                at_ms: None,
-                play_id,
-            }) => play_rows(
-                connection,
-                RECENT_AFTER_UNDATED,
-                &[
-                    &listener_bytes.as_slice(),
-                    &play_id.as_bytes().as_slice(),
-                    &limit,
-                ],
-            ),
-            Some(PlayCursor {
-                at_ms: Some(at),
-                play_id,
-            }) => {
-                let mut rows = play_rows(
+        self.read_snapshot(|connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
+            match after {
+                None => play_rows(
                     connection,
-                    RECENT_AFTER_DATED,
+                    RECENT_FIRST,
+                    &[&listener_bytes.as_slice(), &limit],
+                ),
+                Some(PlayCursor {
+                    at_ms: None,
+                    play_id,
+                }) => play_rows(
+                    connection,
+                    RECENT_AFTER_UNDATED,
                     &[
                         &listener_bytes.as_slice(),
-                        &at,
                         &play_id.as_bytes().as_slice(),
                         &limit,
                     ],
-                )?;
-                let remaining = limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(limit));
-                if remaining > 0 {
-                    rows.extend(play_rows(
+                ),
+                Some(PlayCursor {
+                    at_ms: Some(at),
+                    play_id,
+                }) => {
+                    let mut rows = play_rows(
                         connection,
-                        RECENT_UNDATED_FIRST,
-                        &[&listener_bytes.as_slice(), &remaining],
-                    )?);
+                        RECENT_AFTER_DATED,
+                        &[
+                            &listener_bytes.as_slice(),
+                            &at,
+                            &play_id.as_bytes().as_slice(),
+                            &limit,
+                        ],
+                    )?;
+                    let remaining =
+                        limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(limit));
+                    if remaining > 0 {
+                        rows.extend(play_rows(
+                            connection,
+                            RECENT_UNDATED_FIRST,
+                            &[&listener_bytes.as_slice(), &remaining],
+                        )?);
+                    }
+                    Ok(rows)
                 }
-                Ok(rows)
             }
         })
     }
 
-    /// The plays of `listener` that count, are not excluded and fell on
-    /// `month_day` (MMDD) of any year, newest first.
-    pub fn plays_on_this_day(&self, listener: Id, month_day: i64) -> Result<Vec<PlayRow>, Error> {
+    /// The plays of `listener` that count, are not excluded, have an eligible
+    /// instant at or before `now_ms`, and fell on `month_day` (MMDD) of any
+    /// year, newest first.
+    pub fn plays_on_this_day(
+        &self,
+        listener: Id,
+        month_day: i64,
+        now_ms: i64,
+    ) -> Result<Vec<PlayRow>, Error> {
         self.read_snapshot(|connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             play_rows(
                 connection,
                 "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
                    AND pe.month_day = ?2 AND pe.counts = 1 AND pe.excluded = 0
+                   AND pe.local_date_ymd IS NOT NULL
+                   AND pe.event_at_ms IS NOT NULL AND pe.event_at_ms <= ?3
                  ORDER BY pe.local_date_ymd DESC, pe.event_at_ms DESC",
-                &[&listener.as_bytes().as_slice(), &month_day],
+                &[&listener.as_bytes().as_slice(), &month_day, &now_ms],
             )
         })
     }
