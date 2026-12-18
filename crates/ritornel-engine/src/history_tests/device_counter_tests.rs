@@ -2768,3 +2768,202 @@ fn write_scope_for_counter_changes() {
         });
     }
 }
+
+#[test]
+fn cut_off_replace_before_first_enable_does_not_double_count_carried_plays() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    // Add track A while play reading is off and no endpoint exists, then cut
+    // off a replace after writing B with carried counters (3, 8), leaving both
+    // A and B live (`old_remains = true`).
+    let obj_a = at.sync_add(1, true, 0x3100_0001, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0002, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    // Enable play reading for the first time and read both live copies.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let first = at.ingest(&[
+        counters(0x3100_0001, 3, TEST_HEART_RATING),
+        counters(0x3100_0002, 3, TEST_HEART_RATING),
+    ]);
+    assert_eq!(first.plays, 3, "carried history must not be counted twice");
+    assert_eq!(first.loves, 1, "carried heart must not be written twice");
+
+    // Subsequent plays on the new copy after its initial baseline still count.
+    at.clock.set(T0 + 3 * HOUR);
+    let next = at.ingest(&[
+        counters(0x3100_0001, 3, TEST_HEART_RATING),
+        counters(0x3100_0002, 4, TEST_HEART_RATING),
+    ]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn cut_off_replace_retagged_before_first_enable_does_not_double_count() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    // Cut off A -> B (`old_remains`), then retag B -> B' before first enable.
+    let obj_a = at.sync_add(1, true, 0x3100_0011, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    let obj_b = at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0012, [0xbb; 32]),
+        Some((4, TEST_HEART_RATING)),
+        true,
+    );
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_retag(3, obj_b, 0x3100_0012, [0xcc; 32]);
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let first = at.ingest(&[
+        counters(0x3100_0011, 4, TEST_HEART_RATING),
+        counters(0x3100_0012, 5, TEST_HEART_RATING),
+    ]);
+    assert_eq!(first.plays, 4);
+    assert_eq!(first.loves, 1);
+
+    at.clock.set(T0 + 4 * HOUR);
+    let next = at.ingest(&[counters(0x3100_0012, 6, TEST_HEART_RATING)]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn cut_off_replace_with_old_copy_retagged_before_first_enable_does_not_double_count() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    // Cut off A -> B (`old_remains`), then retag A -> A' while B stays live.
+    // Both live rows now share ended A as their ancestor.
+    let obj_a = at.sync_add(1, true, 0x3100_0031, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0032, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_retag(3, obj_a, 0x3100_0031, [0xcc; 32]);
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    // First read observes only the higher-id retagged A' while lower-id B is
+    // still live: A' baselines without counting, then reading B counts once.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let read_a_prime = at.ingest(&[counters(0x3100_0031, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_a_prime.plays, 0);
+    assert_eq!(read_a_prime.loves, 0);
+
+    at.clock.set(T0 + 4 * HOUR);
+    let read_b = at.ingest(&[counters(0x3100_0032, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_b.plays, 3);
+    assert_eq!(read_b.loves, 1);
+
+    at.clock.set(T0 + 5 * HOUR);
+    let next = at.ingest(&[
+        counters(0x3100_0031, 4, TEST_HEART_RATING),
+        counters(0x3100_0032, 3, TEST_HEART_RATING),
+    ]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn partial_first_read_then_old_copy_removed_does_not_double_count_new_copy() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    let obj_a = at.sync_add(1, true, 0x3100_0041, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0042, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+
+    // Partial first read observes only A, recording its carried plays and heart.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let read_a = at.ingest(&[counters(0x3100_0041, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_a.plays, 3);
+    assert_eq!(read_a.loves, 1);
+
+    // Close A as removed before B is ever observed.
+    at.library
+        .sync_close(
+            at.target,
+            vec![crate::sync::Closing {
+                object: obj_a,
+                reason: crate::sync::EndReason::Removed,
+            }],
+        )
+        .unwrap();
+
+    // Reading B next must baseline at (3, 8) rather than counting A's history again.
+    at.clock.set(T0 + 3 * HOUR);
+    let read_b = at.ingest(&[counters(0x3100_0042, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_b.plays, 0);
+    assert_eq!(read_b.loves, 0);
+
+    // Later plays on B still count normally.
+    at.clock.set(T0 + 4 * HOUR);
+    let next = at.ingest(&[counters(0x3100_0042, 4, TEST_HEART_RATING)]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn cut_off_replace_whose_old_copy_ended_before_first_enable_counts_from_zero() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    let obj_a = at.sync_add(1, true, 0x3100_0021, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0022, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+    // Old copy is closed as missing before play reading is ever enabled:
+    // B has no live or already-read predecessor, so B counts from zero.
+    at.library
+        .sync_close(
+            at.target,
+            vec![crate::sync::Closing {
+                object: obj_a,
+                reason: crate::sync::EndReason::Missing,
+            }],
+        )
+        .unwrap();
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let first = at.ingest(&[counters(0x3100_0022, 3, TEST_HEART_RATING)]);
+    assert_eq!(first.plays, 3);
+    assert_eq!(first.loves, 1);
+}
