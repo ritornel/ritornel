@@ -273,6 +273,19 @@ impl Element for Tracked {
     }
 }
 
+fn centred_glyph_origin(
+    left: f32,
+    baseline: f32,
+    position: gpui::Point<Pixels>,
+    tracking: f32,
+    index: usize,
+) -> gpui::Point<Pixels> {
+    point(
+        px(left + f32::from(position.x) + tracking * index as f32),
+        px(baseline) + position.y,
+    )
+}
+
 /// Paints `text` as `tracked` would, its middle at `centre` and its
 /// baseline at `baseline`: a name written on a picture, as SVG's
 /// `text-anchor="middle"` sets it.
@@ -294,18 +307,58 @@ pub fn paint_centred(
     let width =
         f32::from(shaped.width) + line.tracking * Tracked::glyphs(&shaped).saturating_sub(1) as f32;
     let left = centre - width / 2.;
-    let mut at = 0usize;
-    for run in &shaped.runs {
-        for glyph in &run.glyphs {
-            let x = left + f32::from(glyph.position.x) + line.tracking * at as f32;
-            let _ = window.paint_glyph(
-                point(px(x), px(baseline)),
-                run.font_id,
-                glyph.id,
-                px(line.size),
-                color,
-            );
-            at += 1;
+    let raster = px(line.size);
+    for (at, (font, glyph)) in letters(&shaped).enumerate() {
+        let origin = centred_glyph_origin(left, baseline, glyph.position, line.tracking, at);
+        if glyph.is_emoji {
+            let _ = window.paint_emoji(origin, font, glyph.id, raster);
+        } else {
+            let _ = window.paint_glyph(origin, font, glyph.id, raster, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, canvas, div, hsla};
+
+    use super::*;
+
+    #[test]
+    fn centred_glyph_origin_preserves_vertical_offset_and_tracking() {
+        let origin = centred_glyph_origin(20., 100., point(px(12.5), px(-4.25)), -0.5, 3);
+        assert_eq!(origin, point(px(31.), px(95.75)));
+    }
+
+    struct Label(SharedString);
+
+    impl Render for Label {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = self.0.clone();
+            div().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        paint_centred(
+                            text.clone(),
+                            18.,
+                            FontWeight::MEDIUM,
+                            hsla(0., 0., 0.1, 1.),
+                            -0.02,
+                            120.,
+                            40.,
+                            window,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn paint_centred_renders_text_and_emoji(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| Label("Café 🎵".into()));
+        assert!(cx.refresh().is_ok());
     }
 }

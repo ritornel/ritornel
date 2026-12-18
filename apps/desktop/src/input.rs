@@ -334,18 +334,30 @@ impl Field {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(FieldEvent::Moved(-1));
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(FieldEvent::Moved(1));
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(FieldEvent::Entered);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(FieldEvent::Escaped);
     }
 
@@ -584,9 +596,13 @@ impl EntityInputHandler for Field {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        let had_marked = self.marked.take().is_some();
         window.notify_text_input_changed(&self.focus);
-        cx.notify();
+        if had_marked {
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -637,7 +653,11 @@ impl EntityInputHandler for Field {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.reversed = false;
         window.notify_text_input_changed(&self.focus);
-        self.changed(cx);
+        if self.marked.is_none() {
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(
@@ -652,6 +672,19 @@ impl EntityInputHandler for Field {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let rects = selection_rects(line, range.clone(), bounds);
+        if let Some((first, rest)) = rects.split_first() {
+            let mut left = first.left();
+            let mut right = first.right();
+            for rect in rest {
+                left = left.min(rect.left());
+                right = right.max(rect.right());
+            }
+            return Some(Bounds::from_corners(
+                point(left, bounds.top()),
+                point(right, bounds.bottom()),
+            ));
+        }
         Some(Bounds::from_corners(
             point(bounds.left() + line.x_for_index(range.start), bounds.top()),
             point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
@@ -662,12 +695,17 @@ impl EntityInputHandler for Field {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _: &mut Window,
+        _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, bounds, window, cx)
-            .into_iter()
-            .collect()
+        let Some(line) = self.last_line.as_ref() else {
+            return Vec::new();
+        };
+        if line.text != self.content {
+            return Vec::new();
+        }
+        let range = self.range_from_utf16(&range_utf16);
+        selection_rects(line, range, bounds)
     }
 
     fn character_index_for_point(
@@ -685,6 +723,72 @@ impl EntityInputHandler for Field {
     }
 }
 
+/// Visual rectangles covering `range` on `layout`, split across visual runs
+/// when mixed LTR/RTL shaping puts selected clusters in disjoint segments.
+/// Rectangles are ordered by their earliest logical byte so the first contains
+/// `range.start` and the last contains `range.end`.
+fn selection_rects(
+    layout: &gpui::LineLayout,
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+) -> Vec<Bounds<Pixels>> {
+    if range.is_empty() || layout.runs.is_empty() {
+        return Vec::new();
+    }
+    // Consecutive glyphs sharing `index` belong to the same shaped cluster
+    // (for example a base character and combining marks); keep the cluster's
+    // starting x so mark offsets do not split or shift the span.
+    let mut clusters: Vec<(usize, Pixels)> = Vec::new();
+    for run in &layout.runs {
+        for glyph in &run.glyphs {
+            if clusters.last().is_none_or(|(idx, _)| *idx != glyph.index) {
+                clusters.push((glyph.index, glyph.position.x));
+            }
+        }
+    }
+    if clusters.is_empty() {
+        return Vec::new();
+    }
+    let mut logical: Vec<usize> = clusters.iter().map(|(idx, _)| *idx).collect();
+    logical.sort_unstable();
+    logical.dedup();
+
+    let mut spans: Vec<(usize, Pixels, Pixels)> = Vec::new();
+    for (i, &(idx, x)) in clusters.iter().enumerate() {
+        let next_logical = logical.partition_point(|&entry| entry <= idx);
+        let end_byte = logical.get(next_logical).copied().unwrap_or(layout.len);
+        if idx >= range.end || range.start >= end_byte {
+            continue;
+        }
+        let next_x = clusters.get(i + 1).map_or(layout.width, |&(_, nx)| nx);
+        let left = x.clamp(px(0.), layout.width);
+        let right = next_x.clamp(px(0.), layout.width);
+        if right <= left {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && left <= last.2
+            && right >= last.1
+        {
+            last.0 = last.0.min(idx);
+            last.1 = last.1.min(left);
+            last.2 = last.2.max(right);
+        } else {
+            spans.push((idx, left, right));
+        }
+    }
+    spans.sort_by_key(|(min_idx, _, _)| *min_idx);
+    spans
+        .into_iter()
+        .map(|(_, left, right)| {
+            Bounds::from_corners(
+                point(bounds.left() + left, bounds.top()),
+                point(bounds.left() + right, bounds.bottom()),
+            )
+        })
+        .collect()
+}
+
 /// The line of text itself, with its caret and selection.
 struct Text {
     field: gpui::Entity<Field>,
@@ -693,7 +797,7 @@ struct Text {
 struct Prepainted {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selection: Vec<PaintQuad>,
 }
 
 impl gpui::Element for Text {
@@ -785,30 +889,22 @@ impl gpui::Element for Text {
             let height = size_px * 1.2;
             let top = bounds.top() + (bounds.size.height - height) / 2.;
             (
-                None,
+                Vec::new(),
                 Some(fill(
                     Bounds::new(point(bounds.left() + x, top), size(px(1.5), height)),
                     theme::ink(),
                 )),
             )
         } else {
+            let color = gpui::Rgba {
+                a: 0.35,
+                ..theme::acc()
+            };
             (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected.end),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    gpui::Rgba {
-                        a: 0.35,
-                        ..theme::acc()
-                    },
-                )),
+                selection_rects(&line, selected, bounds)
+                    .into_iter()
+                    .map(|rect| fill(rect, color))
+                    .collect(),
                 None,
             )
         };
@@ -835,7 +931,7 @@ impl gpui::Element for Text {
             ElementInputHandler::new(bounds, self.field.clone()),
             cx,
         );
-        if let Some(selection) = prepainted.selection.take() {
+        for selection in prepainted.selection.drain(..) {
             window.paint_quad(selection);
         }
         let Some(line) = prepainted.line.take() else {
@@ -908,5 +1004,244 @@ impl Render for Field {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(Text { field: cx.entity() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
+
+    use super::*;
+
+    fn glyph(index: usize, x: f32) -> ShapedGlyph {
+        ShapedGlyph {
+            id: GlyphId(1),
+            position: point(px(x), px(0.)),
+            index,
+            is_emoji: false,
+        }
+    }
+
+    fn layout(len: usize, width: f32, glyphs: Vec<ShapedGlyph>) -> LineLayout {
+        LineLayout {
+            font_size: px(14.),
+            width: px(width),
+            ascent: px(11.),
+            descent: px(3.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            len,
+        }
+    }
+
+    #[test]
+    fn selection_rects_handles_ltr_rtl_and_mixed_bidi_runs() {
+        let bounds = Bounds::new(point(px(100.), px(20.)), size(px(200.), px(18.)));
+
+        // Pure LTR: "hello" (5 bytes, 10px per glyph).
+        let ltr = layout(5, 50., (0..5).map(|i| glyph(i, (i * 10) as f32)).collect());
+        assert_eq!(
+            selection_rects(&ltr, 1..4, bounds),
+            vec![Bounds::from_corners(
+                point(px(110.), px(20.)),
+                point(px(140.), px(38.)),
+            )]
+        );
+
+        // Pure RTL: 4 two-byte letters laid out right-to-left (indices 6, 4, 2, 0).
+        let rtl = layout(
+            8,
+            40.,
+            vec![glyph(6, 0.), glyph(4, 10.), glyph(2, 20.), glyph(0, 30.)],
+        );
+        // Selecting logical 0..4 covers the rightmost two glyphs [20, 40].
+        assert_eq!(
+            selection_rects(&rtl, 0..4, bounds),
+            vec![Bounds::from_corners(
+                point(px(120.), px(20.)),
+                point(px(140.), px(38.)),
+            )]
+        );
+
+        // Mixed LTR + RTL + LTR: "abc " (0..4) + 4 two-byte RTL letters (4..12) + " def" (12..16).
+        // Visual order:
+        // a(0) b(1) c(2) ' '(3) rtl3(10) rtl2(8) rtl1(6) rtl0(4) ' '(12) d(13) e(14) f(15)
+        let mixed = layout(
+            16,
+            120.,
+            vec![
+                glyph(0, 0.),
+                glyph(1, 10.),
+                glyph(2, 20.),
+                glyph(3, 30.),
+                glyph(10, 40.),
+                glyph(8, 50.),
+                glyph(6, 60.),
+                glyph(4, 70.),
+                glyph(12, 80.),
+                glyph(13, 90.),
+                glyph(14, 100.),
+                glyph(15, 110.),
+            ],
+        );
+        // Selecting logical 1..8 selects "bc " at [10, 40] and rtl0..rtl1 at [60, 80],
+        // leaving unselected rtl3..rtl2 at [40, 60] uncovered.
+        assert_eq!(
+            selection_rects(&mixed, 1..8, bounds),
+            vec![
+                Bounds::from_corners(point(px(110.), px(20.)), point(px(140.), px(38.))),
+                Bounds::from_corners(point(px(160.), px(20.)), point(px(180.), px(38.))),
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_rects_handles_combining_marks_and_ligatures() {
+        let bounds = Bounds::new(point(px(10.), px(0.)), size(px(100.), px(16.)));
+        // Base at byte 0 (x=0) with a combining mark sharing byte 0 at a negative offset,
+        // followed by a two-byte ligature at byte 3..5 (x=10) and a final char at byte 5 (x=24).
+        let line = layout(
+            6,
+            34.,
+            vec![glyph(0, 0.), glyph(0, -2.), glyph(3, 10.), glyph(5, 24.)],
+        );
+        assert_eq!(
+            selection_rects(&line, 0..3, bounds),
+            vec![Bounds::from_corners(
+                point(px(10.), px(0.)),
+                point(px(20.), px(16.)),
+            )]
+        );
+        // Selecting the second byte of the ligature still highlights its glyph.
+        assert_eq!(
+            selection_rects(&line, 4..5, bounds),
+            vec![Bounds::from_corners(
+                point(px(20.), px(0.)),
+                point(px(34.), px(16.)),
+            )]
+        );
+        assert!(selection_rects(&line, 2..2, bounds).is_empty());
+    }
+
+    #[gpui::test]
+    fn ime_preedit_gates_changed_and_navigation_until_commit(cx: &mut gpui::TestAppContext) {
+        let events: Rc<RefCell<Vec<FieldEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            let field = Field::new("Search", cx);
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_, _, event: &FieldEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+            field
+        });
+
+        // Start and update IME preedit: no Changed event, and Up/Down/Enter/Escape are gated.
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert_eq!(field.text().as_ref(), "ni");
+            assert_eq!(field.marked_text_range(window, cx), Some(0..2));
+            field.up(&Up, window, cx);
+            field.down(&Down, window, cx);
+            field.enter(&Enter, window, cx);
+            field.escape(&Escape, window, cx);
+            field.replace_and_mark_text_in_range(None, "nihon", None, window, cx);
+            assert_eq!(field.marked_text_range(window, cx), Some(0..5));
+        });
+        assert!(events.borrow().is_empty());
+
+        // Committing via unmark_text emits Changed once and restores Up/Down/Enter/Escape.
+        field.update_in(cx, |field, window, cx| {
+            field.unmark_text(window, cx);
+            assert_eq!(field.marked_text_range(window, cx), None);
+            field.up(&Up, window, cx);
+            field.down(&Down, window, cx);
+            field.enter(&Enter, window, cx);
+            field.escape(&Escape, window, cx);
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                FieldEvent::Changed("nihon".into()),
+                FieldEvent::Moved(-1),
+                FieldEvent::Moved(1),
+                FieldEvent::Entered,
+                FieldEvent::Escaped,
+            ]
+        );
+        events.borrow_mut().clear();
+
+        // Second cycle: preedit suppresses Changed, then replace_text_in_range commits it.
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ka", None, window, cx);
+            assert!(field.marked.is_some());
+        });
+        assert!(events.borrow().is_empty());
+
+        field.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, "か", window, cx);
+            assert!(field.marked.is_none());
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec![FieldEvent::Changed("nihonか".into())]
+        );
+        events.borrow_mut().clear();
+
+        // Third cycle: cancelling preedit with empty text clears marked and emits Changed.
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "x", None, window, cx);
+            assert!(field.marked.is_some());
+        });
+        assert!(events.borrow().is_empty());
+
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert!(field.marked.is_none());
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec![FieldEvent::Changed("nihonか".into())]
+        );
+    }
+
+    #[gpui::test]
+    fn field_selection_and_ime_bounds_match_painted_line(cx: &mut gpui::TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            let mut field = Field::new("Search", cx);
+            field.fill("hello", cx);
+            field
+        });
+        assert!(cx.refresh().is_ok());
+
+        field.update_in(cx, |field, window, cx| {
+            assert!(field.last_bounds.is_some());
+            let Some(bounds) = field.last_bounds else {
+                return;
+            };
+            let rects = field.selection_bounds_for_range(1..4, bounds, window, cx);
+            assert_eq!(rects.len(), 1);
+            let Some(first) = rects.first().copied() else {
+                return;
+            };
+            assert!(first.size.width > px(0.));
+            assert_eq!(
+                field.bounds_for_range(1..4, bounds, window, cx),
+                Some(first)
+            );
+            assert!(
+                field
+                    .selection_bounds_for_range(2..2, bounds, window, cx)
+                    .is_empty()
+            );
+            let caret = field.bounds_for_range(2..2, bounds, window, cx);
+            assert!(caret.is_some_and(|rect| rect.size.width == px(0.)));
+        });
     }
 }
