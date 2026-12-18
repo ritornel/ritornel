@@ -824,16 +824,20 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let (rebuilt, ()) = tokio::join!(
-                await_rebuild(
-                    client.call::<HistoryRebuild>(&params),
-                    dry_run,
-                    &mut out,
-                    false,
-                    Duration::from_millis(10),
-                ),
-                serve
-            );
+            let (rebuilt, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    await_rebuild(
+                        client.call::<HistoryRebuild>(&params),
+                        dry_run,
+                        &mut out,
+                        false,
+                        Duration::from_millis(10),
+                    ),
+                    serve
+                )
+            })
+            .await
+            .expect("rebuild progress test timed out");
             let rebuilt = rebuilt.unwrap();
             assert_eq!(
                 (rebuilt.before, rebuilt.after, rebuilt.changed),
@@ -848,18 +852,25 @@ mod tests {
             }
         }
 
-        // JSON mode writes no progress lines while waiting.
+        // JSON mode writes no progress lines even across multiple progress intervals.
         let mut json_out = Vec::new();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u64>();
         let call = async move { Ok::<u64, ritornel_client::Error>(done_rx.await.unwrap()) };
         let release = async move {
-            tokio::task::yield_now().await;
+            let mut ticks = tokio::time::interval(Duration::from_millis(10));
+            ticks.tick().await;
+            ticks.tick().await;
+            ticks.tick().await;
             let _ = done_tx.send(42);
         };
-        let (value, ()) = tokio::join!(
-            await_rebuild(call, false, &mut json_out, true, Duration::from_millis(1)),
-            release
-        );
+        let (value, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                await_rebuild(call, false, &mut json_out, true, Duration::from_millis(5)),
+                release
+            )
+        })
+        .await
+        .expect("json suppression test timed out");
         assert_eq!(value.unwrap(), 42);
         assert!(json_out.is_empty());
     }

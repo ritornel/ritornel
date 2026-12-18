@@ -40,7 +40,7 @@ On `SIGINT`, `SIGTERM`, polite Windows `taskkill /PID` (via `ritornel-windows`),
 
 `curation.lookup` serializes MusicBrainz requests while holding the stores lock only to read or commit; shutdown interrupts active lookups and pacing waits. On macOS, `main` runs Tokio on worker threads and keeps the platform run loop on the main thread for media controls, stopping it last.
 
-Runtime bounds (`apps/server/src/bounds.rs`): `MAX_CONNECTIONS = 128`, `MAX_SESSIONS = 64`, `MAX_SESSION_SLOW_CALLS = 6`, `MAX_SERVER_SLOW_CALLS = 32` (including detached calls), `HEADER_WAIT = 10s`, `STOP_GRACE = 5s`, `TICKET_LIFE = 10s`, `HUB_CALL_WAIT = 8s` (`HUB_DEVICE_WAIT = 90s` for `devices.eject`/`devices.forget`, `HUB_LOOKUP_WAIT = 600s` for `curation.lookup`).
+Runtime bounds (`apps/server/src/bounds.rs`): `MAX_CONNECTIONS = 128`, `MAX_SESSIONS = 64`, `MAX_SESSION_SLOW_CALLS = 6`, `MAX_SERVER_SLOW_CALLS = 32` (including detached calls), `HEADER_WAIT = 10s`, `STOP_GRACE = 5s`, `TICKET_LIFE = 10s`, `HUB_CALL_WAIT = 8s` (`HUB_DEVICE_WAIT = 90s` for `devices.eject`/`devices.forget`/`devices.formats`, `HUB_REBUILD_WAIT = 120s` for `history.setTimeZones`, `HUB_LOOKUP_WAIT = 600s` for `curation.lookup`, and no fixed wait for `history.rebuild`, which relies on the uplink WebSocket heartbeat and the stop deadline).
 
 ### Server name
 

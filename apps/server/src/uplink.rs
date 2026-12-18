@@ -817,12 +817,11 @@ impl Uplink {
             .block_on(self.forward_async(session, method, params))
     }
 
-    /// Makes one call on a connection and waits for its answer, for at
-    /// most [`call_wait`](Self::call_wait), and never past a stop's deadline. A connection
-    /// whose hub has gone without closing it, as one does when the network
-    /// drops, would otherwise be waited on for good. Also says whether the
-    /// call may be sent again at once on a new connection: not after a
-    /// wait that ran out, which would double it.
+    /// Makes one call on a connection and waits for its answer up to
+    /// [`wait_for`] (unbounded for `history.rebuild`, which relies on the
+    /// uplink WebSocket heartbeat), and never past a stop's deadline. Also
+    /// says whether the call may be sent again at once on a new connection:
+    /// not after a wait that ran out, which would double it.
     async fn ask_async(
         &self,
         client: &Client,
@@ -834,9 +833,10 @@ impl Uplink {
             Some(answer) => (answer, true),
             None => (
                 Err(ritornel_client::Error::Transport(match wait {
-                    _ if self.stopped() => self.why_stopped().to_owned(),
-                    Some(wait) => format!("no answer in {} seconds", wait.as_secs()),
-                    None => self.why_stopped().to_owned(),
+                    Some(wait) if !self.stopped() => {
+                        format!("no answer in {} seconds", wait.as_secs())
+                    }
+                    _ => self.why_stopped().to_owned(),
                 })),
                 false,
             ),
