@@ -417,6 +417,19 @@ impl Descriptor {
             })
     }
 
+    /// Whether the authoritative hub for this session is known to speak a
+    /// contract version newer than this build's [`CONTRACT_VERSION`].
+    ///
+    /// On a hub (or unassigned server) this compares `server.contract_version`;
+    /// on a satellite it compares `hub_contract_version` when present.
+    pub fn hub_is_newer(&self) -> bool {
+        let hub_version = match self.server.role {
+            ServerRole::Satellite => self.hub_contract_version,
+            ServerRole::Hub | ServerRole::Unassigned => Some(self.server.contract_version),
+        };
+        hub_version.is_some_and(|version| version > crate::CONTRACT_VERSION)
+    }
+
     /// Applies a `servers` event for this server, updating its revision, name,
     /// role, capabilities, and satellite hub snapshot in place. Ignores events
     /// for other servers or older revisions.
@@ -1380,6 +1393,77 @@ mod tests {
         sat.hub_contract_version = Some(crate::CONTRACT_VERSION);
         sat.hub_min_contract_version = Some(crate::CONTRACT_VERSION + 1);
         assert!(!sat.can::<LibraryStats>());
+    }
+
+    #[test]
+    fn hub_is_newer_tracks_authoritative_hub_version() {
+        let mut hub = Descriptor {
+            server: PublicDescriptor {
+                server_id: (Id::from_bytes([0x41; 16])).into(),
+                name: "hub".to_owned(),
+                role: ServerRole::Hub,
+                revision: 1,
+                contract_version: crate::CONTRACT_VERSION,
+                min_contract_version: crate::MIN_CONTRACT_VERSION,
+                capabilities: Vec::new(),
+                limits: Limits {
+                    max_message_bytes: 1_048_576,
+                    max_page_rows: 200,
+                },
+                lists: Vec::new(),
+                image_sizes: Vec::new(),
+                public_key: None,
+                proof: None,
+            },
+            permissions: Vec::new(),
+            token_role: None,
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
+        };
+        assert!(!hub.hub_is_newer());
+        hub.server.contract_version = crate::MIN_CONTRACT_VERSION;
+        assert!(!hub.hub_is_newer());
+        hub.server.contract_version = crate::CONTRACT_VERSION + 1;
+        assert!(hub.hub_is_newer());
+        hub.server.role = ServerRole::Unassigned;
+        assert!(hub.hub_is_newer());
+
+        // On a satellite, the linked hub's contract version decides, not the satellite's.
+        let mut sat = Descriptor {
+            server: PublicDescriptor {
+                role: ServerRole::Satellite,
+                contract_version: crate::CONTRACT_VERSION + 1,
+                ..hub.server.clone()
+            },
+            hub_contract_version: Some(crate::CONTRACT_VERSION),
+            hub_min_contract_version: Some(crate::MIN_CONTRACT_VERSION),
+            ..hub
+        };
+        assert!(!sat.hub_is_newer());
+        sat.hub_contract_version = Some(crate::MIN_CONTRACT_VERSION);
+        assert!(!sat.hub_is_newer());
+        sat.hub_contract_version = None;
+        assert!(!sat.hub_is_newer());
+
+        sat.server.contract_version = crate::CONTRACT_VERSION;
+        sat.apply_servers_event(&ServersEvent {
+            server: ServerInfo {
+                server_id: sat.server.server_id,
+                name: "sat".to_owned(),
+                role: ServerRole::Satellite,
+                is_this_server: true,
+                reachable: true,
+                revision: 2,
+            },
+            capabilities: Vec::new(),
+            hub_permissions: None,
+            hub_contract_version: Some(crate::CONTRACT_VERSION + 1),
+            hub_min_contract_version: Some(crate::MIN_CONTRACT_VERSION),
+            hub_capabilities: None,
+        });
+        assert!(sat.hub_is_newer());
     }
 
     #[test]

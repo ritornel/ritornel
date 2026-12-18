@@ -24,15 +24,17 @@ use gpui::{
 };
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
-    Device, DeviceActivity, DeviceAmount, DeviceAttentionCode, DeviceAttentionLevel,
-    DeviceAttentionReason, DeviceChange, DeviceChoice, DeviceClock, DeviceDelivery, DeviceDetail,
-    DeviceFormat, DeviceFormatOffer, DeviceGroupBy, DeviceHiRes, DeviceKind, DeviceLogClock,
-    DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent, DeviceProbeNote, DeviceProblem,
-    DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow, DeviceSetup, DeviceTrackRow,
-    DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason, Event, Filter, Frame, Id,
-    ListKind, OpenValue, Patch, Predicate, Query, RecordType, Request, Response, RpcError,
-    ServerRole, Sort, SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason,
-    SyncActionState, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
+    CONTRACT_VERSION, ClientKind, Descriptor, Device, DeviceActivity, DeviceAmount,
+    DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason, DeviceChange, DeviceChoice,
+    DeviceClock, DeviceDelivery, DeviceDetail, DeviceFormat, DeviceFormatOffer, DeviceGroupBy,
+    DeviceHiRes, DeviceKind, DeviceLogClock, DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent,
+    DeviceProbeNote, DeviceProblem, DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow,
+    DeviceSetup, DeviceTrackRow, DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason,
+    Event, Filter, Frame, HelloParams, Id, Limits, ListKind, ListSupport, MIN_CONTRACT_VERSION,
+    OpenValue, Patch, Permission, Predicate, PublicDescriptor, Query, RecordType, Request,
+    Response, RpcError, ServerId, ServerRole, Sort, SortKey, SyncActionErrorCode, SyncActionKind,
+    SyncActionReason, SyncActionState, SyncRule, SyncRuleSpec, SyncRun, SyncRunError,
+    SyncRunErrorCode, SyncRunState,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -325,6 +327,11 @@ struct There {
     unmanaged: Vec<Value>,
     formats: Vec<DeviceFormatOffer>,
     calls: Vec<(String, Value)>,
+    /// The descriptor `server.hello` answers with, when a test exercises
+    /// contract-version negotiation.
+    descriptor: Option<Descriptor>,
+    /// Sender for pushing server events into the latest in-memory client.
+    events: Option<mpsc::Sender<String>>,
     /// What each method is refused with, until it is taken away.
     refused: HashMap<String, RpcError>,
     /// The methods whose calls are held before they are answered.
@@ -411,6 +418,7 @@ impl Fake {
     fn client(&self) -> Arc<ritornel_client::Client> {
         let (send, mut calls) = mpsc::channel::<String>(64);
         let (answers, receive) = mpsc::channel(64);
+        self.there().events = Some(answers.clone());
         let _runtime = crate::net::rt().enter();
         let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
         let fake = self.clone();
@@ -478,6 +486,7 @@ impl Fake {
             json!({ "total": total, "offset": offset, name: rows })
         };
         Ok(match request.method.as_str() {
+            "server.hello" => json!(there.descriptor.as_ref().ok_or_else(none)?),
             "devices.list" => {
                 let devices: Vec<&Device> = there.devices.iter().map(|one| &one.device).collect();
                 json!({ "devices": devices })
@@ -2056,6 +2065,228 @@ fn spec(n: u8, role: DeviceRole, is: Option<Predicate>) -> SyncRuleSpec {
         unit: DeviceUnit::Albums,
         limit: None,
     }
+}
+
+fn descriptor(role: ServerRole, server_version: u32, hub_version: Option<u32>) -> Descriptor {
+    Descriptor {
+        server: PublicDescriptor {
+            server_id: ServerId::from(id(90)),
+            name: "Studio Mac".to_owned(),
+            role,
+            revision: 1,
+            contract_version: server_version,
+            min_contract_version: MIN_CONTRACT_VERSION,
+            capabilities: vec!["devices".to_owned()],
+            lists: ListSupport::for_server(role, server_version, hub_version),
+            image_sizes: vec![300],
+            limits: Limits {
+                max_message_bytes: 1 << 20,
+                max_page_rows: 200,
+            },
+            public_key: None,
+            proof: None,
+        },
+        permissions: vec![Permission::LibraryRead, Permission::LibraryWrite],
+        token_role: None,
+        hub_permissions: (role == ServerRole::Satellite)
+            .then(|| vec![Permission::LibraryRead, Permission::LibraryWrite]),
+        hub_contract_version: hub_version,
+        hub_min_contract_version: hub_version.map(|_| MIN_CONTRACT_VERSION),
+        hub_capabilities: (role == ServerRole::Satellite).then(|| vec!["devices".to_owned()]),
+    }
+}
+
+fn hello_net(fake: &Fake, desc: Descriptor) -> Net {
+    let role = desc.server.role;
+    fake.there().descriptor = Some(desc);
+    let client = fake.client();
+    let hello = crate::net::rt().block_on(client.hello(&HelloParams {
+        presence: None,
+        name: "ritornel-desktop-gpui".to_owned(),
+        kind: ClientKind::Desktop,
+        version: "0.2.0".to_owned(),
+        contract_version: CONTRACT_VERSION,
+        min_contract_version: MIN_CONTRACT_VERSION,
+    }));
+    assert!(hello.is_ok(), "fake hello failed: {hello:?}");
+    match role {
+        ServerRole::Satellite => Net::satellite(client, true).with_devices(),
+        _ => Net::test_session(client, role).with_devices(),
+    }
+}
+
+#[gpui::test]
+fn newer_hub_locks_whole_list_rule_replacement_while_keeping_other_settings(
+    cx: &mut TestAppContext,
+) {
+    // A newer hub adds an optional field inside a rule's query. Older clients
+    // deserialize it as `OpenValue::Known` and silently drop the unknown field.
+    let Ok(rule_with_future_field) = serde_json::from_value::<OpenValue<SyncRule>>(json!({
+        "syncRuleId": SyncRuleId::from(id(12)),
+        "role": "in_order",
+        "list": "albums",
+        "query": { "futureFlag": true },
+        "unit": "albums",
+        "albums": 1,
+        "tracks": 9,
+        "bytes": 90,
+        "cut": { "albums": 0, "tracks": 0, "bytes": 0 },
+    })) else {
+        unreachable!("valid rule JSON with an unknown query field");
+    };
+    assert!(
+        rule_with_future_field.known().is_some(),
+        "unknown query fields silently deserialize into Known"
+    );
+    let first_rule: OpenValue<SyncRule> = SyncRule {
+        spec: spec(11, DeviceRole::InOrder, None),
+        amount: DeviceAmount::default(),
+        cut: DeviceAmount::default(),
+    }
+    .into();
+    let mut device = player(1, "Player");
+    device.rules = vec![first_rule, rule_with_future_field];
+    let fake = Fake::with(vec![device]);
+    let net = hello_net(
+        &fake,
+        descriptor(ServerRole::Hub, CONTRACT_VERSION + 1, None),
+    );
+    let mut open = open(fake, net, cx);
+    open.click("tile-Rules");
+
+    assert!(open.drawn("rules-locked"), "rules should be locked");
+    assert_eq!(open.look(Devices::rule_specs), None);
+    assert!(!open.look(Devices::rules_readable));
+    let down: &'static str = Box::leak(format!("down-{}", SyncRuleId::from(id(11))).into());
+    open.click(down);
+    open.act(|devices, cx| devices.set_rules(cx, |rules| rules.swap(0, 1)));
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "must not send whole-list rule replacement to a newer hub"
+    );
+
+    // Non-rule settings still work against the newer hub.
+    open.act(|devices, cx| devices.rename("Pocket", cx));
+    open.settle();
+    let renamed = open.fake.last("devices.set");
+    assert_eq!(renamed["name"], json!("Pocket"));
+    assert!(renamed.get("rules").is_none());
+}
+
+#[gpui::test]
+fn satellite_guards_rules_by_hub_contract_version_including_after_restate(cx: &mut TestAppContext) {
+    let two_rules = || {
+        let mut device = player(1, "Player");
+        device.rules = vec![
+            SyncRule {
+                spec: spec(11, DeviceRole::InOrder, None),
+                amount: DeviceAmount::default(),
+                cut: DeviceAmount::default(),
+            }
+            .into(),
+            SyncRule {
+                spec: spec(12, DeviceRole::InOrder, None),
+                amount: DeviceAmount::default(),
+                cut: DeviceAmount::default(),
+            }
+            .into(),
+        ];
+        device
+    };
+
+    // 1. Current satellite linked to a newer hub: rules are locked.
+    let fake = Fake::with(vec![two_rules()]);
+    let net = hello_net(
+        &fake,
+        descriptor(
+            ServerRole::Satellite,
+            CONTRACT_VERSION,
+            Some(CONTRACT_VERSION + 1),
+        ),
+    );
+    let mut sat_newer_hub = open(fake, net, cx);
+    sat_newer_hub.click("tile-Rules");
+    assert!(sat_newer_hub.drawn("rules-locked"));
+    assert_eq!(sat_newer_hub.look(Devices::rule_specs), None);
+    assert!(!sat_newer_hub.look(Devices::rules_readable));
+    sat_newer_hub.act(|devices, cx| devices.set_rules(cx, |rules| rules.swap(0, 1)));
+    sat_newer_hub.settle();
+    assert!(sat_newer_hub.fake.asked("devices.set").is_empty());
+
+    // 2. Newer satellite linked to a current-version hub: rules remain editable,
+    //    then lock and drop unsent queued rule edits once a `servers` event reports
+    //    the hub upgraded to a newer contract version.
+    let fake = Fake::with(vec![two_rules()]);
+    let net = hello_net(
+        &fake,
+        descriptor(
+            ServerRole::Satellite,
+            CONTRACT_VERSION + 1,
+            Some(CONTRACT_VERSION),
+        ),
+    );
+    let mut sat = open(fake, net, cx);
+    let Some(client) = sat.look(Devices::client) else {
+        unreachable!("session holds client");
+    };
+    sat.click("tile-Rules");
+    assert!(!sat.drawn("rules-locked"));
+    assert!(sat.look(Devices::rules_readable));
+    assert!(sat.look(Devices::rule_specs).is_some());
+
+    // Hold the first `devices.set` (a rename) while queueing a rule reorder behind it.
+    sat.fake.hold("devices.set", true);
+    sat.act(|devices, cx| {
+        devices.rename("Pocket", cx);
+        devices.set_rules(cx, |rules| rules.swap(0, 1));
+    });
+    sat.until(|fake| fake.asked("devices.set").len() == 1);
+
+    // Push a `servers` event upgrading the hub contract version on the live client,
+    // then restate the session.
+    let upgraded = ritornel_contract::ServersEvent {
+        server: ritornel_contract::ServerInfo {
+            server_id: ServerId::from(id(90)),
+            name: "Studio Mac".to_owned(),
+            role: ServerRole::Satellite,
+            is_this_server: true,
+            reachable: true,
+            revision: 2,
+        },
+        capabilities: vec!["devices".to_owned()],
+        hub_permissions: Some(vec![Permission::LibraryRead, Permission::LibraryWrite]),
+        hub_contract_version: Some(CONTRACT_VERSION + 1),
+        hub_min_contract_version: Some(MIN_CONTRACT_VERSION),
+        hub_capabilities: Some(vec!["devices".to_owned()]),
+    };
+    let Some(sender) = sat.fake.there().events.clone() else {
+        unreachable!("fake client holds event sender");
+    };
+    let Ok(params) = serde_json::to_value(Event::Servers(upgraded)) else {
+        unreachable!("servers event serializes");
+    };
+    let frame = Frame::Notification(ritornel_contract::Notification {
+        method: ritornel_contract::EVENT_METHOD.to_owned(),
+        params: Some(params),
+    });
+    let sent = crate::net::rt().block_on(sender.send(frame.encode()));
+    assert!(sent.is_ok(), "failed to push servers event: {sent:?}");
+    sat.until(|_| client.descriptor().is_some_and(|desc| desc.hub_is_newer()));
+    let restated = Arc::new(Net::satellite(Arc::clone(&client), true).with_devices());
+    sat.link.update(sat.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Restated(restated))
+    });
+    sat.fake.hold("devices.set", false);
+    sat.settle();
+
+    assert!(sat.drawn("rules-locked"));
+    assert!(!sat.look(Devices::rules_readable));
+    assert_eq!(sat.look(Devices::rule_specs), None);
+    let sent = sat.fake.asked("devices.set");
+    assert_eq!(sent.len(), 1, "queued rule edit must be dropped: {sent:?}");
+    assert_eq!(sent[0]["name"], json!("Pocket"));
+    assert!(sent[0].get("rules").is_none());
 }
 
 #[gpui::test]
