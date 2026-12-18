@@ -18,6 +18,7 @@ use gpui::{
 use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, TrackRow};
 use ritornel_ui::{InteractiveExt as _, focus_ring};
 
+use crate::button::{IconShape, IconVariant, icon_button};
 use crate::icons::icon;
 use crate::player::{Player, stars_of};
 use crate::theme;
@@ -339,17 +340,30 @@ impl Tracks {
             });
         // The + takes the place of the song's time while the pointer is on
         // the row, and says it worked for a moment.
-        let plus = div()
-            .id(("next", at))
-            .keyboard_button("Play next", theme::focus_ring())
+        let mut plus = icon_button(
+            ("next", at),
+            if added { "check" } else { "plus" },
+            "Play next",
+        )
+        .variant(if added {
+            IconVariant::Ghost
+        } else {
+            IconVariant::Subtle
+        })
+        .square(26.)
+        .icon_size(11.)
+        .shape(IconShape::Circle)
+        .on_click(cx.listener(move |list, _, _, cx| list.play_next(at, cx)));
+        if added {
+            plus = plus.icon_color(theme::acc());
+        } else {
+            plus = plus.hover_bg(theme::fill2());
+        }
+        let plus = plus
+            .into_div()
             .absolute()
             .top(px(9.))
             .right(px(-4.))
-            .size(px(26.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
             .when(!added, |plus| {
                 let plus_bg = if current { theme::fill() } else { theme::bg() };
                 plus.opacity(0.)
@@ -357,16 +371,8 @@ impl Tracks {
                     .focus_visible(move |s| {
                         focus_ring(theme::focus_ring(), s).opacity(1.).bg(plus_bg)
                     })
-                    .hover(theme::hovered_on_fill)
             })
-            .active(theme::pressed)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |list, _, _, cx| list.play_next(at, cx)))
-            .child(if added {
-                icon("check", 11., theme::acc())
-            } else {
-                icon("plus", 11., theme::dim())
-            });
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let time = div()
             .text_color(theme::dim())
             .font_features(crate::bar::tabular())

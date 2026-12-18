@@ -63,7 +63,7 @@ use ritornel_contract::{
 use ritornel_ui::InteractiveExt as _;
 
 use crate::bar::tabular;
-use crate::icons::icon;
+use crate::button::{IconShape, IconSize, IconVariant, icon_button};
 use crate::link::{Link, LinkEvent};
 use crate::moves::{arrive_curve, ease, ease_in, ease_out, fly_curve, progress, since};
 use crate::net::Net;
@@ -1805,19 +1805,13 @@ impl Render for LeanBack {
                 }
             };
             let skip = |id: &'static str, name: &'static str, label: &'static str| {
-                div()
-                    .id(id)
-                    .keyboard_button(label, theme::focus_ring())
-                    .size(px(36.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                icon_button(id, name, label)
+                    .variant(IconVariant::Subtle)
+                    .size(IconSize::Lg)
+                    .shape(IconShape::Circle)
+                    .icon_color(ink)
                     // Over the picture, a ground of the ink's own.
-                    .hover(|style| style.bg(with(theme::ink(), 0.12)))
-                    .active(theme::pressed)
-                    .child(icon(name, 16., ink))
+                    .hover_bg(with(theme::ink(), 0.12))
             };
             let foot_width = width - 2. * edge;
             let recording = track.recording_id;
@@ -1882,23 +1876,19 @@ impl Render for LeanBack {
                         .on_click(act(|p, cx| p.skip(SkipDirection::Previous, cx))),
                 )
                 .child(
-                    div()
-                        .id("lean-play")
-                        .keyboard_button(
-                            if playing { "Pause" } else { "Play" },
-                            theme::focus_ring(),
-                        )
-                        .size(px(46.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(ink)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(if playing { "pause" } else { "play" }, 16., bg))
-                        .hover(theme::hovered_solid)
-                        .active(theme::pressed)
-                        .on_click(act(|player, cx| player.toggle(cx))),
+                    icon_button(
+                        "lean-play",
+                        if playing { "pause" } else { "play" },
+                        if playing { "Pause" } else { "Play" },
+                    )
+                    .variant(IconVariant::Solid)
+                    .square(46.)
+                    .icon_size(16.)
+                    .shape(IconShape::Circle)
+                    .fill(ink)
+                    .icon_color(bg)
+                    .shortcut("Space")
+                    .on_click(act(|player, cx| player.toggle(cx))),
                 )
                 .child(
                     skip("lean-next", "next", "Next track")

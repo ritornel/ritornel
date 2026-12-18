@@ -8,7 +8,7 @@ use gpui::{
 };
 use ritornel_ui::{
     ScrollState, ScrollView, accent,
-    button::{Button, Role, icon_button},
+    button::{Button, IconShape, IconSize, IconVariant, Role, icon_button},
     controls::{notice, page_title, pop_up, toggle},
     handle_tab_navigation,
     icons::Icons,
@@ -343,6 +343,7 @@ impl Gallery {
         let icons = group()
             .child(
                 icon_button("shuffle", "shuffle", "Shuffle")
+                    .variant(IconVariant::Toggle)
                     .lit(self.shuffle)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.shuffle = !view.shuffle;
@@ -356,12 +357,26 @@ impl Gallery {
                     })),
             )
             .child(
-                icon_button("next", "next", "Next").on_click(cx.listener(|view, _, _, cx| {
-                    view.last = "Next".into();
-                    cx.notify();
-                })),
+                icon_button("play", "play", "Play")
+                    .variant(IconVariant::Solid)
+                    .shape(IconShape::Circle)
+                    .size(IconSize::Md)
+                    .shortcut("Space")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.last = "Play".into();
+                        cx.notify();
+                    })),
             )
-            .child(icon_button("repeat", "repeat", "Repeat").enabled(false));
+            .child(
+                icon_button("next", "next", "Next track")
+                    .variant(IconVariant::Subtle)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.last = "Next".into();
+                        cx.notify();
+                    })),
+            )
+            .child(icon_button("repeat", "repeat", "Repeat").disabled(true))
+            .child(icon_button("sync-icon", "dots", "Working").busy(true));
         section("Playback")
             .child(row("Icon buttons", icons))
             .child(row(

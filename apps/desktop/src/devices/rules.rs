@@ -471,7 +471,7 @@ impl DevicesPage {
             let key: SharedString = format!("{name}-{id}").into();
             Some(
                 icon_button(key, name, label)
-                    .enabled(may_change && can)
+                    .disabled(!(may_change && can))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
                             devices.set_rules(cx, |rules| moved(rules, id.into(), up));
@@ -482,7 +482,7 @@ impl DevicesPage {
         let kept = spec.clone();
         let more_id: SharedString = format!("more-{id}").into();
         let dots = icon_button(more_id, "dots", "Rule actions")
-            .enabled(may_change)
+            .disabled(!may_change)
             .on_click(self.popup_click(
                 format!("rule-{id}"),
                 move |page, _| page.row_entries(&kept),
