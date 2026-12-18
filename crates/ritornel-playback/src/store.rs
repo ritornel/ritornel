@@ -1030,14 +1030,54 @@ pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     })
 }
 
-pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
-    server.transact(move |transaction, now_ms, _| {
-        transaction.execute(
-            "UPDATE playback_session SET resume_observation_uuid = NULL, updated_at_ms = ?2
-             WHERE resume_observation_uuid = ?1",
-            (listen_id.as_bytes(), now_ms),
+fn forget_resume_in(
+    transaction: &rusqlite::Transaction<'_>,
+    listen_id: Id,
+    now_ms: i64,
+) -> Result<(), Error> {
+    transaction.execute(
+        "UPDATE playback_session SET resume_observation_uuid = NULL, updated_at_ms = ?2
+         WHERE resume_observation_uuid = ?1",
+        (listen_id.as_bytes(), now_ms),
+    )?;
+    transaction.execute(
+        "UPDATE observation_outbox SET continues_observation_uuid = NULL
+         WHERE continues_observation_uuid = ?1",
+        [listen_id.as_bytes()],
+    )?;
+    Ok(())
+}
+
+/// Clears any staged resume pointer and any staged continuation naming
+/// `listen_id` in `server.db`.
+pub fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
+    server.transact(move |transaction, now_ms, _| forget_resume_in(transaction, listen_id, now_ms))
+}
+
+/// Clears any staged resume pointer or staged continuation naming a listen
+/// already quarantined in `observation_outbox`, and returns those IDs.
+pub(crate) fn forget_quarantined_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
+    server.transact(|transaction, now_ms, _| {
+        let mut statement = transaction.prepare(
+            "SELECT observation_uuid FROM observation_outbox
+             WHERE quarantined_at_ms IS NOT NULL
+               AND (
+                 observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+                 OR observation_uuid IN (SELECT continues_observation_uuid FROM observation_outbox)
+               )
+             ORDER BY id",
         )?;
-        Ok(())
+        let ids: Vec<Id> = statement
+            .query_map([], |row| decode_id_lossy(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        drop(statement);
+        for &listen_id in &ids {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
+        Ok(ids)
     })
 }
 
@@ -1110,13 +1150,19 @@ pub(crate) fn due_deliveries(
 }
 
 /// The hub has the listen: its closed outbox row goes, in one transaction.
-pub(crate) fn delivered(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
-    server.transact(move |transaction, _, _| {
+/// When `forget` is set (the hub already held a conflicting record under this
+/// ID), any staged resume pointer or queued continuation naming `listen_id` is
+/// cleared in the same transaction.
+pub(crate) fn delivered(server: &ServerStore, listen_id: Id, forget: bool) -> Result<(), Error> {
+    server.transact(move |transaction, now_ms, _| {
         transaction.execute(
             "DELETE FROM observation_outbox
              WHERE observation_uuid = ?1 AND ended_at_ms IS NOT NULL",
             [listen_id.as_bytes()],
         )?;
+        if forget {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
         Ok(())
     })
 }
@@ -1139,10 +1185,13 @@ pub(crate) fn delivery_failed(
     })
 }
 
-/// A delivery was permanently rejected by the hub.
+/// A delivery was permanently rejected by the hub or could not be read here.
+/// Any staged resume pointer or queued continuation naming `listen_id` is
+/// cleared in the same transaction so a later listen cannot continue it.
 pub(crate) fn delivery_quarantined(
     server: &ServerStore,
     row: i64,
+    listen_id: Option<Id>,
     error: String,
     now_ms: i64,
 ) -> Result<(), Error> {
@@ -1153,6 +1202,9 @@ pub(crate) fn delivery_quarantined(
              WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
             (row, &error, now_ms),
         )?;
+        if let Some(listen_id) = listen_id {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
         Ok(())
     })
 }
@@ -2012,7 +2064,7 @@ mod tests {
             (Some(listener_a), 0, None)
         );
 
-        delivered(&store, cleared_open).unwrap();
+        delivered(&store, cleared_open, false).unwrap();
         let cleared_row_left: i64 = store
             .read(|db| {
                 Ok(db.query_row(

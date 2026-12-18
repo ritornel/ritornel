@@ -25,6 +25,7 @@ use ritornel_playback::{
     DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, PendingAudioGlitches,
     Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve, clock_boot,
     close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
+    forget_unresumable_resumes,
 };
 use tracing::{debug, error, info, warn};
 
@@ -270,6 +271,13 @@ pub(crate) fn restore(
         info!(
             crashed = crashed.len(),
             "listens an earlier run left open are closed as crashes"
+        );
+    }
+    let unresumable = forget_unresumable_resumes(server).map_err(crate::Error::Store)?;
+    if !unresumable.is_empty() {
+        warn!(
+            listens = unresumable.len(),
+            "staged listens that are quarantined or unreadable will not be continued on resume"
         );
     }
     if let Some(library) = library {
@@ -572,10 +580,15 @@ fn deliver_now(
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
 ) -> Option<Result<Delivered, EngineError>> {
     let stamps = || stamps(clock, run_id);
-    core.with_library(|server, library| {
+    if let Some(done) = core.with_library(|server, library| {
         deliver_to_library(server, library, clock, &stamps, after_ingest)
-    })
-    .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest))
+    }) {
+        if let Ok(delivered) = &done {
+            core.forget_resumes(&delivered.unresumable());
+        }
+        return Some(done);
+    }
+    core.deliver_to_hub(clock, &stamps, after_ingest)
 }
 
 /// Reads what the current entry shows and fetches what the player waits for,

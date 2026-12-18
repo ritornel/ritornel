@@ -703,6 +703,40 @@ impl Core {
         &self.pulls
     }
 
+    /// Clears in-memory and persisted resume pointers and unsaved continuations
+    /// for listens that delivery permanently quarantined or found conflicted.
+    /// Acquires `store_handles` before player locks and runs the final DB
+    /// cleanup after every player has dropped its in-memory references, so no
+    /// concurrent command can resurrect a cleared pointer.
+    pub(crate) fn forget_resumes(&self, listens: &[Id]) {
+        if listens.is_empty() {
+            return;
+        }
+        let handles = self.store_handles();
+        for slot in self.players_here() {
+            let Ok(mut guard) = slot.lock_player() else {
+                continue;
+            };
+            let Some(player) = guard.as_mut() else {
+                continue;
+            };
+            for &listen_id in listens {
+                player.forget_resume(listen_id);
+            }
+        }
+        if let Some(handles) = handles {
+            for &listen_id in listens {
+                if let Err(error) = ritornel_playback::forget_resume(&handles.server, listen_id) {
+                    warn!(
+                        %listen_id,
+                        %error,
+                        "could not clear superseded resume pointer after delivery"
+                    );
+                }
+            }
+        }
+    }
+
     /// The master the player waits for, with the hub to pull it from:
     /// none on a hub, or while the player waits for nothing. The player is
     /// let go before the pull, so it answers meanwhile.

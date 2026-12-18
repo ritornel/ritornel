@@ -846,6 +846,25 @@ fn resume_whose_id_another_endpoint_holds_is_forgotten() {
 }
 
 #[test]
+fn forgetting_a_resume_clears_in_memory_pointer_before_next_resume() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let listen = rig.staged()[0].started.listen_id;
+    rig.restart(0xb1);
+    assert!(rig.player.forget_resume(listen));
+    assert!(!rig.player.forget_resume(listen));
+    rig.resume();
+    rig.pass(1_000);
+    let again = rig.staged().last().unwrap().clone();
+    assert_eq!(again.started.continues, None);
+    assert_eq!(
+        again.started.start_reason,
+        ritornel_domain::history::StartReason::UserPick
+    );
+}
+
+#[test]
 fn a_crash_delivered_and_not_yet_removed_is_continued_at_the_next_start() {
     // The run ends between the library's commit and the removal here, so
     // the next finds the listen staged and the library holding that record.

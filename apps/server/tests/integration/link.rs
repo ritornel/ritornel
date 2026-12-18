@@ -1779,6 +1779,241 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_satellite_forgets_its_staged_resume_when_the_hub_quarantines_a_colliding_listen() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let music = scratch.data_dir("music");
+        cache::write_track(&music.join("Only.wav"), 90, 100);
+        let (hub, hub_client, desk, desk_client) =
+            linked_player_of(&scratch, &music, 1, None).await;
+        let hub_port = hub.endpoint().port();
+        let hub_id = hub.server_id();
+        let desk_id = desk.server_id();
+        let track_id = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        )[0];
+
+        cache::play(&desk_client, &[track_id]).await;
+        cache::heard(&desk_client, track_id).await;
+
+        // Stop the hub first so the satellite's shutdown listen stays staged
+        // in `desk/server.db` with `resume_observation_uuid` pointing to it.
+        drop(hub_client);
+        hub.stop().await.unwrap();
+        drop(desk_client);
+        desk.stop().await.unwrap();
+
+        struct StagedRow {
+            listen_id: [u8; 16],
+            listener_id: [u8; 16],
+            appearance_id: [u8; 16],
+            asset_id: [u8; 16],
+            source_item_id: [u8; 16],
+            source_rev: i64,
+            started_at_ms: i64,
+            ended_at_ms: i64,
+            duration_ms: i64,
+            resume_before: Option<Vec<u8>>,
+        }
+        let staged = {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
+            let row = db
+                .query_row(
+                    "SELECT observation_uuid, listener_uuid, track_uuid, audio_asset_uuid,
+                            source_item_uuid, source_revision_number, started_at_ms,
+                            ended_at_ms, track_duration_ms
+                     FROM observation_outbox
+                     WHERE ended_at_ms IS NOT NULL
+                     ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            let resume_before: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT resume_observation_uuid FROM playback_session WHERE player_uuid = ?1",
+                    [desk_id.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            StagedRow {
+                listen_id: row.0,
+                listener_id: row.1,
+                appearance_id: row.2,
+                asset_id: row.3,
+                source_item_id: row.4,
+                source_rev: row.5,
+                started_at_ms: row.6,
+                ended_at_ms: row.7,
+                duration_ms: row.8,
+                resume_before,
+            }
+        };
+        assert_eq!(
+            staged.resume_before.as_deref(),
+            Some(staged.listen_id.as_slice())
+        );
+
+        // Another player already delivered a continuable capture under the same
+        // observation UUID for the same listener on the hub.
+        {
+            let library = ritornel_engine::LibraryStore::open(
+                &scratch.data_dir("hub").join("library.db"),
+                hub_id,
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )
+            .unwrap();
+            let record = ritornel_playback::ListenRecord {
+                record_version: ritornel_playback::LISTEN_RECORD_VERSION,
+                observation_id: ritornel_engine::Id::from_bytes(staged.listen_id).into(),
+                listener_id: ritornel_engine::Id::from_bytes(staged.listener_id).into(),
+                actor_session_id: None,
+                played_on_server_id: hub_id.into(),
+                player_id: None,
+                track_id: ritornel_engine::Id::from_bytes(staged.appearance_id).into(),
+                audio_asset_id: ritornel_engine::Id::from_bytes(staged.asset_id).into(),
+                copy_kind: "master".to_owned(),
+                hardware_kind: None,
+                via: Some(ritornel_playback::CapturePlayedVia::Local),
+                source_item_id: ritornel_engine::Id::from_bytes(staged.source_item_id).into(),
+                source_revision_number: staged.source_rev,
+                started_at_ms: staged.started_at_ms - 40_000,
+                zone_name: Some("UTC".to_owned()),
+                started_mono_ms: 1000,
+                boot_id: ritornel_engine::Id::from_bytes([0xde; 16]).into(),
+                start_reason: "user_pick".to_owned(),
+                continues_observation_id: None,
+                start_position_ms: 0,
+                track_duration_ms: staged.duration_ms,
+                played_ms: 40_000,
+                heard_ranges: vec![[0, 40_000]],
+                heard_ranges_approximate: false,
+                max_position_ms: 40_000,
+                seek_count: 0,
+                pause_count: 0,
+                end_position_ms: 40_000,
+                end_reason: "shutdown".to_owned(),
+                ended_at_ms: staged.ended_at_ms,
+                ended_mono_ms: Some(41_000),
+                handoff_mono_ms: None,
+                context_kind: "manual".to_owned(),
+                context_id: None,
+                shuffle: false,
+                output_name: Some("null".to_owned()),
+                platform: None,
+            };
+            let stamps = ritornel_engine::SendStamps {
+                sent_at_ms: staged.ended_at_ms,
+                sent_mono_ms: 41_000,
+                sent_boot: ritornel_engine::Id::from_bytes([0xde; 16]),
+            };
+            let ingested = library
+                .history()
+                .ingest_listen(&record, stamps, None)
+                .unwrap();
+            assert!(matches!(ingested, ritornel_engine::Ingested::Stored(_)));
+        }
+
+        // Restart hub and satellite (with no local library.db on the satellite).
+        let _hub = restart_hub(&scratch, hub_port).await;
+        let _desk = start_playing_with(&scratch, "desk", 100, None).await;
+        let desk_client = client(&scratch, "desk", &_desk).await;
+
+        // Wait until the hub rejects the colliding listen and the satellite
+        // quarantines it.
+        loop {
+            let quarantined: i64 =
+                rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM observation_outbox
+                         WHERE observation_uuid = ?1 AND quarantined_at_ms IS NOT NULL",
+                        [staged.listen_id.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+            if quarantined == 1 {
+                break;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let resume_after: Option<Vec<u8>> =
+            rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT resume_observation_uuid FROM playback_session WHERE player_uuid = ?1",
+                    [desk_id.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(
+            resume_after, None,
+            "quarantining a colliding listen must clear playback_session.resume_observation_uuid"
+        );
+
+        // Resume on the already-running satellite without restarting it again:
+        // its live Player must also have cleared its in-memory resume pointer.
+        cache::resume(&desk_client).await;
+        cache::until(&desk_client, |state| {
+            state.status == PlaybackStatus::Stopped
+        })
+        .await;
+        loop {
+            if !at_hub(&scratch, desk_id).is_empty() {
+                break;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let db = rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+        let continues: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT o.continues_observation_uuid FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 JOIN server s ON s.id = e.server_id
+                 WHERE e.kind = 'player' AND s.public_uuid = ?1
+                 ORDER BY o.id DESC LIMIT 1",
+                [desk_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            continues, None,
+            "successor listen after quarantine must not continue the colliding observation"
+        );
+        let plays: i64 = db
+            .query_row("SELECT count(*) FROM play_event", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            plays, 2,
+            "satellite's resumed listen must be its own play, not joined to the other player's"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
     bounded(async {
         let scratch = Scratch::new();

@@ -1443,23 +1443,23 @@ impl Core {
     ) -> Option<Result<Delivered, ritornel_engine::Error>> {
         let uplink = self.uplink()?;
         let library = uplink.library_id();
-        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-        let stores = stores.as_ref()?;
-        let send = |record: &ListenRecord| {
-            let stamps = stamps();
-            let params = LinkObservationParams {
-                command_id: Id::from(record.observation_id).into(),
-                record: serde_json::to_value(record)?,
-                sent_at_ms: stamps.sent_at_ms,
-                sent_mono_ms: stamps.sent_mono_ms,
-                sent_boot_id: stamps.sent_boot.into(),
+        let delivered = {
+            let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
+            let stores = stores.as_ref()?;
+            let send = |record: &ListenRecord| {
+                let stamps = stamps();
+                let params = LinkObservationParams {
+                    command_id: Id::from(record.observation_id).into(),
+                    record: serde_json::to_value(record)?,
+                    sent_at_ms: stamps.sent_at_ms,
+                    sent_mono_ms: stamps.sent_mono_ms,
+                    sent_boot_id: stamps.sent_boot.into(),
+                };
+                let answer = uplink
+                    .call(LinkObservation::NAME, serde_json::to_value(params)?)
+                    .map_err(listen_refused)?;
+                taken_by_hub(record, serde_json::from_value(answer)?)
             };
-            let answer = uplink
-                .call(LinkObservation::NAME, serde_json::to_value(params)?)
-                .map_err(listen_refused)?;
-            taken_by_hub(record, serde_json::from_value(answer)?)
-        };
-        Some(
             deliver_listens_to(
                 &stores.server,
                 &Destination {
@@ -1471,19 +1471,20 @@ impl Core {
                 HUB_BACKOFF_MS,
                 &|| uplink.stopped(),
             )
-            .inspect(|done| {
-                for (listen, reason) in &done.quarantined {
-                    let listen_id =
-                        listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
-                    warn!(
-                        %listen_id,
-                        %reason,
-                        "a listen was permanently rejected and quarantined in the outbox; \
-                         inspect or discard it with `ritornel-server outbox`"
-                    );
-                }
-            }),
-        )
+        };
+        if let Ok(done) = &delivered {
+            for (listen, reason) in &done.quarantined {
+                let listen_id = listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
+                warn!(
+                    %listen_id,
+                    %reason,
+                    "a listen was permanently rejected and quarantined in the outbox; \
+                     inspect or discard it with `ritornel-server outbox`"
+                );
+            }
+            self.forget_resumes(&done.unresumable());
+        }
+        Some(delivered)
     }
 
     /// `link.status`.

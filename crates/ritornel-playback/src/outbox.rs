@@ -11,8 +11,8 @@
 //! listen's ID, writes nothing the second time.
 
 use crate::store::{
-    Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
-    staged_in, staged_record, staged_resumes,
+    Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries,
+    forget_quarantined_resumes, forget_resume, staged_in, staged_record, staged_resumes,
 };
 use crate::{Clock, Error, ServerStore};
 use ritornel_domain::history::EndReason;
@@ -32,6 +32,8 @@ pub struct Delivered {
     pub delivered: Vec<crate::Id>,
     /// Of those, the ones it had already: a resend.
     pub duplicates: usize,
+    /// Of those, the ones it already held as another record.
+    pub conflicts: Vec<crate::Id>,
     /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
     /// Deliveries parked after a rejection or a local read error. The ID is
@@ -39,6 +41,18 @@ pub struct Delivered {
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
+}
+
+impl Delivered {
+    /// Listens this pass showed cannot be continued by a subsequent resume:
+    /// conflicting records and permanently quarantined listens.
+    pub fn unresumable(&self) -> Vec<crate::Id> {
+        self.conflicts
+            .iter()
+            .copied()
+            .chain(self.quarantined.iter().filter_map(|(id, _)| *id))
+            .collect()
+    }
 }
 
 /// Whether `error`, from the destination, is a permanent rejection of the
@@ -148,6 +162,24 @@ fn record_to_send(
     })
 }
 
+/// Forgets each staged resume pointer or continuation naming an already
+/// quarantined or unreadable staged listen, without needing `library.db`.
+/// Runs on every server's startup (hub and satellite) before any player is
+/// restored.
+pub fn forget_unresumable_resumes(server: &ServerStore) -> Result<Vec<crate::Id>, Error> {
+    let mut forgotten = forget_quarantined_resumes(server)?;
+    for listen_id in staged_resumes(server)? {
+        if matches!(
+            record_to_send(server, listen_id)?,
+            Err(Error::BadListen(_) | Error::Corrupt(_))
+        ) {
+            forget_resume(server, listen_id)?;
+            forgotten.push(listen_id);
+        }
+    }
+    Ok(forgotten)
+}
+
 /// Forgets each listen a resume would continue for which `holds_another`
 /// reports the library already holds another record, and returns those. A
 /// `server.db` put back from a backup can have a listen open that ended and
@@ -248,7 +280,7 @@ pub fn deliver_listens_to(
         let Some(listen_id) = delivery.listen_id else {
             let reason =
                 Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
-            delivery_quarantined(server, delivery.row, reason.clone(), now)?;
+            delivery_quarantined(server, delivery.row, None, reason.clone(), now)?;
             done.quarantined.push((None, reason));
             continue;
         };
@@ -257,7 +289,7 @@ pub fn deliver_listens_to(
             // A staged listen that cannot be read here is never sent.
             Err(unreadable @ Error::Corrupt(_)) => {
                 let reason = unreadable.to_string();
-                delivery_quarantined(server, delivery.row, reason.clone(), now)?;
+                delivery_quarantined(server, delivery.row, Some(listen_id), reason.clone(), now)?;
                 done.quarantined.push((Some(listen_id), reason));
                 continue;
             }
@@ -266,9 +298,12 @@ pub fn deliver_listens_to(
         match sent {
             Ok(outcome) => {
                 after_ingest()?;
-                delivered(server, listen_id)?;
+                let conflict = outcome == DeliveryOutcome::Conflict;
+                delivered(server, listen_id, conflict)?;
                 if outcome == DeliveryOutcome::Duplicate {
                     done.duplicates += 1;
+                } else if conflict {
+                    done.conflicts.push(listen_id);
                 }
                 done.delivered.push(listen_id);
             }
@@ -280,7 +315,7 @@ pub fn deliver_listens_to(
             }
             Err(error) if is_permanent(&error) => {
                 let reason = error.to_string();
-                delivery_quarantined(server, delivery.row, reason.clone(), now)?;
+                delivery_quarantined(server, delivery.row, Some(listen_id), reason.clone(), now)?;
                 done.quarantined.push((Some(listen_id), reason));
             }
             Err(error) => {
@@ -769,5 +804,227 @@ mod tests {
         .unwrap();
         assert_eq!(delivered.quarantined.len(), 1);
         assert_eq!(delivered.quarantined[0].0, Some(listen));
+    }
+
+    fn insert_closed_outbox(
+        tx: &rusqlite::Transaction<'_>,
+        listen_id: Id,
+        player_id: Id,
+        continues: Option<Id>,
+        quarantined_at: Option<i64>,
+        now_ms: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO observation_outbox (
+               observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+               track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+               source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+               start_reason, continues_observation_uuid, start_position_ms, track_duration_ms,
+               context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+               end_position_ms, end_reason, ended_at_ms,
+               next_attempt_at_ms, queued_at_ms, quarantined_at_ms)
+             VALUES (?1, zeroblob(16), zeroblob(16), ?2, zeroblob(16), zeroblob(16),
+               'master', zeroblob(16), 1, ?5, 0, zeroblob(16), 'user_pick', ?3, 0, 1000,
+               'manual', 0, 500, ?5, 500, 'shutdown', ?5, ?5, ?5, ?4)",
+            (
+                listen_id.as_bytes(),
+                player_id.as_bytes(),
+                continues.as_ref().map(Id::as_bytes),
+                quarantined_at,
+                now_ms,
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn session_resume(server: &ServerStore, player_id: Id) -> Option<Id> {
+        server
+            .read(|db| {
+                let bytes: Option<[u8; 16]> = db.query_row(
+                    "SELECT resume_observation_uuid FROM playback_session WHERE player_uuid = ?1",
+                    [player_id.as_bytes()],
+                    |row| row.get(0),
+                )?;
+                Ok(bytes.map(Id::from_bytes))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn delivery_quarantine_forgets_resume_and_queued_continuation() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let player = Id::from_bytes([0x40; 16]);
+        let colliding = Id::from_bytes([0x41; 16]);
+        let follow_up = Id::from_bytes([0x42; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, colliding, player, None, None, T0)?;
+                insert_closed_outbox(tx, follow_up, player, Some(colliding), None, T0)?;
+                tx.execute(
+                    "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                   updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    (player.as_bytes(), colliding.as_bytes(), T0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let sent_continues = std::sync::Mutex::new(Vec::new());
+        let done = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x43; 16]),
+                ingest: &|record| {
+                    let id = Id::from(record.observation_id);
+                    if id == colliding {
+                        return Err(Error::RejectedListen(
+                            "that listen's ID is already another observation's".to_owned(),
+                        ));
+                    }
+                    sent_continues
+                        .lock()
+                        .unwrap()
+                        .push((id, record.continues_observation_id));
+                    Ok(DeliveryOutcome::Stored)
+                },
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(done.delivered, vec![follow_up]);
+        assert_eq!(done.quarantined.len(), 1);
+        assert_eq!(done.quarantined[0].0, Some(colliding));
+        assert_eq!(done.unresumable(), vec![colliding]);
+        assert_eq!(session_resume(&server, player), None);
+        assert_eq!(*sent_continues.lock().unwrap(), vec![(follow_up, None)]);
+    }
+
+    #[test]
+    fn delivery_conflict_forgets_resume_while_stored_and_duplicate_keep_it() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let p_stored = Id::from_bytes([0x51; 16]);
+        let p_dup = Id::from_bytes([0x52; 16]);
+        let p_conflict = Id::from_bytes([0x53; 16]);
+        let l_stored = Id::from_bytes([0x61; 16]);
+        let l_dup = Id::from_bytes([0x62; 16]);
+        let l_conflict = Id::from_bytes([0x63; 16]);
+        let l_follow = Id::from_bytes([0x64; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, l_stored, p_stored, None, None, T0)?;
+                insert_closed_outbox(tx, l_dup, p_dup, None, None, T0)?;
+                insert_closed_outbox(tx, l_conflict, p_conflict, None, None, T0)?;
+                insert_closed_outbox(tx, l_follow, p_conflict, Some(l_conflict), None, T0)?;
+                for (player, listen) in [
+                    (p_stored, l_stored),
+                    (p_dup, l_dup),
+                    (p_conflict, l_conflict),
+                ] {
+                    tx.execute(
+                        "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                       updated_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        (player.as_bytes(), listen.as_bytes(), T0),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let follow_continues = std::sync::Mutex::new(None);
+        let done = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x65; 16]),
+                ingest: &|record| match Id::from(record.observation_id) {
+                    id if id == l_stored => Ok(DeliveryOutcome::Stored),
+                    id if id == l_dup => Ok(DeliveryOutcome::Duplicate),
+                    id if id == l_conflict => Ok(DeliveryOutcome::Conflict),
+                    id if id == l_follow => {
+                        *follow_continues.lock().unwrap() = Some(record.continues_observation_id);
+                        Ok(DeliveryOutcome::Stored)
+                    }
+                    other => panic!("unexpected listen {other}"),
+                },
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(done.conflicts, vec![l_conflict]);
+        assert_eq!(done.unresumable(), vec![l_conflict]);
+        assert_eq!(session_resume(&server, p_stored), Some(l_stored));
+        assert_eq!(session_resume(&server, p_dup), Some(l_dup));
+        assert_eq!(session_resume(&server, p_conflict), None);
+        assert_eq!(*follow_continues.lock().unwrap(), Some(None));
+    }
+
+    #[test]
+    fn forget_unresumable_resumes_clears_quarantined_rows_without_library() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let p_quarantined = Id::from_bytes([0x71; 16]);
+        let p_healthy = Id::from_bytes([0x72; 16]);
+        let l_quarantined = Id::from_bytes([0x73; 16]);
+        let l_follow = Id::from_bytes([0x74; 16]);
+        let l_healthy = Id::from_bytes([0x75; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, l_quarantined, p_quarantined, None, Some(T0), T0)?;
+                insert_closed_outbox(
+                    tx,
+                    l_follow,
+                    p_quarantined,
+                    Some(l_quarantined),
+                    None,
+                    T0 + 1,
+                )?;
+                insert_closed_outbox(tx, l_healthy, p_healthy, None, None, T0 + 2)?;
+                for (player, listen) in [(p_quarantined, l_quarantined), (p_healthy, l_healthy)] {
+                    tx.execute(
+                        "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                       updated_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        (player.as_bytes(), listen.as_bytes(), T0),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let forgotten = forget_unresumable_resumes(&server).unwrap();
+        assert_eq!(forgotten, vec![l_quarantined]);
+        assert_eq!(session_resume(&server, p_quarantined), None);
+        assert_eq!(session_resume(&server, p_healthy), Some(l_healthy));
+        let follow_continues: Option<Vec<u8>> = server
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT continues_observation_uuid FROM observation_outbox
+                     WHERE observation_uuid = ?1",
+                    [l_follow.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(follow_continues, None);
     }
 }

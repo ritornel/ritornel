@@ -1073,6 +1073,33 @@ impl Player {
         }
     }
 
+    /// Forgets a staged resume pointer and any unsaved continuation naming
+    /// `listen_id` after the destination rejected or superseded it. Returns
+    /// whether this player held any reference to `listen_id`.
+    pub fn forget_resume(&mut self, listen_id: Id) -> bool {
+        let mut cleared = false;
+        if self.resume_listen == Some(listen_id) {
+            self.resume_listen = None;
+            cleared = true;
+        }
+        if self.recorder.forget_continuation(listen_id) {
+            cleared = true;
+        }
+        if let Some(a) = self.phase.active_mut() {
+            if a.loaded.copy.listen.continues == Some(listen_id) {
+                a.loaded.copy.listen.continues = None;
+                cleared = true;
+            }
+            if let NextTrack::Loaded(_, next, _) = &mut a.next
+                && next.copy.listen.continues == Some(listen_id)
+            {
+                next.copy.listen.continues = None;
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     /// The state, whole.
     pub fn state(&self) -> PlayerState {
         let copy = self.phase.track_copy();
