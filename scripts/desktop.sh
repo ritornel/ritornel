@@ -15,7 +15,7 @@
 #                                          apps/desktop/target/release/bundle;
 #                                          on Linux a folder, `ritornel`
 #                                          there, of the app, that server
-#                                          and the icon. Prints the bundle path
+#                                          and the icons. Prints the bundle path
 #                                          on stdout, or nothing when skipped.
 #   scripts/desktop.sh run [args]     run it against an invented library
 #                                          of 8,600 albums, never a real one:
@@ -228,7 +228,7 @@ case "${1:-}" in
         if [[ $system == Linux ]]; then
             bundle=$stage/ritornel
             mkdir -p "$bundle"
-            cp "$app/bundle/icon.png" "$bundle/icon.png"
+            cp -R "$app/bundle/hicolor" "$bundle/hicolor"
             cp "$app/fonts/OFL.txt" "$bundle/InterTight-OFL.txt"
             payload=$bundle
         else

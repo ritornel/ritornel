@@ -4815,6 +4815,7 @@ version = "0.2.0"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
+ "embed-resource",
  "futures",
  "gpui-pre",
  "gpui-pre-platform",

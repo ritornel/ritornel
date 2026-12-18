@@ -4,7 +4,9 @@
 
     python scripts/check-shipped-server.py [<ritornel-server>] [--desktop <desktop-binary>]
 
-With only --desktop, scans the desktop executable without starting a server.
+With only --desktop, scans the desktop executable without starting a server
+(and, for Windows PE executables, checks that it embeds icon group ID 1 with
+all standard 32-bit sizes).
 
 The default is ritornel-server in the debug folder of `CARGO_TARGET_DIR`, or
 of target, which `mise run shipped-server` builds with the default features
@@ -31,6 +33,7 @@ import argparse
 import json
 import os
 import queue
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,6 +44,8 @@ from pathlib import Path
 READY_WAIT_SECONDS = 120
 STOP_WAIT_SECONDS = 60
 EXIT_USAGE = 2
+RT_GROUP_ICON = 14
+REQUIRED_WINDOWS_ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 
 
 def fail(message: str) -> None:
@@ -110,13 +115,80 @@ def run(server: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def check_no_test_hooks(binary: Path) -> None:
+def check_no_test_hooks(binary: Path) -> bytes:
     if not binary.is_file():
         fail(f"no executable at {binary}")
     data = binary.read_bytes()
     if b"RITORNEL_TEST_" in data or "RITORNEL_TEST_".encode("utf-16le") in data:
         fail(f"{binary} contains RITORNEL_TEST_: built with test-hooks or dev-tools, "
              "or a test-only read is not cfg-gated")
+    return data
+
+
+def check_windows_desktop_icon(binary: Path, data: bytes) -> bool:
+    """On Windows, when `binary` is a PE executable, verify it embeds icon group
+    ID 1 (what `gpui-pre-windows` loads) with all standard 32-bit sizes and that
+    Win32 loads every size."""
+    if sys.platform != "win32" or data[:2] != b"MZ":
+        return False
+    import ctypes
+    import ctypes.wintypes as wt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32.LoadLibraryExW.argtypes = [wt.LPCWSTR, wt.HANDLE, wt.DWORD]
+    kernel32.LoadLibraryExW.restype = wt.HMODULE
+    kernel32.FreeLibrary.argtypes = [wt.HMODULE]
+    kernel32.FindResourceW.argtypes = [wt.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.FindResourceW.restype = wt.HRSRC
+    kernel32.LoadResource.argtypes = [wt.HMODULE, wt.HRSRC]
+    kernel32.LoadResource.restype = wt.HGLOBAL
+    kernel32.LockResource.argtypes = [wt.HGLOBAL]
+    kernel32.LockResource.restype = ctypes.c_void_p
+    kernel32.SizeofResource.argtypes = [wt.HMODULE, wt.HRSRC]
+    kernel32.SizeofResource.restype = wt.DWORD
+    user32.LoadImageW.argtypes = [
+        wt.HINSTANCE, ctypes.c_void_p, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT,
+    ]
+    user32.LoadImageW.restype = wt.HANDLE
+    user32.DestroyIcon.argtypes = [wt.HICON]
+
+    hmod = kernel32.LoadLibraryExW(str(binary.resolve()), None, 0x00000002)
+    if not hmod:
+        fail(f"{binary}: could not load Windows resources (winerror {ctypes.get_last_error()})")
+    try:
+        hrsrc = kernel32.FindResourceW(hmod, ctypes.c_void_p(1), ctypes.c_void_p(RT_GROUP_ICON))
+        if not hrsrc:
+            fail(f"{binary}: missing RT_GROUP_ICON resource ID 1")
+        size = kernel32.SizeofResource(hmod, hrsrc)
+        hglob = kernel32.LoadResource(hmod, hrsrc)
+        ptr = kernel32.LockResource(hglob) if hglob else None
+        if not ptr or size < 6:
+            fail(f"{binary}: unreadable RT_GROUP_ICON resource ID 1")
+        raw = ctypes.string_at(ptr, size)
+        reserved, res_type, count = struct.unpack_from("<HHH", raw, 0)
+        if reserved != 0 or res_type != 1 or size < 6 + count * 14:
+            fail(f"{binary}: malformed RT_GROUP_ICON header")
+        sizes: set[int] = set()
+        for i in range(count):
+            w, h, _, _, _, bpp, _, _ = struct.unpack_from("<BBBBHHIH", raw, 6 + i * 14)
+            w, h = w or 256, h or 256
+            if w == h and bpp == 32:
+                sizes.add(w)
+        missing = [s for s in REQUIRED_WINDOWS_ICON_SIZES if s not in sizes]
+        if missing:
+            fail(
+                f"{binary}: RT_GROUP_ICON ID 1 is missing 32-bit sizes "
+                f"{missing} (found {sorted(sizes)})"
+            )
+        for s in REQUIRED_WINDOWS_ICON_SIZES:
+            hicon = user32.LoadImageW(hmod, ctypes.c_void_p(1), 1, s, s, 0)
+            if not hicon:
+                fail(f"{binary}: LoadImageW(id=1, {s}x{s}) failed")
+            user32.DestroyIcon(wt.HICON(hicon))
+    finally:
+        kernel32.FreeLibrary(hmod)
+    return True
 
 
 def check_refused(server: Path, scratch: Path) -> None:
@@ -214,8 +286,10 @@ def main() -> None:
     parser.add_argument("--desktop", type=Path)
     args = parser.parse_args()
     if args.desktop is not None:
-        check_no_test_hooks(args.desktop)
-        print(f"check-shipped-server: {args.desktop} contains no test controls")
+        data = check_no_test_hooks(args.desktop)
+        checked_icon = check_windows_desktop_icon(args.desktop, data)
+        detail = " and embeds the Windows app icon" if checked_icon else ""
+        print(f"check-shipped-server: {args.desktop} contains no test controls{detail}")
         if args.server is None:
             return
     default = Path(os.environ.get("CARGO_TARGET_DIR") or "target") / "debug" / "ritornel-server"
