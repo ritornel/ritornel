@@ -3,10 +3,13 @@
 
     python scripts/build-windows-icon.py [source.png [output.ico]]
 
-Produces a 32-bit RGBA Windows icon containing 16, 20, 24, 32, 40, 48, 64 and
-256 pixel images downsampled from the 512-pixel PNG with exact premultiplied-
-alpha box filtering. Sizes under 256 px are stored as 32-bit BGRA DIBs with an
-AND mask; 256 px is stored as a PNG, keeping the icon compact.
+Finds the solid tile bounding box in the source PNG (alpha >= 128, expanded by
+1 source pixel per side to preserve anti-aliased edge pixels, required to be
+square), crops the transparent macOS margin so the tile fills the Windows icon
+canvas edge to edge, and downsamples to 16, 20, 24, 32, 40, 48, 64 and 256 px
+32-bit RGBA with exact premultiplied-alpha box filtering. Sizes under 256 px
+are stored as 32-bit BGRA DIBs with an AND mask; 256 px is stored as a PNG,
+keeping the icon compact.
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ DEFAULT_SRC = ROOT / "apps" / "desktop" / "bundle" / "icon.png"
 DEFAULT_DST = ROOT / "apps" / "desktop" / "bundle" / "icon.ico"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+TILE_ALPHA_THRESHOLD = 128  # Ignore faint outer shadow/haze when finding the solid tile.
+TILE_AA_PAD = 1
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -225,14 +230,50 @@ def encode_dib_32(size: int, rgba: bytes) -> bytes:
     return header + bytes(xor_bytes) + bytes(and_bytes)
 
 
-def build_ico(src: pathlib.Path, dst: pathlib.Path) -> None:
+def crop_tile(width: int, height: int, rgba: bytes) -> tuple[int, int, int, bytes]:
+    """Crop transparent outer margin to the solid tile's square bounding box."""
+    min_x, min_y, max_x, max_y = width, height, -1, -1
+    for y in range(height):
+        row = y * width * 4
+        for x in range(width):
+            if rgba[row + x * 4 + 3] >= TILE_ALPHA_THRESHOLD:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x:
+        raise ValueError("source PNG has no opaque tile pixels (alpha >= 128)")
+
+    x0 = max(0, min_x - TILE_AA_PAD)
+    y0 = max(0, min_y - TILE_AA_PAD)
+    x1 = min(width, max_x + 1 + TILE_AA_PAD)
+    y1 = min(height, max_y + 1 + TILE_AA_PAD)
+    bw, bh = x1 - x0, y1 - y0
+    if bw != bh:
+        raise ValueError(f"detected tile box {bw}x{bh}+{x0}+{y0} is not square")
+
+    out = bytearray(bw * bh * 4)
+    row_bytes = bw * 4
+    for y in range(bh):
+        src_off = ((y0 + y) * width + x0) * 4
+        dst_off = y * row_bytes
+        out[dst_off : dst_off + row_bytes] = rgba[src_off : src_off + row_bytes]
+    return x0, y0, bw, bytes(out)
+
+
+def build_ico(src: pathlib.Path, dst: pathlib.Path) -> tuple[int, int, int]:
     width, height, rgba = read_rgba_png(src)
-    if width != height or width < max(SIZES):
-        raise ValueError(f"{src}: expected a square image >= {max(SIZES)}px, got {width}x{height}")
+    x0, y0, side, cropped = crop_tile(width, height, rgba)
+    if side < max(SIZES):
+        raise ValueError(f"{src}: cropped tile {side}x{side} is smaller than {max(SIZES)}px")
 
     images: list[tuple[int, bytes]] = []
     for size in SIZES:
-        resized = downsample_box(width, height, rgba, size)
+        resized = downsample_box(side, side, cropped, size)
         payload = encode_rgba_png(size, resized) if size >= 256 else encode_dib_32(size, resized)
         images.append((size, payload))
 
@@ -245,6 +286,7 @@ def build_ico(src: pathlib.Path, dst: pathlib.Path) -> None:
         offset += len(payload)
 
     dst.write_bytes(header + bytes(directory) + b"".join(payload for _, payload in images))
+    return x0, y0, side
 
 
 def main() -> None:
@@ -252,8 +294,11 @@ def main() -> None:
     parser.add_argument("source", type=pathlib.Path, nargs="?", default=DEFAULT_SRC)
     parser.add_argument("output", type=pathlib.Path, nargs="?", default=DEFAULT_DST)
     args = parser.parse_args()
-    build_ico(args.source, args.output)
-    print(f"wrote {args.output} ({args.output.stat().st_size} bytes, sizes={list(SIZES)})")
+    x0, y0, side = build_ico(args.source, args.output)
+    print(
+        f"wrote {args.output} ({args.output.stat().st_size} bytes, "
+        f"crop={side}x{side}+{x0}+{y0}, sizes={list(SIZES)})"
+    )
 
 
 if __name__ == "__main__":
