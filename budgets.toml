@@ -133,7 +133,8 @@ max_loc = 47550
 baseline_loc = 0
 shipped = true
 # The shared controls take 1,750 lines of the desktop allowance.
-max_loc = 3400
+# The shared overlay host, icon button and select primitives move into this crate during the feature-building period.
+max_loc = 5000
 
 [crates."apps/desktop/crates/ritornel-ui-gallery"]
 shipped = false
