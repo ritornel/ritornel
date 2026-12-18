@@ -2450,21 +2450,25 @@ impl Devices {
         }
     }
 
-    /// Sets the chosen device's reserve or space limit (`reserve = true` for keep-free).
+    /// Sets `id`'s reserve or space limit (`reserve = true` for keep-free) if
+    /// `id` is still the device open.
     pub(crate) fn set_room_bound(
         &mut self,
+        id: Id,
         reserve: bool,
         bytes: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if reserve {
-            self.set(
+            self.set_on(
+                id,
                 cx,
                 |s| s.reserve_bytes = bytes,
                 |p| p.reserve_bytes = Patch::from_option(bytes),
             );
         } else {
-            self.set(
+            self.set_on(
+                id,
                 cx,
                 |s| s.limit_bytes = bytes,
                 |p| p.limit_bytes = Patch::from_option(bytes),

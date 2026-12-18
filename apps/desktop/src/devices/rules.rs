@@ -770,6 +770,7 @@ impl DevicesPage {
         let Some(settings) = model.settings() else {
             return div();
         };
+        let id = open.id;
         let format = settings.format.clone();
         let cover = settings.cover_px;
         let full = settings.when_full;
@@ -798,15 +799,17 @@ impl DevicesPage {
         .track_bounds(self.select_bounds("device-format"))
         .expanded(menu::is_open("device-format", cx))
         .disabled(!may_change)
-        .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
-            page.reveal_and_open(
-                "device-format",
-                *bounds,
-                window,
-                cx,
-                |page, fresh, window, cx| page.open_formats(fresh, window, cx),
-            );
-        }));
+        .on_open(
+            cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
+                page.reveal_and_open(
+                    "device-format",
+                    *bounds,
+                    window,
+                    cx,
+                    move |page, fresh, window, cx| page.open_formats(id, fresh, window, cx),
+                );
+            }),
+        );
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
         if !sizes.contains(&cover) {
@@ -825,8 +828,9 @@ impl DevicesPage {
                     Some(cover),
                     true,
                     |size| words::cover(size, embedded_art),
-                    |d, v, cx| {
-                        d.set(
+                    move |d, v, cx| {
+                        d.set_on(
+                            id,
                             cx,
                             |s| s.cover_px = v,
                             |p| p.cover_px = Patch::from_option(v),
@@ -841,36 +845,12 @@ impl DevicesPage {
             words::when_full(full),
             146.,
             may_change,
-            move |page, _| {
-                setting_entries(
-                    &page.devices,
-                    &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
-                    Some(full),
-                    true,
-                    |one| words::when_full(one).to_owned(),
-                    |d, v, cx| d.set(cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
-                )
-            },
+            move |page, _| when_full_entries(&page.devices, id, full),
             cx,
         );
-        let reserve = self.room_choice(
-            Typing::Reserve,
-            settings.reserve_bytes,
-            "1%, or 256 MB",
-            &[GB / 2, GB, 5 * GB, 10 * GB, 20 * GB],
-            may_change,
-            cx,
-        );
-        let limit = (!detail.capabilities.removable).then(|| {
-            self.room_choice(
-                Typing::Limit,
-                settings.limit_bytes,
-                "No limit",
-                &[8 * GB, 16 * GB, 32 * GB, 64 * GB, 128 * GB, 256 * GB],
-                may_change,
-                cx,
-            )
-        });
+        let reserve = self.room_choice(id, Typing::Reserve, settings.reserve_bytes, may_change, cx);
+        let limit = (!detail.capabilities.removable)
+            .then(|| self.room_choice(id, Typing::Limit, settings.limit_bytes, may_change, cx));
         // A folder that is always here is synced as the library changes.
         let on_change = settings.on_library_change.map(|now| {
             self.select_button(
@@ -885,8 +865,9 @@ impl DevicesPage {
                         Some(now),
                         true,
                         |one| words::on_library_change(one).to_owned(),
-                        |d, v, cx| {
-                            d.set(
+                        move |d, v, cx| {
+                            d.set_on(
+                                id,
                                 cx,
                                 |s| s.on_library_change = Some(v),
                                 |p| p.on_library_change = Some(v),
@@ -917,8 +898,9 @@ impl DevicesPage {
                         purpose,
                         true,
                         |one| words::purpose(one).to_owned(),
-                        |d, v, cx| {
-                            d.set(
+                        move |d, v, cx| {
+                            d.set_on(
+                                id,
                                 cx,
                                 |s| s.folder_purpose = Some(v),
                                 |p| p.folder_purpose = Some(v),
@@ -937,7 +919,9 @@ impl DevicesPage {
                 "ID3v1 tags too, for older players",
                 id3v1,
                 may_change,
-                move |d, cx| d.set(cx, |s| s.id3v1 = !id3v1, |p| p.id3v1 = Some(!id3v1)),
+                move |d, cx| {
+                    d.set_on(id, cx, |s| s.id3v1 = !id3v1, |p| p.id3v1 = Some(!id3v1));
+                },
                 cx,
             )
             .text_size(px(13.))
@@ -987,10 +971,9 @@ impl DevicesPage {
     /// A size that is set from a few, or typed.
     fn room_choice(
         &self,
+        id: Id,
         typing: Typing,
         now: Option<u64>,
-        none: &'static str,
-        sizes: &[u64],
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -1002,19 +985,28 @@ impl DevicesPage {
                 .child(field)
                 .child(label("GB"));
         }
+        let (control_id, none, sizes): (&'static str, &'static str, &[u64]) =
+            if typing == Typing::Reserve {
+                (
+                    "device-reserve",
+                    "1%, or 256 MB",
+                    &[GB / 2, GB, 5 * GB, 10 * GB, 20 * GB],
+                )
+            } else {
+                (
+                    "device-limit",
+                    "No limit",
+                    &[8 * GB, 16 * GB, 32 * GB, 64 * GB, 128 * GB, 256 * GB],
+                )
+            };
         let said = move |bytes: Option<u64>| bytes.map_or_else(|| none.to_owned(), words::size);
         let mut offered: Vec<Option<u64>> = vec![None];
         offered.extend(sizes.iter().copied().map(Some));
         if !offered.contains(&now) {
             offered.push(now);
         }
-        let id = if typing == Typing::Reserve {
-            "device-reserve"
-        } else {
-            "device-limit"
-        };
         div().child(self.select_button(
-            id,
+            control_id,
             said(now),
             142.,
             may_change,
@@ -1025,7 +1017,7 @@ impl DevicesPage {
                     Some(now),
                     true,
                     said,
-                    move |d, v, cx| d.set_room_bound(typing == Typing::Reserve, v, cx),
+                    move |d, v, cx| d.set_room_bound(id, typing == Typing::Reserve, v, cx),
                 );
                 entries.push(Some(Entry::Separator));
                 let this = cx.entity().downgrade();
@@ -1033,7 +1025,9 @@ impl DevicesPage {
                     let text = now
                         .map_or_else(String::new, |bytes| (bytes as f64 / GB as f64).to_string());
                     let _ = this.update(cx, |page, cx| {
-                        page.type_into(typing, text, window, cx);
+                        if page.is_open(id, cx) {
+                            page.type_into(typing, text, window, cx);
+                        }
                     });
                 }));
                 entries
@@ -1046,18 +1040,25 @@ impl DevicesPage {
     /// where the sizes were read ahead, and otherwise once they are.
     pub(super) fn open_formats(
         &self,
+        id: Id,
         bounds: Bounds<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_open(id, cx) {
+            return;
+        }
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
             model.with_formats(cx, move |offers, cx| {
-                let now = devices.read_with(cx, |model, _| {
-                    model.settings().map(|settings| settings.format.clone())
-                });
-                let entries = format_entries(&devices, &offers, now.as_ref());
+                let Some(now) = devices.read_with(cx, |model, _| {
+                    (model.open_id() == Some(id))
+                        .then(|| model.settings().map(|settings| settings.format.clone()))
+                }) else {
+                    return;
+                };
+                let entries = format_entries(id, &devices, &offers, now.as_ref());
                 let _ = handle.update(cx, |_, window, cx| {
                     menu::select("device-format", entries, bounds, window, cx);
                 });
@@ -1066,9 +1067,26 @@ impl DevicesPage {
     }
 }
 
-/// The menu of formats: each that this version reads, which sets it when
-/// chosen.
+/// The menu for "When space runs out", bound to `id`.
+pub(super) fn when_full_entries(
+    devices: &Entity<Devices>,
+    id: Id,
+    full: DeviceWhenFull,
+) -> Vec<Option<Entry>> {
+    setting_entries(
+        devices,
+        &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
+        Some(full),
+        true,
+        |one| words::when_full(one).to_owned(),
+        move |d, v, cx| d.set_on(id, cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
+    )
+}
+
+/// The menu of formats: each that this version reads, which sets it on `id`
+/// when chosen.
 pub(super) fn format_entries(
+    id: Id,
     devices: &Entity<Devices>,
     offers: &[DeviceFormatOffer],
     now: Option<&OpenValue<DeviceFormat>>,
@@ -1083,7 +1101,8 @@ pub(super) fn format_entries(
                 checked,
                 run: Box::new(move |_, cx| {
                     devices.update(cx, |devices, cx| {
-                        devices.set(
+                        devices.set_on(
+                            id,
                             cx,
                             |settings| settings.format = format.into(),
                             |params| params.format = Some(format),
