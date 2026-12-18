@@ -756,6 +756,34 @@ fn append_edge(path: &mut PathBuilder, points: impl Iterator<Item = Point<Pixels
     }
 }
 
+/// Summary of one calendar year derived from `history.stream`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct YearSummary {
+    pub year: i32,
+    pub plays: u64,
+    pub months: [u64; 12],
+    pub new_artist_plays: u64,
+    pub artists: Vec<String>,
+}
+
+/// Summary of one calendar month within a year.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MonthSummary {
+    pub month: usize,
+    pub plays: u64,
+    pub artists: Vec<String>,
+}
+
+/// Share of one first-heard year cohort within a selected calendar year.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CohortShare {
+    pub band: usize,
+    pub year: i32,
+    pub plays: u64,
+    pub share: f32,
+    pub artists: Vec<String>,
+}
+
 /// Calendar-aligned representation of [`HistoryStream`] for the river and year views.
 #[derive(Debug)]
 pub(crate) struct CalendarStream {
@@ -886,19 +914,111 @@ impl CalendarStream {
         };
         let mut hits: Vec<(u32, u64)> = Vec::new();
         for layer in &self.stream.layers {
-            for m in 0..12 {
-                let Some(raw) = (col * 12 + m).checked_sub(self.offset) else {
-                    continue;
-                };
-                let plays = layer.plays.get(raw).copied().unwrap_or(0);
+            self.collect_layer_year(layer, col, &mut hits);
+        }
+        self.top_weighted_artists(hits, limit)
+    }
+
+    /// Number of calendar years in this history with at least one recorded play.
+    pub(crate) fn active_years(&self) -> usize {
+        self.year_totals.iter().filter(|&&plays| plays > 0).count()
+    }
+
+    /// Active years, newest first, for the lifetime Year-by-year table.
+    pub(crate) fn year_summaries(&self) -> Vec<YearSummary> {
+        (0..self.years)
+            .rev()
+            .filter_map(|col| {
+                let plays = self.year_totals.get(col).copied().unwrap_or(0);
                 if plays == 0 {
-                    continue;
+                    return None;
                 }
-                let Some(most) = layer.most.get(raw) else {
-                    continue;
-                };
+                let year = self.first_year + col as i32;
+                let mut months = [0u64; 12];
+                for (m, slot) in months.iter_mut().enumerate() {
+                    *slot = self.month_totals.get(col * 12 + m).copied().unwrap_or(0);
+                }
+                Some(YearSummary {
+                    year,
+                    plays,
+                    months,
+                    new_artist_plays: self.new_discovery_plays(year),
+                    artists: self.year_artists(year, 3),
+                })
+            })
+            .collect()
+    }
+
+    /// Month-by-month summaries (`Jan..Dec`) for `year`.
+    pub(crate) fn year_months(&self, year: i32) -> Vec<MonthSummary> {
+        if self.year_index(year).is_none() {
+            return Vec::new();
+        }
+        (0..12)
+            .map(|month| MonthSummary {
+                month,
+                plays: self.month_plays(year, month),
+                artists: self.month_artists(year, month, 3),
+            })
+            .collect()
+    }
+
+    /// Cohorts contributing to `year`, ordered by plays descending.
+    pub(crate) fn year_cohorts(&self, year: i32) -> Vec<CohortShare> {
+        let Some(col) = self.year_index(year) else {
+            return Vec::new();
+        };
+        let total = self.year_totals.get(col).copied().unwrap_or(0);
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut cohorts: Vec<CohortShare> = self
+            .layer_years
+            .iter()
+            .enumerate()
+            .filter_map(|(band, &cohort_year)| {
+                let layer = self
+                    .stream
+                    .layers
+                    .iter()
+                    .find(|layer| layer.year == cohort_year)?;
+                let mut hits: Vec<(u32, u64)> = Vec::new();
+                let plays = self.collect_layer_year(layer, col, &mut hits);
+                if plays == 0 {
+                    return None;
+                }
+                Some(CohortShare {
+                    band,
+                    year: cohort_year,
+                    plays,
+                    share: plays as f32 / total as f32,
+                    artists: self.top_weighted_artists(hits, 3),
+                })
+            })
+            .collect();
+        cohorts.sort_by_key(|c| std::cmp::Reverse(c.plays));
+        cohorts
+    }
+
+    fn collect_layer_year(
+        &self,
+        layer: &ritornel_contract::StreamLayer,
+        col: usize,
+        hits: &mut Vec<(u32, u64)>,
+    ) -> u64 {
+        let mut plays = 0u64;
+        for m in 0..12 {
+            let Some(raw) = (col * 12 + m).checked_sub(self.offset) else {
+                continue;
+            };
+            let month_plays = layer.plays.get(raw).copied().unwrap_or(0);
+            if month_plays == 0 {
+                continue;
+            }
+            plays += month_plays;
+            if let Some(most) = layer.most.get(raw) {
                 for (rank, &id) in most.iter().enumerate() {
-                    let weight = plays * (3u64.saturating_sub(rank as u64)).max(1);
+                    let weight = month_plays * (3u64.saturating_sub(rank as u64)).max(1);
                     match hits.iter_mut().find(|(seen, _)| *seen == id) {
                         Some((_, score)) => *score += weight,
                         None => hits.push((id, weight)),
@@ -906,6 +1026,10 @@ impl CalendarStream {
                 }
             }
         }
+        plays
+    }
+
+    fn top_weighted_artists(&self, mut hits: Vec<(u32, u64)>, limit: usize) -> Vec<String> {
         hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
         let mut seen = HashSet::new();
         hits.into_iter()
@@ -1169,5 +1293,61 @@ mod tests {
             library_revision: 1,
         };
         assert!(CalendarStream::from_stream(empty).is_none());
+    }
+    #[test]
+    fn year_summaries_months_and_cohorts_reflect_stream_layers() {
+        let months = 36;
+        let mut l2015 = vec![0u64; months];
+        let mut l2017 = vec![0u64; months];
+        let mut m2015 = vec![Vec::new(); months];
+        let mut m2017 = vec![Vec::new(); months];
+        l2015[0] = 40;
+        m2015[0] = vec![0];
+        l2015[24] = 30;
+        m2015[24] = vec![0];
+        l2017[24] = 70;
+        m2017[24] = vec![1];
+        let total: Vec<u64> = l2015.iter().zip(&l2017).map(|(a, b)| a + b).collect();
+        let cal = CalendarStream::from_stream(HistoryStream {
+            from_month: Some("2015-01".to_owned()),
+            months: months as u32,
+            total,
+            layers: vec![
+                StreamLayer {
+                    year: 2015,
+                    plays: l2015,
+                    most: m2015,
+                },
+                StreamLayer {
+                    year: 2017,
+                    plays: l2017,
+                    most: m2017,
+                },
+            ],
+            artists: vec!["Roots".to_owned(), "Fresh".to_owned()],
+            days_left_out: 0,
+            library_revision: 1,
+        })
+        .unwrap();
+
+        let summaries = cal.year_summaries();
+        assert_eq!(summaries.len(), 2, "silent 2016 is skipped");
+        assert_eq!(summaries[0].year, 2017);
+        assert_eq!(summaries[0].plays, 100);
+        assert_eq!(summaries[0].new_artist_plays, 70);
+        assert_eq!(summaries[1].year, 2015);
+
+        let y2017_months = cal.year_months(2017);
+        assert_eq!(y2017_months.len(), 12);
+        assert_eq!(y2017_months[0].plays, 100);
+        assert_eq!(y2017_months[1].plays, 0);
+
+        assert_eq!(cal.active_years(), 2);
+        let cohorts = cal.year_cohorts(2017);
+        assert_eq!(cohorts.len(), 2);
+        assert_eq!(cohorts[0].year, 2017);
+        assert!((cohorts[0].share - 0.7).abs() < 1e-4);
+        assert_eq!(cohorts[1].year, 2015);
+        assert!((cohorts[1].share - 0.3).abs() < 1e-4);
     }
 }
