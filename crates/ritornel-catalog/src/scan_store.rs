@@ -76,8 +76,8 @@ pub(crate) struct Known {
     /// it is read again, whatever its size and time. A scan before
     /// [`UNAVAILABLE`](crate::media::UNAVAILABLE) recorded such reads.
     pub(crate) io_failed: bool,
-    /// Its folder's images as last recorded: name, size and time.
-    pub(crate) images: Vec<(String, u64, i64)>,
+    /// Its folder's images as last recorded.
+    pub(crate) folder_images: Vec<FolderImage>,
 }
 
 /// One thing to record about one file.
@@ -87,6 +87,11 @@ pub enum RecordOp {
     New(Payload),
     /// The item at this path, read again: a new revision.
     Update { item: i64, payload: Payload },
+    /// The audio file at this path did not change, only its folder's images did.
+    UpdateFolderImages {
+        item: i64,
+        folder_images: Vec<FolderImage>,
+    },
     /// The file of this item is now at the payload's path: the same item,
     /// re-keyed.
     Move { item: i64, payload: Payload },
@@ -339,6 +344,30 @@ impl<'a> Recorder<'a> {
         let _ = self.revision(connection.last_insert_rowid(), payload)?;
         Ok(())
     }
+
+    /// Updates `folder_images` on an unchanged item's current payload without
+    /// re-reading or rehashing its audio file.
+    fn update_folder_images(
+        &self,
+        item: i64,
+        folder_images: Vec<FolderImage>,
+    ) -> Result<bool, Error> {
+        let raw: Option<Vec<u8>> = self
+            .write
+            .connection()
+            .prepare_cached(
+                "SELECT zstd_decompress(sr.payload_zstd)
+                 FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 WHERE si.id = ?1",
+            )?
+            .query_row([item], ritornel_store::sql_row::scalar)
+            .optional()?;
+        let raw = raw.ok_or(Error::Corrupt("a source item with no current revision"))?;
+        let mut payload: Payload = serde_json::from_slice(&raw)?;
+        payload.folder_images = folder_images;
+        self.revision(item, &payload)
+    }
 }
 
 test_helper! {
@@ -486,10 +515,7 @@ impl Catalog {
                             .map(|hashes| hashes.split(',').map(str::to_owned).collect())
                             .unwrap_or_default(),
                         io_failed: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                        images: images
-                            .into_iter()
-                            .map(|image| (image.name, image.picture.size, image.mtime_ms))
-                            .collect(),
+                        folder_images: images,
                     },
                 ))
             })?;
@@ -567,6 +593,12 @@ impl Catalog {
                     RecordOp::New(payload) => recorder.new_item(source, payload)?,
                     RecordOp::Update { item, payload } | RecordOp::Move { item, payload } => {
                         reclaimed |= recorder.revision(*item, payload)?;
+                    }
+                    RecordOp::UpdateFolderImages {
+                        item,
+                        folder_images,
+                    } => {
+                        reclaimed |= recorder.update_folder_images(*item, folder_images.clone())?;
                     }
                     RecordOp::Retire { item, payload } => {
                         retire(item)?;

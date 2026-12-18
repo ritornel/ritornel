@@ -84,6 +84,11 @@ test_helper! {
     }
 }
 
+/// The final path component of a root-relative `/`-separated path.
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 pub use ritornel_audio::facts::mtime_ms;
 
 /// Whether a scan skips this path component. Three leading dots can be
@@ -846,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_file_whose_folder_above_became_a_link_after_the_walk_is_not_read() {
-        use crate::media::{UNAVAILABLE, read_file, read_folder_image};
+        use crate::media::{FolderImageRead, UNAVAILABLE, read_file, read_folder_image};
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
         let outside = scratch.path().join("outside");
@@ -859,7 +864,10 @@ mod tests {
         assert_eq!(walked.sidecars.len(), 1);
         let read = |rel: &str| read_file(&root, rel, 0, 0, Vec::new());
         assert!(read("Artist/Album/01.flac").audio.is_some());
-        assert!(read_folder_image(&root, "Artist/Album/cover.jpg", 0).is_some());
+        assert!(matches!(
+            read_folder_image(&root, "Artist/Album/cover.jpg", 0),
+            FolderImageRead::Read(_)
+        ));
         assert!(read_under(&root, "Artist/Album/rip.log", 1 << 20).is_ok());
 
         // The scan reads what the walk found after it has walked: by then
@@ -868,7 +876,10 @@ mod tests {
         let payload = read("Artist/Album/01.flac");
         assert_eq!(payload.error.unwrap().kind, UNAVAILABLE);
         assert_eq!(payload.audio, None);
-        assert!(read_folder_image(&root, "Artist/Album/cover.jpg", 0).is_none());
+        assert_eq!(
+            read_folder_image(&root, "Artist/Album/cover.jpg", 0),
+            FolderImageRead::Absent
+        );
         let refused = read_under(&root, "Artist/Album/rip.log", 1 << 20).unwrap_err();
         assert!(met_a_link(&refused), "{refused:?}");
         // A path that climbs out is refused before anything is opened.
