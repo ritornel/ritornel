@@ -693,7 +693,7 @@ fn deliver_to_history(
     clock: &dyn Clock,
     stamps: &dyn Fn() -> ritornel_history::SendStamps,
     before_forget: &dyn Fn() -> Result<(), crate::Error>,
-) -> Result<super::Delivered, super::DeliveryError> {
+) -> Result<super::Delivered, crate::Error> {
     let history = History::new(library);
     deliver_listens_to(
         server,
@@ -1816,16 +1816,7 @@ fn a_listen_delivered_twice_is_written_once() {
     let cut = deliver_to_history(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
         Err(crate::Error::FailPoint)
     });
-    assert!(
-        matches!(
-            cut,
-            Err(super::DeliveryError {
-                error: crate::Error::FailPoint,
-                ..
-            })
-        ),
-        "{cut:?}"
-    );
+    assert!(matches!(cut, Err(crate::Error::FailPoint)), "{cut:?}");
     assert!(
         staged_listen(&rig.server, staged.started.listen_id)
             .unwrap()

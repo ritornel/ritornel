@@ -703,36 +703,16 @@ impl Core {
         &self.pulls
     }
 
-    /// Clears in-memory and persisted resume pointers and unsaved continuations
-    /// for listens that delivery permanently quarantined or found conflicted.
-    /// Reads `store_handles` before taking player locks and runs the final DB
-    /// cleanup after every player has dropped its in-memory references, so no
-    /// concurrent command can resurrect a cleared pointer.
-    pub(crate) fn forget_resumes(&self, listens: &[Id]) {
-        if listens.is_empty() {
-            return;
-        }
-        let handles = self.store_handles();
+    /// Clears in-memory resume and unsaved continuation references to
+    /// `listen_id` across every live player here before `server.db` removes or
+    /// quarantines the listen. Does not lock `self.stores` or `self.topology`.
+    pub(crate) fn forget_live_resumes(&self, listen_id: Id) {
         for slot in self.players_here() {
             let Ok(mut guard) = slot.lock_player() else {
                 continue;
             };
-            let Some(player) = guard.as_mut() else {
-                continue;
-            };
-            for &listen_id in listens {
+            if let Some(player) = guard.as_mut() {
                 player.forget_resume(listen_id);
-            }
-        }
-        if let Some(handles) = handles {
-            for &listen_id in listens {
-                if let Err(error) = ritornel_playback::forget_resume(&handles.server, listen_id) {
-                    warn!(
-                        %listen_id,
-                        %error,
-                        "could not clear unresumable resume pointer after delivery"
-                    );
-                }
             }
         }
     }

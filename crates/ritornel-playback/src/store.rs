@@ -1054,7 +1054,7 @@ fn forget_resume_in(
 
 /// Clears any staged resume pointer and any staged continuation naming
 /// `listen_id` in `server.db`.
-pub fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
+pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
     server.transact(move |transaction, now_ms, _| forget_resume_in(transaction, listen_id, now_ms))
 }
 
@@ -1386,21 +1386,25 @@ pub fn outbox_listens(
     })
 }
 
-/// Removes the selected closed listens from `observation_outbox`.
+/// Removes the selected closed listens from `observation_outbox` and clears
+/// any staged resume pointer or queued continuation naming them.
 pub fn discard_outbox_listens(
     server: &ServerStore,
     selection: OutboxSelection,
 ) -> Result<Vec<Option<Id>>, Error> {
-    server.transact(move |transaction, _, _| {
+    server.transact(move |transaction, now_ms, _| {
         let targets = select_outbox_rows(transaction, &selection)?;
         let mut discarded = Vec::with_capacity(targets.len());
-        for (row_id, listen_id) in targets {
+        for (row_id, listen_id, _) in targets {
             let deleted = transaction.execute(
                 "DELETE FROM observation_outbox
                  WHERE id = ?1 AND ended_at_ms IS NOT NULL",
                 [row_id],
             )?;
             if deleted > 0 {
+                if let Some(listen_id) = listen_id {
+                    forget_resume_in(transaction, listen_id, now_ms)?;
+                }
                 discarded.push(listen_id);
             }
         }
@@ -1409,6 +1413,8 @@ pub fn discard_outbox_listens(
 }
 
 /// Resets selected listens in `observation_outbox` for immediate retry.
+/// Retrying a previously quarantined row also clears any legacy resume pointer
+/// or queued continuation naming it.
 pub fn retry_outbox_listens(
     server: &ServerStore,
     selection: OutboxSelection,
@@ -1416,12 +1422,7 @@ pub fn retry_outbox_listens(
     server.transact(move |transaction, now_ms, _| {
         let targets = select_outbox_rows(transaction, &selection)?;
         let mut retried = Vec::with_capacity(targets.len());
-        for (row_id, listen_id) in targets {
-            let was_quarantined: bool = transaction.query_row(
-                "SELECT quarantined_at_ms IS NOT NULL FROM observation_outbox WHERE id = ?1",
-                [row_id],
-                sql_row::scalar,
-            )?;
+        for (row_id, listen_id, was_quarantined) in targets {
             transaction.execute(
                 "UPDATE observation_outbox
                  SET attempts = 0, next_attempt_at_ms = ?2, quarantined_at_ms = NULL
@@ -1440,34 +1441,41 @@ pub fn retry_outbox_listens(
 fn select_outbox_rows(
     transaction: &Transaction<'_>,
     selection: &OutboxSelection,
-) -> Result<Vec<(i64, Option<Id>)>, Error> {
+) -> Result<Vec<(i64, Option<Id>, bool)>, Error> {
     match selection {
         OutboxSelection::Ids(ids) => {
             let mut found = Vec::new();
             let mut check = transaction.prepare(
-                "SELECT id FROM observation_outbox
+                "SELECT id, quarantined_at_ms IS NOT NULL AS quarantined FROM observation_outbox
                  WHERE observation_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
             )?;
             for listen_id in ids {
-                if let Some(row_id) = check
-                    .query_row([listen_id.as_bytes()], sql_row::scalar::<i64>)
+                if let Some((row_id, quarantined)) = check
+                    .query_row([listen_id.as_bytes()], |row| {
+                        Ok((row.get::<_, i64>("id")?, row.get::<_, bool>("quarantined")?))
+                    })
                     .optional()?
-                    && !found.iter().any(|(existing, _)| *existing == row_id)
+                    && !found.iter().any(|(existing, _, _)| *existing == row_id)
                 {
-                    found.push((row_id, Some(*listen_id)));
+                    found.push((row_id, Some(*listen_id), quarantined));
                 }
             }
             Ok(found)
         }
         OutboxSelection::Quarantined | OutboxSelection::All => Ok(transaction
             .prepare(
-                "SELECT id, observation_uuid FROM observation_outbox
+                "SELECT id, observation_uuid, quarantined_at_ms IS NOT NULL AS quarantined
+                 FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL
                    AND (?1 = 0 OR quarantined_at_ms IS NOT NULL)
                  ORDER BY id",
             )?
             .query_map([matches!(selection, OutboxSelection::Quarantined)], |row| {
-                Ok((row.get("id")?, decode_id_lossy(row, 1)?))
+                Ok((
+                    row.get("id")?,
+                    decode_id_lossy(row, 1)?,
+                    row.get("quarantined")?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?),
     }

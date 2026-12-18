@@ -45,8 +45,8 @@ pub use move_store::{
     PendingMove, accepted_load, begin_move, expect_load, forget_move, move_receipt, pending_moves,
 };
 pub use outbox::{
-    Delivered, DeliveryError, DeliveryOutcome, Destination, Ingest, MAX_BACKOFF_MS,
-    deliver_listens_to, forget_superseded_resumes, forget_unresumable_resumes,
+    Delivered, DeliveryOutcome, Destination, Ingest, MAX_BACKOFF_MS, deliver_listens_to,
+    deliver_listens_with, forget_superseded_resumes, forget_unresumable_resumes,
 };
 pub use platform::current_platform;
 pub use player::{
@@ -71,8 +71,8 @@ pub(crate) use ritornel_store::{
 };
 pub use store::{
     OutboxDepths, OutboxListen, OutboxSelection, OutboxStatus, clear_listener,
-    close_crashed_listens, discard_outbox_listens, forget_resume, other_players, outbox_depths,
-    outbox_listens, playback_listener, playback_queue_revision, reschedule_transient_deliveries,
+    close_crashed_listens, discard_outbox_listens, other_players, outbox_depths, outbox_listens,
+    playback_listener, playback_queue_revision, reschedule_transient_deliveries,
     retry_outbox_listens, set_listener, undelivered_listens,
 };
 pub use timekeeping::{SystemTimekeeper, Timekeeper, clock_boot};

@@ -53,9 +53,8 @@ impl Player {
                             // A staged resume pointer cleared by delivery after
                             // the initial take must not be handed to a destination
                             // on replay.
-                            if snapshot.observation_id.is_some()
-                                && snapshot.observation_id.map(Id::from)
-                                    != self.open_listen().or(self.resume_listen)
+                            if snapshot.observation_id.map(Id::from)
+                                != self.open_listen().or(self.resume_listen)
                             {
                                 snapshot.observation_id = None;
                             }

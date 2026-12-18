@@ -43,50 +43,6 @@ pub struct Delivered {
     pub next_due_ms: Option<i64>,
 }
 
-impl Delivered {
-    /// Listens this pass showed cannot be continued by a subsequent resume:
-    /// conflicting records and permanently quarantined listens.
-    pub fn unresumable(&self) -> Vec<crate::Id> {
-        self.conflicts
-            .iter()
-            .copied()
-            .chain(self.quarantined.iter().filter_map(|(id, _)| *id))
-            .collect()
-    }
-}
-
-/// An error that cut a delivery pass short, paired with every delivery,
-/// quarantine, and conflict already committed before the failure so callers
-/// still clear live players' in-memory resume pointers.
-#[derive(Debug)]
-pub struct DeliveryError {
-    /// What ended the pass.
-    pub error: Error,
-    /// Work already committed to `server.db` before `error`.
-    pub partial: Box<Delivered>,
-}
-
-impl DeliveryError {
-    fn new(error: Error, partial: Delivered) -> Self {
-        Self {
-            error,
-            partial: Box::new(partial),
-        }
-    }
-}
-
-impl std::fmt::Display for DeliveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.error, f)
-    }
-}
-
-impl std::error::Error for DeliveryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
 /// Whether `error`, from the destination, is a permanent rejection of the
 /// listen that retrying will never fix. The destination's own corruption is
 /// not the listen's, and is tried again.
@@ -295,7 +251,32 @@ pub fn deliver_listens_to(
     after_ingest: &dyn Fn() -> Result<(), Error>,
     max_backoff_ms: i64,
     stop: &dyn Fn() -> bool,
-) -> Result<Delivered, DeliveryError> {
+) -> Result<Delivered, Error> {
+    deliver_listens_with(
+        server,
+        to,
+        clock,
+        after_ingest,
+        max_backoff_ms,
+        stop,
+        &|_| {},
+    )
+}
+
+/// As [`deliver_listens_to`], invoking `on_unresumable` before a conflicted
+/// or permanently quarantined listen is removed or parked in `server.db`.
+/// Running live-player invalidation before the atomic database update ensures
+/// neither a concurrent player command nor a mid-pass crash can resurrect an
+/// invalidated resume pointer after the outbox row is removed.
+pub fn deliver_listens_with(
+    server: &ServerStore,
+    to: &Destination<'_>,
+    clock: &dyn Clock,
+    after_ingest: &dyn Fn() -> Result<(), Error>,
+    max_backoff_ms: i64,
+    stop: &dyn Fn() -> bool,
+    on_unresumable: &dyn Fn(crate::Id),
+) -> Result<Delivered, Error> {
     let now = clock.now_ms();
     let mut done = Delivered::default();
     let mut remaining = PER_PASS;
@@ -307,10 +288,7 @@ pub fn deliver_listens_to(
             stopped = true;
             break;
         }
-        let (due, queried_next) = match due_deliveries(server, to.library, now, remaining) {
-            Ok(batch) => batch,
-            Err(error) => return Err(DeliveryError::new(error, done)),
-        };
+        let (due, queried_next) = due_deliveries(server, to.library, now, remaining)?;
         if let Some(at) = queried_next {
             next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
         }
@@ -327,45 +305,38 @@ pub fn deliver_listens_to(
             let Some(listen_id) = delivery.listen_id else {
                 let reason =
                     Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
-                if let Err(error) =
-                    delivery_quarantined(server, delivery.row, None, reason.clone(), now)
-                {
-                    return Err(DeliveryError::new(error, done));
-                }
+                delivery_quarantined(server, delivery.row, None, reason.clone(), now)?;
                 done.quarantined.push((None, reason));
                 progressed = true;
                 continue;
             };
-            let sent = match record_to_send(server, listen_id) {
-                Ok(Ok(record)) => (to.ingest)(&record),
+            let sent = match record_to_send(server, listen_id)? {
+                Ok(record) => (to.ingest)(&record),
                 // A staged listen that cannot be read here is never sent.
-                Ok(Err(unreadable @ Error::Corrupt(_))) => {
+                Err(unreadable @ Error::Corrupt(_)) => {
                     let reason = unreadable.to_string();
-                    if let Err(error) = delivery_quarantined(
+                    on_unresumable(listen_id);
+                    delivery_quarantined(
                         server,
                         delivery.row,
                         Some(listen_id),
                         reason.clone(),
                         now,
-                    ) {
-                        return Err(DeliveryError::new(error, done));
-                    }
+                    )?;
                     done.quarantined.push((Some(listen_id), reason));
                     progressed = true;
                     continue;
                 }
-                Ok(Err(error)) => Err(error),
-                Err(error) => return Err(DeliveryError::new(error, done)),
+                Err(error) => Err(error),
             };
             match sent {
                 Ok(outcome) => {
-                    if let Err(error) = after_ingest() {
-                        return Err(DeliveryError::new(error, done));
-                    }
+                    after_ingest()?;
                     let conflict = outcome == DeliveryOutcome::Conflict;
-                    if let Err(error) = delivered(server, listen_id, conflict) {
-                        return Err(DeliveryError::new(error, done));
+                    if conflict {
+                        on_unresumable(listen_id);
                     }
+                    delivered(server, listen_id, conflict)?;
                     if outcome == DeliveryOutcome::Duplicate {
                         done.duplicates += 1;
                     } else if conflict {
@@ -382,25 +353,21 @@ pub fn deliver_listens_to(
                 }
                 Err(error) if is_permanent(&error) => {
                     let reason = error.to_string();
-                    if let Err(error) = delivery_quarantined(
+                    on_unresumable(listen_id);
+                    delivery_quarantined(
                         server,
                         delivery.row,
                         Some(listen_id),
                         reason.clone(),
                         now,
-                    ) {
-                        return Err(DeliveryError::new(error, done));
-                    }
+                    )?;
                     done.quarantined.push((Some(listen_id), reason));
                     progressed = true;
                 }
                 Err(error) => {
                     let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
                     let at = now.saturating_add(wait);
-                    if let Err(error) = delivery_failed(server, delivery.row, error.to_string(), at)
-                    {
-                        return Err(DeliveryError::new(error, done));
-                    }
+                    delivery_failed(server, delivery.row, error.to_string(), at)?;
                     next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
                     done.failed.push((listen_id, error.to_string()));
                 }
@@ -993,7 +960,6 @@ mod tests {
         assert_eq!(done.delivered, vec![follow_up]);
         assert_eq!(done.quarantined.len(), 1);
         assert_eq!(done.quarantined[0].0, Some(colliding));
-        assert_eq!(done.unresumable(), vec![colliding]);
         assert_eq!(session_resume(&server, player), None);
         assert_eq!(*sent_continues.lock().unwrap(), vec![(follow_up, None)]);
     }
@@ -1058,7 +1024,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(done.conflicts, vec![l_conflict]);
-        assert_eq!(done.unresumable(), vec![l_conflict]);
         assert_eq!(session_resume(&server, p_stored), Some(l_stored));
         assert_eq!(session_resume(&server, p_dup), Some(l_dup));
         assert_eq!(session_resume(&server, p_conflict), None);
@@ -1192,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_error_mid_pass_preserves_committed_unresumables() {
+    fn delivery_invokes_unresumable_before_deleting_conflict_even_if_pass_fails_later() {
         const T0: i64 = 1_763_000_000_000;
         let clock = Arc::new(FixedClock::at(T0));
         let server =
@@ -1205,12 +1170,20 @@ mod tests {
             .transact(move |tx, _, _| {
                 insert_closed_outbox(tx, conflicted, player, None, None, T0)?;
                 insert_closed_outbox(tx, later, player, None, None, T0)?;
+                tx.execute(
+                    "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                   updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    (player.as_bytes(), conflicted.as_bytes(), T0),
+                )?;
                 Ok(())
             })
             .unwrap();
 
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let failed = deliver_listens_to(
+        let invalidated = std::sync::Mutex::new(Vec::new());
+        let row_present_during_callback = std::sync::atomic::AtomicBool::new(false);
+        let failed = deliver_listens_with(
             &server,
             &Destination {
                 library: Id::from_bytes([0x93; 16]),
@@ -1232,10 +1205,71 @@ mod tests {
             },
             MAX_BACKOFF_MS,
             &|| false,
-        )
-        .unwrap_err();
+            &|id| {
+                // Live-player invalidation must run while the conflicted row is
+                // still durably staged, before the DB delete commits.
+                let present: i64 = server
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM observation_outbox WHERE observation_uuid = ?1",
+                            [id.as_bytes()],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                row_present_during_callback
+                    .store(present == 1, std::sync::atomic::Ordering::SeqCst);
+                invalidated.lock().unwrap().push(id);
+            },
+        );
 
-        assert_eq!(failed.partial.conflicts, vec![conflicted]);
-        assert_eq!(failed.partial.unresumable(), vec![conflicted]);
+        assert!(failed.is_err(), "second row should fail the pass");
+        assert!(
+            row_present_during_callback.load(std::sync::atomic::Ordering::SeqCst),
+            "on_unresumable must run before the conflicted row is deleted"
+        );
+        assert_eq!(*invalidated.lock().unwrap(), vec![conflicted]);
+        assert_eq!(session_resume(&server, player), None);
+    }
+
+    #[test]
+    fn discard_outbox_listens_forgets_quarantined_resume_and_continuation() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let player = Id::from_bytes([0xa0; 16]);
+        let quarantined = Id::from_bytes([0xa1; 16]);
+        let follow_up = Id::from_bytes([0xa2; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, quarantined, player, None, Some(T0), T0)?;
+                insert_closed_outbox(tx, follow_up, player, Some(quarantined), None, T0)?;
+                tx.execute(
+                    "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                   updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    (player.as_bytes(), quarantined.as_bytes(), T0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let discarded =
+            crate::discard_outbox_listens(&server, crate::OutboxSelection::Quarantined).unwrap();
+        assert_eq!(discarded, vec![Some(quarantined)]);
+        assert_eq!(session_resume(&server, player), None);
+        let follow_continues: Option<Vec<u8>> = server
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT continues_observation_uuid FROM observation_outbox
+                     WHERE observation_uuid = ?1",
+                    [follow_up.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(follow_continues, None);
     }
 }

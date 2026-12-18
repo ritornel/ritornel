@@ -22,7 +22,7 @@ use ritornel_engine::{
     ListenRecord, SendStamps, SessionToken,
 };
 use ritornel_playback::{
-    Catalog, Copy, Delivered, DeliveryError, DeliveryOutcome, Destination, deliver_listens_to,
+    Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_with,
     reschedule_transient_deliveries,
 };
 use tracing::{error, info, warn};
@@ -1440,7 +1440,7 @@ impl Core {
         clock: &dyn Clock,
         stamps: &dyn Fn() -> SendStamps,
         after_ingest: &dyn Fn() -> Result<(), ritornel_engine::Error>,
-    ) -> Option<Result<Delivered, DeliveryError>> {
+    ) -> Option<Result<Delivered, ritornel_engine::Error>> {
         let uplink = self.uplink()?;
         let library = uplink.library_id();
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
@@ -1459,19 +1459,8 @@ impl Core {
                 .map_err(listen_refused)?;
             taken_by_hub(record, serde_json::from_value(answer)?)
         };
-        let warn_quarantined = |done: &Delivered| {
-            for (listen, reason) in &done.quarantined {
-                let listen_id = listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
-                warn!(
-                    %listen_id,
-                    %reason,
-                    "a listen was permanently rejected and quarantined in the outbox; \
-                     inspect or discard it with `ritornel-server outbox`"
-                );
-            }
-        };
         Some(
-            deliver_listens_to(
+            deliver_listens_with(
                 &stores.server,
                 &Destination {
                     library,
@@ -1481,9 +1470,20 @@ impl Core {
                 after_ingest,
                 HUB_BACKOFF_MS,
                 &|| uplink.stopped(),
+                &|listen_id| self.forget_live_resumes(listen_id),
             )
-            .inspect(warn_quarantined)
-            .inspect_err(|failed| warn_quarantined(&failed.partial)),
+            .inspect(|done| {
+                for (listen, reason) in &done.quarantined {
+                    let listen_id =
+                        listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
+                    warn!(
+                        %listen_id,
+                        %reason,
+                        "a listen was permanently rejected and quarantined in the outbox; \
+                         inspect or discard it with `ritornel-server outbox`"
+                    );
+                }
+            }),
         )
     }
 
@@ -1535,6 +1535,7 @@ impl Core {
 mod tests {
     use super::*;
     use ritornel_contract::PlayerId;
+    use ritornel_playback::deliver_listens_to;
     use serde_json::json;
 
     /// Whether a link carries the call named `method` with `params`. A

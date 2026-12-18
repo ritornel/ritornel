@@ -22,9 +22,9 @@ use ritornel_engine::{
 use ritornel_playback::OutputOpener;
 use ritornel_playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, Delivered,
-    DeliveryError, DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output,
-    PendingAudioGlitches, Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve,
-    clock_boot, close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
+    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, PendingAudioGlitches,
+    Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve, clock_boot,
+    close_crashed_listens, deliver_listens_with, forget_superseded_resumes,
     forget_unresumable_resumes,
 };
 use tracing::{debug, error, info, warn};
@@ -409,7 +409,7 @@ pub(crate) fn deliver_startup_outbox(
 ) {
     let stamps = || stamps(clock, run_id);
     loop {
-        match deliver_to_library(server, library, clock, &stamps, &|| Ok(())) {
+        match deliver_to_library(server, library, clock, &stamps, &|| Ok(()), &|_| {}) {
             Ok(done) => {
                 if !done.delivered.is_empty() {
                     info!(
@@ -557,7 +557,8 @@ fn deliver_to_library(
     clock: &dyn Clock,
     stamps: &dyn Fn() -> SendStamps,
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
-) -> Result<Delivered, DeliveryError> {
+    on_unresumable: &dyn Fn(Id),
+) -> Result<Delivered, EngineError> {
     let history = library.history();
     let dest = Destination {
         library: library.library_id(),
@@ -568,7 +569,15 @@ fn deliver_to_library(
         },
     };
     let cancel = || false;
-    deliver_listens_to(server, &dest, clock, after_ingest, MAX_BACKOFF_MS, &cancel)
+    deliver_listens_with(
+        server,
+        &dest,
+        clock,
+        after_ingest,
+        MAX_BACKOFF_MS,
+        &cancel,
+        on_unresumable,
+    )
 }
 
 /// Delivers the listens whose turn has come: into the library, on a hub,
@@ -578,19 +587,14 @@ fn deliver_now(
     clock: &dyn Clock,
     run_id: Id,
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
-) -> Option<Result<Delivered, DeliveryError>> {
+) -> Option<Result<Delivered, EngineError>> {
     let stamps = || stamps(clock, run_id);
-    let done = core
-        .with_library(|server, library| {
-            deliver_to_library(server, library, clock, &stamps, after_ingest)
+    core.with_library(|server, library| {
+        deliver_to_library(server, library, clock, &stamps, after_ingest, &|id| {
+            core.forget_live_resumes(id);
         })
-        .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest));
-    match &done {
-        Some(Ok(delivered)) => core.forget_resumes(&delivered.unresumable()),
-        Some(Err(failed)) => core.forget_resumes(&failed.partial.unresumable()),
-        None => {}
-    }
-    done
+    })
+    .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest))
 }
 
 /// Reads what the current entry shows and fetches what the player waits for,
