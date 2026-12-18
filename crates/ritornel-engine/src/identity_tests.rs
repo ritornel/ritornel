@@ -3377,3 +3377,166 @@ fn nul_in_an_artist_tag_never_reaches_a_key() {
         "0"
     );
 }
+
+#[test]
+fn malformed_release_date_edit_preserves_prior_edit() {
+    use crate::{Command, Fingerprint};
+    use ritornel_domain::library::Kind;
+
+    let mut rig = Rig::new();
+    rig.put(FLAC, "a.flac");
+    rig.scan();
+
+    let (release_id, group_id): (crate::Id, crate::Id) = rig
+        .library
+        .read(|c| {
+            let rel: [u8; 16] =
+                c.query_row("SELECT public_uuid FROM release", [], |row| row.get(0))?;
+            let grp: [u8; 16] =
+                c.query_row("SELECT public_uuid FROM release_group", [], |row| {
+                    row.get(0)
+                })?;
+            Ok((crate::Id::from_bytes(rel), crate::Id::from_bytes(grp)))
+        })
+        .unwrap();
+
+    let edit =
+        |command: Option<Command>, kind: Kind, entity: crate::Id, field: &str, value: &str| {
+            rig.library.set_metadata_edit(
+                WriteRequest {
+                    method: "library.editMetadata",
+                    command,
+                    client: None,
+                },
+                kind,
+                entity,
+                field,
+                value,
+            )
+        };
+
+    let valid_cmd = Command {
+        id: crate::Id::from_bytes([0x11; 16]),
+        fingerprint: Fingerprint::from_bytes([0x22; 32]),
+    };
+    let first = edit(
+        Some(valid_cmd),
+        Kind::Release,
+        release_id,
+        "date",
+        "2024-02-29",
+    )
+    .unwrap();
+    assert!(first.projected);
+    assert!(
+        edit(
+            None,
+            Kind::ReleaseGroup,
+            group_id,
+            "original_date",
+            "2000-02-29"
+        )
+        .unwrap()
+        .projected
+    );
+    assert_eq!(rig.one("SELECT display_date FROM release"), "2024-02-29");
+    assert_eq!(
+        rig.one("SELECT display_first_date FROM release_group"),
+        "2000-02-29"
+    );
+    let rev_before = rig.one("SELECT rev FROM library_meta WHERE id = 1");
+    let decisions_before = rig.one("SELECT count(*) FROM curation_decision");
+
+    for bad in ["2004-13-01", "2023-02-29", "2004-10-11T00:00:00Z", " 2004"] {
+        for (kind, entity, field) in [
+            (Kind::Release, release_id, "date"),
+            (Kind::ReleaseGroup, group_id, "original_date"),
+        ] {
+            let err = edit(None, kind, entity, field, bad).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Invalid(_)),
+                "expected Invalid for {field}={bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    // Reusing an existing command ID with a malformed date fails with
+    // CommandMismatch rather than Invalid.
+    let reused = Command {
+        id: valid_cmd.id,
+        fingerprint: Fingerprint::from_bytes([0x33; 32]),
+    };
+    assert!(matches!(
+        edit(
+            Some(reused),
+            Kind::Release,
+            release_id,
+            "date",
+            "2004-13-01"
+        ),
+        Err(crate::Error::CommandMismatch { .. })
+    ));
+
+    // Prior valid edits and revision remain untouched.
+    assert_eq!(
+        rig.one("SELECT rev FROM library_meta WHERE id = 1"),
+        rev_before
+    );
+    assert_eq!(
+        rig.one("SELECT count(*) FROM curation_decision"),
+        decisions_before
+    );
+    assert_eq!(rig.one("SELECT display_date FROM release"), "2024-02-29");
+    assert_eq!(
+        rig.one("SELECT display_first_date FROM release_group"),
+        "2000-02-29"
+    );
+
+    // A receipt committed before the stricter validator still replays cleanly
+    // when retried with the same command ID and fingerprint.
+    let legacy_cmd = Command {
+        id: crate::Id::from_bytes([0x44; 16]),
+        fingerprint: Fingerprint::from_bytes([0x55; 32]),
+    };
+    let legacy_written = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "library.editMetadata",
+                command: Some(legacy_cmd),
+                client: None,
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
+            |write| Ok(serde_json::to_string(&write.rev())?),
+        )
+        .unwrap();
+    let replayed = edit(
+        Some(legacy_cmd),
+        Kind::Release,
+        release_id,
+        "date",
+        "2004-13-01",
+    )
+    .unwrap();
+    assert!(replayed.written.replayed);
+    assert_eq!(replayed.written.revision, legacy_written.revision);
+
+    // Valid reduced-precision edits replace the prior edit cleanly.
+    for value in ["2004-10", "2004"] {
+        assert!(
+            edit(None, Kind::Release, release_id, "date", value)
+                .unwrap()
+                .projected
+        );
+        assert!(
+            edit(None, Kind::ReleaseGroup, group_id, "original_date", value)
+                .unwrap()
+                .projected
+        );
+        assert_eq!(rig.one("SELECT display_date FROM release"), value);
+        assert_eq!(
+            rig.one("SELECT display_first_date FROM release_group"),
+            value
+        );
+    }
+}

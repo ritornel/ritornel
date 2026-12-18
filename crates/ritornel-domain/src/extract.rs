@@ -411,6 +411,52 @@ pub fn parse_date(value: &str) -> Option<(String, i64)> {
     Some((date, number))
 }
 
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+/// Returns whether the whole value is a valid manual release date: `YYYY`,
+/// `YYYY-MM`, or a valid calendar date `YYYY-MM-DD` with a year in
+/// `1000..3000`.
+pub fn is_strict_date(value: &str) -> bool {
+    let valid = || -> Option<()> {
+        let (year, month, day) = match *value.as_bytes() {
+            [y0, y1, y2, y3] => (parse_ascii_digits(&[y0, y1, y2, y3])?, None, None),
+            [y0, y1, y2, y3, b'-', m0, m1] => (
+                parse_ascii_digits(&[y0, y1, y2, y3])?,
+                Some(parse_ascii_digits(&[m0, m1])?),
+                None,
+            ),
+            [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] => (
+                parse_ascii_digits(&[y0, y1, y2, y3])?,
+                Some(parse_ascii_digits(&[m0, m1])?),
+                Some(parse_ascii_digits(&[d0, d1])?),
+            ),
+            _ => return None,
+        };
+        if !(1000..3000).contains(&year) {
+            return None;
+        }
+        if let Some(month) = month {
+            jiff::civil::Date::new(
+                i16::try_from(year).ok()?,
+                i8::try_from(month).ok()?,
+                i8::try_from(day.unwrap_or(1)).ok()?,
+            )
+            .ok()?;
+        }
+        Some(())
+    };
+    valid().is_some()
+}
+
 /// The release types in the values of a release-type tag, in lower case.
 /// Picard joins several with `/` in ID3v2.3, and others with `;` or `,`.
 fn release_types(values: &[&str]) -> Vec<String> {
@@ -1237,6 +1283,70 @@ mod tests {
         assert_eq!(parse_date("October 2004"), None);
         assert_eq!(parse_date("0000"), None);
         assert_eq!(parse_date(""), None);
+    }
+
+    #[test]
+    fn strict_date_accepts_only_valid_whole_dates() {
+        for (input, year) in [
+            ("1000", 1000),
+            ("2004", 2004),
+            ("2004-10", 2004),
+            ("2004-10-11", 2004),
+            ("2000-02-29", 2000),
+            ("2024-02-29", 2024),
+            ("2023-02-28", 2023),
+            ("2024-04-30", 2024),
+            ("2999-12-31", 2999),
+        ] {
+            assert!(is_strict_date(input), "{input:?}");
+            assert_eq!(
+                parse_date(input),
+                Some((input.to_owned(), year)),
+                "{input:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "0000",
+            "0999",
+            "3000",
+            "2004 ",
+            " 2004",
+            "2004\n",
+            "2004\0",
+            "2004-",
+            "2004-1",
+            "2004-10-",
+            "2004-10-1",
+            "2004-00",
+            "2004-13",
+            "2004-13-01",
+            "2004-00-01",
+            "2004-01-00",
+            "2004-01-32",
+            "2004-04-31",
+            "2004-06-31",
+            "2004-09-31",
+            "2004-11-31",
+            "2023-02-29",
+            "1900-02-29",
+            "2100-02-29",
+            "2024-02-30",
+            "2004-10-11T00:00:00Z",
+            "2004-10-11 extra",
+            "2004-10-11x",
+            "2004/10/11",
+            "+2004",
+            "-2004",
+            "2004-+1",
+            "٢٠٠٤",
+            "２００４",
+            "2004–10",
+            "October 2004",
+        ] {
+            assert!(!is_strict_date(invalid), "{invalid:?}");
+        }
     }
 
     #[test]
