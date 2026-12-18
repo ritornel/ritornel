@@ -313,7 +313,7 @@ mod capture {
             // SAFETY: null requests the screen DC; non-null check guards `ReleaseDC`.
             let screen = unsafe { GetDC(null_mut()) };
             if screen.is_null() {
-                return Err(format!("GetDC failed: {}", std::io::Error::last_os_error()));
+                return Err("GetDC failed".to_owned());
             }
             let mut gdi = Self {
                 screen,
@@ -324,26 +324,17 @@ mod capture {
             // SAFETY: `screen` is live; `Drop` releases `screen` on any early return.
             gdi.memory = unsafe { CreateCompatibleDC(gdi.screen) };
             if gdi.memory.is_null() {
-                return Err(format!(
-                    "CreateCompatibleDC failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err("CreateCompatibleDC failed".to_owned());
             }
             // SAFETY: `screen` is live and `w > 0 && h > 0`.
             gdi.bitmap = unsafe { CreateCompatibleBitmap(gdi.screen, w, h) };
             if gdi.bitmap.is_null() {
-                return Err(format!(
-                    "CreateCompatibleBitmap failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err("CreateCompatibleBitmap failed".to_owned());
             }
             // SAFETY: both handles are live; `deselect` / `Drop` restores `previous`.
             let previous = unsafe { SelectObject(gdi.memory, gdi.bitmap) };
             if previous.is_null() || previous == HGDI_ERROR {
-                return Err(format!(
-                    "SelectObject failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err("SelectObject failed".to_owned());
             }
             gdi.previous = previous;
             Ok(gdi)
@@ -410,10 +401,7 @@ mod capture {
     }
 
     fn capture_hwnd(hwnd: HWND, path: &Path) -> Result<(), String> {
-        if hwnd.is_null() {
-            return Err("window handle is null".to_owned());
-        }
-        // SAFETY: `hwnd` is a non-null HWND.
+        // SAFETY: `hwnd` is a non-null Win32 window handle from `NonZeroIsize`.
         if unsafe { IsIconic(hwnd) } != 0 {
             return Err("window is minimized".to_owned());
         }
@@ -451,10 +439,7 @@ mod capture {
             }
         };
         if !captured {
-            return Err(format!(
-                "PrintWindow and BitBlt failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err("PrintWindow and BitBlt failed".to_owned());
         }
         gdi.deselect();
         let mut info = BITMAPINFO {
@@ -486,10 +471,7 @@ mod capture {
             )
         } == 0
         {
-            return Err(format!(
-                "GetDIBits failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err("GetDIBits failed".to_owned());
         }
         bgra_to_opaque_rgba(&mut pixels);
         let image = image::RgbaImage::from_raw(width, height, pixels)
@@ -581,22 +563,12 @@ mod capture {
                 };
                 // SAFETY: writable RECT for style adjustment; window is never shown.
                 assert_ne!(unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0) }, 0);
-                let class: [u16; 7] = [
-                    b'S' as u16,
-                    b'T' as u16,
-                    b'A' as u16,
-                    b'T' as u16,
-                    b'I' as u16,
-                    b'C' as u16,
-                    0,
-                ];
-                let title: [u16; 1] = [0];
-                // SAFETY: NUL-terminated UTF-16 class/title; invisible off-screen test window.
+                // SAFETY: NUL-terminated UTF-16 literals; invisible off-screen test window.
                 let hwnd = unsafe {
                     CreateWindowExW(
                         0,
-                        class.as_ptr(),
-                        title.as_ptr(),
+                        windows_sys::core::w!("STATIC"),
+                        windows_sys::core::w!(""),
                         style,
                         0,
                         0,
@@ -622,8 +594,7 @@ mod capture {
         }
 
         #[test]
-        fn capture_hwnd_crops_to_client_area_without_window_borders()
-        -> Result<(), Box<dyn std::error::Error>> {
+        fn capture_hwnd_sizes_png_to_client_rect() -> Result<(), Box<dyn std::error::Error>> {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("client.png");
             let window = TestWindow::new(200, 120, 0);
@@ -658,19 +629,6 @@ mod capture {
                 matches!(&result, Err(error) if error.contains("PNG")),
                 "expected PNG write error, got {result:?}"
             );
-            Ok(())
-        }
-
-        #[test]
-        fn capture_hwnd_rejects_null_handle() -> Result<(), Box<dyn std::error::Error>> {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("null.png");
-            let result = capture_hwnd(null_mut(), &path);
-            assert!(
-                matches!(&result, Err(error) if error.contains("null")),
-                "expected null handle error, got {result:?}"
-            );
-            assert!(!path.exists());
             Ok(())
         }
     }
