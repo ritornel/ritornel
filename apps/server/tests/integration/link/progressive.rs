@@ -15,16 +15,17 @@ const PACE: Duration = Duration::from_secs(1);
 const LONG: u32 = 600;
 const SHORT: u32 = 60;
 
-/// A hub with one track of `seconds`, sent a part each `pace`, and a satellite
-/// that plays at `speed`, not linked to it yet, with a client of each.
-async fn hub_of_one_track(
+/// A hub with one track written by `write`, sent a part each `pace`, and a
+/// satellite that plays at `speed`, not linked to it yet, with a client of
+/// each.
+async fn hub_of(
     scratch: &Scratch,
-    seconds: u32,
     pace: Option<Duration>,
     speed: u32,
+    write: impl FnOnce(&Path),
 ) -> (Server, Client, Server, Client) {
     let music = scratch.data_dir("music");
-    write_track(&music.join("a.wav"), seconds, 100);
+    write(&music);
     let hub = Server::start_run(
         HeldDir::take(scratch.data_dir("hub")).unwrap(),
         Listen::on_port(0),
@@ -56,6 +57,21 @@ async fn hub_of_one_track(
     let desk = start_playing_with(scratch, "desk", speed, None).await;
     let desk_client = client(scratch, "desk", &desk).await;
     (hub, hub_client, desk, desk_client)
+}
+
+/// A hub with one WAV track of `seconds`, sent a part each `pace`, and a
+/// satellite that plays at `speed`, not linked to it yet, with a client of
+/// each.
+async fn hub_of_one_track(
+    scratch: &Scratch,
+    seconds: u32,
+    pace: Option<Duration>,
+    speed: u32,
+) -> (Server, Client, Server, Client) {
+    hub_of(scratch, pace, speed, |music| {
+        write_track(&music.join("a.wav"), seconds, 100);
+    })
+    .await
 }
 
 /// The one track there is.
@@ -574,4 +590,167 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
         }
     })
     .await;
+}
+
+/// Writes a valid 44.1 kHz mono 16-bit verbatim FLAC of `seconds` seconds,
+/// optionally with a 10-second seek table, so progressive-seek tests can cover
+/// both indexed and unindexed FLAC searches without an external encoder.
+fn write_flac(path: &Path, seconds: u32, with_seek_table: bool) {
+    const SAMPLE_RATE: u32 = 44_100;
+    const BLOCK_SIZE: u16 = 4096;
+    fn crc8(bytes: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &byte in bytes {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc & 0x80 != 0 {
+                    (crc << 1) ^ 0x07
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+    fn crc16(bytes: &[u8]) -> u16 {
+        let mut crc = 0u16;
+        for &byte in bytes {
+            crc ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x8005
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+    fn push_utf8_number(out: &mut Vec<u8>, value: u32) {
+        if value < 0x80 {
+            out.push(value as u8);
+        } else if value < 0x800 {
+            out.push(0xC0 | (value >> 6) as u8);
+            out.push(0x80 | (value & 0x3F) as u8);
+        } else {
+            out.push(0xE0 | (value >> 12) as u8);
+            out.push(0x80 | ((value >> 6) & 0x3F) as u8);
+            out.push(0x80 | (value & 0x3F) as u8);
+        }
+    }
+
+    let frame_count =
+        (u64::from(seconds) * u64::from(SAMPLE_RATE)).div_ceil(u64::from(BLOCK_SIZE)) as u32;
+    let total_samples = u64::from(frame_count) * u64::from(BLOCK_SIZE);
+    let mut payload = Vec::with_capacity(usize::from(BLOCK_SIZE) * 2);
+    for i in 0..usize::from(BLOCK_SIZE) {
+        let sample: i16 = if (i / 50) % 2 == 0 { 1000 } else { -1000 };
+        payload.extend_from_slice(&sample.to_be_bytes());
+    }
+
+    let mut frames = Vec::with_capacity(frame_count as usize * (payload.len() + 16));
+    let mut seek_points = Vec::new();
+    let stride = (10 * SAMPLE_RATE) / u32::from(BLOCK_SIZE);
+    for index in 0..frame_count {
+        let offset = frames.len() as u64;
+        if with_seek_table && index % stride == 0 {
+            seek_points.push((u64::from(index) * u64::from(BLOCK_SIZE), offset));
+        }
+        let start = frames.len();
+        frames.extend_from_slice(&[0xFF, 0xF8, 0xC9, 0x08]);
+        push_utf8_number(&mut frames, index);
+        let header_crc = crc8(&frames[start..]);
+        frames.push(header_crc);
+        frames.push(0x02);
+        frames.extend_from_slice(&payload);
+        let frame_crc = crc16(&frames[start..]);
+        frames.extend_from_slice(&frame_crc.to_be_bytes());
+    }
+
+    let mut out = Vec::with_capacity(64 + seek_points.len() * 18 + frames.len());
+    out.extend_from_slice(b"fLaC");
+    // STREAMINFO metadata block (type 0, length 34).
+    let info_header = if seek_points.is_empty() { 0x80 } else { 0x00 };
+    out.extend_from_slice(&[info_header, 0, 0, 34]);
+    out.extend_from_slice(&BLOCK_SIZE.to_be_bytes());
+    out.extend_from_slice(&BLOCK_SIZE.to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    let packed = (u64::from(SAMPLE_RATE) << 44) | (15u64 << 36) | total_samples;
+    out.extend_from_slice(&packed.to_be_bytes());
+    out.extend_from_slice(&[0; 16]);
+    if !seek_points.is_empty() {
+        let len = (seek_points.len() * 18) as u32;
+        out.push(0x83);
+        out.extend_from_slice(&len.to_be_bytes()[1..]);
+        for (sample, offset) in seek_points {
+            out.extend_from_slice(&sample.to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&BLOCK_SIZE.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&frames);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+/// Seeking in an arriving FLAC reuses its media connection across search steps,
+/// adding at most one audio-carrying connection through the relay after leaving
+/// the initial sequential range.
+async fn assert_flac_seek_reuses_media_connection(with_seek_table: bool) {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) =
+            hub_of(&scratch, Some(Duration::from_millis(250)), 1, |music| {
+                write_flac(&music.join("a.flac"), 120, with_seek_table);
+            })
+            .await;
+        let relay = Relay::to(&scratch, "hub", &hub).await;
+        let link = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![relay.address.to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .link;
+        join(&desk_client, link.expose()).await.unwrap();
+        let id = track(&desk_client).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
+        assert_eq!(partial(&scratch).len(), 1);
+        assert_eq!(kept(&scratch), []);
+        let before = relay.requests(route::AUDIO);
+
+        seek(&desk_client, 75_000).await;
+        let sought = until(&desk_client, |state| {
+            state.status == PlaybackStatus::Playing && state.position_ms >= 75_000
+        })
+        .await;
+        assert!(sought.position_ms < 85_000, "{sought:?}");
+        assert_eq!(failed_reason(&desk_client).await, None);
+        let after = relay.requests(route::AUDIO);
+        let opened = after.len().saturating_sub(before.len());
+        let added_requests = after.iter().sum::<usize>() - before.iter().sum::<usize>();
+        assert!(
+            added_requests >= 2,
+            "with_seek_table={with_seek_table}: expected multiple range requests \
+             during seek (before={before:?}, after={after:?})"
+        );
+        assert!(
+            opened <= 1,
+            "with_seek_table={with_seek_table}: seek opened {opened} new connections \
+             (before={before:?}, after={after:?})"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_seek_with_seek_table_reuses_media_connection() {
+    assert_flac_seek_reuses_media_connection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_seek_without_seek_table_reuses_media_connection() {
+    assert_flac_seek_reuses_media_connection(false).await;
 }
