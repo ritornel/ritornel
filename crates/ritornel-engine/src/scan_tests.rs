@@ -2936,7 +2936,7 @@ impl UnreadableFile {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
             if std::fs::File::open(path).is_ok() {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-                eprintln!(
+                tracing::warn!(
                     "skipping unreadable-file assertions: current user can still open mode 0000"
                 );
                 return None;
