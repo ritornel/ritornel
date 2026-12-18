@@ -526,6 +526,83 @@ fn two_names_made_the_same_take_a_portrait_only_where_its_manifest_names_one() {
 }
 
 #[test]
+fn nfd_portrait_folder_is_found_on_normalization_sensitive_host() {
+    let (rig, folder) = rig();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE artist SET display_name = 'Caf\u{00e9}' \
+                     WHERE display_name = 'Various Artists'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Write the portrait folder using NFD while the artist in the library is NFC.
+    portrait(
+        folder.path(),
+        "by-name/Cafe\u{0301}",
+        "me.jpg",
+        &jpeg(8, 8, [4, 5, 6]),
+    );
+    let counts = import(&rig, folder.path(), 0xa3).unwrap();
+    assert_eq!(counts.by_name, 1);
+    assert!(named(&artists(&rig), "Caf\u{00e9}").portrait);
+}
+
+#[test]
+fn case_folding_collisions_require_exact_manifest_artist_name() {
+    let (rig, folder) = rig();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute_batch(
+                    "UPDATE artist SET display_name = 'Борис'
+                       WHERE display_name = 'Various Artists';
+                     INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (901, 'artist', X'91009100910091009100910091009100', 1);
+                     INSERT INTO artist (id, public_uuid, display_name, listed, rev)
+                     VALUES (901, X'91009100910091009100910091009100', 'БОРИС', 1, 1);
+                     INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     SELECT display_artist_credit_id, 1, 901, 'БОРИС', 1
+                     FROM release WHERE display_title = 'Night Drives';",
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Neither directory's manifest names the artist whose folder it sits in
+    // (mirroring a case-insensitive host resolving both keys to one directory).
+    named_portrait(folder.path(), "by-name/Борис", Some("Somebody Else"));
+    named_portrait(folder.path(), "by-name/БОРИС", Some("Борис"));
+    let counts = import(&rig, folder.path(), 0xa4).unwrap();
+    assert_eq!((counts.by_name, counts.ambiguous), (0, 2));
+
+    // When `by-name/Борис` names `"Борис"`, only `"Борис"` gets it.
+    named_portrait(folder.path(), "by-name/Борис", Some("Борис"));
+    let counts = import(&rig, folder.path(), 0xa5).unwrap();
+    assert_eq!((counts.by_name, counts.ambiguous), (1, 1));
+    let rows = artists(&rig);
+    assert!(named(&rows, "Борис").portrait);
+    assert!(!named(&rows, "БОРИС").portrait);
+}
+
+#[test]
 fn a_folder_checked_is_imported_even_if_its_index_goes_meanwhile() {
     let (rig, folder) = rig();
     portrait(

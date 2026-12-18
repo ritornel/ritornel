@@ -465,22 +465,25 @@ fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
 }
 
 #[test]
-fn only_the_music_folder_is_matched_in_another_case() {
+fn case_folded_relative_paths_match_while_unrelated_folders_do_not() {
     let at = rig();
     let lower = KITES.to_lowercase();
     let log = [
-        // Below the music folder a path is as it was recorded.
+        // Case differences below the music folder resolve against the folded key.
         line(T0 - HOUR, 240_000, &lower),
         // A folder whose name only begins alike, one inside another, and a
-        // file of that name.
+        // file of that name still do not match.
         line(T0 - HOUR, 240_000, &KITES.replacen("Music", "music2", 1)),
         line(T0 - HOUR, 240_000, &format!("music/{KITES}")),
         line(T0 - HOUR, 240_000, "music"),
     ]
     .concat();
     let read = at.read(&log);
-    assert_eq!((read.lines, read.matched), (4, 0));
-    assert_eq!(at.plays(), [""; 0]);
+    assert_eq!((read.lines, read.matched), (4, 1));
+    assert_eq!(
+        at.plays(),
+        [format!("{} 1 device_wall listened", T0 - HOUR - 240_000)]
+    );
 }
 
 #[test]
@@ -3079,4 +3082,24 @@ fn log_clock_invalidates_stats_only_when_plays_are_rederived() {
     super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
         set_clock(DeviceLogClock::Local);
     });
+}
+
+#[test]
+fn rockbox_log_folds_case_across_full_relative_path_and_preserves_ambiguity() {
+    let at = rig();
+    let stored = "Music/Борис/曲.mp3";
+    at.write_file(1, 1, stored, T0 - DAY);
+    let done = at.read(&line(T0 - HOUR, 240_000, "music/БОРИС/曲.mp3"));
+    assert_eq!(done.matched, 1, "case-differing relative path must match");
+
+    // Adding a second overlapping lifetime differing only by case makes a
+    // folded log lookup ambiguous rather than picking one arbitrarily.
+    let at2 = rig();
+    at2.write_file(1, 1, "Music/Борис/曲.mp3", T0 - DAY);
+    at2.write_file(1, 2, "Music/БОРИС/曲.mp3", T0 - DAY);
+    let done2 = at2.read(&line(T0 - HOUR, 240_000, "music/борис/曲.mp3"));
+    assert_eq!(
+        done2.matched, 0,
+        "multiple overlapping case-folded lifetimes must stay unmatched"
+    );
 }

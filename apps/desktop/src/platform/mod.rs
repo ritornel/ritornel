@@ -43,11 +43,31 @@ use fallback as system;
 
 pub(crate) use system::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SERVER_APART, SHOW_FOLDER,
-    THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, choose_folder, fit_window, footprint,
+    THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
     forget_main_window, give_back, hold_appearance, key_text, locale, main_window, memory_line,
     pop_up_menu, scroll_details, settings_dir, start, start_server, started_here, stop_server,
     swiped,
 };
+
+/// Asks for a folder with the system's picker, refusing paths that are not
+/// valid UTF-8 instead of turning invalid bytes into replacement characters.
+pub(crate) async fn choose_folder(
+    window: gpui::AnyWindowHandle,
+    prompt: String,
+    message: String,
+    cx: &mut gpui::AsyncApp,
+) -> Result<Option<String>, String> {
+    match system::choose_folder(window, prompt, message, cx).await? {
+        Some(path) => utf8_folder_path(&path).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn utf8_folder_path(path: &std::path::Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "the chosen folder path is not valid UTF-8".to_owned())
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::defer_native_quit;
@@ -515,4 +535,31 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::utf8_folder_path;
+    use std::path::Path;
+
+    #[test]
+    fn valid_utf8_folder_path_is_kept() {
+        assert_eq!(
+            utf8_folder_path(Path::new("/music/Caf\u{e9}")),
+            Ok("/music/Caf\u{e9}".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_folder_path_is_rejected() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/music/bad\x80dir"));
+        assert!(matches!(
+            utf8_folder_path(path),
+            Err(err) if err.contains("UTF-8")
+        ));
+    }
 }

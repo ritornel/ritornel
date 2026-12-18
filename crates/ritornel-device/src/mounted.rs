@@ -149,8 +149,9 @@ impl Files {
         }
     }
 
-    /// The names of all that is in a folder, in no order. None where there is
-    /// no such folder.
+    /// The UTF-8 names of all that is in a folder, in no order. Entries whose
+    /// names are not valid UTF-8 are omitted. None where there is no such
+    /// folder.
     pub fn names(&self, folder: &str) -> Result<Vec<String>> {
         let folders: Vec<&str> = folder.split('/').collect();
         let folder = match self.folder(&folders) {
@@ -165,7 +166,7 @@ impl Files {
         Ok(folder
             .list(&|| false)?
             .into_iter()
-            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .filter_map(|(name, _)| name.into_string().ok())
             .collect())
     }
 
@@ -678,9 +679,17 @@ impl<F: Family> MountedSession<F> {
                     error.into()
                 }
             })? {
-                // A name that is not UTF-8 is none of Ritornel's, and is
-                // listed as near as can be.
-                let name = name.to_string_lossy().into_owned();
+                let Some(name) = name.to_str().map(str::to_owned) else {
+                    let parent = if at.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        at.join("/")
+                    };
+                    return Err(DeviceError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("non-UTF-8 entry name in {parent}"),
+                    )));
+                };
                 if at.is_empty() && name.eq_ignore_ascii_case(OWN) {
                     continue;
                 }

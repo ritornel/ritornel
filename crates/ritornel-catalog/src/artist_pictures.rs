@@ -164,10 +164,13 @@ struct Found {
     chosen_by: Option<String>,
 }
 
+const MAX_SAFE_NAME_CHARS: usize = 120;
+const MAX_SAFE_NAME_BYTES: usize = 255;
+
 /// An artist's folder name for an artist with no ID, as the picture folder
 /// makes it: NFC, trimmed, with `/ \ : * ? " < > |` and control characters
 /// as `_`, no leading dots, `_` if nothing is left, and at most 120
-/// characters.
+/// characters and 255 UTF-8 bytes so it fits standard filesystem limits.
 fn safe_name(name: &str) -> String {
     let normal: String = name.nfc().collect();
     let replaced: String = normal
@@ -183,7 +186,44 @@ fn safe_name(name: &str) -> String {
         .collect();
     let kept = replaced.trim_start_matches('.');
     let kept = if kept.is_empty() { "_" } else { kept };
-    kept.chars().take(120).collect()
+    let mut out = String::new();
+    for (count, ch) in kept.chars().enumerate() {
+        if count == MAX_SAFE_NAME_CHARS || out.len() + ch.len_utf8() > MAX_SAFE_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Case- and normalization-folded key for detecting `by-name/` folder
+/// collisions across case-insensitive and normalization-insensitive filesystems.
+fn fold_name(name: &str) -> String {
+    name.nfc()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .nfc()
+        .collect()
+}
+
+fn nfc_eq(a: &str, b: &str) -> bool {
+    a.nfc().eq(b.nfc())
+}
+
+/// Looks up a `by-name/` portrait under its NFC folder name first, falling
+/// back to NFD on normalization-sensitive hosts when the NFD form fits.
+fn portrait_by_name(folder: &Path, dir: &str) -> Result<Option<Read>, Unread> {
+    match portrait(folder, &format!("by-name/{dir}")) {
+        Ok(None) => {
+            let nfd: String = dir.nfd().collect();
+            if nfd != dir && nfd.len() <= MAX_SAFE_NAME_BYTES {
+                portrait(folder, &format!("by-name/{nfd}"))
+            } else {
+                Ok(None)
+            }
+        }
+        other => other,
+    }
 }
 
 /// Whether `text` is a MusicBrainz ID as the folder names one: lower-case
@@ -452,13 +492,14 @@ impl Catalog {
     {
         let (folder, walked) = (folder.0.as_path(), folder.1);
         let artists = self.read(artists)?;
-        // Names with no ID that the folder makes the same: a portrait there
-        // is only an artist's whose name its manifest gives exactly.
+        // Names with no ID that map to the same folder (including case-folding
+        // collisions on case-insensitive filesystems): a portrait there is only
+        // an artist's whose name its manifest gives unambiguously.
         let mut sharing: HashMap<String, Vec<String>> = HashMap::new();
         for artist in &artists {
             if let (None, Some(name)) = (&artist.mbid, &artist.name) {
                 sharing
-                    .entry(safe_name(name))
+                    .entry(fold_name(&safe_name(name)))
                     .or_default()
                     .push(name.clone());
             }
@@ -480,24 +521,26 @@ impl Catalog {
                     continue;
                 }
             };
-            let shared = sharing
-                .get(&dir)
-                .filter(|names| !by_mbid && names.len() > 1);
-            let dir = if by_mbid {
-                dir
+            let shared = (!by_mbid)
+                .then(|| sharing.get(&fold_name(&dir)))
+                .flatten()
+                .filter(|names| names.len() > 1);
+            let result = if by_mbid {
+                portrait(folder, &dir)
             } else {
-                format!("by-name/{dir}")
+                portrait_by_name(folder, &dir)
             };
-            match portrait(folder, &dir) {
+            match result {
                 Ok(Some(read))
                     if shared.is_some_and(|names| {
-                        let named = read.named.as_deref();
-                        named != artist.name.as_deref()
-                            || names
-                                .iter()
-                                .filter(|name| Some(name.as_str()) == named)
-                                .count()
-                                != 1
+                        let Some(named) = read.named.as_deref() else {
+                            return true;
+                        };
+                        let Some(artist_name) = artist.name.as_deref() else {
+                            return true;
+                        };
+                        !nfc_eq(named, artist_name)
+                            || names.iter().filter(|name| nfc_eq(name, named)).count() != 1
                     }) =>
                 {
                     counts.ambiguous += 1;
@@ -718,5 +761,8 @@ mod tests {
         assert_eq!(safe_name("..."), "_");
         assert_eq!(safe_name("Cafe\u{301}"), "Caf\u{e9}");
         assert_eq!(safe_name(&"x".repeat(130)).chars().count(), 120);
+        let cjk = safe_name(&"\u{66f2}".repeat(120));
+        assert!(cjk.len() <= 255, "byte len was {}", cjk.len());
+        assert_eq!(cjk.chars().count(), 85);
     }
 }
