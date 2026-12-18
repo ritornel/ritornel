@@ -1,7 +1,7 @@
 //! The window's notices: a few words over the player bar for a moment
 //! (`bar::toast`), such as a song added to Up next or a call that failed.
-//! The shell owns and draws them, and whatever has something to say holds
-//! the same entity.
+//! Created once at the app level alongside `Player`, drawn by the main window,
+//! and shared by whatever has something to say.
 
 use std::time::{Duration, Instant};
 

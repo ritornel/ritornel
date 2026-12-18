@@ -42,8 +42,8 @@ use linux as system;
 use fallback as system;
 
 pub(crate) use system::{
-    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SERVER_APART, SHOW_FOLDER,
-    THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
+    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, HAS_DOCK, KEYS, MONO_FONT, SERVER_APART,
+    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
     forget_main_window, give_back, hold_appearance, install_dock_menu, key_text, locale,
     main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
     started_here, stop_server, swiped,
@@ -353,6 +353,9 @@ mod fallback {
     pub(crate) fn dismiss_menu(cx: &mut gpui::App) {
         crate::drawn::dismiss(cx);
     }
+
+    /// Whether the system has a macOS Dock menu and icon.
+    pub(crate) const HAS_DOCK: bool = false;
 
     /// Registers a builder for the system's Dock icon right-click menu.
     /// No-op on systems without a macOS Dock menu.

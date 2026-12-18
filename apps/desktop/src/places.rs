@@ -1926,7 +1926,7 @@ pub(crate) mod tests {
             !again.of("events.subscribe").is_empty()
         });
 
-        // The window closes: its place is let go of, and the keys are not.
+        // Player and Places are dropped: their remote place is let go of, and the keys are not.
         let Rig {
             link,
             player,

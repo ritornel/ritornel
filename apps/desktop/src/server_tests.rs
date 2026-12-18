@@ -693,14 +693,16 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
     });
 
     // Exercise Dock menu state and actions against the live server: Pause,
-    // Resume, and setting/clearing the track's rating through Player::rate.
+    // stale Pause rejection, Resume, and setting/clearing the track's rating
+    // through Player::rate.
     let dock_state = player.read_with(cx, |p, _| crate::dock::DockState::from_player(p));
-    assert!(dock_state.loaded && dock_state.playing && dock_state.reachable);
+    let entry = must_some(dock_state.entry, "live playing track carries entry_id");
+    assert!(dock_state.playing && dock_state.reachable);
     let recording = must_some(
         dock_state.track.as_ref().and_then(|t| t.recording),
         "live playing track carries recording_id",
     );
-    let (items, _) = crate::dock::build_menu(&dock_state);
+    let (items, actions) = crate::dock::build_menu(&dock_state);
     assert!(
         items.iter().any(|item| matches!(
             item,
@@ -712,23 +714,41 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
         )),
         "playing Dock menu should offer Pause: {items:?}"
     );
-    cx.update(|cx| crate::dock::apply_action(crate::dock::DockAction::Toggle, &player, cx));
-    wait_until(cx, "Dock Toggle paused real server playback", |cx| {
+    let pause_action =
+        must_some(
+            actions.iter().flatten().copied().find(
+                |a| matches!(a, crate::dock::DockAction::Pause { entry: e, .. } if *e == entry),
+            ),
+            "Pause action captured for playing entry",
+        );
+    assert!(cx.update(|cx| crate::dock::apply_action(pause_action, &player, cx)));
+    wait_until(cx, "Dock Pause paused real server playback", |cx| {
         player.read_with(cx, |p, _| {
             p.state
                 .as_ref()
                 .is_some_and(|s| s.status == PlaybackStatus::Paused)
         })
     });
-    cx.update(|cx| crate::dock::apply_action(crate::dock::DockAction::Toggle, &player, cx));
-    wait_until(cx, "Dock Toggle resumed real server playback", |cx| {
+    // Repeating the stale Pause action once paused must not resume playback.
+    assert!(!cx.update(|cx| crate::dock::apply_action(pause_action, &player, cx)));
+    let paused_state = player.read_with(cx, |p, _| crate::dock::DockState::from_player(p));
+    let (_, paused_actions) = crate::dock::build_menu(&paused_state);
+    let play_action =
+        must_some(
+            paused_actions.iter().flatten().copied().find(
+                |a| matches!(a, crate::dock::DockAction::Play { entry: e, .. } if *e == entry),
+            ),
+            "Play action captured for paused entry",
+        );
+    assert!(cx.update(|cx| crate::dock::apply_action(play_action, &player, cx)));
+    wait_until(cx, "Dock Play resumed real server playback", |cx| {
         player.read_with(cx, |p, _| {
             p.state
                 .as_ref()
                 .is_some_and(|s| s.status == PlaybackStatus::Playing)
         })
     });
-    cx.update(|cx| {
+    assert!(cx.update(|cx| {
         crate::dock::apply_action(
             crate::dock::DockAction::Rate {
                 recording,
@@ -736,20 +756,18 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
             },
             &player,
             cx,
-        );
-    });
+        )
+    }));
     wait_until(cx, "Dock rating 80 persisted on real server", |_| {
-        let confirmed = rt()
-            .block_on(
-                net.client
-                    .call::<PlaybackGet>(&PlaybackGetParams::default()),
-            )
-            .ok()
-            .and_then(|s| s.track)
-            .and_then(|t| t.rating);
-        confirmed == Some(80)
+        rt().block_on(
+            net.client
+                .call::<PlaybackGet>(&PlaybackGetParams::default()),
+        )
+        .ok()
+        .and_then(|s| s.track)
+        .is_some_and(|t| t.recording_id == Some(recording.into()) && t.rating == Some(80))
     });
-    cx.update(|cx| {
+    assert!(cx.update(|cx| {
         crate::dock::apply_action(
             crate::dock::DockAction::Rate {
                 recording,
@@ -757,18 +775,16 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
             },
             &player,
             cx,
-        );
-    });
+        )
+    }));
     wait_until(cx, "Dock rating cleared on real server", |_| {
-        let confirmed = rt()
-            .block_on(
-                net.client
-                    .call::<PlaybackGet>(&PlaybackGetParams::default()),
-            )
-            .ok()
-            .and_then(|s| s.track)
-            .and_then(|t| t.rating);
-        confirmed.is_none()
+        rt().block_on(
+            net.client
+                .call::<PlaybackGet>(&PlaybackGetParams::default()),
+        )
+        .ok()
+        .and_then(|s| s.track)
+        .is_some_and(|t| t.recording_id == Some(recording.into()) && t.rating.is_none())
     });
 
     drop(net);

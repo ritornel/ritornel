@@ -11,11 +11,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{App, Entity};
-use ritornel_contract::{Id, PlaybackStatus, SkipDirection};
+use ritornel_contract::{Id, SkipDirection};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::menu::rating_choices;
 use crate::platform::{self, MenuItem};
-use crate::player::{Player, stars_of};
+use crate::player::Player;
 
 /// Maximum graphemes for a disabled Now Playing line so long tags stay compact.
 const MAX_LINE_GRAPHEMES: usize = 60;
@@ -35,22 +36,23 @@ pub(crate) struct DockTrack {
 /// `applicationDockMenu:` builds a fresh menu on demand without borrowing GPUI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DockState {
-    pub loaded: bool,
+    pub entry: Option<Id>,
+    pub generation: u64,
     pub playing: bool,
     pub reachable: bool,
     pub track: Option<DockTrack>,
 }
 
 impl DockState {
-    /// Captures the player's current state for the Dock menu.
+    /// Captures the player's current state for the Dock menu. Matches
+    /// [`Player::on`] so an entry retained after end-of-queue still offers Play.
     pub(crate) fn from_player(player: &Player) -> Self {
         let Some(state) = player.state.as_ref() else {
             return Self::default();
         };
-        let loaded = state.entry_id.is_some() && state.status != PlaybackStatus::Stopped;
-        if !loaded {
+        let Some(entry) = state.entry_id.map(Into::into) else {
             return Self::default();
-        }
+        };
         let track = state.track.as_ref().map(|track| {
             let recording = track.recording_id.map(Into::into);
             let rating = recording
@@ -65,7 +67,8 @@ impl DockState {
             }
         });
         Self {
-            loaded: true,
+            entry: Some(entry),
+            generation: player.generation(),
             playing: player.playing(),
             reachable: !player.out_of_reach,
             track,
@@ -73,12 +76,15 @@ impl DockState {
     }
 }
 
-/// What choosing a Dock menu item asks of [`Player`].
+/// What choosing a Dock menu item asks of [`Player`]. Transport choices capture
+/// the intended Play/Pause operation alongside the displayed entry and player
+/// generation so a stale menu cannot invert state or skip a different track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DockAction {
-    Toggle,
-    Next,
-    Previous,
+    Play { entry: Id, generation: u64 },
+    Pause { entry: Id, generation: u64 },
+    Next { entry: Id, generation: u64 },
+    Previous { entry: Id, generation: u64 },
     Rate { recording: Id, rating: Option<u32> },
 }
 
@@ -110,9 +116,10 @@ fn display_line(raw: Option<&str>) -> Option<String> {
 /// [`MenuItem::Action`] tag order. Returns empty vectors when nothing is loaded
 /// so macOS shows only its standard Dock items.
 pub(crate) fn build_menu(state: &DockState) -> (Vec<MenuItem>, Vec<Option<DockAction>>) {
-    if !state.loaded {
+    let Some(entry) = state.entry else {
         return (Vec::new(), Vec::new());
-    }
+    };
+    let generation = state.generation;
     let mut items = Vec::new();
     let mut actions = Vec::new();
     if let Some(track) = &state.track {
@@ -133,51 +140,50 @@ pub(crate) fn build_menu(state: &DockState) -> (Vec<MenuItem>, Vec<Option<DockAc
         }
         items.push(MenuItem::Separator);
     }
-    let play_label = if state.playing { "Pause" } else { "Play" };
+    let (play_label, transport_action) = if state.playing {
+        ("Pause", DockAction::Pause { entry, generation })
+    } else {
+        ("Play", DockAction::Play { entry, generation })
+    };
     items.push(MenuItem::Action {
         title: play_label.to_owned(),
         enabled: state.reachable,
         checked: false,
     });
-    actions.push(Some(DockAction::Toggle));
+    actions.push(Some(transport_action));
     items.push(MenuItem::Action {
         title: "Next".to_owned(),
         enabled: state.reachable,
         checked: false,
     });
-    actions.push(Some(DockAction::Next));
+    actions.push(Some(DockAction::Next { entry, generation }));
     items.push(MenuItem::Action {
         title: "Previous".to_owned(),
         enabled: state.reachable,
         checked: false,
     });
-    actions.push(Some(DockAction::Previous));
+    actions.push(Some(DockAction::Previous { entry, generation }));
     if let Some(track) = &state.track
         && let Some(recording) = track.recording
     {
-        let shown = stars_of(track.rating, track.loved);
+        let [stars @ .., none] = rating_choices(track.rating, track.loved);
         let mut rating_items = Vec::with_capacity(7);
-        for stars in [5u32, 4, 3, 2, 1] {
+        for (title, rating, checked) in stars {
             rating_items.push(MenuItem::Action {
-                title: "★".repeat(stars as usize),
+                title: title.to_owned(),
                 enabled: true,
-                checked: shown == stars,
+                checked,
             });
-            actions.push(Some(DockAction::Rate {
-                recording,
-                rating: Some(stars * 20),
-            }));
+            actions.push(Some(DockAction::Rate { recording, rating }));
         }
         rating_items.push(MenuItem::Separator);
+        let (title, rating, checked) = none;
         rating_items.push(MenuItem::Action {
-            title: "None".to_owned(),
+            title: title.to_owned(),
             enabled: true,
-            checked: shown == 0,
+            checked,
         });
-        actions.push(Some(DockAction::Rate {
-            recording,
-            rating: None,
-        }));
+        actions.push(Some(DockAction::Rate { recording, rating }));
         items.push(MenuItem::Separator);
         items.push(MenuItem::Submenu {
             title: "Rating".to_owned(),
@@ -187,34 +193,67 @@ pub(crate) fn build_menu(state: &DockState) -> (Vec<MenuItem>, Vec<Option<DockAc
     (items, actions)
 }
 
-/// Applies a Dock menu choice to [`Player`]. Transport calls check reachability
-/// again in case the place went out of reach while the menu was open; ratings
-/// go through [`Player::rate`], the same path as the player bar's stars.
-pub(crate) fn apply_action(action: DockAction, player: &Entity<Player>, cx: &mut App) {
+/// Whether a transport action captured from an open Dock menu still targets the
+/// same player generation and entry, and the place is reachable.
+fn transport_matches(player: &Player, entry: Id, generation: u64) -> bool {
+    let current = player
+        .state
+        .as_ref()
+        .and_then(|state| state.entry_id)
+        .map(Id::from);
+    !player.out_of_reach && player.generation() == generation && current == Some(entry)
+}
+
+/// Applies a Dock menu choice to [`Player`]. Transport calls verify that the
+/// displayed entry, player generation, reachability, and Play/Pause direction
+/// still match; ratings go through [`Player::rate`], the same path as the
+/// player bar's stars. Returns `true` when the action was dispatched.
+pub(crate) fn apply_action(action: DockAction, player: &Entity<Player>, cx: &mut App) -> bool {
     player.update(cx, |player, cx| match action {
-        DockAction::Toggle => {
-            if !player.out_of_reach {
+        DockAction::Play { entry, generation } => {
+            if transport_matches(player, entry, generation) && !player.playing() {
                 player.toggle(cx);
+                true
+            } else {
+                false
             }
         }
-        DockAction::Next => {
-            if !player.out_of_reach {
+        DockAction::Pause { entry, generation } => {
+            if transport_matches(player, entry, generation) && player.playing() {
+                player.toggle(cx);
+                true
+            } else {
+                false
+            }
+        }
+        DockAction::Next { entry, generation } => {
+            if transport_matches(player, entry, generation) {
                 player.skip(SkipDirection::Next, cx);
+                true
+            } else {
+                false
             }
         }
-        DockAction::Previous => {
-            if !player.out_of_reach {
+        DockAction::Previous { entry, generation } => {
+            if transport_matches(player, entry, generation) {
                 player.skip(SkipDirection::Previous, cx);
+                true
+            } else {
+                false
             }
         }
         DockAction::Rate { recording, rating } => {
             player.rate(recording, rating, cx);
+            true
         }
-    });
+    })
 }
 
 /// Connects the platform's Dock menu hook to `player` for the app's lifetime.
 pub(crate) fn install(player: Entity<Player>, cx: &mut App) {
+    if !platform::HAS_DOCK {
+        return;
+    }
     let state = Rc::new(RefCell::new(DockState::from_player(player.read(cx))));
     let observed = Rc::clone(&state);
     cx.observe(&player, move |player, cx| {
@@ -240,7 +279,9 @@ pub(crate) fn install(player: Entity<Player>, cx: &mut App) {
             let player = player.clone();
             async_app
                 .spawn(async move |cx| {
-                    cx.update(|cx| apply_action(action, &player, cx));
+                    cx.update(|cx| {
+                        apply_action(action, &player, cx);
+                    });
                 })
                 .detach();
         },
@@ -251,7 +292,8 @@ pub(crate) fn install(player: Entity<Player>, cx: &mut App) {
 mod tests {
     use gpui::AppContext as _;
     use ritornel_contract::{
-        Event, PlaybackEvent, PlaybackState, QueueEntryId, RecordingId, TrackId, TrackSummary,
+        Event, PlaybackEvent, PlaybackState, PlaybackStatus, QueueEntryId, RecordingId, TrackId,
+        TrackSummary,
     };
 
     use super::*;
@@ -263,7 +305,8 @@ mod tests {
 
     fn playing_state(rating: Option<u32>, loved: bool) -> DockState {
         DockState {
-            loaded: true,
+            entry: Some(sample_id(5)),
+            generation: 2,
             playing: true,
             reachable: true,
             track: Some(DockTrack {
@@ -371,15 +414,25 @@ mod tests {
         assert_eq!(checked_ratings(&items), vec!["★★★★"]);
 
         // Action indices match flattened NSMenuItem tag order.
+        let entry = sample_id(5);
         let rec = sample_id(7);
         assert_eq!(
             actions,
             vec![
                 None,
                 None,
-                Some(DockAction::Toggle),
-                Some(DockAction::Next),
-                Some(DockAction::Previous),
+                Some(DockAction::Pause {
+                    entry,
+                    generation: 2,
+                }),
+                Some(DockAction::Next {
+                    entry,
+                    generation: 2,
+                }),
+                Some(DockAction::Previous {
+                    entry,
+                    generation: 2,
+                }),
                 Some(DockAction::Rate {
                     recording: rec,
                     rating: Some(100),
@@ -412,7 +465,7 @@ mod tests {
     fn paused_state_switches_pause_to_play() {
         let mut state = playing_state(None, false);
         state.playing = false;
-        let (items, _) = build_menu(&state);
+        let (items, actions) = build_menu(&state);
         assert_eq!(
             items.get(3),
             Some(&MenuItem::Action {
@@ -420,6 +473,13 @@ mod tests {
                 enabled: true,
                 checked: false,
             })
+        );
+        assert_eq!(
+            actions.get(2),
+            Some(&Some(DockAction::Play {
+                entry: sample_id(5),
+                generation: 2,
+            }))
         );
         assert_eq!(checked_ratings(&items), vec!["None"]);
     }
@@ -465,7 +525,8 @@ mod tests {
     #[test]
     fn missing_artist_and_recording_omit_blank_lines_and_rating_submenu() {
         let state = DockState {
-            loaded: true,
+            entry: Some(sample_id(5)),
+            generation: 1,
             playing: true,
             reachable: true,
             track: Some(DockTrack {
@@ -541,7 +602,8 @@ mod tests {
     #[test]
     fn loaded_without_track_metadata_keeps_transport_without_now_playing_lines() {
         let state = DockState {
-            loaded: true,
+            entry: Some(sample_id(5)),
+            generation: 1,
             playing: false,
             reachable: true,
             track: None,
@@ -632,8 +694,29 @@ mod tests {
         }
     }
 
+    fn emit_playback(
+        link: &Entity<crate::link::Link>,
+        revision: u64,
+        status: PlaybackStatus,
+        entry: Option<Id>,
+        track: Option<TrackSummary>,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: playback_state(revision, status, entry, track),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
-    fn dock_state_follows_player_transitions_and_optimistic_rating(cx: &mut gpui::TestAppContext) {
+    fn dock_state_follows_player_transitions_optimistic_rating_and_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let link = cx.update(crate::link::unlinked);
         let player = cx.new(|cx| Player::unheard(&link, cx));
         let entry = sample_id(10);
@@ -641,87 +724,166 @@ mod tests {
 
         // Initial disconnected state is unloaded.
         let initial = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert!(!initial.loaded);
+        assert!(initial.entry.is_none());
 
         // Playing loved track with no explicit rating shows 5 stars checked.
-        link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
-                PlaybackEvent {
-                    player_id: None,
-                    state: playback_state(
-                        1,
-                        PlaybackStatus::Playing,
-                        Some(entry),
-                        Some(summary(recording, None, true)),
-                    ),
-                },
-            ))));
-        });
-        cx.run_until_parked();
+        emit_playback(
+            &link,
+            1,
+            PlaybackStatus::Playing,
+            Some(entry),
+            Some(summary(recording, None, true)),
+            cx,
+        );
         let state = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert!(state.loaded && state.playing && state.reachable);
+        assert!(state.entry == Some(entry) && state.playing && state.reachable);
         let (items, _) = build_menu(&state);
         assert_eq!(checked_ratings(&items), vec!["★★★★★"]);
 
-        // Applying a rating action optimistically updates Player::own and the Dock menu.
+        // Applying a rating action optimistically updates Player::own, then rolls
+        // back to the saved rating when the unlinked write fails.
         cx.update(|cx| {
-            apply_action(
+            assert!(apply_action(
                 DockAction::Rate {
                     recording,
                     rating: Some(60),
                 },
                 &player,
                 cx,
-            );
+            ));
+            let optimistic = DockState::from_player(player.read(cx));
+            assert_eq!(checked_ratings(&build_menu(&optimistic).0), vec!["★★★"]);
         });
-        let updated = player.read_with(cx, |p, _| DockState::from_player(p));
-        let (items, _) = build_menu(&updated);
-        assert_eq!(checked_ratings(&items), vec!["★★★"]);
+        cx.run_until_parked();
+        let rolled_back = player.read_with(cx, |p, _| DockState::from_player(p));
+        assert_eq!(checked_ratings(&build_menu(&rolled_back).0), vec!["★★★★★"]);
 
         // Buffering still displays Pause.
-        link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
-                PlaybackEvent {
-                    player_id: None,
-                    state: playback_state(
-                        2,
-                        PlaybackStatus::Buffering,
-                        Some(entry),
-                        Some(summary(recording, Some(60), false)),
-                    ),
-                },
-            ))));
-        });
-        cx.run_until_parked();
+        emit_playback(
+            &link,
+            2,
+            PlaybackStatus::Buffering,
+            Some(entry),
+            Some(summary(recording, Some(60), false)),
+            cx,
+        );
         let buffering = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert!(buffering.loaded && buffering.playing);
+        assert!(buffering.entry == Some(entry) && buffering.playing);
 
-        // Stopped clears the Dock menu.
-        link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
-                PlaybackEvent {
-                    player_id: None,
-                    state: playback_state(3, PlaybackStatus::Stopped, None, None),
-                },
-            ))));
-        });
-        cx.run_until_parked();
+        // Stopped with a retained entry still offers Play, matching the bar.
+        emit_playback(
+            &link,
+            3,
+            PlaybackStatus::Stopped,
+            Some(entry),
+            Some(summary(recording, Some(60), false)),
+            cx,
+        );
+        let retained = player.read_with(cx, |p, _| DockState::from_player(p));
+        assert!(retained.entry == Some(entry) && !retained.playing);
+        assert!(build_menu(&retained).0.iter().any(
+            |item| matches!(item, MenuItem::Action { title, enabled: true, .. } if title == "Play")
+        ));
+
+        // Stopped with no entry clears the Dock menu.
+        emit_playback(&link, 4, PlaybackStatus::Stopped, None, None, cx);
         let stopped = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert!(!stopped.loaded);
+        assert!(stopped.entry.is_none());
         assert!(build_menu(&stopped).0.is_empty());
     }
 
     #[gpui::test]
-    fn app_player_remains_reachable_without_a_main_window(cx: &mut gpui::TestAppContext) {
+    fn stale_transport_actions_do_not_invert_state_or_skip_another_track(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let link = cx.update(crate::link::unlinked);
         let player = cx.new(|cx| Player::unheard(&link, cx));
-        cx.update(|cx| {
-            assert!(crate::menu::player(cx).is_none());
-            cx.set_global(crate::menu::AppPlayer(player.clone()));
-            assert!(
-                crate::menu::player(cx).is_some_and(|found| found == player),
-                "AppPlayer global should supply Player when no Shell window is open"
-            );
-        });
+        let entry_a = sample_id(20);
+        let entry_b = sample_id(21);
+        let rec_a = sample_id(22);
+
+        // Open menu while entry_a is playing -> captures Pause and Next for entry_a.
+        emit_playback(
+            &link,
+            1,
+            PlaybackStatus::Playing,
+            Some(entry_a),
+            Some(summary(rec_a, None, false)),
+            cx,
+        );
+        let playing_snap = player.read_with(cx, |p, _| DockState::from_player(p));
+        let (_, playing_actions) = build_menu(&playing_snap);
+        let pause_action = playing_actions
+            .get(2)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("Pause action present"));
+        let next_action = playing_actions
+            .get(3)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("Next action present"));
+
+        // Track finishes and server stops while retaining entry_a: stale Pause
+        // must NOT restart playback.
+        emit_playback(
+            &link,
+            2,
+            PlaybackStatus::Stopped,
+            Some(entry_a),
+            Some(summary(rec_a, None, false)),
+            cx,
+        );
+        assert!(!cx.update(|cx| apply_action(pause_action, &player, cx)));
+
+        // Media key paused entry_a: stale Pause still does nothing, while a fresh
+        // Play action matches when paused and stops matching once playback resumes.
+        emit_playback(
+            &link,
+            3,
+            PlaybackStatus::Paused,
+            Some(entry_a),
+            Some(summary(rec_a, None, false)),
+            cx,
+        );
+        assert!(!cx.update(|cx| apply_action(pause_action, &player, cx)));
+        let paused_snap = player.read_with(cx, |p, _| DockState::from_player(p));
+        let play_action = build_menu(&paused_snap)
+            .1
+            .get(2)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("Play action present"));
+        emit_playback(
+            &link,
+            4,
+            PlaybackStatus::Playing,
+            Some(entry_a),
+            Some(summary(rec_a, None, false)),
+            cx,
+        );
+        assert!(!cx.update(|cx| apply_action(play_action, &player, cx)));
+
+        // Track advances to entry_b: stale Next from entry_a is rejected.
+        emit_playback(
+            &link,
+            5,
+            PlaybackStatus::Playing,
+            Some(entry_b),
+            Some(summary(rec_a, None, false)),
+            cx,
+        );
+        assert!(!cx.update(|cx| apply_action(next_action, &player, cx)));
+
+        // Retargeting to another player bumps generation: stale action is rejected.
+        let fresh_snap = player.read_with(cx, |p, _| DockState::from_player(p));
+        let fresh_next = build_menu(&fresh_snap)
+            .1
+            .get(3)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("Next action present"));
+        player.update(cx, |p, cx| p.retarget(Some(sample_id(30)), cx));
+        assert!(!cx.update(|cx| apply_action(fresh_next, &player, cx)));
     }
 }

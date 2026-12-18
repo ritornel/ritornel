@@ -22,10 +22,9 @@ use super::MenuItem;
 thread_local! {
     /// The menu open now, for a script to put away.
     static OPEN: Cell<Option<Retained<NSMenu>>> = const { Cell::new(None) };
-    /// The last Dock menu returned to AppKit and its target, kept alive until
-    /// replaced on the next Dock right-click or cleared on quit.
-    static DOCK: RefCell<Option<(Retained<NSMenu>, Retained<DockTarget>)>> =
-        const { RefCell::new(None) };
+    /// The last Dock menu returned to AppKit, kept alive until replaced on the
+    /// next Dock right-click.
+    static DOCK: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
 }
 
 /// Puts away the menu that is open, as Esc would.
@@ -76,7 +75,7 @@ define_class!(
             let Some(request) = self.ivars().request.borrow_mut().take() else { return };
             let mtm = self.mtm();
             let mut numbered = 0;
-            let menu = self.menu(&request.items, &mut numbered, mtm);
+            let menu = build_menu(self, sel!(chosen:), &request.items, &mut numbered, mtm);
             if request.min_width > 0. {
                 menu.setMinimumWidth(f64::from(request.min_width));
             }
@@ -91,18 +90,6 @@ define_class!(
         }
     }
 );
-
-impl Target {
-    /// A menu of `items`, its actions numbered on from `numbered`.
-    fn menu(
-        &self,
-        items: &[MenuItem],
-        numbered: &mut usize,
-        mtm: MainThreadMarker,
-    ) -> Retained<NSMenu> {
-        build_menu(self, sel!(chosen:), items, numbered, mtm)
-    }
-}
 
 /// Builds an `NSMenu` from `items`, numbering every `MenuItem::Action` in order
 /// and disabling auto-enabling so each item's `enabled` flag is honoured directly.
@@ -167,9 +154,8 @@ fn build_menu(
 
 type OnChoose = Rc<dyn Fn(usize)>;
 
-#[derive(Default)]
-struct DockIvars {
-    on_choose: RefCell<Option<OnChoose>>,
+pub(super) struct DockIvars {
+    on_choose: OnChoose,
 }
 
 define_class!(
@@ -179,49 +165,47 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "RitornelDockMenu"]
     #[ivars = DockIvars]
-    struct DockTarget;
+    pub(super) struct DockTarget;
 
     impl DockTarget {
         #[unsafe(method(chosen:))]
         fn chosen(&self, item: &NSMenuItem) {
-            let Some(index) = usize::try_from(item.tag()).ok() else {
-                return;
-            };
-            let callback = self.ivars().on_choose.borrow().clone();
-            if let Some(callback) = callback {
-                callback(index);
+            if let Ok(index) = usize::try_from(item.tag()) {
+                (self.ivars().on_choose)(index);
             }
         }
     }
 );
 
-/// Builds a fresh Dock `NSMenu` for `items`, retains it and its target on the
-/// main thread until the next Dock right-click or quit, and returns an unowned
-/// pointer as `applicationDockMenu:` expects.
+/// Creates the single persistent target for Dock menu actions on the main thread.
+pub(super) fn new_dock_target(
+    on_choose: impl Fn(usize) + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<DockTarget> {
+    let target = DockTarget::alloc(mtm).set_ivars(DockIvars {
+        on_choose: Rc::new(on_choose),
+    });
+    // SAFETY: NSObject's init.
+    unsafe { msg_send![super(target), init] }
+}
+
+/// Builds a fresh Dock `NSMenu` for `items`, retains it on the main thread
+/// until the next Dock right-click, and returns an unowned pointer as
+/// `applicationDockMenu:` expects.
 pub(super) fn dock_menu(
+    target: &DockTarget,
     items: &[MenuItem],
-    on_choose: OnChoose,
     mtm: MainThreadMarker,
 ) -> *mut NSMenu {
     if items.is_empty() {
-        clear_dock_menu();
+        DOCK.with(|slot| *slot.borrow_mut() = None);
         return std::ptr::null_mut();
     }
-    let target = DockTarget::alloc(mtm).set_ivars(DockIvars {
-        on_choose: RefCell::new(Some(on_choose)),
-    });
-    // SAFETY: NSObject's init.
-    let target: Retained<DockTarget> = unsafe { msg_send![super(target), init] };
     let mut numbered = 0;
-    let menu = build_menu(&target, sel!(chosen:), items, &mut numbered, mtm);
+    let menu = build_menu(target, sel!(chosen:), items, &mut numbered, mtm);
     let ptr = Retained::as_ptr(&menu).cast_mut();
-    DOCK.with(|slot| *slot.borrow_mut() = Some((menu, target)));
+    DOCK.with(|slot| *slot.borrow_mut() = Some(menu));
     ptr
-}
-
-/// Releases the cached Dock menu and its target.
-pub(super) fn clear_dock_menu() {
-    DOCK.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Half the height of a standard AppKit `NSMenuItem` row in points.

@@ -466,6 +466,8 @@ impl Shell {
         cx.on_release(|shell, cx| {
             shell.tints.clear();
             shell.carry = None;
+            // Reset window-local panel state so a reopened window starts fresh
+            // while Player and Places stay alive for the Dock and menu bar.
             shell
                 .player
                 .update(cx, |player, cx| player.toggle_card(Some(false), cx));

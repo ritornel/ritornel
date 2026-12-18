@@ -98,6 +98,9 @@ pub(crate) fn key_text(keystroke: &gpui::KeybindingKeystroke) -> String {
 /// A Mac's pages stretch at their ends under a touchpad.
 pub(crate) const FEEL: Feel = Feel { rubber_band: true };
 
+/// macOS exposes a Dock icon and right-click Dock menu.
+pub(crate) const HAS_DOCK: bool = true;
+
 /// Whether System Settings › Accessibility › Display › Reduce motion is on.
 pub(crate) fn reduce_motion() -> bool {
     super::cached_motion(|| {
@@ -145,7 +148,6 @@ pub(crate) fn defer_native_quit(
     let stop = stop.clone();
     let replying = std::cell::Cell::new(false);
     let should_terminate = block2::RcBlock::new(move |_: &AnyObject, app: &NSApplication| {
-        super::mac_menu::clear_dock_menu();
         if stop.peek().is_some() {
             return NSApplicationTerminateReply::TerminateNow;
         }
@@ -226,8 +228,6 @@ pub(crate) fn install_dock_menu(
     build: impl Fn() -> Vec<super::MenuItem> + 'static,
     on_choose: impl Fn(usize) + 'static,
 ) {
-    use std::rc::Rc;
-
     use objc2::MainThreadMarker;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSApplication, NSMenu};
@@ -239,25 +239,25 @@ pub(crate) fn install_dock_menu(
     let Some(delegate) = app.delegate() else {
         return;
     };
-    let on_choose: Rc<dyn Fn(usize)> = Rc::new(on_choose);
+    let target = super::mac_menu::new_dock_target(on_choose, main);
     let dock_menu = block2::RcBlock::new(move |_: &AnyObject, _: &NSApplication| -> *mut NSMenu {
         if quitting() {
-            super::mac_menu::clear_dock_menu();
             return std::ptr::null_mut();
         }
         let Some(mtm) = MainThreadMarker::new() else {
             return std::ptr::null_mut();
         };
         let items = build();
-        super::mac_menu::dock_menu(&items, Rc::clone(&on_choose), mtm)
+        super::mac_menu::dock_menu(&target, &items, mtm)
     });
     let object: &AnyObject = (*delegate).as_ref();
     // SAFETY: GPUI installs its own `NSApplicationDelegate` before calling us.
     // `applicationDockMenu:` has ABI `NSMenu * (self, _cmd, NSApplication *)`,
     // returning an unowned menu pointer kept alive on the main thread until the
-    // next call or quit. The runtime retains the block for the method's life;
-    // `class_replaceMethod` replaces GPUI's stub or adds the method if absent.
-    unsafe {
+    // next call. The runtime retains the block (and `target` inside it) for the
+    // method's life; `class_replaceMethod` replaces GPUI's stub or adds the
+    // method if absent.
+    let replaced = unsafe {
         let imp =
             objc2::ffi::imp_implementationWithBlock(block2::RcBlock::as_ptr(&dock_menu).cast());
         objc2::ffi::class_replaceMethod(
@@ -265,11 +265,13 @@ pub(crate) fn install_dock_menu(
             objc2::sel!(applicationDockMenu:),
             imp,
             c"@@:@".as_ptr(),
-        );
+        )
+    };
+    if replaced.is_none() {
+        // Refresh AppKit's cached optional delegate methods if the method was newly added.
+        app.setDelegate(None);
+        app.setDelegate(Some(&delegate));
     }
-    // Refresh AppKit's cached optional delegate methods.
-    app.setDelegate(None);
-    app.setDelegate(Some(&delegate));
 }
 
 /// The accent chosen in System Settings › Appearance, read now and again
