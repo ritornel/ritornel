@@ -1015,8 +1015,12 @@ mod tests {
         // second account held until it syncs too. Once the active account is
         // released (or when signed out after first open), a dormant orphan
         // hold stays persisted without re-reporting a restore on later starts.
-        assert!(restored.history().release_hold(first).unwrap());
-        assert!(!restored.history().release_hold(first).unwrap());
+        let full_span = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: i64::MAX,
+        };
+        assert!(restored.history().release_hold(first, full_span).unwrap());
+        assert!(!restored.history().release_hold(first, full_span).unwrap());
         assert_eq!(restored.history().held_for_import(first).unwrap(), None);
         assert_eq!(restored.history().held_for_import(second).unwrap(), held);
         assert_eq!(
@@ -1028,8 +1032,8 @@ mod tests {
             restored.history().opened_restored(Some(second)).unwrap(),
             held
         );
-        assert!(restored.history().release_hold(second).unwrap());
-        assert!(!restored.history().release_hold(second).unwrap());
+        assert!(restored.history().release_hold(second, full_span).unwrap());
+        assert!(!restored.history().release_hold(second, full_span).unwrap());
         assert_eq!(restored.history().held_for_import(second).unwrap(), None);
         assert_eq!(
             restored.history().opened_restored(Some(second)).unwrap(),

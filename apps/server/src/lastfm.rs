@@ -1410,11 +1410,13 @@ mod enabled {
                             // A listing cut short may have left out the very
                             // scrobble a held play is, so the hold stays.
                             let mut wake = false;
-                            let released = if synced.as_counted {
+                            let released = if let Some(read) = read.filter(|_| synced.as_counted) {
                                 core.with_library(|_, library| {
-                                    library
-                                        .history()
-                                        .release_hold_guarded(account, cancel.clone())
+                                    library.history().release_hold_guarded(
+                                        account,
+                                        read,
+                                        cancel.clone(),
+                                    )
                                 })
                             } else {
                                 let held = core.with_library(|_, library| {
