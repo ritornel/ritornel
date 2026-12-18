@@ -19,32 +19,41 @@ fn picture(colour: &[u8; 12], crc: [u8; 4]) -> Vec<u8> {
     png
 }
 
-/// A track of `seconds` seconds, 16,000 bytes each, that holds one level
-/// throughout.
-pub(super) fn write_track(path: &Path, seconds: u32, level: i16) {
-    let data = seconds * 16_000;
-    let mut bytes = Vec::new();
+/// A track of `seconds` seconds at `rate` Hz with `channels` 16-bit PCM
+/// channels, holding one level throughout.
+pub(super) fn write_wav(path: &Path, seconds: u32, rate: u32, channels: u16, level: i16) {
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
+    let data = seconds * byte_rate;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
     for part in [
         &b"RIFF"[..],
         &(36 + data).to_le_bytes(),
         b"WAVEfmt ",
         &16_u32.to_le_bytes(),
         &1_u16.to_le_bytes(),
-        &1_u16.to_le_bytes(),
-        &8_000_u32.to_le_bytes(),
-        &16_000_u32.to_le_bytes(),
-        &2_u16.to_le_bytes(),
+        &channels.to_le_bytes(),
+        &rate.to_le_bytes(),
+        &byte_rate.to_le_bytes(),
+        &block_align.to_le_bytes(),
         &16_u16.to_le_bytes(),
         b"data",
         &data.to_le_bytes(),
     ] {
         bytes.extend_from_slice(part);
     }
+    let sample = level.to_le_bytes();
     for _ in 0..data / 2 {
-        bytes.extend_from_slice(&level.to_le_bytes());
+        bytes.extend_from_slice(&sample);
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+/// A track of `seconds` seconds, 16,000 bytes each, that holds one level
+/// throughout.
+pub(super) fn write_track(path: &Path, seconds: u32, level: i16) {
+    write_wav(path, seconds, 8_000, 1, level);
 }
 
 pub(super) async fn state(client: &Client) -> PlaybackState {
