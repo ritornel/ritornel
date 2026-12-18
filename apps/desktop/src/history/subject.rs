@@ -1,6 +1,6 @@
 //! Artist, Album, and Song history views with subject-preserving period navigation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -8,10 +8,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px,
 };
 use ritornel_contract::{
-    AlbumTile, HeardAlbum, HeardSong, HistoryPlay, HistorySpan, Id, ReleaseGroupId, SongAlbum,
-    SpanSeries,
+    AlbumTile, HeardAlbum, HeardSong, HistoryPlay, HistorySpan, Id, PlayCursor, ReleaseGroupId,
+    SongAlbum, SpanSeries,
 };
-use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{RIVER_HUE, Waters, mix_rgba};
 use super::periods::{render_period_albums, render_songs_list};
@@ -20,8 +19,8 @@ use super::route::{
     format_short_date, full_month, parse_ymd, short_month,
 };
 use super::views::{
-    lined_row, play_count_column, row_inner, section_heading, split_columns, thumb,
-    trailing_chevron, two_columns,
+    lined_row, loading_notice, pinned_back_bar, play_count_column, row_inner, section_heading,
+    split_columns, thumb, trailing_chevron, two_columns,
 };
 use super::{HistoryEvent, HistoryPage};
 use crate::icons::icon;
@@ -44,10 +43,16 @@ pub(super) struct SubjectRead {
     /// Album sources for a Song subject ("Heard on"), populated from `history.songs`.
     pub song_albums: Vec<SongAlbum>,
     pub plays: Vec<HistoryPlay>,
+    pub plays_older: Option<PlayCursor>,
+    pub plays_newer: Option<PlayCursor>,
+    pub loading_more_plays: bool,
+    pub expanded_days: HashSet<String>,
     pub art: Option<Id>,
     pub library_album_tile: Option<AlbumTile>,
+    pub focal_artist_ref: Option<HistorySubjectRef>,
     pub album_tiles: HashMap<ReleaseGroupId, AlbumTile>,
     pub loading: bool,
+    pub failed: bool,
 }
 
 impl SubjectRead {
@@ -62,10 +67,24 @@ impl SubjectRead {
             songs_total: 0,
             song_albums: Vec::new(),
             plays: Vec::new(),
+            plays_older: None,
+            plays_newer: None,
+            loading_more_plays: false,
+            expanded_days: HashSet::new(),
             art: None,
             library_album_tile: None,
+            focal_artist_ref: None,
             album_tiles: HashMap::new(),
             loading: true,
+            failed: false,
+        }
+    }
+
+    pub(super) fn has_more_plays(&self) -> bool {
+        if self.period.is_lifetime() {
+            self.plays_older.is_some()
+        } else {
+            self.plays_newer.is_some()
         }
     }
 }
@@ -85,13 +104,6 @@ pub(super) fn render_subject_header(
     } else {
         format!("All music in {}", period.short_label())
     };
-    let bg = theme::bg();
-    let wash = linear_gradient(
-        180.,
-        linear_color_stop(waters.wash_top, 0.),
-        linear_color_stop(bg, 1.),
-    );
-
     let full_btn = (!period.is_lifetime()).then(|| {
         let label = subject.full_history_label();
         div()
@@ -116,86 +128,21 @@ pub(super) fn render_subject_header(
                     .whitespace_nowrap()
                     .child(label),
             )
+            .into_any_element()
     });
-
-    div()
-        .id("history-subject-header")
-        .absolute()
-        .top_0()
-        .left_0()
-        .w(px(width))
-        .h(px(SUBJECT_BAR_H))
-        .px(px(gutter))
-        .bg(wash)
-        .block_mouse_except_scroll()
-        .border_b_1()
-        .border_color(theme::line())
-        .flex()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .child(
-            div()
-                .id("subject-all-music")
-                .debug_selector(|| "subject-all-music".into())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::XXS))
-                .px(px(theme::space::SM))
-                .ml(px(-theme::space::SM))
-                .h(px(28.))
-                .rounded(px(theme::radius::SM))
-                .cursor_pointer()
-                .hover(theme::hovered)
-                .active(theme::pressed)
-                .on_click(cx.listener(|page, _, _, cx| page.clear_subject(cx)))
-                .child(icon("back", 12., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(waters.lit)
-                        .whitespace_nowrap()
-                        .child(back_label),
-                ),
-        )
-        .child(div().flex_1())
-        .children(full_btn)
-        .child(
-            div()
-                .id("subject-date-jump")
-                .debug_selector(|| "subject-date-jump".into())
-                .flex_none()
-                .h(px(theme::control::POP_UP))
-                .px(px(theme::space::LG))
-                .rounded(px(theme::radius::MD))
-                .bg(if jump_open {
-                    Rgba {
-                        a: 0.2,
-                        ..waters.lit
-                    }
-                } else {
-                    theme::fill()
-                })
-                .hover(theme::hovered_on_fill)
-                .active(theme::pressed)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::SM))
-                .keyboard_disclosure("Jump to date", jump_open, theme::focus_ring())
-                .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
-                .child(icon("calendar", 14., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(theme::ink())
-                        .whitespace_nowrap()
-                        .child("Jump to date"),
-                )
-                .child(icon("chevron", 12., theme::dim())),
-        )
+    pinned_back_bar(
+        (
+            "history-subject-header",
+            "subject-all-music",
+            "subject-date-jump",
+        ),
+        back_label,
+        cx.listener(|page, _, _, cx| page.clear_subject(cx)),
+        full_btn,
+        waters,
+        (SUBJECT_BAR_H, width, gutter, jump_open),
+        cx,
+    )
 }
 
 /// Renders the Artist, Album, or Song history body.
@@ -212,12 +159,7 @@ pub(super) fn render_subject(
         .as_ref()
         .is_none_or(|r| r.loading || &r.subject != subject || r.period != period);
     if loading {
-        return div().px(px(gutter)).pt(px(36.)).child(
-            div()
-                .text_size(px(theme::text::BODY))
-                .text_color(theme::dim())
-                .child(format!("Loading {}…", subject.title())),
-        );
+        return loading_notice(gutter, format!("Loading {}…", subject.title()));
     }
 
     let HistoryPage {
@@ -229,12 +171,22 @@ pub(super) fn render_subject(
         return div();
     };
 
-    let identity = render_identity(read, thumbs, waters, cx);
-    let chart = render_subject_chart(read, waters, content, cx);
-    let heard_on = render_heard_on_chips(read, waters, cx);
+    if read.failed && read.span.is_none() && read.plays.is_empty() {
+        return loading_notice(
+            gutter,
+            format!(
+                "Couldn't load {}. Try again when connected.",
+                subject.title()
+            ),
+        );
+    }
 
     let (two, left_w, right_w) = split_columns(content, 0.58);
     let heading_size = if two { 23. } else { 20. };
+
+    let identity = render_identity(read, thumbs, waters, two, cx);
+    let chart = render_subject_chart(read, waters, content, cx);
+    let heard_on = render_heard_on_chips(read, waters, cx);
 
     let body_block: Option<Div> = match &read.subject {
         HistorySubjectRef::Artist { .. } => render_artist_body(
@@ -252,32 +204,59 @@ pub(super) fn render_subject(
         }
     };
 
-    div()
+    let bg = theme::bg();
+    let hero_wash = linear_gradient(
+        180.,
+        linear_color_stop(
+            Rgba {
+                a: if theme::dark() { 0.72 } else { 0.55 },
+                ..waters.wash_top
+            },
+            0.,
+        ),
+        linear_color_stop(bg, 1.),
+    );
+
+    let hero = div()
+        .w_full()
         .px(px(gutter))
         .pt(px(theme::space::XL))
+        .pb(px(theme::space::XXL))
+        .bg(hero_wash)
         .flex()
         .flex_col()
-        .gap(px(32.))
+        .gap(px(28.))
         .child(identity)
-        .children(chart)
-        .children(heard_on)
-        .children(body_block)
+        .children(chart);
+
+    div().w_full().flex().flex_col().child(hero).child(
+        div()
+            .px(px(gutter))
+            .pt(px(theme::space::MD))
+            .flex()
+            .flex_col()
+            .gap(px(28.))
+            .children(heard_on)
+            .children(body_block),
+    )
 }
 
 fn render_identity(
     read: &SubjectRead,
     thumbs: &mut crate::covers::ImageCache,
     waters: &Waters,
+    wide: bool,
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let is_artist = matches!(read.subject, HistorySubjectRef::Artist { .. });
     let placeholder = if is_artist { "person" } else { "disc" };
+    let art_size = if wide { 82. } else { 64. };
     let radius = if is_artist {
-        34.
+        art_size / 2.
     } else {
         theme::radius::CARD_SM
     };
-    let art = thumb(thumbs, read.art, 68., radius, placeholder);
+    let art = thumb(thumbs, read.art, art_size, radius, placeholder);
 
     let library_link: Option<AnyElement> = match &read.subject {
         HistorySubjectRef::Artist {
@@ -341,30 +320,17 @@ fn render_identity(
     });
 
     let artist_eyebrow = match &read.subject {
-        HistorySubjectRef::Album {
-            artist_name,
-            artist_key,
-            ..
-        }
-        | HistorySubjectRef::Song {
-            artist_name,
-            artist_key,
-            ..
-        } if !artist_name.is_empty() => {
-            let subj = HistorySubjectRef::Artist {
-                key: Some(if artist_key.is_empty() {
-                    artist_name.clone()
-                } else {
-                    artist_key.clone()
-                }),
-                name: artist_name.clone(),
-                artist_id: None,
-            };
+        HistorySubjectRef::Album { artist_name, .. }
+        | HistorySubjectRef::Song { artist_name, .. }
+            if !artist_name.is_empty() =>
+        {
             let kind_prefix = match &read.subject {
                 HistorySubjectRef::Album { .. } => "Album history ·",
                 _ => "Track history ·",
             };
-            Some((kind_prefix, artist_name.clone(), subj))
+            read.focal_artist_ref
+                .clone()
+                .map(|subj| (kind_prefix, artist_name.clone(), subj))
         }
         _ => None,
     };
@@ -434,8 +400,8 @@ fn render_identity(
                         .child(
                             div()
                                 .font_family(DISPLAY_FONT)
-                                .text_size(px(34.))
-                                .line_height(px(38.))
+                                .text_size(px(if wide { 42. } else { 32. }))
+                                .line_height(px(if wide { 46. } else { 36. }))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::ink())
                                 .child(read.subject.title().to_owned()),
@@ -481,6 +447,33 @@ fn open_in_library_chip(
         .into_any_element()
 }
 
+/// Maximum named colored series shown in a stacked subject chart; remaining series aggregate
+/// into a distinct neutral "Other" bucket so plays are never misattributed.
+const MAX_NAMED_SERIES: usize = 5;
+
+pub(super) fn split_stacked_layers(
+    layers: &[ritornel_contract::SpanLayerPlays],
+    total: u64,
+    named_count: usize,
+) -> (Vec<(usize, u64)>, u64) {
+    let mut named: HashMap<usize, u64> = HashMap::new();
+    let mut other: u64 = 0;
+    for l in layers {
+        let idx = l.series as usize;
+        if idx < named_count {
+            *named.entry(idx).or_insert(0) += l.plays;
+        } else {
+            other += l.plays;
+        }
+    }
+    let named_sum: u64 = named.values().sum();
+    let unaccounted = total.saturating_sub(named_sum + other);
+    other += unaccounted;
+    let mut segs: Vec<(usize, u64)> = named.into_iter().collect();
+    segs.sort_by_key(|&(i, _)| i);
+    (segs, other)
+}
+
 fn render_subject_chart(
     read: &SubjectRead,
     waters: &Waters,
@@ -491,34 +484,51 @@ fn render_subject_chart(
     if span.buckets.is_empty() || matches!(read.period, HistoryPeriod::Day(..)) {
         return None;
     }
-    let chart_h = 144.;
-    let series_count = span.series.len().min(6);
-    let palette = Waters::new(RIVER_HUE, series_count.max(1), theme::dark());
+    let chart_h = 152.;
+    let named_count = span.series.len().min(MAX_NAMED_SERIES);
+    let palette = Waters::new(RIVER_HUE, named_count.max(1), theme::dark());
+    let other_color = Rgba {
+        a: if theme::dark() { 0.30 } else { 0.24 },
+        ..theme::dim()
+    };
 
-    // Build chronological columns: years on Lifetime, 12 months on Year, N days on Month.
+    // Build chronological columns: months on short Lifetime spans (<=5 years), years on longer
+    // Lifetime spans, 12 months on Year, N days on Month.
     struct Col {
         label: String,
         target: HistoryPeriod,
         total: u64,
         segments: Vec<(usize, u64)>,
+        other: u64,
         show_tick: bool,
     }
+    type BucketAccum = (u64, HashMap<usize, u64>, u64);
+    type BucketTotals = (u64, Vec<(usize, u64)>, u64);
     let cols: Vec<Col> = match read.period {
         HistoryPeriod::Lifetime => {
-            let mut by_year: BTreeMap<i32, (u64, HashMap<usize, u64>)> = BTreeMap::new();
+            let mut by_ym: BTreeMap<(i32, u8), BucketAccum> = BTreeMap::new();
+            let mut by_year: BTreeMap<i32, BucketAccum> = BTreeMap::new();
             for b in &span.buckets {
-                if let Some(y) = b
-                    .period
-                    .split('-')
-                    .next()
-                    .and_then(|s| s.parse::<i32>().ok())
+                let mut parts = b.period.split('-');
+                let Some(y) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+                    continue;
+                };
+                let (segs, other) = split_stacked_layers(&b.layers, b.plays, named_count);
+                let y_entry = by_year.entry(y).or_default();
+                y_entry.0 += b.plays;
+                for &(s, p) in &segs {
+                    *y_entry.1.entry(s).or_insert(0) += p;
+                }
+                y_entry.2 += other;
+                if let Some(m) = parts.next().and_then(|s| s.parse::<u8>().ok())
+                    && (1..=12).contains(&m)
                 {
-                    let entry = by_year.entry(y).or_default();
-                    entry.0 += b.plays;
-                    for layer in &b.layers {
-                        let s_idx = (layer.series as usize).min(series_count.saturating_sub(1));
-                        *entry.1.entry(s_idx).or_insert(0) += layer.plays;
+                    let m_entry = by_ym.entry((y, m)).or_default();
+                    m_entry.0 += b.plays;
+                    for &(s, p) in &segs {
+                        *m_entry.1.entry(s).or_insert(0) += p;
                     }
+                    m_entry.2 += other;
                 }
             }
             let (Some(&first_y), Some(&last_y)) =
@@ -526,26 +536,63 @@ fn render_subject_chart(
             else {
                 return None;
             };
-            (first_y..=last_y)
-                .map(|y| {
-                    let (total, seg_map) = by_year.remove(&y).unwrap_or_default();
+            if last_y - first_y <= 4 && by_ym.len() > 1 {
+                let (Some(&(fy, fm)), Some(&(ly, lm))) =
+                    (by_ym.keys().next(), by_ym.keys().next_back())
+                else {
+                    return None;
+                };
+                let mut out = Vec::new();
+                let (mut cy, mut cm) = (fy, fm);
+                while (cy, cm) <= (ly, lm) {
+                    let (total, seg_map, other) = by_ym.remove(&(cy, cm)).unwrap_or_default();
                     let mut segs: Vec<(usize, u64)> = seg_map.into_iter().collect();
                     segs.sort_by_key(|&(i, _)| i);
-                    Col {
-                        label: y.to_string(),
-                        target: HistoryPeriod::Year(y),
+                    let is_edge = (cy, cm) == (fy, fm) || (cy, cm) == (ly, lm);
+                    let label = if cm == 1 || (cy, cm) == (fy, fm) {
+                        format!("{} {cy}", short_month(cm))
+                    } else {
+                        short_month(cm).to_owned()
+                    };
+                    out.push(Col {
+                        label,
+                        target: HistoryPeriod::Month(cy, cm),
                         total,
                         segments: segs,
-                        show_tick: y == first_y
-                            || y == last_y
-                            || (last_y - first_y <= 10)
-                            || (y % 2 == 0),
+                        other,
+                        show_tick: is_edge || cm == 1 || cm == 7,
+                    });
+                    if cm == 12 {
+                        cy += 1;
+                        cm = 1;
+                    } else {
+                        cm += 1;
                     }
-                })
-                .collect()
+                }
+                out
+            } else {
+                (first_y..=last_y)
+                    .map(|y| {
+                        let (total, seg_map, other) = by_year.remove(&y).unwrap_or_default();
+                        let mut segs: Vec<(usize, u64)> = seg_map.into_iter().collect();
+                        segs.sort_by_key(|&(i, _)| i);
+                        Col {
+                            label: y.to_string(),
+                            target: HistoryPeriod::Year(y),
+                            total,
+                            segments: segs,
+                            other,
+                            show_tick: y == first_y
+                                || y == last_y
+                                || (last_y - first_y <= 10)
+                                || (y % 2 == 0),
+                        }
+                    })
+                    .collect()
+            }
         }
         HistoryPeriod::Year(year) => {
-            let mut by_month: HashMap<u8, (u64, Vec<(usize, u64)>)> = HashMap::new();
+            let mut by_month: HashMap<u8, BucketTotals> = HashMap::new();
             for b in &span.buckets {
                 if let Some(m) = b
                     .period
@@ -553,58 +600,42 @@ fn render_subject_chart(
                     .nth(1)
                     .and_then(|s| s.parse::<u8>().ok())
                 {
-                    let segs: Vec<(usize, u64)> = b
-                        .layers
-                        .iter()
-                        .map(|l| {
-                            (
-                                (l.series as usize).min(series_count.saturating_sub(1)),
-                                l.plays,
-                            )
-                        })
-                        .collect();
-                    by_month.insert(m, (b.plays, segs));
+                    let (segs, other) = split_stacked_layers(&b.layers, b.plays, named_count);
+                    by_month.insert(m, (b.plays, segs, other));
                 }
             }
             (1u8..=12)
                 .map(|m| {
-                    let (total, segments) = by_month.remove(&m).unwrap_or_default();
+                    let (total, segments, other) = by_month.remove(&m).unwrap_or_default();
                     Col {
                         label: short_month(m).to_owned(),
                         target: HistoryPeriod::Month(year, m),
                         total,
                         segments,
+                        other,
                         show_tick: true,
                     }
                 })
                 .collect()
         }
         HistoryPeriod::Month(year, month) => {
-            let mut by_day: HashMap<u8, (u64, Vec<(usize, u64)>)> = HashMap::new();
+            let mut by_day: HashMap<u8, BucketTotals> = HashMap::new();
             for b in &span.buckets {
                 if let Some((_, _, d)) = parse_ymd(&b.period) {
-                    let segs: Vec<(usize, u64)> = b
-                        .layers
-                        .iter()
-                        .map(|l| {
-                            (
-                                (l.series as usize).min(series_count.saturating_sub(1)),
-                                l.plays,
-                            )
-                        })
-                        .collect();
-                    by_day.insert(d, (b.plays, segs));
+                    let (segs, other) = split_stacked_layers(&b.layers, b.plays, named_count);
+                    by_day.insert(d, (b.plays, segs, other));
                 }
             }
             let total_days = days_in_month(year, month);
             (1u8..=total_days)
                 .map(|d| {
-                    let (total, segments) = by_day.remove(&d).unwrap_or_default();
+                    let (total, segments, other) = by_day.remove(&d).unwrap_or_default();
                     Col {
                         label: d.to_string(),
                         target: HistoryPeriod::Day(year, month, d),
                         total,
                         segments,
+                        other,
                         show_tick: d == 1 || d == total_days || (d % 5 == 0 && total_days - d >= 2),
                     }
                 })
@@ -617,6 +648,8 @@ fn render_subject_chart(
     if peak == 0 {
         return None;
     }
+    let other_total: u64 = cols.iter().map(|c| c.other).sum();
+    let stacked = named_count > 1 || (named_count == 1 && other_total > 0);
     let gap = if cols.len() > 20 || content < 700. {
         3.
     } else {
@@ -632,7 +665,7 @@ fn render_subject_chart(
         ..theme::ink()
     };
 
-    let fixed_col = (cols.len() <= 8).then_some(64.0f32);
+    let fixed_col = (cols.len() <= 6).then_some(72.0f32);
     let mut bars = div()
         .w_full()
         .h(px(chart_h))
@@ -649,35 +682,36 @@ fn render_subject_chart(
         } else {
             3.
         };
-        let bar_visual: AnyElement = if active && !col.segments.is_empty() && series_count > 1 {
-            let mut stack = div()
-                .w_full()
-                .h(px(total_h))
-                .rounded_t(px(4.))
-                .overflow_hidden()
-                .flex()
-                .flex_col_reverse();
-            let seg_sum: u64 = col.segments.iter().map(|&(_, p)| p).sum();
-            let denom = seg_sum.max(col.total) as f32;
-            for &(s_idx, p) in &col.segments {
-                let seg_h = ((p as f32 / denom) * total_h).max(2.);
-                let color = palette.bands.get(s_idx).copied().unwrap_or(waters.lit);
-                stack = stack.child(div().w_full().h(px(seg_h)).bg(color));
-            }
-            if col.total > seg_sum {
-                let rem_h = (((col.total - seg_sum) as f32 / denom) * total_h).max(2.);
-                stack = stack.child(div().w_full().h(px(rem_h)).bg(theme::fill()));
-            }
-            stack.into_any_element()
-        } else {
-            div()
-                .w_full()
-                .h(px(total_h))
-                .rounded_t(px(4.))
-                .when(active, |b| b.bg(bar_grad))
-                .when(!active, |b| b.bg(empty_fill))
-                .into_any_element()
-        };
+        let bar_visual: AnyElement =
+            if active && stacked && (!col.segments.is_empty() || col.other > 0) {
+                let mut stack = div()
+                    .w_full()
+                    .h(px(total_h))
+                    .rounded_t(px(4.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col_reverse();
+                let seg_sum: u64 = col.segments.iter().map(|&(_, p)| p).sum::<u64>() + col.other;
+                let denom = seg_sum.max(col.total) as f32;
+                for &(s_idx, p) in &col.segments {
+                    let seg_h = ((p as f32 / denom) * total_h).max(2.);
+                    let color = palette.bands.get(s_idx).copied().unwrap_or(waters.lit);
+                    stack = stack.child(div().w_full().h(px(seg_h)).bg(color));
+                }
+                if col.other > 0 {
+                    let rem_h = ((col.other as f32 / denom) * total_h).max(2.);
+                    stack = stack.child(div().w_full().h(px(rem_h)).bg(other_color));
+                }
+                stack.into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .h(px(total_h))
+                    .rounded_t(px(4.))
+                    .when(active, |b| b.bg(bar_grad))
+                    .when(!active, |b| b.bg(empty_fill))
+                    .into_any_element()
+            };
 
         bars = bars.child(
             div()
@@ -703,6 +737,7 @@ fn render_subject_chart(
                 .text_size(px(11.))
                 .font_features(crate::bar::tabular())
                 .text_color(theme::faint())
+                .whitespace_nowrap()
                 .child(if col.show_tick {
                     col.label.clone()
                 } else {
@@ -711,13 +746,13 @@ fn render_subject_chart(
         );
     }
 
-    let legend = (series_count > 1).then(|| {
+    let legend = stacked.then(|| {
         let mut row = div()
             .pt(px(theme::space::MD))
             .flex()
             .flex_wrap()
             .gap(px(theme::space::LG));
-        for (idx, series) in span.series.iter().take(series_count).enumerate() {
+        for (idx, series) in span.series.iter().take(named_count).enumerate() {
             let swatch = palette.bands.get(idx).copied().unwrap_or(waters.lit);
             let next_subject = series_to_subject(&read.subject, series);
             row = row.child(
@@ -757,6 +792,35 @@ fn render_subject_chart(
                             .font_features(crate::bar::tabular())
                             .text_color(theme::faint())
                             .child(thousands(series.plays)),
+                    ),
+            );
+        }
+        if other_total > 0 {
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space::SM))
+                    .child(
+                        div()
+                            .size(px(9.))
+                            .rounded(px(4.5))
+                            .bg(other_color)
+                            .border_1()
+                            .border_color(theme::on_media::art_edge()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text::LABEL))
+                            .text_color(theme::dim())
+                            .child("Other"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_features(crate::bar::tabular())
+                            .text_color(theme::faint())
+                            .child(thousands(other_total)),
                     ),
             );
         }
@@ -920,9 +984,7 @@ fn render_artist_body(
     });
 
     let left_col: Option<Div> = match read.period {
-        HistoryPeriod::Day(..) => {
-            render_plays_in_order(&read.plays, waters, left_w, heading_size, cx)
-        }
+        HistoryPeriod::Day(..) => render_plays_in_order(read, waters, left_w, heading_size, cx),
         HistoryPeriod::Month(year, month) => render_span_days(
             read.span.as_ref(),
             year,
@@ -1003,7 +1065,7 @@ fn render_album_body(
                 .child(rows)
         });
 
-    let timeline_col = render_listening_days(&read.plays, None, waters, right_w, heading_size, cx);
+    let timeline_col = render_listening_days(read, None, waters, right_w, heading_size, cx);
 
     match (tracks_col, timeline_col) {
         (Some(l), Some(r)) => Some(two_columns(two, l, r)),
@@ -1025,19 +1087,33 @@ fn render_song_body(
         } => Some(f.name.as_str()),
         _ => None,
     };
-    render_listening_days(&read.plays, filter_name, waters, content, heading_size, cx)
+    render_listening_days(read, filter_name, waters, content, heading_size, cx)
 }
 
 fn render_plays_in_order(
-    plays: &[HistoryPlay],
+    read: &SubjectRead,
     waters: &Waters,
     width: f32,
     heading_size: f32,
     cx: &mut Context<HistoryPage>,
 ) -> Option<Div> {
+    let plays = &read.plays;
     if plays.is_empty() {
         return None;
     }
+    let total_plays = read
+        .span
+        .as_ref()
+        .map_or(plays.len() as u64, |s| s.plays.max(plays.len() as u64));
+    let count_caption = if read.has_more_plays() && (plays.len() as u64) < total_plays {
+        format!(
+            "Showing {} of {}",
+            thousands(plays.len() as u64),
+            plural(total_plays, "play")
+        )
+    } else {
+        plural(plays.len() as u64, "play")
+    };
     let mut rows = div().flex().flex_col();
     for (idx, hp) in plays.iter().enumerate() {
         let (clock, _) = format_clock_from_play(&hp.play);
@@ -1094,6 +1170,7 @@ fn render_plays_in_order(
             .child(trailing_chevron(true));
         rows = rows.child(lined_row(inner));
     }
+    let more_btn = subject_load_more_plays_btn(read, total_plays, cx);
     Some(
         div()
             .w(px(width))
@@ -1102,20 +1179,22 @@ fn render_plays_in_order(
             .child(section_heading(
                 "Tracks in order",
                 heading_size,
-                Some(plural(plays.len() as u64, "play")),
+                Some(count_caption),
             ))
-            .child(rows),
+            .child(rows)
+            .children(more_btn),
     )
 }
 
 fn render_listening_days(
-    plays: &[HistoryPlay],
+    read: &SubjectRead,
     album_filter: Option<&str>,
     waters: &Waters,
     width: f32,
     heading_size: f32,
     cx: &mut Context<HistoryPage>,
 ) -> Option<Div> {
+    let plays = &read.plays;
     let filtered: Vec<&HistoryPlay> = plays
         .iter()
         .filter(|hp| {
@@ -1163,18 +1242,25 @@ fn render_listening_days(
             .unwrap_or_else(|| iso.clone());
         let day_period = parse_ymd(iso).map(|(y, m, d)| HistoryPeriod::Day(y, m, d));
 
+        let is_expanded = read.expanded_days.contains(iso);
+        let limit = if is_expanded || day_plays.len() <= 12 {
+            day_plays.len()
+        } else {
+            10
+        };
+        let hidden = day_plays.len().saturating_sub(limit);
         let mut chips = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_wrap()
             .gap(px(theme::space::SM));
-        for (p_idx, hp) in day_plays.iter().take(6).enumerate() {
+        for (p_idx, hp) in day_plays.iter().take(limit).enumerate() {
             let (clock, _) = format_clock_from_play(&hp.play);
             let play_id = hp.play.play_id;
             chips = chips.child(
                 div()
-                    .id(("song-day-play", idx * 16 + p_idx))
+                    .id(("song-day-play", idx * 1024 + p_idx))
                     .px(px(theme::space::SM))
                     .py(px(theme::space::XXS))
                     .rounded(px(theme::radius::SM))
@@ -1189,6 +1275,28 @@ fn render_listening_days(
                         page.open_play_context(play_id, cx);
                     }))
                     .child(clock),
+            );
+        }
+        if hidden > 0 {
+            let iso_key = iso.clone();
+            chips = chips.child(
+                div()
+                    .id(("song-day-more", idx))
+                    .px(px(theme::space::SM))
+                    .py(px(theme::space::XXS))
+                    .rounded(px(theme::radius::SM))
+                    .bg(theme::fill())
+                    .hover(theme::hovered_on_fill)
+                    .active(theme::pressed)
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(theme::text::WEIGHT_MEDIUM)
+                    .font_features(crate::bar::tabular())
+                    .text_color(theme::dim())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.expand_subject_day(iso_key.clone(), cx);
+                    }))
+                    .child(format!("+{hidden} more")),
             );
         }
 
@@ -1229,6 +1337,21 @@ fn render_listening_days(
         rows = rows.child(lined_row(row));
     }
 
+    let total_plays = read
+        .span
+        .as_ref()
+        .map_or(plays.len() as u64, |s| s.plays.max(plays.len() as u64));
+    let caption = if read.has_more_plays() && (plays.len() as u64) < total_plays {
+        format!(
+            "Showing {} of {} · Choose a time for surrounding songs",
+            thousands(plays.len() as u64),
+            plural(total_plays, "play")
+        )
+    } else {
+        "Choose a time to see the surrounding songs".to_owned()
+    };
+    let more_btn = subject_load_more_plays_btn(read, total_plays, cx);
+
     Some(
         div()
             .w(px(width))
@@ -1237,9 +1360,55 @@ fn render_listening_days(
             .child(section_heading(
                 "Listening days",
                 heading_size,
-                Some("Choose a time to see the surrounding songs".to_owned()),
+                Some(caption),
             ))
-            .child(rows),
+            .child(rows)
+            .children(more_btn),
+    )
+}
+
+fn subject_load_more_plays_btn(
+    read: &SubjectRead,
+    total_plays: u64,
+    cx: &mut Context<HistoryPage>,
+) -> Option<gpui::Stateful<Div>> {
+    if !read.has_more_plays() {
+        return None;
+    }
+    let remaining = total_plays.saturating_sub(read.plays.len() as u64);
+    let label = if read.loading_more_plays {
+        "Loading more plays…".to_owned()
+    } else if remaining > 0 {
+        format!("Load more plays ({} remaining)", thousands(remaining))
+    } else {
+        "Load more plays".to_owned()
+    };
+    let enabled = !read.loading_more_plays;
+    Some(
+        div()
+            .id("subject-load-more-plays")
+            .debug_selector(|| "subject-load-more-plays".into())
+            .mt(px(theme::space::LG))
+            .h(px(theme::control::REGULAR))
+            .px(px(theme::space::XL))
+            .rounded(px(theme::radius::MD))
+            .bg(theme::fill())
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(theme::hovered_on_fill)
+                    .active(theme::pressed)
+                    .on_click(cx.listener(|page, _, _, cx| page.load_subject_more_plays(cx)))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(theme::text::CONTROL))
+                    .font_weight(theme::text::WEIGHT_MEDIUM)
+                    .text_color(theme::ink())
+                    .child(label),
+            ),
     )
 }
 

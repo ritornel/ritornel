@@ -19,8 +19,8 @@ use super::route::{
     format_clock_from_play, format_short_date, group_sessions, parse_ymd,
 };
 use super::views::{
-    lined_row, mini_sparkline, play_count_column, row_inner, section_heading, section_heading_all,
-    split_columns, thumb, trailing_chevron, two_columns,
+    jump_date_button, lined_row, loading_notice, mini_sparkline, play_count_column, row_inner,
+    section_heading, section_heading_all, split_columns, thumb, trailing_chevron, two_columns,
 };
 use super::{HistoryEvent, HistoryPage};
 use crate::covers::ImageCache;
@@ -125,8 +125,8 @@ pub(super) fn render_v20_required(
                 .line_height(px(22.))
                 .text_color(theme::dim())
                 .child(
-                    "Month and day history views require a hub running contract 20 or later. \
-                     Lifetime and yearly views remain available on this server.",
+                    "This History view needs a newer Ritornel server. Update the hub to browse \
+                     months, days, listening context, and artist, album, or track histories.",
                 ),
         )
         .child(
@@ -257,39 +257,28 @@ pub(super) fn render_period_header(
         .child(div().font_family(DISPLAY_FONT).child(heading))
         .child(icon("chevron", 14., theme::dim()));
 
-    let jump_btn = div()
-        .id("history-date-jump")
-        .debug_selector(|| "history-date-jump".into())
-        .flex_none()
-        .h(px(theme::control::POP_UP))
-        .px(px(theme::space::LG))
-        .rounded(px(theme::radius::MD))
-        .bg(if jump_open {
-            Rgba {
-                a: 0.2,
-                ..waters.lit
-            }
-        } else {
-            theme::fill()
-        })
-        .hover(theme::hovered_on_fill)
-        .active(theme::pressed)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(px(theme::space::SM))
-        .keyboard_disclosure("Jump to date", jump_open, theme::focus_ring())
-        .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
-        .child(icon("calendar", 14., waters.lit))
-        .child(
-            div()
-                .text_size(px(theme::text::CONTROL))
-                .font_weight(theme::text::WEIGHT_MEDIUM)
-                .text_color(theme::ink())
-                .whitespace_nowrap()
-                .child("Jump to date"),
-        )
-        .child(icon("chevron", 12., theme::dim()));
+    let jump_btn = jump_date_button("history-date-jump", true, waters, jump_open, cx);
+    let day_by_day_btn = matches!(period, HistoryPeriod::Month(..)).then(|| {
+        div()
+            .id("month-jump-days")
+            .debug_selector(|| "month-jump-days".into())
+            .flex_none()
+            .h(px(theme::control::POP_UP))
+            .px(px(theme::space::MD))
+            .rounded(px(theme::radius::MD))
+            .bg(theme::fill())
+            .hover(theme::hovered_on_fill)
+            .active(theme::pressed)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .text_size(px(theme::text::CONTROL))
+            .font_weight(theme::text::WEIGHT_MEDIUM)
+            .text_color(theme::dim())
+            .whitespace_nowrap()
+            .on_click(cx.listener(|page, _, _, cx| page.scroll_to_day_table(cx)))
+            .child("Day by day")
+    });
 
     let (primary_stat, secondary_stat) = period_stats(period, cal, period_read);
     let back_width = (parent_label.len() as f32 * 8.2 + 28.).clamp(78., 176.);
@@ -333,6 +322,7 @@ pub(super) fn render_period_header(
                 .gap(px(theme::space::MD))
                 .child(title_node)
                 .child(div().flex_1())
+                .children(day_by_day_btn)
                 .child(jump_btn),
         )
         .child(
@@ -417,12 +407,7 @@ pub(super) fn render_month(
         .as_ref()
         .is_none_or(|r| r.period != HistoryPeriod::Month(year, month) || r.loading);
     if loading {
-        return div().px(px(gutter)).pt(px(32.)).child(
-            div()
-                .text_size(px(theme::text::BODY))
-                .text_color(theme::dim())
-                .child("Loading month…"),
-        );
+        return loading_notice(gutter, "Loading month…");
     }
 
     let HistoryPage {
@@ -1405,7 +1390,7 @@ pub(super) fn render_period_artists(
     (highlight_bin, show_days): (Option<usize>, bool),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
-    let show_sparkline = wide && spark_bins > 0 && width >= 460.;
+    let show_sparkline = spark_bins > 0 && width >= 460.;
     let spark_w = (width * 0.26).clamp(96., 184.);
     let spark_h = if wide { 28. } else { 24. };
     let portrait_size = if wide { 46. } else { 38. };

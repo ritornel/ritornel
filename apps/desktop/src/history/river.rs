@@ -22,6 +22,7 @@ use gpui::{
 use super::flow::{
     CalendarStream, Poured, SHORT_MONTHS, Seam, Shape, Spread, Stage, Waters, lerp, mix_rgba, ramp,
 };
+use super::route::HistorySubjectRef;
 use crate::theme;
 use crate::tracked::{Tracked, tracked};
 use crate::words::thousands;
@@ -490,17 +491,24 @@ impl River {
         out
     }
 
-    fn names(&self, poured: &Poured, spread: &Spread, window: &Window) -> Vec<Placed> {
+    fn names(
+        &self,
+        poured: &Poured,
+        spread: &Spread,
+        origin: Point<Pixels>,
+        window: &Window,
+    ) -> (Vec<Placed>, Vec<(Bounds<Pixels>, HistorySubjectRef)>) {
         if self.open <= 0.55 || self.closed >= 0.75 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Some((year, focus)) = self.focused_open_year() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let count = self.calendar.flow.bands();
         let (from, to) = spread.column(self.column);
         let unfold = 1. - ramp(self.closed, 0.35, 0.75);
         let mut out = Vec::new();
+        let mut hits = Vec::new();
         for at in 0..count {
             let band = count.saturating_sub(1 + at);
             let Some(cohort_year) = self.calendar.layer_years.get(band).copied() else {
@@ -540,31 +548,30 @@ impl River {
                 contrast_on(self.color(band, 1.)),
                 -0.01,
             );
-            let lx = (x - label.width(window) / 2.)
-                .clamp(from + 6., (to - label.width(window) - 6.).max(from + 6.));
+            let label_w = label.width(window);
+            let lx = (x - label_w / 2.).clamp(from + 6., (to - label_w - 6.).max(from + 6.));
             let ly = (top + bottom - SMALL_LINE) / 2.;
-            let node: AnyElement =
-                if let (Some(subj), Some(on_artist)) = (lead, self.on_artist.clone()) {
-                    div()
-                        .id(("river-layer-artist", band))
-                        .opacity(shown)
-                        .px(px(4.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0x0000_0028)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_artist(&subj, window, cx);
-                        })
-                        .child(label)
-                        .into_any_element()
-                } else {
-                    faded(label, shown).into_any_element()
-                };
-            out.push(Placed::new(lx, ly, node));
+            let node: AnyElement = if let Some(subj) = lead.filter(|_| self.on_artist.is_some()) {
+                let hit = Bounds::new(
+                    origin + point(px(lx - 4.), px(ly - 2.)),
+                    size(px(label_w + 8.), px(SMALL_LINE + 4.)),
+                );
+                hits.push((hit, subj));
+                div()
+                    .id(("river-layer-artist", band))
+                    .opacity(shown)
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0x0000_0028)))
+                    .child(label)
+                    .into_any_element()
+            } else {
+                faded(label, shown).into_any_element()
+            };
+            out.push(Placed::new(lx - 4., ly, node));
         }
-        out
+        (out, hits)
     }
 }
 
@@ -606,6 +613,7 @@ pub(crate) struct Laid {
     lines: Vec<(Bounds<Pixels>, Rgba)>,
     column_words: Vec<Placed>,
     axis_words: Vec<Placed>,
+    artist_hits: Vec<(Bounds<Pixels>, HistorySubjectRef)>,
     hitbox: Hitbox,
     axis_hitbox: Hitbox,
 }
@@ -674,7 +682,7 @@ impl Element for River {
                 1.,
             );
         }
-        let mut column_words = self.names(&poured, &spread, window);
+        let (mut column_words, artist_hits) = self.names(&poured, &spread, bounds.origin, window);
         column_words.extend(self.months(&spread, window));
         let mut axis_words = self.years(&spread, window);
         let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
@@ -687,6 +695,7 @@ impl Element for River {
             spread,
             column_words,
             axis_words,
+            artist_hits,
             hitbox,
             axis_hitbox,
         }
@@ -796,31 +805,44 @@ impl Element for River {
             what.paint(window, cx);
         }
 
-        if let Some(on_pick) = self.on_pick.clone() {
+        let artist_hits = laid.artist_hits.clone();
+        if self.on_pick.is_some() || self.on_artist.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, &laid.hitbox);
+            let on_pick = self.on_pick.clone();
+            let on_artist = self.on_artist.clone();
+            let hits = artist_hits.clone();
             let (hitbox, axis_hitbox, spread) =
                 (laid.hitbox.clone(), laid.axis_hitbox.clone(), laid.spread);
             let open_col = (self.open > 0.85).then_some(self.column.round() as usize);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && (hitbox.is_hovered(window)
-                        || (open_col.is_some() && axis_hitbox.is_hovered(window)))
-                {
-                    let x = f32::from(event.position.x - axis_hitbox.bounds.left());
-                    let col = spread.column_at(x);
-                    let month = open_col
-                        .filter(|&open| open == col)
-                        .and_then(|open| spread.step_in_column(open, x));
-                    on_pick(
-                        &RiverPick {
-                            year_idx: col,
-                            month,
-                        },
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    if let Some(on_artist) = &on_artist
+                        && let Some((_, subj)) =
+                            hits.iter().find(|(b, _)| b.contains(&event.position))
+                    {
+                        on_artist(subj, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(on_pick) = &on_pick
+                        && (hitbox.is_hovered(window)
+                            || (open_col.is_some() && axis_hitbox.is_hovered(window)))
+                    {
+                        let x = f32::from(event.position.x - axis_hitbox.bounds.left());
+                        let col = spread.column_at(x);
+                        let month = open_col
+                            .filter(|&open| open == col)
+                            .and_then(|open| spread.step_in_column(open, x));
+                        on_pick(
+                            &RiverPick {
+                                year_idx: col,
+                                month,
+                            },
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
                 }
             });
         }
@@ -837,7 +859,8 @@ impl Element for River {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let next = if axis_hitbox.is_hovered(window) {
+                let over_artist = artist_hits.iter().any(|(b, _)| b.contains(&event.position));
+                let next = if !over_artist && axis_hitbox.is_hovered(window) {
                     let x = f32::from(event.position.x - axis_hitbox.bounds.left());
                     let year_idx = spread.column_at(x);
                     let month = open_col

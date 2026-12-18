@@ -9,6 +9,7 @@ use gpui::{
     Window, div, img, linear_color_stop, linear_gradient, px,
 };
 use ritornel_contract::Id;
+use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{
     CalendarStream, CohortShare, FULL_MONTHS, MonthSummary, SHORT_MONTHS, Waters, YearSummary,
@@ -1030,6 +1031,121 @@ pub(super) fn thumb(
         .when(!has_picture, |box_el| {
             box_el.child(icon(placeholder, size * 0.42, theme::faint()))
         })
+}
+
+/// Shared "Jump to date" / "Jump to year" header trigger button.
+pub(super) fn jump_date_button(
+    id: &'static str,
+    v20: bool,
+    waters: &Waters,
+    jump_open: bool,
+    cx: &mut Context<HistoryPage>,
+) -> gpui::Stateful<Div> {
+    let label = if v20 { "Jump to date" } else { "Jump to year" };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex_none()
+        .h(px(theme::control::POP_UP))
+        .px(px(theme::space::LG))
+        .rounded(px(theme::radius::MD))
+        .bg(if jump_open {
+            Rgba {
+                a: 0.2,
+                ..waters.lit
+            }
+        } else {
+            theme::fill()
+        })
+        .hover(theme::hovered_on_fill)
+        .active(theme::pressed)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(theme::space::SM))
+        .keyboard_disclosure(label, jump_open, theme::focus_ring())
+        .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
+        .child(icon("calendar", 14., waters.lit))
+        .child(
+            div()
+                .text_size(px(theme::text::CONTROL))
+                .font_weight(theme::text::WEIGHT_MEDIUM)
+                .text_color(theme::ink())
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(icon("chevron", 12., theme::dim()))
+}
+
+/// Shared pinned top bar used by Listening in context, Subject, and Directory views.
+pub(super) fn pinned_back_bar(
+    (bar_id, back_id, jump_id): (&'static str, &'static str, &'static str),
+    back_label: String,
+    on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    trailing: Option<AnyElement>,
+    waters: &Waters,
+    (height, width, gutter, jump_open): (f32, f32, f32, bool),
+    cx: &mut Context<HistoryPage>,
+) -> gpui::Stateful<Div> {
+    let bg = theme::bg();
+    let wash = linear_gradient(
+        180.,
+        linear_color_stop(waters.wash_top, 0.),
+        linear_color_stop(bg, 1.),
+    );
+    div()
+        .id(bar_id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(width))
+        .h(px(height))
+        .px(px(gutter))
+        .bg(wash)
+        .block_mouse_except_scroll()
+        .border_b_1()
+        .border_color(theme::line())
+        .flex()
+        .items_center()
+        .gap(px(theme::space::MD))
+        .child(
+            div()
+                .id(back_id)
+                .debug_selector(move || back_id.to_owned())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::XXS))
+                .px(px(theme::space::SM))
+                .ml(px(-theme::space::SM))
+                .h(px(28.))
+                .rounded(px(theme::radius::SM))
+                .cursor_pointer()
+                .hover(theme::hovered)
+                .active(theme::pressed)
+                .on_click(on_back)
+                .child(icon("back", 12., waters.lit))
+                .child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .font_weight(theme::text::WEIGHT_MEDIUM)
+                        .text_color(waters.lit)
+                        .child(back_label),
+                ),
+        )
+        .child(div().flex_1())
+        .children(trailing)
+        .child(jump_date_button(jump_id, true, waters, jump_open, cx))
+}
+
+/// Shared muted loading / status message padded to the page gutter.
+pub(super) fn loading_notice(gutter: f32, msg: impl Into<gpui::SharedString>) -> Div {
+    div().px(px(gutter)).pt(px(36.)).child(
+        div()
+            .text_size(px(theme::text::BODY))
+            .text_color(theme::dim())
+            .child(msg.into()),
+    )
 }
 
 pub(super) fn mini_sparkline(

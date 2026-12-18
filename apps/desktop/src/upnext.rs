@@ -119,9 +119,19 @@ pub(crate) struct Rail(pub f32);
 
 impl gpui::Global for Rail {}
 
+/// Width covered on the right when Up next overlays a narrow window.
+pub(crate) struct Overlay(pub f32);
+
+impl gpui::Global for Overlay {}
+
 /// How much narrower the page is laid out for Up next's card.
 pub(crate) fn rail(cx: &gpui::App) -> f32 {
     cx.try_global::<Rail>().map_or(0., |rail| rail.0)
+}
+
+/// Right-edge inset covered when Up next overlays a narrow window.
+pub(crate) fn overlay_inset(cx: &gpui::App) -> f32 {
+    cx.try_global::<Overlay>().map_or(0., |overlay| overlay.0)
 }
 
 /// Right-edge inset that keeps overlay scrollbars clear of the docked card.

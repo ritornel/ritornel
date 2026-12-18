@@ -544,6 +544,8 @@ impl Shell {
             || (matches!(self.pages.current(), Page::Library { .. })
                 && self.wall.read(cx).filter_typing(window, cx))
             || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
+            || (matches!(self.pages.current(), Page::History(_))
+                && self.history.read(cx).in_text_field(window, cx))
     }
 
     fn window_key(
@@ -2155,6 +2157,14 @@ impl Render for Shell {
         let rail = if self.pushed(cx) { upnext::RAIL } else { 0. };
         if upnext::rail(cx) != rail {
             cx.set_global(upnext::Rail(rail));
+        }
+        let overlay = if self.player.read(cx).open && rail == 0. {
+            upnext::WIDTH + upnext::RIGHT
+        } else {
+            0.
+        };
+        if upnext::overlay_inset(cx) != overlay {
+            cx.set_global(upnext::Overlay(overlay));
         }
         let still = crate::platform::reduce_motion();
         cx.set_reduce_motion(still);

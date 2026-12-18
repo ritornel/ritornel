@@ -3,17 +3,16 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba,
-    StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px,
+    StatefulInteractiveElement, Styled, div, px, rgb,
 };
 use ritornel_contract::{AlbumTile, HistoryPlay, Id, PlayCursor, PlayId, TrackId};
-use ritornel_ui::InteractiveExt as _;
 
 use super::flow::Waters;
 use super::route::{
     HistoryPeriod, HistorySubjectRef, compute_artist_run, format_clock_from_play, format_full_date,
     parse_ymd,
 };
-use super::views::{split_columns, thumb, two_columns};
+use super::views::{loading_notice, pinned_back_bar, split_columns, thumb, two_columns};
 use super::{HistoryEvent, HistoryPage};
 use crate::icons::icon;
 use crate::library_header::DISPLAY_FONT;
@@ -30,10 +29,13 @@ pub(super) struct ContextRead {
     pub older: Option<PlayCursor>,
     pub newer: Option<PlayCursor>,
     pub loading: bool,
+    pub failed: bool,
+    pub needs_center: bool,
     pub loading_older: bool,
     pub loading_newer: bool,
     pub focal_art: Option<Id>,
     pub focal_album_tile: Option<AlbumTile>,
+    pub focal_artist_ref: Option<HistorySubjectRef>,
 }
 
 impl ContextRead {
@@ -44,10 +46,13 @@ impl ContextRead {
             older: None,
             newer: None,
             loading: true,
+            failed: false,
+            needs_center: true,
             loading_older: false,
             loading_newer: false,
             focal_art: None,
             focal_album_tile: None,
+            focal_artist_ref: None,
         }
     }
 
@@ -64,12 +69,17 @@ impl ContextRead {
         Some(HistoryPeriod::Day(y, m, d))
     }
 
-    /// Estimates the scroll offset in the timeline that places the focal row near the top third.
-    pub(super) fn focal_scroll_y(&self) -> f32 {
+    /// Estimates the scroll offset placing the focal play near the top third of the viewport.
+    pub(super) fn focal_scroll_y(&self, wide: bool, viewport: f32) -> f32 {
         let Some(focal_idx) = self.focal_index() else {
             return 0.;
         };
         let mut y = theme::space::XXL + theme::control::REGULAR + theme::space::LG;
+        if !wide {
+            let art_size = (viewport - 340.).clamp(96., 184.);
+            // Stacked layout places summary card + gap above the timeline.
+            y += art_size + 236. + 32.;
+        }
         let mut prev_date: Option<&str> = None;
         let mut prev_ms: Option<i64> = None;
         for (idx, hp) in self.plays.iter().enumerate() {
@@ -88,7 +98,7 @@ impl ContextRead {
             prev_date = cur_date;
             prev_ms = hp.play.played_at_ms;
         }
-        (y - 120.).max(0.)
+        (y - (viewport * 0.24).clamp(72., 132.)).max(0.)
     }
 }
 
@@ -104,117 +114,37 @@ pub(super) fn render_context_header(
     let day_period = read
         .and_then(ContextRead::focal_day)
         .unwrap_or(fallback_period);
-    let back_label = day_period.short_label();
-    let bg = theme::bg();
-    let wash = linear_gradient(
-        180.,
-        linear_color_stop(waters.wash_top, 0.),
-        linear_color_stop(bg, 1.),
-    );
-
-    div()
-        .id("history-context-header")
-        .absolute()
-        .top_0()
-        .left_0()
-        .w(px(width))
-        .h(px(CONTEXT_HEADER_H))
-        .px(px(gutter))
-        .bg(wash)
-        .block_mouse_except_scroll()
-        .border_b_1()
-        .border_color(theme::line())
-        .flex()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .child(
-            div()
-                .id("context-back-day")
-                .debug_selector(|| "context-back-day".into())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::XXS))
-                .px(px(theme::space::SM))
-                .ml(px(-theme::space::SM))
-                .h(px(28.))
-                .rounded(px(theme::radius::SM))
-                .cursor_pointer()
-                .hover(theme::hovered)
-                .active(theme::pressed)
-                .on_click(cx.listener(move |page, _, _, cx| page.choose_period(day_period, cx)))
-                .child(icon("back", 12., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(waters.lit)
-                        .child(back_label),
-                ),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .text_size(px(theme::text::LABEL))
-                .font_weight(theme::text::WEIGHT_MEDIUM)
-                .text_color(theme::dim())
-                .child("Listening in context"),
-        )
-        .child(
-            div()
-                .id("context-date-jump")
-                .debug_selector(|| "context-date-jump".into())
-                .flex_none()
-                .h(px(theme::control::POP_UP))
-                .px(px(theme::space::LG))
-                .rounded(px(theme::radius::MD))
-                .bg(if jump_open {
-                    Rgba {
-                        a: 0.2,
-                        ..waters.lit
-                    }
-                } else {
-                    theme::fill()
-                })
-                .hover(theme::hovered_on_fill)
-                .active(theme::pressed)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::SM))
-                .keyboard_disclosure("Jump to date", jump_open, theme::focus_ring())
-                .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
-                .child(icon("calendar", 14., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(theme::ink())
-                        .whitespace_nowrap()
-                        .child("Jump to date"),
-                )
-                .child(icon("chevron", 12., theme::dim())),
-        )
+    let label = div()
+        .text_size(px(theme::text::LABEL))
+        .font_weight(theme::text::WEIGHT_MEDIUM)
+        .text_color(theme::dim())
+        .child("Listening in context")
+        .into_any_element();
+    pinned_back_bar(
+        (
+            "history-context-header",
+            "context-back-day",
+            "context-date-jump",
+        ),
+        day_period.short_label(),
+        cx.listener(move |page, _, _, cx| page.choose_period(day_period, cx)),
+        Some(label),
+        waters,
+        (CONTEXT_HEADER_H, width, gutter, jump_open),
+        cx,
+    )
 }
 
 /// Renders Listening in context: pinned left focal card on wide windows + scrollable timeline.
 pub(super) fn render_play_context(
     page: &mut HistoryPage,
     waters: &Waters,
-    (content, gutter): (f32, f32),
+    (content, gutter, viewport): (f32, f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> (Option<AnyElement>, Div) {
     let loading = page.context_read.as_ref().is_none_or(|r| r.loading);
     if loading {
-        return (
-            None,
-            div().px(px(gutter)).pt(px(36.)).child(
-                div()
-                    .text_size(px(theme::text::BODY))
-                    .text_color(theme::dim())
-                    .child("Loading listening context…"),
-            ),
-        );
+        return (None, loading_notice(gutter, "Loading listening context…"));
     }
 
     let HistoryPage {
@@ -226,28 +156,46 @@ pub(super) fn render_play_context(
         return (None, div());
     };
 
+    if read.failed {
+        return (
+            None,
+            loading_notice(
+                gutter,
+                "Couldn't load listening context. Try again when connected.",
+            ),
+        );
+    }
+
     let Some(focal_idx) = read.focal_index() else {
         return (
             None,
-            div().px(px(gutter)).pt(px(36.)).child(
-                div()
-                    .text_size(px(theme::text::BODY))
-                    .text_color(theme::dim())
-                    .child("This play is no longer in the history."),
-            ),
+            loading_notice(gutter, "This play is no longer in the history."),
         );
     };
 
     let (two, left_w, right_w) = split_columns(content, 0.32);
     let run = compute_artist_run(&read.plays, focal_idx);
-    let summary_col = render_summary_col(read, focal_idx, &run, thumbs, waters, left_w, cx);
+    let summary_col = render_summary_col(
+        read,
+        focal_idx,
+        &run,
+        thumbs,
+        waters,
+        (left_w, viewport),
+        cx,
+    );
     let timeline_col = render_timeline_col(read, focal_idx, &run, waters, right_w, cx);
 
     if two {
+        let top_pad = if viewport < 520. {
+            theme::space::MD
+        } else {
+            theme::space::XXL
+        };
         let pinned = div()
             .id("context-pinned-aside")
             .absolute()
-            .top(px(CONTEXT_HEADER_H + theme::space::XXL))
+            .top(px(CONTEXT_HEADER_H + top_pad))
             .left(px(gutter))
             .w(px(left_w))
             .block_mouse_except_scroll()
@@ -256,7 +204,7 @@ pub(super) fn render_play_context(
         let body = div()
             .pl(px(gutter + left_w + 36.))
             .pr(px(gutter))
-            .pt(px(theme::space::XXL))
+            .pt(px(top_pad))
             .child(timeline_col);
         (Some(pinned), body)
     } else {
@@ -276,7 +224,7 @@ fn render_summary_col(
     run: &std::ops::Range<usize>,
     thumbs: &mut crate::covers::ImageCache,
     waters: &Waters,
-    width: f32,
+    (width, viewport): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let Some(focal) = read.plays.get(focal_idx) else {
@@ -331,7 +279,10 @@ fn render_summary_col(
     let avail_count = available_ids.len();
     let unavailable = run_len.saturating_sub(avail_count);
 
-    let art_size = width.clamp(120., 184.);
+    let compact_v = viewport < 520.;
+    let art_size = width
+        .min((viewport - 300.).clamp(88., 184.))
+        .clamp(88., 184.);
     let artwork = thumb(
         thumbs,
         read.focal_art,
@@ -339,6 +290,11 @@ fn render_summary_col(
         theme::radius::CARD_SM,
         "disc",
     );
+    let replay_fg = if theme::dark() {
+        theme::on_media::dark()
+    } else {
+        rgb(0x00ff_ffff)
+    };
 
     let replay_row: AnyElement = if avail_count > 0 {
         let btn_label = if run_len <= 1 {
@@ -371,12 +327,12 @@ fn render_summary_col(
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(HistoryEvent::PlayTracks(ids.clone()));
                     }))
-                    .child(icon("play", 13., theme::on_media::dark()))
+                    .child(icon("play", 13., replay_fg))
                     .child(
                         div()
                             .text_size(px(theme::text::CONTROL))
                             .font_weight(theme::text::WEIGHT_SEMIBOLD)
-                            .text_color(theme::on_media::dark())
+                            .text_color(replay_fg)
                             .child(btn_label),
                     ),
             )
@@ -431,23 +387,17 @@ fn render_summary_col(
         format!("{focal_clock} · {album}")
     };
 
-    let artist_subj = focal
-        .play
-        .track
-        .artist
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|name| HistorySubjectRef::Artist {
-            key: Some(name.to_owned()),
-            name: name.to_owned(),
-            artist_id: None,
-        });
+    let artist_subj = read.focal_artist_ref.clone();
 
     div()
         .w(px(width))
         .flex()
         .flex_col()
-        .gap(px(theme::space::LG))
+        .gap(px(if compact_v {
+            theme::space::MD
+        } else {
+            theme::space::LG
+        }))
         .child(artwork)
         .child(
             div()

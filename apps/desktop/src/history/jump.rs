@@ -155,23 +155,33 @@ pub(super) fn date_jump_popover(
         anchor_top,
     } = state;
     let effective_mode = if v20 { mode } else { JumpMode::Year };
-    let card_w = 336f32.min((width - 2. * gutter).max(240.));
-    let top_y = anchor_top.clamp(50., (viewport - 220.).max(50.));
-    let card_left = if anchor_left {
-        gutter
+    let upnext_w = crate::upnext::overlay_inset(cx);
+    let avail_right = if upnext_w > 0. {
+        (width - upnext_w).max(240. + gutter)
     } else {
-        (width - gutter - card_w).max(gutter)
+        width
+    };
+    let card_w = 336f32.min((avail_right - 2. * gutter).max(240.));
+    let card_left = if anchor_left {
+        gutter.min((avail_right - card_w - 12.).max(12.))
+    } else {
+        (avail_right - gutter - card_w).max(12.)
     };
     let has_all_btn = !current.is_lifetime();
-    let chrome_h = 72.
-        + if v20 { 36. } else { 0. }
-        + if has_all_btn { 40. } else { 0. }
-        + if matched.is_some() && !query.is_empty() {
-            40.
-        } else {
-            0.
-        };
-    let grid_max_h = (viewport - top_y - chrome_h - 16.).max(88.);
+    let has_matched = matched.is_some() && !query.is_empty();
+    let chrome_h = 84.
+        + if v20 { 42. } else { 0. }
+        + if has_all_btn { 44. } else { 0. }
+        + if has_matched { 44. } else { 0. };
+    let desired_body_h = match effective_mode {
+        JumpMode::Year => 220.,
+        JumpMode::Month => 182.,
+        JumpMode::Day => 240.,
+    };
+    let top_y = anchor_top
+        .min((viewport - (chrome_h + desired_body_h) - 12.).max(12.))
+        .clamp(12., (viewport - chrome_h - 96.).max(12.));
+    let grid_max_h = (viewport - top_y - chrome_h - 12.).max(88.);
     let lit_bg = Rgba {
         a: if theme::dark() { 0.18 } else { 0.13 },
         ..waters.lit
@@ -270,13 +280,12 @@ pub(super) fn date_jump_popover(
             &pal,
             cx,
         ),
-        JumpMode::Month => render_month_grid(cal, current, browse_year, &pal, cx),
+        JumpMode::Month => render_month_grid(cal, current, browse_year, grid_max_h, &pal, cx),
         JumpMode::Day => render_day_grid(
             cal,
             current,
             (browse_year, browse_month),
-            day_counts,
-            day_loading,
+            (day_counts, day_loading, grid_max_h),
             &pal,
             cx,
         ),
@@ -494,10 +503,12 @@ fn render_month_grid(
     cal: &CalendarStream,
     current: HistoryPeriod,
     year: i32,
+    max_h: f32,
     pal: &GridPalette<'_>,
     cx: &mut Context<HistoryPage>,
 ) -> AnyElement {
     let (lit_bg, cell_rest, waters) = (pal.lit_bg, pal.cell_rest, pal.waters);
+    let cell_h = if max_h < 176. { 34. } else { 40. };
     let can_prev = year > cal.first_year;
     let can_next = year < cal.last_year;
     let nav = stepper_row(
@@ -527,7 +538,7 @@ fn render_month_grid(
                     .debug_selector(move || format!("jump-month-{year}-{month:02}"))
                     .flex_1()
                     .min_w_0()
-                    .h(px(40.))
+                    .h(px(cell_h))
                     .px(px(theme::space::SM))
                     .rounded(px(theme::radius::SM))
                     .flex()
@@ -586,6 +597,9 @@ fn render_month_grid(
         grid = grid.child(row);
     }
     div()
+        .id("jump-month-scroll")
+        .max_h(px(max_h))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(theme::space::MD))
@@ -598,12 +612,12 @@ fn render_day_grid(
     cal: &CalendarStream,
     current: HistoryPeriod,
     (year, month): (i32, u8),
-    day_counts: Option<&HashMap<u8, u64>>,
-    day_loading: bool,
+    (day_counts, day_loading, max_h): (Option<&HashMap<u8, u64>>, bool, f32),
     pal: &GridPalette<'_>,
     cx: &mut Context<HistoryPage>,
 ) -> AnyElement {
     let (lit_bg, cell_rest, waters) = (pal.lit_bg, pal.cell_rest, pal.waters);
+    let cell_h = if max_h < 224. { 23. } else { 29. };
     let can_prev = year > cal.first_year || month > 1;
     let can_next = year < cal.last_year || month < 12;
     let nav = stepper_row(
@@ -633,14 +647,14 @@ fn render_day_grid(
         .and_then(|map| map.values().copied().max())
         .unwrap_or(0);
 
-    let mut weeks = div().flex().flex_col().gap(px(4.));
+    let mut weeks = div().flex().flex_col().gap(px(3.));
     let mut day_num: u8 = 1;
     let mut slot: usize = 0;
     while day_num <= total_days {
         let mut week = div().flex().gap(px(4.));
         for col in 0..7 {
             if (slot == 0 && col < first_dow) || day_num > total_days {
-                week = week.child(div().flex_1().h(px(30.)));
+                week = week.child(div().flex_1().h(px(cell_h)));
             } else {
                 let d = day_num;
                 day_num += 1;
@@ -662,7 +676,7 @@ fn render_day_grid(
                         .id(("jump-day", usize::from(d)))
                         .debug_selector(move || format!("jump-day-{year}-{month:02}-{d:02}"))
                         .flex_1()
-                        .h(px(30.))
+                        .h(px(cell_h))
                         .rounded(px(theme::radius::SM))
                         .flex()
                         .items_center()
@@ -711,6 +725,9 @@ fn render_day_grid(
     }
 
     div()
+        .id("jump-day-scroll")
+        .max_h(px(max_h))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(theme::space::SM))

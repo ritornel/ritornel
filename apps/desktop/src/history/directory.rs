@@ -6,17 +6,19 @@ use std::collections::HashMap;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Rgba, StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px,
+    Rgba, StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
     AlbumTile, ArtistId, HeardAlbum, HeardArtist, HeardOrder, HeardSong, Id, ReleaseGroupId,
 };
-use ritornel_ui::InteractiveExt as _;
 
 use super::HistoryPage;
 use super::flow::Waters;
 use super::route::{DirectoryKind, HistoryPeriod, HistorySubjectRef};
-use super::views::{lined_row, play_count_column, row_inner, thumb, trailing_chevron};
+use super::views::{
+    lined_row, loading_notice, pinned_back_bar, play_count_column, row_inner, thumb,
+    trailing_chevron,
+};
 use crate::icons::icon;
 use crate::input::Field;
 use crate::library_header::DISPLAY_FONT;
@@ -56,7 +58,9 @@ pub(super) struct DirectoryRead {
     pub items: DirectoryItems,
     pub total: u64,
     pub loading: bool,
+    pub failed: bool,
     pub loading_more: bool,
+    pub searching_all: bool,
     pub artist_art: HashMap<ArtistId, Id>,
     pub album_tiles: HashMap<ReleaseGroupId, AlbumTile>,
 }
@@ -67,7 +71,9 @@ impl DirectoryRead {
             items: DirectoryItems::empty(kind),
             total: 0,
             loading: true,
+            failed: false,
             loading_more: false,
+            searching_all: false,
             artist_art: HashMap::new(),
             album_tiles: HashMap::new(),
         }
@@ -91,90 +97,15 @@ pub(super) fn render_directory_header(
         None if period.is_lifetime() => "History".to_owned(),
         None => period.short_label(),
     };
-    let bg = theme::bg();
-    let wash = linear_gradient(
-        180.,
-        linear_color_stop(waters.wash_top, 0.),
-        linear_color_stop(bg, 1.),
-    );
-
-    div()
-        .id("history-dir-header")
-        .absolute()
-        .top_0()
-        .left_0()
-        .w(px(width))
-        .h(px(DIR_BAR_H))
-        .px(px(gutter))
-        .bg(wash)
-        .block_mouse_except_scroll()
-        .border_b_1()
-        .border_color(theme::line())
-        .flex()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .child(
-            div()
-                .id("dir-back-origin")
-                .debug_selector(|| "dir-back-origin".into())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::XXS))
-                .px(px(theme::space::SM))
-                .ml(px(-theme::space::SM))
-                .h(px(28.))
-                .rounded(px(theme::radius::SM))
-                .cursor_pointer()
-                .hover(theme::hovered)
-                .active(theme::pressed)
-                .on_click(cx.listener(|page, _, _, cx| page.close_directory(cx)))
-                .child(icon("back", 12., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(waters.lit)
-                        .whitespace_nowrap()
-                        .child(back_label),
-                ),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .id("dir-date-jump")
-                .debug_selector(|| "dir-date-jump".into())
-                .flex_none()
-                .h(px(theme::control::POP_UP))
-                .px(px(theme::space::LG))
-                .rounded(px(theme::radius::MD))
-                .bg(if jump_open {
-                    Rgba {
-                        a: 0.2,
-                        ..waters.lit
-                    }
-                } else {
-                    theme::fill()
-                })
-                .hover(theme::hovered_on_fill)
-                .active(theme::pressed)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::SM))
-                .keyboard_disclosure("Jump to date", jump_open, theme::focus_ring())
-                .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
-                .child(icon("calendar", 14., waters.lit))
-                .child(
-                    div()
-                        .text_size(px(theme::text::CONTROL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(theme::ink())
-                        .whitespace_nowrap()
-                        .child("Jump to date"),
-                )
-                .child(icon("chevron", 12., theme::dim())),
-        )
+    pinned_back_bar(
+        ("history-dir-header", "dir-back-origin", "dir-date-jump"),
+        back_label,
+        cx.listener(|page, _, _, cx| page.close_directory(cx)),
+        None,
+        waters,
+        (DIR_BAR_H, width, gutter, jump_open),
+        cx,
+    )
 }
 
 /// Renders the searchable, sortable directory body.
@@ -185,32 +116,36 @@ pub(super) fn render_directory(
     (content, gutter): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
-    let scope_label = match &page.subject {
-        Some(subj) if !page.period.is_lifetime() => {
-            format!("{} · {}", subj.title(), page.period.short_label())
-        }
-        Some(subj) => subj.title().to_owned(),
-        None if page.period.is_lifetime() => "All years".to_owned(),
-        None => page.period.short_label(),
-    };
     let is_day = matches!(page.period, HistoryPeriod::Day(..));
     let dir_field = page.dir_field.clone();
 
-    let Some((total, loaded, loading, loading_more)) = page.dir_read.as_ref().map(|r| {
-        (
-            r.total.max(r.items.len() as u64),
-            r.items.len(),
-            r.loading,
-            r.loading_more,
-        )
-    }) else {
-        return div().px(px(gutter)).pt(px(36.)).child(
-            div()
-                .text_size(px(theme::text::BODY))
-                .text_color(theme::dim())
-                .child(format!("Loading {}…", kind.title().to_ascii_lowercase())),
+    let Some((total, loaded, loading, failed, loading_more, searching_all)) =
+        page.dir_read.as_ref().map(|r| {
+            (
+                r.total.max(r.items.len() as u64),
+                r.items.len(),
+                r.loading,
+                r.failed,
+                r.loading_more,
+                r.searching_all,
+            )
+        })
+    else {
+        return loading_notice(
+            gutter,
+            format!("Loading {}…", kind.title().to_ascii_lowercase()),
         );
     };
+
+    if failed && loaded == 0 {
+        return loading_notice(
+            gutter,
+            format!(
+                "Couldn't load {}. Try again when connected.",
+                kind.title().to_ascii_lowercase()
+            ),
+        );
+    }
 
     let needle = query.trim().to_ascii_lowercase();
 
@@ -228,11 +163,26 @@ pub(super) fn render_directory(
     };
 
     let count_caption = if !needle.is_empty() {
-        format!(
-            "{} of {}",
-            thousands(match_count as u64),
-            plural(total, kind.singular())
-        )
+        if searching_all {
+            format!(
+                "Searching… ({} of {})",
+                thousands(loaded as u64),
+                plural(total, kind.singular())
+            )
+        } else if (loaded as u64) < total {
+            format!(
+                "{} in first {} of {}",
+                thousands(match_count as u64),
+                thousands(loaded as u64),
+                plural(total, kind.singular())
+            )
+        } else {
+            format!(
+                "{} of {}",
+                thousands(match_count as u64),
+                plural(total, kind.singular())
+            )
+        }
     } else if total > 0 {
         plural(total, kind.singular())
     } else {
@@ -243,12 +193,14 @@ pub(super) fn render_directory(
 
     let more_btn = (!loading && (loaded as u64) < total).then(|| {
         let remaining = total.saturating_sub(loaded as u64);
-        let label = if loading_more {
+        let label = if loading_more || searching_all {
             "Loading more…".to_owned()
+        } else if !needle.is_empty() {
+            format!("Search more ({} remaining)", thousands(remaining))
         } else {
             format!("Load more ({} remaining)", thousands(remaining))
         };
-        let enabled = !loading_more;
+        let enabled = !loading_more && !searching_all;
         div()
             .id("dir-load-more")
             .debug_selector(|| "dir-load-more".into())
@@ -284,40 +236,27 @@ pub(super) fn render_directory(
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(theme::space::XXS))
+                .items_baseline()
+                .justify_between()
+                .gap(px(theme::space::MD))
                 .child(
                     div()
-                        .text_size(px(theme::text::LABEL))
-                        .font_weight(theme::text::WEIGHT_MEDIUM)
-                        .text_color(theme::dim())
-                        .child(scope_label),
+                        .font_family(DISPLAY_FONT)
+                        .text_size(px(36.))
+                        .line_height(px(40.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::ink())
+                        .child(kind.title()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .gap(px(theme::space::MD))
-                        .child(
-                            div()
-                                .font_family(DISPLAY_FONT)
-                                .text_size(px(36.))
-                                .line_height(px(40.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::ink())
-                                .child(kind.title()),
-                        )
-                        .when(!count_caption.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(theme::text::BODY))
-                                    .font_features(crate::bar::tabular())
-                                    .text_color(theme::dim())
-                                    .child(count_caption),
-                            )
-                        }),
-                ),
+                .when(!count_caption.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(theme::text::BODY))
+                            .font_features(crate::bar::tabular())
+                            .text_color(theme::dim())
+                            .child(count_caption),
+                    )
+                }),
         )
         .child(toolbar)
         .child(rows_el)
