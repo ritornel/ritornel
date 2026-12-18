@@ -31,6 +31,91 @@ fn same_ref<T: Copy + Eq>(wanted: Option<Ref<T>>, held: Option<T>) -> bool {
     }
 }
 
+/// Whether `needle` already appears in `haystack` without splitting a word at
+/// either end, so both substring and short word-start searches already find it.
+fn contains_whole(haystack: &str, needle: &str) -> bool {
+    let left_word = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let right_word = needle
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before_ok = !left_word
+            || haystack
+                .get(..start)
+                .and_then(|before| before.chars().next_back())
+                .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = !right_word
+            || haystack
+                .get(start + needle.len()..)
+                .and_then(|after| after.chars().next())
+                .is_none_or(|c| !c.is_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
+/// Builds the folded `search_text.artist` value for each credit in
+/// `resolution`: the credit's historical display text followed on separate
+/// lines by each credited artist's distinct current display name (following
+/// artist merge successors) that is not already present as a whole name.
+fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
+    let fold = crate::list::fold::fold;
+    let artist_by_row: HashMap<i64, usize> = resolution
+        .artists
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.r.row().map(|row| (row.raw(), i)))
+        .collect();
+    let artist_successor: HashMap<i64, usize> = resolution
+        .successors
+        .iter()
+        .filter(|s| s.kind == Kind::Artist)
+        .filter_map(|s| {
+            let Ref::Row(row) = s.successor else {
+                return None;
+            };
+            let target = artist_by_row.get(&row.raw()).copied()?;
+            Some((s.entity.raw(), target))
+        })
+        .collect();
+    let artist_names: Vec<String> = resolution
+        .artists
+        .iter()
+        .map(|a| {
+            let current =
+                a.r.row()
+                    .and_then(|row| artist_successor.get(&row.raw()).copied())
+                    .and_then(|idx| resolution.artists.get(idx))
+                    .unwrap_or(a);
+            fold(&current.name)
+        })
+        .collect();
+
+    resolution
+        .credits
+        .iter()
+        .map(|credit| {
+            let mut text = fold(&credit.text);
+            let mut extras: Vec<&str> = Vec::new();
+            for &(artist_idx, _, _) in &credit.names {
+                let Some(name) = artist_names.get(artist_idx).map(String::as_str) else {
+                    continue;
+                };
+                if !name.is_empty() && !contains_whole(&text, name) && !extras.contains(&name) {
+                    extras.push(name);
+                }
+            }
+            for name in extras {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(name);
+            }
+            text
+        })
+        .collect()
+}
+
 /// Diff between a [`Resolution`] and [`Shown`].
 #[derive(Debug)]
 pub(crate) struct Plan {
@@ -229,6 +314,7 @@ impl Plan {
         let (mut appearances, mut app_tile_dirty, mut search) =
             (Vec::new(), Vec::new(), Vec::new());
         let fold = crate::list::fold::fold;
+        let credit_search = credit_search_artists(&resolution);
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
             if let Some(r) = o.r.row()
@@ -259,8 +345,8 @@ impl Plan {
             let text = (
                 fold(o.title.as_deref().unwrap_or_default()),
                 o.credit
-                    .and_then(|i| resolution.credits.get(i))
-                    .map(|c| fold(&c.text))
+                    .and_then(|i| credit_search.get(i))
+                    .cloned()
                     .unwrap_or_default(),
                 o.release
                     .and_then(|i| resolution.releases.get(i))
@@ -1370,4 +1456,26 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
     conn.execute("DELETE FROM artist_tile_shelf", [])?;
     conn.execute("DELETE FROM search_text", [])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_whole;
+
+    #[test]
+    fn contains_whole_respects_word_and_punctuation_boundaries() {
+        assert!(contains_whole("moss arcade", "moss arcade"));
+        assert!(contains_whole("orla finch; harbour strings", "orla finch"));
+        assert!(contains_whole(
+            "orla finch; harbour strings",
+            "harbour strings"
+        ));
+        assert!(contains_whole("elair lair", "lair"));
+        assert!(contains_whole("x!!!", "!!!"));
+        assert!(!contains_whole("eclair", "lair"));
+        assert!(!contains_whole("eclair", "ec"));
+        assert!(!contains_whole("aé", "é"));
+        assert!(contains_whole("é; b", "é"));
+        assert!(!contains_whole("日本語と英語", "英語"));
+    }
 }

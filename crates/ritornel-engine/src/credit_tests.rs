@@ -17,7 +17,7 @@ fn syncsafe(n: usize) -> [u8; 4] {
 /// An MP3 of the fixture's audio under an ID3v2 tag of this version, each
 /// frame's text after its encoding byte (Latin-1 in ID3v2.3, UTF-8 in
 /// ID3v2.4), values apart by NUL.
-fn mp3(version: u8, frames: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn mp3(version: u8, frames: &[(&str, &str)]) -> Vec<u8> {
     let mut body = Vec::new();
     for (id, text) in frames {
         let size = text.len() + 1;
