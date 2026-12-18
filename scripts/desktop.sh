@@ -5,7 +5,7 @@
 #
 #   scripts/desktop.sh check          check formatting, run clippy with
 #                                          warnings denied, run the tests,
-#                                          verify the macOS app icon on Darwin,
+#                                          verify the macOS app icon,
 #                                          and check that the patched GPUI
 #                                          backend is used
 #   scripts/desktop.sh release        build the desktop app in release
@@ -154,9 +154,7 @@ case "${1:-}" in
         bash "$root/scripts/tests/hidden-display.sh"
         bash "$root/scripts/tests/install.sh"
         python3 "$root/scripts/tests/macos-icon.py"
-        if [[ $system == Darwin ]]; then
-            python3 "$root/scripts/macos-icon.py" check
-        fi
+        python3 "$root/scripts/macos-icon.py" check
         gpui fmt --all -- --check
         gpui clippy --locked --workspace --all-targets -- -D warnings
         gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings

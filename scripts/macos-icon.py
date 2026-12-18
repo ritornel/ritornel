@@ -8,31 +8,56 @@ Subcommands:
                                   bundle the committed AppIcon.icns fallback
                                   without CFBundleIconName when actool is
                                   unavailable or cannot compile .icon files.
-  check                           Verify Info.plist icon keys, compile
-                                  AppIcon.icon without warnings or errors when
-                                  actool is available, and confirm committed
-                                  AppIcon.icns matches actool's output. Fails
-                                  if actool is missing under CI.
-  update                          Recompile AppIcon.icon with actool and update
-                                  the committed apps/desktop/bundle/AppIcon.icns.
+  check                           Verify Info.plist icon keys, committed
+                                  AppIcon.icns structure, and the input digest
+                                  manifest (AppIcon.icns.sha256) on all
+                                  platforms. On macOS with actool, also compile
+                                  AppIcon.icon with no warnings or errors and
+                                  verify the compiled AppIcon.icns structurally.
+                                  Fails on macOS CI if actool is unavailable.
+  update                          Recompile AppIcon.icon with actool, update
+                                  apps/desktop/bundle/AppIcon.icns, and refresh
+                                  apps/desktop/bundle/AppIcon.icns.sha256.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any
 
 ICON_NAME = "AppIcon"
-ICON_DOC = Path("apps/desktop/bundle/AppIcon.icon")
-FALLBACK_ICNS = Path("apps/desktop/bundle/AppIcon.icns")
-INFO_PLIST = Path("apps/desktop/bundle/Info.plist")
+BUNDLE_DIR = Path("apps/desktop/bundle")
+ICON_DOC = BUNDLE_DIR / "AppIcon.icon"
+FALLBACK_ICNS = BUNDLE_DIR / "AppIcon.icns"
+DIGEST_FILE = BUNDLE_DIR / "AppIcon.icns.sha256"
+INFO_PLIST = BUNDLE_DIR / "Info.plist"
+
+ICNS_IMAGE_TAGS: dict[bytes, int] = {
+    b"ic04": 16,
+    b"ic05": 32,
+    b"ic07": 128,
+    b"ic08": 256,
+    b"ic09": 512,
+    b"ic10": 1024,
+    b"ic11": 32,
+    b"ic12": 64,
+    b"ic13": 256,
+    b"ic14": 512,
+}
+ICNS_METADATA_TAGS = frozenset({b"TOC ", b"icnV", b"info", b"name"})
+REQUIRED_ICNS_SIZES = frozenset({16, 32, 128, 256})
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
 class IconError(RuntimeError):
@@ -58,6 +83,28 @@ def find_actool() -> str | None:
     return path
 
 
+def read_actool_version() -> str:
+    """Return a concise actool version string for diagnostics."""
+    try:
+        res = subprocess.run(
+            ["xcrun", "actool", "--version", "--output-format", "xml1"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = plistlib.loads(res.stdout)
+            ver = data.get("com.apple.actool.version", {}) if isinstance(data, dict) else {}
+            short = ver.get("short-bundle-version")
+            build = ver.get("bundle-version")
+            if short and build:
+                return f"{short} ({build})"
+            if short:
+                return str(short)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        pass
+    return "unknown"
+
+
 def load_plist(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise IconError(f"missing plist: {path}")
@@ -69,6 +116,162 @@ def load_plist(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise IconError(f"plist root is not a dictionary: {path}")
     return data
+
+
+def _decode_icns_rle(buf: bytes) -> bytes:
+    """Decode Apple ICNS PackBits RLE payload (used by ic04 ARGB chunks)."""
+    out = bytearray()
+    i = 0
+    n = len(buf)
+    while i < n:
+        ctrl = buf[i]
+        i += 1
+        if ctrl & 0x80:
+            run_len = ctrl - 125
+            if i >= n:
+                raise IconError("truncated ICNS ARGB RLE run")
+            out.extend(bytes([buf[i]]) * run_len)
+            i += 1
+        else:
+            lit_len = ctrl + 1
+            if i + lit_len > n:
+                raise IconError("truncated ICNS ARGB RLE literal")
+            out.extend(buf[i : i + lit_len])
+            i += lit_len
+    return bytes(out)
+
+
+def _verify_png(payload: bytes, label: str) -> tuple[int, int]:
+    """Validate PNG signature, CRCs, IHDR, IEND, and IDAT decompression."""
+    if not payload.startswith(PNG_SIG):
+        raise IconError(f"{label}: invalid PNG signature")
+    pos = len(PNG_SIG)
+    width = height = bit_depth = color_type = None
+    idat = bytearray()
+    saw_iend = False
+    while pos + 12 <= len(payload):
+        length, ctype = struct.unpack(">I4s", payload[pos : pos + 8])
+        pos += 8
+        if pos + length + 4 > len(payload):
+            raise IconError(f"{label}: truncated PNG chunk {ctype!r}")
+        chunk_data = payload[pos : pos + length]
+        pos += length
+        (crc,) = struct.unpack(">I", payload[pos : pos + 4])
+        pos += 4
+        if (zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF) != crc:
+            raise IconError(f"{label}: bad PNG CRC in {ctype!r}")
+        if ctype == b"IHDR":
+            if length != 13:
+                raise IconError(f"{label}: invalid IHDR length {length}")
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+            if comp != 0 or filt != 0 or interlace not in (0, 1):
+                raise IconError(f"{label}: unsupported PNG header parameters")
+        elif ctype == b"IDAT":
+            idat.extend(chunk_data)
+        elif ctype == b"IEND":
+            saw_iend = True
+            break
+    if not saw_iend or not width or not height or color_type not in PNG_CHANNELS:
+        raise IconError(f"{label}: incomplete PNG image")
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error as exc:
+        raise IconError(f"{label}: corrupt PNG IDAT stream: {exc}") from exc
+    if interlace == 0:
+        row_bytes = (width * PNG_CHANNELS[color_type] * bit_depth + 7) // 8
+        expected_len = height * (1 + row_bytes)
+        if len(raw) != expected_len:
+            raise IconError(
+                f"{label}: decoded PNG byte length {len(raw)} != expected {expected_len}"
+            )
+    return width, height
+
+
+def verify_icns(data: bytes, label: str) -> list[str]:
+    """Structurally verify an ICNS file and return per-chunk summaries."""
+    if len(data) < 8:
+        raise IconError(f"{label}: file too short ({len(data)} bytes)")
+    magic, total = struct.unpack(">4sI", data[:8])
+    if magic != b"icns" or total != len(data):
+        raise IconError(f"{label}: invalid ICNS header (magic={magic!r}, declared={total}, actual={len(data)})")
+
+    pos = 8
+    found_sizes: set[int] = set()
+    summaries: list[str] = []
+    while pos < len(data):
+        if pos + 8 > len(data):
+            raise IconError(f"{label}: truncated ICNS chunk header at offset {pos}")
+        tag, size = struct.unpack(">4sI", data[pos : pos + 8])
+        if size < 8 or pos + size > len(data):
+            raise IconError(f"{label}: invalid chunk size {size} for {tag!r}")
+        payload = data[pos + 8 : pos + size]
+        pos += size
+
+        if tag in ICNS_METADATA_TAGS:
+            continue
+        if tag not in ICNS_IMAGE_TAGS:
+            raise IconError(f"{label}: unexpected ICNS chunk tag {tag!r}")
+
+        expected_px = ICNS_IMAGE_TAGS[tag]
+        tag_name = tag.decode("latin1")
+        if payload.startswith(PNG_SIG):
+            w, h = _verify_png(payload, f"{label}:{tag_name}")
+            if (w, h) != (expected_px, expected_px):
+                raise IconError(
+                    f"{label}:{tag_name}: PNG dimensions {w}x{h} != expected {expected_px}x{expected_px}"
+                )
+        elif payload.startswith(b"ARGB"):
+            decoded = _decode_icns_rle(payload[4:])
+            expected_bytes = expected_px * expected_px * 4
+            if len(decoded) != expected_bytes:
+                raise IconError(
+                    f"{label}:{tag_name}: ARGB decoded length {len(decoded)} != {expected_bytes}"
+                )
+        else:
+            raise IconError(f"{label}:{tag_name}: unsupported image encoding {payload[:4]!r}")
+
+        found_sizes.add(expected_px)
+        digest = hashlib.sha256(payload).hexdigest()[:8]
+        summaries.append(f"{tag_name}:{expected_px}={size}/{digest}")
+
+    missing = sorted(REQUIRED_ICNS_SIZES - found_sizes)
+    if missing:
+        raise IconError(f"{label}: missing required ICNS sizes {missing} (found {sorted(found_sizes)})")
+    return summaries
+
+
+def compute_digest_manifest(root: Path) -> str:
+    """Compute deterministic sha256sum manifest for AppIcon.icon inputs and AppIcon.icns."""
+    bundle_dir = root / BUNDLE_DIR
+    icon_doc = root / ICON_DOC
+    if not (icon_doc / "icon.json").is_file():
+        raise IconError(f"missing Icon Composer manifest: {icon_doc / 'icon.json'}")
+    fallback = root / FALLBACK_ICNS
+    if not fallback.is_file():
+        raise IconError(f"missing fallback icon: {fallback}")
+
+    files: list[Path] = [fallback]
+    for path in sorted(icon_doc.rglob("*")):
+        if path.name == ".DS_Store":
+            continue
+        if path.is_symlink():
+            raise IconError(f"unexpected symlink in {icon_doc}: {path}")
+        if path.is_file():
+            files.append(path)
+
+    assets_dir = icon_doc / "Assets"
+    if not any(assets_dir in p.parents for p in files):
+        raise IconError(f"no layer assets found under {assets_dir}")
+
+    entries: list[tuple[str, str]] = []
+    for path in files:
+        rel = path.relative_to(bundle_dir).as_posix()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append((rel, digest))
+    entries.sort(key=lambda item: item[0])
+    return "".join(f"{digest}  {rel}\n" for rel, digest in entries)
 
 
 def validate_template(root: Path, *, require_fallback: bool = True) -> str:
@@ -93,8 +296,7 @@ def validate_template(root: Path, *, require_fallback: bool = True) -> str:
         fallback = root / FALLBACK_ICNS
         if not fallback.is_file():
             raise IconError(f"missing fallback icon: {fallback}")
-        if fallback.read_bytes()[:4] != b"icns":
-            raise IconError(f"{fallback} is not a valid ICNS file")
+        verify_icns(fallback.read_bytes(), str(FALLBACK_ICNS))
 
     return target.strip()
 
@@ -248,13 +450,29 @@ def cmd_bundle(root: Path, bundle_dir: Path) -> None:
 
 def cmd_check(root: Path) -> None:
     min_deploy = validate_template(root)
-    if find_actool() is None:
-        if os.environ.get("CI"):
-            raise IconError("actool is unavailable on macOS CI; cannot verify AppIcon.icon")
-        print(
-            "actool unavailable; skipping AppIcon.icon compile and AppIcon.icns freshness check.",
-            file=sys.stderr,
+
+    digest_path = root / DIGEST_FILE
+    if not digest_path.is_file():
+        raise IconError(
+            f"missing icon digest manifest: {DIGEST_FILE}; "
+            "run 'python3 scripts/macos-icon.py update' on macOS to generate it"
         )
+    expected_manifest = compute_digest_manifest(root)
+    recorded_manifest = digest_path.read_text(encoding="utf-8")
+    if recorded_manifest != expected_manifest:
+        raise IconError(
+            f"{DIGEST_FILE} does not match {ICON_DOC} / {FALLBACK_ICNS}; "
+            "run 'python3 scripts/macos-icon.py update' on macOS to refresh AppIcon.icns and its digest"
+        )
+
+    if find_actool() is None:
+        if sys.platform == "darwin" and os.environ.get("CI"):
+            raise IconError("actool is unavailable on macOS CI; cannot verify AppIcon.icon")
+        if sys.platform == "darwin":
+            print(
+                "actool unavailable; verified digest and committed AppIcon.icns, skipping actool compile.",
+                file=sys.stderr,
+            )
         return
 
     with tempfile.TemporaryDirectory(prefix="ritornel-icon-check-") as tmp:
@@ -264,14 +482,16 @@ def cmd_check(root: Path) -> None:
             min_deploy,
             fail_on_warnings=True,
         )
-        expected = compiled_icns.read_bytes()
+        compiled_bytes = compiled_icns.read_bytes()
 
-    committed = (root / FALLBACK_ICNS).read_bytes()
-    if committed != expected:
-        raise IconError(
-            f"{FALLBACK_ICNS} is out of date with {ICON_DOC}; "
-            "run 'python3 scripts/macos-icon.py update' to refresh it"
-        )
+    chunks = verify_icns(compiled_bytes, "compiled AppIcon.icns")
+    sha = hashlib.sha256(compiled_bytes).hexdigest()[:12]
+    ver = read_actool_version()
+    print(
+        f"macos-icon: actool {ver} compiled AppIcon.icns ({len(compiled_bytes)} bytes, "
+        f"sha256 {sha}, chunks {', '.join(chunks)}).",
+        file=sys.stderr,
+    )
 
 
 def cmd_update(root: Path) -> None:
@@ -286,8 +506,12 @@ def cmd_update(root: Path) -> None:
             min_deploy,
             fail_on_warnings=True,
         )
+        verify_icns(compiled_icns.read_bytes(), "compiled AppIcon.icns")
         shutil.copy2(compiled_icns, root / FALLBACK_ICNS)
-    print(f"Updated {FALLBACK_ICNS}", file=sys.stderr)
+
+    manifest = compute_digest_manifest(root)
+    (root / DIGEST_FILE).write_text(manifest, encoding="utf-8")
+    print(f"Updated {FALLBACK_ICNS} and {DIGEST_FILE}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -301,8 +525,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     bundle_p = sub.add_parser("bundle", help="Populate icon resources and Info.plist in an .app bundle")
     bundle_p.add_argument("--bundle", type=Path, required=True, help="Path to Ritornel.app")
-    sub.add_parser("check", help="Validate AppIcon.icon and committed AppIcon.icns freshness")
-    sub.add_parser("update", help="Regenerate committed AppIcon.icns from AppIcon.icon")
+    sub.add_parser("check", help="Validate AppIcon.icon, digest manifest, and AppIcon.icns")
+    sub.add_parser("update", help="Regenerate committed AppIcon.icns and digest manifest from AppIcon.icon")
 
     args = parser.parse_args(argv)
     try:
