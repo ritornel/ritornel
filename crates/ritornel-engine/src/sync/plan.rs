@@ -167,6 +167,19 @@ impl Seen {
             .collect()
     }
 
+    /// Open baselines confirmed absent from the device by inventory and `stat`.
+    pub fn absent_objects(&self, baselines: &[Baseline]) -> Vec<i64> {
+        let listed = Listed::of(&self.objects);
+        baselines
+            .iter()
+            .filter(|baseline| {
+                listed.at(&baseline.object_key).is_none()
+                    && matches!(self.asked.get(&baseline.object_key), Some(None))
+            })
+            .map(|baseline| baseline.object)
+            .collect()
+    }
+
     fn matches(&self, baseline: &Baseline, object: &Object) -> bool {
         object.bytes == baseline.signature.bytes
             && self

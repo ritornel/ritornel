@@ -1417,6 +1417,58 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Closes any confirmed-absent `old_remains` predecessor in `absent` whose
+    /// replacement is already recorded on `target`, so counter ingestion on
+    /// the same read sees the ended predecessor immediately. Returns the count
+    /// closed.
+    pub fn sync_close_absent_predecessors(
+        &self,
+        target: Id,
+        absent: &[i64],
+    ) -> Result<usize, Error> {
+        if absent.is_empty() {
+            return Ok(0);
+        }
+        let absent = absent.to_vec();
+        let to_close: Vec<i64> = self.read_snapshot(move |connection| {
+            let row = target_row(connection, target)?;
+            let mut stmt = connection.prepare_cached(
+                "SELECT EXISTS (
+                     SELECT 1 FROM device_object prev
+                     JOIN device_object repl
+                       ON repl.replaces_object_id = prev.id
+                      AND repl.device_id = prev.device_id
+                      AND repl.epoch_id = prev.epoch_id
+                     WHERE prev.id = ?1
+                       AND prev.device_id = ?2
+                       AND prev.ended_at_ms IS NULL
+                 )",
+            )?;
+            let mut found = Vec::new();
+            for object_id in absent {
+                if stmt.query_row((object_id, row), |r| r.get::<_, bool>(0))? {
+                    found.push(object_id);
+                }
+            }
+            Ok(found)
+        })?;
+        let count = to_close.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.sync_close(
+            target,
+            to_close
+                .into_iter()
+                .map(|object| super::plan::Closing {
+                    object,
+                    reason: EndReason::Missing,
+                })
+                .collect(),
+        )?;
+        Ok(count)
+    }
+
     /// Returns carried `(play_count, rating)` for a retry `Add` in the current
     /// open epoch when the appearance's previous `Replace` was cut off after
     /// deleting its old object (`Settled::OldGone`), or when an earlier retry
@@ -1426,80 +1478,25 @@ impl LibraryStore {
         target: Id,
         appearance: Id,
     ) -> Result<Option<(u32, u16)>, Error> {
-        struct PendingCarryRow {
-            kind: String,
-            state: String,
-            error_code: Option<String>,
-            play_count: Option<i64>,
-            rating: Option<i64>,
-            end_reason: Option<String>,
-        }
-
         self.read_snapshot(move |connection| {
-            let row = connection
+            let row = target_row(connection, target)?;
+            let Some((open_epoch, _, _)) = epoch(connection, row)? else {
+                return Ok(None);
+            };
+            let track_id: Option<i64> = connection
                 .query_row(
-                    "SELECT sa.kind, sa.state, sa.error_code,
-                                sa.carry_play_count, sa.carry_raw_device_rating, so.end_reason
-                         FROM sync_action sa
-                         JOIN sync_run sr ON sr.id = sa.run_id
-                         JOIN device st ON st.id = sr.device_id
-                         JOIN device_epoch se
-                           ON se.id = sr.epoch_id
-                          AND se.device_id = st.id
-                          AND se.ended_at_ms IS NULL
-                         LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.track_id
-                         JOIN track wanted ON wanted.public_uuid = ?2
-                         LEFT JOIN entity_successor s_w ON s_w.entity_id = wanted.id
-                         LEFT JOIN device_object so ON so.id = sa.object_id
-                         WHERE st.public_uuid = ?1
-                           AND sa.track_id IS NOT NULL
-                           AND coalesce(s_sa.successor_id, sa.track_id)
-                             = coalesce(s_w.successor_id, wanted.id)
-                           AND sa.kind IN ('add', 'replace', 'remove')
-                           AND sa.state IN ('done', 'failed')
-                           AND NOT (
-                               sa.kind = 'add'
-                               AND sa.state = 'failed'
-                               AND sa.issued_at_ms IS NULL
-                           )
-                         ORDER BY sa.id DESC
-                         LIMIT 1",
-                    (target.as_bytes(), appearance.as_bytes()),
-                    |row| {
-                        Ok(PendingCarryRow {
-                            kind: row.get(0)?,
-                            state: row.get(1)?,
-                            error_code: row.get(2)?,
-                            play_count: row.get(3)?,
-                            rating: row.get(4)?,
-                            end_reason: row.get(5)?,
-                        })
-                    },
+                    "SELECT id FROM track WHERE public_uuid = ?1",
+                    [appearance.as_bytes()],
+                    |r| r.get("id"),
                 )
                 .optional()?;
-            let Some(row) = row else {
+            let Some(track_id) = track_id else {
                 return Ok(None);
             };
-            // A code this server does not know may stand for a cut off, and the
-            // values are kept nowhere else.
-            let cut_off = matches!(
-                row.error_code.as_deref().map(SyncActionErrorCode::parse),
-                Some(SyncActionErrorCode::CutOff | SyncActionErrorCode::Unrecognized(_))
-            );
-            let retryable = match row.kind.as_str() {
-                "replace" => {
-                    row.state == "failed" && cut_off && row.end_reason.as_deref() == Some("missing")
-                }
-                "add" => row.state == "failed",
-                _ => false,
-            };
-            if !retryable {
-                return Ok(None);
-            }
-            Ok(row
-                .play_count
-                .and_then(|count| u32::try_from(count).ok())
-                .zip(row.rating.and_then(|value| u16::try_from(value).ok())))
+            Ok(
+                pending_replace_state(connection, row, open_epoch, track_id, None)?
+                    .map(|pending| pending.carry),
+            )
         })
     }
 }
@@ -1647,6 +1644,8 @@ pub(super) struct InDoubt {
     source: Option<(i64, i64)>,
     /// Carried `(play_count, rating)` for a `Replace` on a counter-based player.
     carry: Option<(u32, u16)>,
+    /// Stored action reason (e.g. `audio`, `changed_on_device`).
+    reason: String,
     /// Conflict choice recorded on the action, when any (`keep_library`, etc.).
     choice: Option<String>,
     issued: Issued,
@@ -1665,7 +1664,7 @@ pub(super) fn issued(
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
                 a.source_revision_id, a.ordinal, a.bytes, a.detail_json,
-                a.carry_play_count, a.carry_raw_device_rating, a.choice
+                a.carry_play_count, a.carry_raw_device_rating, a.reason, a.choice
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
@@ -1689,6 +1688,7 @@ pub(super) fn issued(
         let detail_json: String = row.get(20)?;
         let carry_play_count: Option<i64> = row.get(21)?;
         let carry_raw_device_rating: Option<i64> = row.get(22)?;
+        let reason: String = row.get("reason")?;
         let choice: Option<String> = row.get("choice")?;
         let carry = carry_play_count
             .and_then(|count| u32::try_from(count).ok())
@@ -1729,6 +1729,7 @@ pub(super) fn issued(
                 planned_bytes: u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
                 source: item.zip(revision),
                 carry,
+                reason,
                 choice,
             },
             detail_json,
@@ -1908,23 +1909,27 @@ impl InDoubt {
                 projection_key
             };
             bytes = new.signature.bytes;
-            let (replaces_object_id, trust_predecessor) =
+            // A conflict-overruling replace (`changed_on_device` / `keep_library`)
+            // overwrites an unverified device file whose counters reads skipped;
+            // leave `replaces_object_id` unset so neither initial seeding nor
+            // later predecessor recovery imports plays from the unverified copy.
+            let overrules_conflict = self.reason == "changed_on_device"
+                || self.choice.as_deref() == Some("keep_library");
+            let replaces_object_id =
                 match (self.issued.kind, self.object, self.epoch, self.appearance) {
                     (IssuedKind::Add, None, Some(epoch), Some(appearance))
                         if self.carry.is_some() =>
                     {
-                        match pending_replace_object(
+                        pending_replace_state(
                             connection,
                             self.target,
                             epoch,
                             appearance,
-                            self.row,
-                        )? {
-                            Some((object_id, trust)) => (Some(object_id), trust),
-                            None => (None, true),
-                        }
+                            Some(self.row),
+                        )?
+                        .and_then(|pending| pending.object_id.filter(|_| pending.trust_predecessor))
                     }
-                    _ => (self.object, self.choice.as_deref() != Some("keep_library")),
+                    _ => self.object.filter(|_| !overrules_conflict),
                 };
             connection.execute(
                 "INSERT INTO device_object
@@ -1957,7 +1962,6 @@ impl InDoubt {
                     &object_key,
                     at_ms,
                     self.carry,
-                    trust_predecessor,
                 )?;
             }
             recorded_key = Some(object_key);
@@ -1984,83 +1988,115 @@ impl InDoubt {
     }
 }
 
-/// Finds the `device_object.id` deleted by an interrupted delete-first
-/// `Replace` (`Settled::OldGone`) in the same open epoch so a retry `Add`
-/// carrying its counters links `replaces_object_id` back to it. Returns
-/// `(object_id, trust_predecessor)`, where `trust_predecessor` is `false` if
-/// the interrupted replace was overruling a `changed_on_device` conflict.
-fn pending_replace_object(
+struct PendingReplace {
+    carry: (u32, u16),
+    object_id: Option<i64>,
+    trust_predecessor: bool,
+}
+
+/// Resolves any pending delete-first `OldGone` replace carry and deleted
+/// `device_object.id` for `appearance` in `epoch`, walking past failed retry
+/// `Add` actions to the underlying `OldGone` `Replace` row when present.
+fn pending_replace_state(
     connection: &Connection,
     target: i64,
     epoch: i64,
     appearance: i64,
-    before_action_row: i64,
-) -> Result<Option<(i64, bool)>, Error> {
-    struct PendingObjectRow {
+    before_action_row: Option<i64>,
+) -> Result<Option<PendingReplace>, Error> {
+    struct ActionRow {
         kind: String,
         state: String,
+        reason: String,
         error_code: Option<String>,
         object_id: Option<i64>,
         carry_play_count: Option<i64>,
+        carry_raw_device_rating: Option<i64>,
         end_reason: Option<String>,
         choice: Option<String>,
     }
 
-    let row = connection
-        .query_row(
-            "SELECT sa.kind, sa.state, sa.error_code, sa.object_id,
-                    sa.carry_play_count, so.end_reason, sa.choice
-             FROM sync_action sa
-             JOIN sync_run sr ON sr.id = sa.run_id
-             LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.track_id
-             LEFT JOIN entity_successor s_w ON s_w.entity_id = ?3
-             LEFT JOIN device_object so ON so.id = sa.object_id
-             WHERE sa.device_id = ?1
-               AND sr.epoch_id = ?2
-               AND sa.id < ?4
-               AND sa.track_id IS NOT NULL
-               AND coalesce(s_sa.successor_id, sa.track_id) = coalesce(s_w.successor_id, ?3)
-               AND sa.kind IN ('add', 'replace', 'remove')
-               AND sa.state IN ('done', 'failed')
-               AND NOT (
-                   sa.kind = 'add'
-                   AND sa.state = 'failed'
-                   AND (sa.issued_at_ms IS NULL OR sa.carry_play_count IS NOT NULL)
-               )
-             ORDER BY sa.id DESC
-             LIMIT 1",
-            (target, epoch, appearance, before_action_row),
-            |row| {
-                Ok(PendingObjectRow {
-                    kind: row.get("kind")?,
-                    state: row.get("state")?,
-                    error_code: row.get("error_code")?,
-                    object_id: row.get("object_id")?,
-                    carry_play_count: row.get("carry_play_count")?,
-                    end_reason: row.get("end_reason")?,
-                    choice: row.get("choice")?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let cut_off = matches!(
-        row.error_code.as_deref().map(SyncActionErrorCode::parse),
-        Some(SyncActionErrorCode::CutOff | SyncActionErrorCode::Unrecognized(_))
-    );
-    if row.kind != "replace"
-        || row.state != "failed"
-        || !cut_off
-        || row.end_reason.as_deref() != Some("missing")
-        || row.carry_play_count.is_none()
-    {
-        return Ok(None);
+    let mut stmt = connection.prepare_cached(
+        "SELECT sa.kind, sa.state, sa.reason, sa.error_code, sa.object_id,
+                sa.carry_play_count, sa.carry_raw_device_rating, so.end_reason, sa.choice
+         FROM sync_action sa
+         JOIN sync_run sr ON sr.id = sa.run_id
+         LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.track_id
+         LEFT JOIN entity_successor s_w ON s_w.entity_id = ?3
+         LEFT JOIN device_object so ON so.id = sa.object_id
+         WHERE sa.device_id = ?1
+           AND sr.epoch_id = ?2
+           AND (?4 IS NULL OR sa.id < ?4)
+           AND sa.track_id IS NOT NULL
+           AND coalesce(s_sa.successor_id, sa.track_id) = coalesce(s_w.successor_id, ?3)
+           AND sa.kind IN ('add', 'replace', 'remove')
+           AND sa.state IN ('done', 'failed')
+           AND NOT (
+               sa.kind = 'add'
+               AND sa.state = 'failed'
+               AND sa.issued_at_ms IS NULL
+           )
+         ORDER BY sa.id DESC",
+    )?;
+    let rows = stmt
+        .query_map((target, epoch, appearance, before_action_row), |row| {
+            Ok(ActionRow {
+                kind: row.get("kind")?,
+                state: row.get("state")?,
+                reason: row.get("reason")?,
+                error_code: row.get("error_code")?,
+                object_id: row.get("object_id")?,
+                carry_play_count: row.get("carry_play_count")?,
+                carry_raw_device_rating: row.get("carry_raw_device_rating")?,
+                end_reason: row.get("end_reason")?,
+                choice: row.get("choice")?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut failed_add_carry: Option<(u32, u16)> = None;
+    for row in rows {
+        let carry = row
+            .carry_play_count
+            .and_then(|count| u32::try_from(count).ok())
+            .zip(
+                row.carry_raw_device_rating
+                    .and_then(|value| u16::try_from(value).ok()),
+            );
+        if row.kind == "add" && row.state == "failed" {
+            if let Some(carry) = carry {
+                failed_add_carry.get_or_insert(carry);
+                continue;
+            }
+            break;
+        }
+        // A code this server does not know may stand for a cut off, and the
+        // values are kept nowhere else.
+        let cut_off = matches!(
+            row.error_code.as_deref().map(SyncActionErrorCode::parse),
+            Some(SyncActionErrorCode::CutOff | SyncActionErrorCode::Unrecognized(_))
+        );
+        if row.kind == "replace"
+            && row.state == "failed"
+            && cut_off
+            && row.end_reason.as_deref() == Some("missing")
+            && let Some(carry) = failed_add_carry.or(carry)
+        {
+            let trust =
+                row.reason != "changed_on_device" && row.choice.as_deref() != Some("keep_library");
+            return Ok(Some(PendingReplace {
+                carry,
+                object_id: row.object_id,
+                trust_predecessor: trust,
+            }));
+        }
+        break;
     }
-    Ok(row
-        .object_id
-        .map(|id| (id, row.choice.as_deref() != Some("keep_library"))))
+    Ok(failed_add_carry.map(|carry| PendingReplace {
+        carry,
+        object_id: None,
+        trust_predecessor: true,
+    }))
 }
 
 /// What [`LibraryStore::sync_inputs_in`] reads in one transaction.

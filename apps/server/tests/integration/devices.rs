@@ -7289,6 +7289,7 @@ mod zune_mtp {
         unsupported_driver: bool,
         fail_read_usage: bool,
         delete_first_disconnect: bool,
+        old_remains_disconnect: bool,
         on_inventory: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
@@ -7403,6 +7404,14 @@ mod zune_mtp {
 
         pub(super) fn set_delete_first_disconnect(&self, on: bool) {
             self.state.lock().unwrap().delete_first_disconnect = on;
+        }
+
+        pub(super) fn set_old_remains_disconnect(&self, on: bool) {
+            self.state.lock().unwrap().old_remains_disconnect = on;
+        }
+
+        pub(super) fn remove_object(&self, id: u128) {
+            self.state.lock().unwrap().objects.remove(&id);
         }
 
         pub(super) fn pause_next_inventory(
@@ -7675,6 +7684,10 @@ mod zune_mtp {
             );
             state.put_count += 1;
             if let Some(old_id) = old_id {
+                if state.old_remains_disconnect {
+                    state.old_remains_disconnect = false;
+                    return Err(DeviceError::Detached);
+                }
                 state.objects.remove(&old_id);
             }
             Ok(object)
@@ -8610,6 +8623,76 @@ async fn zune_mtp_interrupted_replace_while_reads_off_keeps_plays_after_resume()
             .await
             .unwrap();
         assert_eq!(plays.total, 7);
+
+        // Now test an old_remains replace whose old copy is externally removed
+        // on the player while the replacement also advances by 1 play before
+        // reads resume: read_session closes the absent predecessor before
+        // ingesting counters so the very first read captures all 3 plays (10).
+        rig.set(device.into(), |set| set.read_plays = Some(false))
+            .await;
+        let key3 = find_paper_kites();
+        mtp.unplug();
+        rig.until(device.into(), "detached6", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        driver.set_usage(key3, 9, 8);
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+
+        trim_frame(&rig.music());
+        rig.scan().await;
+        rig.until(device.into(), "planned replace3", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+        driver.set_old_remains_disconnect(true);
+        let (outcome, _) = rig.synced(device.into(), |_| {}).await;
+        assert_eq!(outcome, DeviceOutcome::CutOff);
+
+        // Reconnect while reads are still off so sync_settle records key4
+        // alongside live key3 (old_remains = true).
+        mtp.unplug();
+        rig.until(device.into(), "detached7", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+        let key4 = driver
+            .tracks()
+            .into_iter()
+            .find(|(k, t)| {
+                *k != key3
+                    && t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap()
+            .0;
+
+        // Externally remove old key3 on the player and play key4 once (9 -> 10).
+        mtp.unplug();
+        rig.until(device.into(), "detached8", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        driver.remove_object(key3);
+        driver.set_usage(key4, 10, 8);
+        rig.set(device.into(), |set| set.read_plays = Some(true))
+            .await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&DevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 10);
     })
     .await;
 }

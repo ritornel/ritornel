@@ -457,14 +457,20 @@ fn read_session(
                 rating: entry.rating,
             })
             .collect();
-        let (plays, ingested) = core
+        let absent_objects = seen.absent_objects(&baselines);
+        let (plays, ingested, closed_predecessors) = core
             .with_library(|_, library| -> Result<_, Error> {
                 let wanted = library.sync_target(target.id)?.is_some_and(|target| {
                     target.setup == DeviceSetup::Ready && target.settings.read_plays
                 });
                 if !wanted {
-                    return Ok((0, false));
+                    return Ok((0, false, 0));
                 }
+                let closed = if absent_objects.is_empty() {
+                    0
+                } else {
+                    library.sync_close_absent_predecessors(target.id, &absent_objects)?
+                };
                 let done = library
                     .history()
                     .ingest_device_counters(&DeviceCounterRead {
@@ -482,9 +488,12 @@ fn read_session(
                         "usage counters are read from a device"
                     );
                 }
-                Ok((done.plays, true))
+                Ok((done.plays, true, closed))
             })
             .ok_or(ReadFailed::Closed)??;
+        if closed_predecessors > 0 {
+            core.synced().changed(device, &[DeviceChange::Music]);
+        }
         if ingested {
             logs_read = Logs::Read;
         }

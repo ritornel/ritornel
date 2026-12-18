@@ -1769,9 +1769,13 @@ impl LibraryStore {
                 // copy of the values it carried, so one with an error code this
                 // server does not know is kept as well.
                 let known_codes = serde_json::to_string(SyncActionErrorCode::WORDS)?;
+                // Prune non-done rows from earlier runs first while all `done`
+                // rows remain visible so a settled retry `Add` from an earlier
+                // cut-off run retires its consumed `OldGone` `replace` carry
+                // before the `done` row itself is pruned.
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
-                     WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'
+                     WHERE device_id = ?1 AND run_id <> ?2 AND state NOT IN ('issued', 'done')
                        AND NOT (state = 'conflict'
                                 AND EXISTS (SELECT 1 FROM device_object so
                                             WHERE so.id = earlier.object_id
@@ -1794,29 +1798,37 @@ impl LibraryStore {
                                               ON se.id = sr.epoch_id AND se.ended_at_ms IS NULL
                                             WHERE sr.id = earlier.run_id)
                                 AND NOT EXISTS (
-                                    SELECT 1 FROM sync_action own
-                                    LEFT JOIN entity_successor s_own
-                                      ON s_own.entity_id = own.track_id
+                                    SELECT 1 FROM sync_action later
+                                    JOIN sync_run sr_later ON sr_later.id = later.run_id
+                                    JOIN sync_run sr_earlier ON sr_earlier.id = earlier.run_id
+                                    LEFT JOIN entity_successor s_later
+                                      ON s_later.entity_id = later.track_id
                                     LEFT JOIN entity_successor s_earlier
                                       ON s_earlier.entity_id = earlier.track_id
-                                    WHERE own.run_id = ?2
-                                      AND own.track_id IS NOT NULL
+                                    WHERE later.device_id = ?1
+                                      AND later.id > earlier.id
+                                      AND sr_later.epoch_id = sr_earlier.epoch_id
+                                      AND later.track_id IS NOT NULL
                                       AND earlier.track_id IS NOT NULL
-                                      AND coalesce(s_own.successor_id, own.track_id)
+                                      AND coalesce(s_later.successor_id, later.track_id)
                                         = coalesce(s_earlier.successor_id, earlier.track_id)
-                                      AND own.kind IN ('add', 'replace', 'remove')
-                                      AND (own.state = 'done'
+                                      AND later.kind IN ('add', 'replace', 'remove')
+                                      AND (later.state = 'done'
                                            OR (earlier.kind = 'add'
-                                               AND own.kind = 'add'
-                                               AND own.state = 'failed'
-                                               AND own.issued_at_ms IS NOT NULL))))
+                                               AND later.kind = 'add'
+                                               AND later.state = 'failed'
+                                               AND later.issued_at_ms IS NOT NULL))))",
+                    params![target, row, known_codes],
+                )?;
+                connection.execute(
+                    "DELETE FROM sync_action AS earlier
+                     WHERE device_id = ?1 AND run_id <> ?2 AND state = 'done'
                        AND NOT (earlier.carry_play_count IS NOT NULL
                                 AND earlier.kind = 'replace'
-                                AND earlier.state = 'done'
                                 AND EXISTS (SELECT 1 FROM device_object so
                                             WHERE so.id = earlier.object_id
                                               AND so.ended_at_ms IS NULL))",
-                    params![target, row, known_codes],
+                    params![target, row],
                 )?;
             }
             Ok(String::new())

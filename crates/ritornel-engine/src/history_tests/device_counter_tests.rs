@@ -1,18 +1,25 @@
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use ritornel_contract::{
-    DeviceDelivery, DeviceFormat, DeviceKind, DeviceLossyTarget, DeviceNotSent,
+    DeviceBasis, DeviceChoice, DeviceDelivery, DeviceFormat, DeviceHow, DeviceKind,
+    DeviceLossyTarget, DeviceNotSent, DeviceOutcome, DeviceWhenFull, Format, SyncActionErrorCode,
     SyncActionKind as Kind, SyncActionReason as Reason,
 };
-use ritornel_device::{Digest, Expected, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token};
+use ritornel_device::{
+    Digest, Expected, MetadataMode, Object, ObjectKey, ObjectKeyKind, PlaySource, Signature,
+    Storage, Token,
+};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::params;
 
 use crate::Clock;
 use crate::sync::{
-    DoubtFound, FrozenAction, FrozenRun, Issue, MtpIdentity, NewTarget, OpenRun, PlanRow,
-    RowDetail, Settled, StoredProbe, TargetChanges, TargetIdentity, WindowResult,
+    Choice, Closing, DoubtFound, EndReason, FileSize, FrozenAction, FrozenRun, Inputs, Issue, Made,
+    Master, MtpIdentity, Names, Naming, NewTarget, OpenRun, Plan, PlanRow, RowDetail, Seen,
+    Settings, Settled, Speed, StoredProbe, TargetChanges, TargetIdentity, Track, Unit,
+    WindowResult, signature_text,
 };
 use crate::testing::{CountingEntropy, FixedClock, Scratch};
 use crate::transcode::{AudioAsset, Codec, ProjectionKey, Sent, Tags, out_of_band_projection_key};
@@ -460,57 +467,29 @@ impl Rig {
         carry: Option<(u32, u16)>,
         old_remains: bool,
     ) -> i64 {
-        let run = id(run_n);
-        let action_id = id(run_n + 50);
-        self.library
-            .open_sync_run(OpenRun {
-                run,
-                command: id(run_n + 100),
-                job: id(run_n + 150),
-                target: self.target,
-                host: self.server,
-                plan_revision: u64::from(run_n),
-                begin_again: false,
-                accept_cut: false,
-                skip_retags: false,
-            })
-            .unwrap();
-        self.library
-            .freeze_sync_run(
-                run,
-                FrozenRun {
-                    session: Token([run_n; 16]),
-                    inventory: Token([run_n + 1; 16]),
-                    inventory_at_ms: self.clock.now_ms(),
-                    library_revision: 3,
-                    probe: probe(),
-                    actions: vec![FrozenAction {
-                        row: PlanRow {
-                            id: action_id,
-                            kind: Kind::Replace,
-                            reason: Reason::Audio,
-                            rule: None,
-                            appearance: Some(track.appearance_pid),
-                            album: Some(Id::from_bytes([0x04; 16])),
-                            path: None,
-                            bytes: expected(run_n).signature.bytes,
-                            exact: true,
-                            state: None,
-                            error: None,
-                            ended: false,
-                            ordinal: 0,
-                            detail: RowDetail::default(),
-                        },
-                        appearance: Some(track.appearance),
-                        source: Some((track.item, track.revision)),
-                        object: Some(old_obj),
-                        key: Some(ProjectionKey::from_bytes(proj)),
-                        expect_old: Some(expected(1).signature),
-                        left_out: None,
-                    }],
-                },
-            )
-            .unwrap();
+        self.sync_replace_with_reason(
+            run_n,
+            (old_obj, Reason::Audio),
+            track,
+            (new_puoid, proj),
+            carry,
+            old_remains,
+        )
+    }
+
+    fn sync_replace_with_reason(
+        &self,
+        run_n: u8,
+        (old_obj, reason): (i64, Reason),
+        track: TrackRef,
+        (new_puoid, proj): (u128, [u8; 32]),
+        carry: Option<(u32, u16)>,
+        old_remains: bool,
+    ) -> i64 {
+        let run = self.open_and_freeze(
+            run_n,
+            vec![self.replace_action(run_n, old_obj, track, reason, proj)],
+        );
         self.library
             .sync_window(
                 run,
@@ -540,13 +519,7 @@ impl Rig {
             )
             .unwrap();
         self.library
-            .close_sync_run(
-                run,
-                ritornel_contract::DeviceOutcome::Complete,
-                None,
-                None,
-                None,
-            )
+            .close_sync_run(run, DeviceOutcome::Complete, None, None, None)
             .unwrap();
         self.library
             .sync_recorded(self.target, ObjectKeyKind::Persistent)
@@ -556,6 +529,170 @@ impl Rig {
             .find(|b| b.object_key == ObjectKey::Persistent(new_puoid))
             .unwrap()
             .object
+    }
+
+    fn open_and_freeze(&self, run_n: u8, actions: Vec<FrozenAction>) -> Id {
+        let run = id(run_n);
+        self.library
+            .open_sync_run(OpenRun {
+                run,
+                command: id(run_n + 100),
+                job: id(run_n + 150),
+                target: self.target,
+                host: self.server,
+                plan_revision: u64::from(run_n),
+                begin_again: false,
+                accept_cut: false,
+                skip_retags: false,
+            })
+            .unwrap();
+        self.library
+            .freeze_sync_run(
+                run,
+                FrozenRun {
+                    session: Token([run_n; 16]),
+                    inventory: Token([run_n + 1; 16]),
+                    inventory_at_ms: self.clock.now_ms(),
+                    library_revision: i64::from(run_n),
+                    probe: probe(),
+                    actions,
+                },
+            )
+            .unwrap();
+        run
+    }
+
+    fn replace_action(
+        &self,
+        run_n: u8,
+        old_obj: i64,
+        track: TrackRef,
+        reason: Reason,
+        proj: [u8; 32],
+    ) -> FrozenAction {
+        FrozenAction {
+            row: PlanRow {
+                id: id(run_n + 50),
+                kind: Kind::Replace,
+                reason,
+                rule: None,
+                appearance: Some(track.appearance_pid),
+                album: Some(Id::from_bytes([0x04; 16])),
+                path: None,
+                bytes: expected(run_n).signature.bytes,
+                exact: true,
+                state: None,
+                error: None,
+                ended: false,
+                ordinal: 0,
+                detail: RowDetail::default(),
+            },
+            appearance: Some(track.appearance),
+            source: Some((track.item, track.revision)),
+            object: Some(old_obj),
+            key: Some(ProjectionKey::from_bytes(proj)),
+            expect_old: Some(expected(1).signature),
+            left_out: None,
+        }
+    }
+
+    fn add_action(&self, run_n: u8, track: TrackRef, proj: [u8; 32]) -> FrozenAction {
+        FrozenAction {
+            row: PlanRow {
+                id: id(run_n + 50),
+                kind: Kind::Add,
+                reason: Reason::Rule,
+                rule: None,
+                appearance: Some(track.appearance_pid),
+                album: Some(Id::from_bytes([0x04; 16])),
+                path: None,
+                bytes: expected(run_n).signature.bytes,
+                exact: true,
+                state: None,
+                error: None,
+                ended: false,
+                ordinal: 0,
+                detail: RowDetail::default(),
+            },
+            appearance: Some(track.appearance),
+            source: Some((track.item, track.revision)),
+            object: None,
+            key: Some(ProjectionKey::from_bytes(proj)),
+            expect_old: None,
+            left_out: None,
+        }
+    }
+
+    fn issue_and_cut_off(&self, run_n: u8, action: FrozenAction, carry: Option<(u32, u16)>) {
+        let run = self.open_and_freeze(run_n, vec![action]);
+        self.library
+            .sync_window(
+                run,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                Vec::new(),
+                vec![Issue {
+                    ordinal: 0,
+                    expect_new: Some(expected(run_n)),
+                    exclude_keys: Vec::new(),
+                    carry,
+                }],
+            )
+            .unwrap();
+        self.library
+            .close_sync_run(run, DeviceOutcome::CutOff, None, None, None)
+            .unwrap();
+    }
+
+    fn sync_add_failed(
+        &self,
+        run_n: u8,
+        track: TrackRef,
+        proj: [u8; 32],
+        carry: Option<(u32, u16)>,
+    ) {
+        let run = self.open_and_freeze(run_n, vec![self.add_action(run_n, track, proj)]);
+        self.library
+            .sync_window(
+                run,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                Vec::new(),
+                vec![Issue {
+                    ordinal: 0,
+                    expect_new: Some(expected(run_n)),
+                    exclude_keys: Vec::new(),
+                    carry,
+                }],
+            )
+            .unwrap();
+        self.library
+            .sync_window(
+                run,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![WindowResult {
+                    ordinal: 0,
+                    settled: None,
+                    written_key: None,
+                    failed: Some((
+                        "failed",
+                        SyncActionErrorCode::WriteFailed,
+                        Some("device busy".to_owned()),
+                    )),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        self.library
+            .close_sync_run(run, DeviceOutcome::FailedInPart, None, None, None)
+            .unwrap();
+    }
+
+    fn close_object(&self, object: i64, reason: EndReason) {
+        self.library
+            .sync_close(self.target, vec![Closing { object, reason }])
+            .unwrap();
     }
 
     fn ingest(&self, entries: &[CounterEntry]) -> DeviceCounterIngested {
@@ -634,6 +771,10 @@ impl Rig {
         self.library
             .read(move |db| Ok(db.query_row(&sql, [], |r| r.get(0))?))
             .unwrap()
+    }
+
+    fn recording_plays(&self) -> i64 {
+        self.count("SELECT count(*) FROM play_event")
     }
 
     fn is_loved(&self) -> bool {
@@ -2856,79 +2997,8 @@ fn delete_first_replace_retry_add_keeps_unrecorded_plays_and_love() {
         // Issue a Replace carrying (5, 8) while reads are off, cut off as OldGone.
         at.set_read_plays(false);
         at.clock.set(T0 + 2 * HOUR);
-        let run_replace = id(2);
-        at.library
-            .open_sync_run(OpenRun {
-                run: run_replace,
-                command: id(102),
-                job: id(152),
-                target: at.target,
-                host: at.server,
-                plan_revision: 2,
-                begin_again: false,
-                accept_cut: false,
-                skip_retags: false,
-            })
-            .unwrap();
-        at.library
-            .freeze_sync_run(
-                run_replace,
-                FrozenRun {
-                    session: Token([2; 16]),
-                    inventory: Token([3; 16]),
-                    inventory_at_ms: T0 + 2 * HOUR,
-                    library_revision: 2,
-                    probe: probe(),
-                    actions: vec![FrozenAction {
-                        row: PlanRow {
-                            id: id(52),
-                            kind: Kind::Replace,
-                            reason: Reason::Audio,
-                            rule: None,
-                            appearance: Some(at.appearance_pid),
-                            album: Some(Id::from_bytes([0x04; 16])),
-                            path: None,
-                            bytes: expected(2).signature.bytes,
-                            exact: true,
-                            state: None,
-                            error: None,
-                            ended: false,
-                            ordinal: 0,
-                            detail: RowDetail::default(),
-                        },
-                        appearance: Some(at.appearance),
-                        source: Some((at.item, at.revision)),
-                        object: Some(old),
-                        key: Some(ProjectionKey::from_bytes([0xa2; 32])),
-                        expect_old: Some(expected(1).signature),
-                        left_out: None,
-                    }],
-                },
-            )
-            .unwrap();
-        at.library
-            .sync_window(
-                run_replace,
-                ObjectKeyKind::Persistent,
-                TEST_COUNTERS,
-                Vec::new(),
-                vec![Issue {
-                    ordinal: 0,
-                    expect_new: Some(expected(2)),
-                    exclude_keys: Vec::new(),
-                    carry: Some((5, TEST_HEART_RATING)),
-                }],
-            )
-            .unwrap();
-        at.library
-            .close_sync_run(
-                run_replace,
-                ritornel_contract::DeviceOutcome::CutOff,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        let replace = at.replace_action(2, old, at.first(), Reason::Audio, [0xa2; 32]);
+        at.issue_and_cut_off(2, replace, Some((5, TEST_HEART_RATING)));
         let doubts = at
             .library
             .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
@@ -2949,97 +3019,7 @@ fn delete_first_replace_retry_add_keeps_unrecorded_plays_and_love() {
 
         // A first retry Add fails after being issued, and its run closes.
         at.clock.set(T0 + 3 * HOUR);
-        let run_fail = id(3);
-        at.library
-            .open_sync_run(OpenRun {
-                run: run_fail,
-                command: id(103),
-                job: id(153),
-                target: at.target,
-                host: at.server,
-                plan_revision: 3,
-                begin_again: false,
-                accept_cut: false,
-                skip_retags: false,
-            })
-            .unwrap();
-        at.library
-            .freeze_sync_run(
-                run_fail,
-                FrozenRun {
-                    session: Token([3; 16]),
-                    inventory: Token([4; 16]),
-                    inventory_at_ms: T0 + 3 * HOUR,
-                    library_revision: 3,
-                    probe: probe(),
-                    actions: vec![FrozenAction {
-                        row: PlanRow {
-                            id: id(53),
-                            kind: Kind::Add,
-                            reason: Reason::Rule,
-                            rule: None,
-                            appearance: Some(at.appearance_pid),
-                            album: Some(Id::from_bytes([0x04; 16])),
-                            path: None,
-                            bytes: expected(3).signature.bytes,
-                            exact: true,
-                            state: None,
-                            error: None,
-                            ended: false,
-                            ordinal: 0,
-                            detail: RowDetail::default(),
-                        },
-                        appearance: Some(at.appearance),
-                        source: Some((at.item, at.revision)),
-                        object: None,
-                        key: Some(ProjectionKey::from_bytes([0xa2; 32])),
-                        expect_old: None,
-                        left_out: None,
-                    }],
-                },
-            )
-            .unwrap();
-        at.library
-            .sync_window(
-                run_fail,
-                ObjectKeyKind::Persistent,
-                TEST_COUNTERS,
-                Vec::new(),
-                vec![Issue {
-                    ordinal: 0,
-                    expect_new: Some(expected(3)),
-                    exclude_keys: Vec::new(),
-                    carry: Some((5, TEST_HEART_RATING)),
-                }],
-            )
-            .unwrap();
-        at.library
-            .sync_window(
-                run_fail,
-                ObjectKeyKind::Persistent,
-                TEST_COUNTERS,
-                vec![WindowResult {
-                    ordinal: 0,
-                    settled: None,
-                    written_key: None,
-                    failed: Some((
-                        "failed",
-                        ritornel_contract::SyncActionErrorCode::WriteFailed,
-                        Some("device busy".to_owned()),
-                    )),
-                }],
-                Vec::new(),
-            )
-            .unwrap();
-        at.library
-            .close_sync_run(
-                run_fail,
-                ritornel_contract::DeviceOutcome::FailedInPart,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        at.sync_add_failed(3, at.first(), [0xa2; 32], Some((5, TEST_HEART_RATING)));
 
         if re_enable_before_retry {
             at.set_read_plays(true);
@@ -3201,79 +3181,8 @@ fn in_doubt_replace_settled_after_reads_resume_keeps_unrecorded_plays_and_love()
     // Issue a Replace while reads are off, then cut off before settling.
     at.set_read_plays(false);
     at.clock.set(T0 + 2 * HOUR);
-    let run_replace = id(2);
-    at.library
-        .open_sync_run(OpenRun {
-            run: run_replace,
-            command: id(102),
-            job: id(152),
-            target: at.target,
-            host: at.server,
-            plan_revision: 2,
-            begin_again: false,
-            accept_cut: false,
-            skip_retags: false,
-        })
-        .unwrap();
-    at.library
-        .freeze_sync_run(
-            run_replace,
-            FrozenRun {
-                session: Token([2; 16]),
-                inventory: Token([3; 16]),
-                inventory_at_ms: T0 + 2 * HOUR,
-                library_revision: 2,
-                probe: probe(),
-                actions: vec![FrozenAction {
-                    row: PlanRow {
-                        id: id(52),
-                        kind: Kind::Replace,
-                        reason: Reason::Audio,
-                        rule: None,
-                        appearance: Some(at.appearance_pid),
-                        album: Some(Id::from_bytes([0x04; 16])),
-                        path: None,
-                        bytes: expected(2).signature.bytes,
-                        exact: true,
-                        state: None,
-                        error: None,
-                        ended: false,
-                        ordinal: 0,
-                        detail: RowDetail::default(),
-                    },
-                    appearance: Some(at.appearance),
-                    source: Some((at.item, at.revision)),
-                    object: Some(old),
-                    key: Some(ProjectionKey::from_bytes([0xa2; 32])),
-                    expect_old: Some(expected(1).signature),
-                    left_out: None,
-                }],
-            },
-        )
-        .unwrap();
-    at.library
-        .sync_window(
-            run_replace,
-            ObjectKeyKind::Persistent,
-            TEST_COUNTERS,
-            Vec::new(),
-            vec![Issue {
-                ordinal: 0,
-                expect_new: Some(expected(2)),
-                exclude_keys: Vec::new(),
-                carry: Some((5, TEST_HEART_RATING)),
-            }],
-        )
-        .unwrap();
-    at.library
-        .close_sync_run(
-            run_replace,
-            ritornel_contract::DeviceOutcome::CutOff,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+    let replace = at.replace_action(2, old, at.first(), Reason::Audio, [0xa2; 32]);
+    at.issue_and_cut_off(2, replace, Some((5, TEST_HEART_RATING)));
 
     // User re-enables read_plays BEFORE reconnecting, so read_session settles
     // the in-doubt Replace while read_plays is already true.
@@ -3308,4 +3217,537 @@ fn in_doubt_replace_settled_after_reads_resume_keeps_unrecorded_plays_and_love()
             (title, T0 + HOUR, T0 + 3 * HOUR, 3),
         ]
     );
+}
+
+#[test]
+fn partial_read_recovers_inherited_plays_and_love_when_old_copy_closes() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    // Variant 1: existing endpoint, B advances to (6, 8) before A is closed.
+    {
+        let at = rig();
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (NEW, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+
+        // Partial read observes only B at (6, 8) while A is still open in DB.
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let partial = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((partial.plays, partial.loves), (1, 0));
+        assert!(!at.is_loved());
+
+        // Later sync closes absent A as missing; next read recovers A's 3
+        // unrecorded plays and heart without double-counting B's play.
+        at.clock.set(T0 + 4 * HOUR);
+        at.close_object(old, EndReason::Missing);
+        let recovered = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((recovered.plays, recovered.loves), (3, 1));
+        assert!(at.is_loved());
+        assert_eq!(at.recording_plays(), 6);
+
+        // Subsequent idle read does not double-count.
+        at.clock.set(T0 + 5 * HOUR);
+        let again = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((again.plays, again.loves), (0, 0));
+    }
+
+    // Variant 2: first-ever enable (no endpoint before resume), B advances to
+    // (6, 8) in a partial read before A is closed as missing.
+    {
+        let at = rig();
+        at.set_read_plays(false);
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (NEW, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 2 * HOUR);
+        let partial = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((partial.plays, partial.loves), (1, 0));
+
+        at.clock.set(T0 + 3 * HOUR);
+        at.close_object(old, EndReason::Missing);
+        let recovered = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((recovered.plays, recovered.loves), (5, 1));
+        assert!(at.is_loved());
+        assert_eq!(at.recording_plays(), 6);
+
+        at.clock.set(T0 + 4 * HOUR);
+        let again = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((again.plays, again.loves), (0, 0));
+    }
+
+    // Variant 3: if A was merely absent from the partial read and IS read
+    // before being removed, removing A later must NOT double-count A's plays.
+    {
+        let at = rig();
+        at.set_read_plays(false);
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (NEW, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 2 * HOUR);
+        assert_eq!(at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]).plays, 1);
+
+        at.clock.set(T0 + 3 * HOUR);
+        let read_old = at.ingest(&[
+            counters(OLD, 5, TEST_HEART_RATING),
+            counters(NEW, 6, TEST_HEART_RATING),
+        ]);
+        assert_eq!((read_old.plays, read_old.loves), (5, 1));
+
+        at.clock.set(T0 + 4 * HOUR);
+        at.close_object(old, EndReason::Removed);
+        let after_remove = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((after_remove.plays, after_remove.loves), (0, 0));
+        assert_eq!(at.recording_plays(), 6);
+    }
+}
+
+#[test]
+fn changed_on_device_replace_via_plan_does_not_import_unverified_counters() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let changed_sig = Signature {
+        bytes: 99_999,
+        sampled: Digest([0xee; 32]),
+    };
+
+    // Drive Plan::of with KeepLibrary on a changed-on-device file to confirm
+    // the real planner emits Replace + Reason::ChangedOnDevice with no
+    // conflict payload (so sync_action.choice is NULL).
+    let plan_changed_replace = |at: &Rig| -> FrozenAction {
+        let (baselines, _) = at
+            .library
+            .sync_recorded(at.target, ObjectKeyKind::Persistent)
+            .unwrap();
+        let baseline = baselines
+            .iter()
+            .find(|b| b.object_key == ObjectKey::Persistent(OLD))
+            .unwrap();
+        let units = vec![Unit {
+            rule: id(0x90),
+            tracks: vec![at.appearance],
+        }];
+        let mp3 = Format {
+            codec: "mp3".to_owned(),
+            lossless: false,
+            bit_depth: None,
+            sample_rate_hz: 44_100,
+            bitrate_kbps: Some(245),
+        };
+        let tracks = HashMap::from([(
+            at.appearance,
+            Track {
+                appearance: at.appearance,
+                id: at.appearance_pid,
+                album: Some(Id::from_bytes([0x04; 16])),
+                names: Names {
+                    album_artist: Some("Moss Arcade".to_owned()),
+                    album: Some("Tin Weather".to_owned()),
+                    title: Some("Paper Kites".to_owned()),
+                    disc: None,
+                    track: Some(1),
+                },
+                file: Ok(Made {
+                    key: ProjectionKey::from_bytes([0xa2; 32]),
+                    codec: Codec::Mp3,
+                    how: DeviceHow::AsIs,
+                    size: FileSize {
+                        bytes: expected(2).signature.bytes,
+                        exact: true,
+                    },
+                    encode_ms: 0,
+                    item: at.item,
+                    revision: at.revision,
+                    from: mp3.clone(),
+                    to: mp3,
+                }),
+            },
+        )]);
+        let seen = Seen {
+            objects: vec![Object {
+                key: ObjectKey::Persistent(OLD),
+                path: "Artist/Album/01.mp3".to_owned(),
+                bytes: changed_sig.bytes,
+                modified_ms: Some(10),
+            }],
+            asked: BTreeMap::new(),
+            signed: BTreeMap::from([(ObjectKey::Persistent(OLD), Some(changed_sig))]),
+        };
+        let mut inputs = Inputs {
+            target: at.target,
+            key_kind: ObjectKeyKind::Persistent,
+            metadata_mode: MetadataMode::OutOfBand,
+            naming: Naming {
+                music_root: "",
+                prefix_bytes: 0,
+                max_bytes: 250,
+            },
+            units: &units,
+            tracks: &tracks,
+            baselines: &baselines,
+            seen: &seen,
+            basis: DeviceBasis::Live,
+            storage: Storage {
+                total_bytes: 1_000_000,
+                free_bytes: 500_000,
+                cluster_bytes: 1,
+            },
+            settings: Settings {
+                reserve_bytes: Some(0),
+                limit_bytes: None,
+                when_full: DeviceWhenFull::Ask,
+            },
+            choices: &[],
+            speed: Speed {
+                write_bps: 5_000_000,
+                encode_rate: 100.0,
+            },
+            master: &|_| Master::Here,
+        };
+        let conflict_plan = Plan::of(&inputs);
+        assert_eq!(conflict_plan.actions.len(), 1);
+        assert_eq!(conflict_plan.actions[0].kind, Kind::Conflict);
+        let choices = vec![Choice {
+            action: conflict_plan.actions[0].id,
+            signature: signature_text(&changed_sig),
+            choice: DeviceChoice::KeepLibrary,
+        }];
+        inputs.choices = &choices;
+        let resolved = Plan::of(&inputs);
+        assert_eq!(resolved.actions.len(), 1);
+        let action = &resolved.actions[0];
+        assert_eq!(action.kind, Kind::Replace);
+        assert_eq!(action.reason, Reason::ChangedOnDevice);
+        assert!(action.conflict.is_none());
+        FrozenAction {
+            row: PlanRow {
+                id: action.id,
+                kind: action.kind,
+                reason: action.reason.clone(),
+                rule: action.rule,
+                appearance: action.appearance_id,
+                album: action.album,
+                path: None,
+                bytes: action.size.bytes,
+                exact: action.size.exact,
+                state: None,
+                error: None,
+                ended: false,
+                ordinal: 0,
+                detail: RowDetail::default(),
+            },
+            appearance: action.appearance,
+            source: Some((at.item, at.revision)),
+            object: Some(baseline.object),
+            key: Some(ProjectionKey::from_bytes([0xa2; 32])),
+            expect_old: action.expect_old,
+            left_out: None,
+        }
+    };
+
+    // Subcase 1: completed changed_on_device replace (even with reads enabled).
+    {
+        let at = rig();
+        let _old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+        at.clock.set(T0 + 2 * HOUR);
+        let frozen = plan_changed_replace(&at);
+        let run = at.open_and_freeze(2, vec![frozen]);
+        at.library
+            .sync_window(
+                run,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                Vec::new(),
+                vec![Issue {
+                    ordinal: 0,
+                    expect_new: Some(expected(2)),
+                    exclude_keys: Vec::new(),
+                    carry: Some((5, TEST_HEART_RATING)),
+                }],
+            )
+            .unwrap();
+        at.library
+            .sync_window(
+                run,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![WindowResult {
+                    ordinal: 0,
+                    settled: Some(Settled::Done { old_remains: false }),
+                    written_key: Some(ObjectKey::Persistent(NEW)),
+                    failed: None,
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        at.library
+            .close_sync_run(run, DeviceOutcome::Complete, None, None, None)
+            .unwrap();
+
+        at.clock.set(T0 + 3 * HOUR);
+        let idle = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!((idle.plays, idle.loves), (0, 0));
+        assert!(!at.is_loved());
+        assert_eq!(at.recording_plays(), 2);
+
+        at.clock.set(T0 + 4 * HOUR);
+        let plus_one = at.ingest(&[counters(NEW, 6, TEST_HEART_RATING)]);
+        assert_eq!((plus_one.plays, plus_one.loves), (1, 0));
+    }
+
+    // Subcase 2: old_remains changed_on_device replace followed by old removal.
+    {
+        let at = rig();
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_replace_with_reason(
+            2,
+            (old, Reason::ChangedOnDevice),
+            at.first(),
+            (NEW, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+        at.clock.set(T0 + 3 * HOUR);
+        at.close_object(old, EndReason::Removed);
+
+        at.clock.set(T0 + 4 * HOUR);
+        let idle = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!((idle.plays, idle.loves), (0, 0));
+        assert!(!at.is_loved());
+    }
+
+    // Subcase 3: OldGone changed_on_device replace settled via retry Add.
+    {
+        let at = rig();
+        let _old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+        at.clock.set(T0 + 2 * HOUR);
+        let frozen = plan_changed_replace(&at);
+        at.issue_and_cut_off(2, frozen, Some((5, TEST_HEART_RATING)));
+        let doubts = at
+            .library
+            .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+            .unwrap();
+        at.library
+            .sync_settle(
+                at.target,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![DoubtFound {
+                    row: doubts[0].row,
+                    new: None,
+                    metadata_unverified: false,
+                    old: None,
+                }],
+            )
+            .unwrap();
+
+        at.clock.set(T0 + 3 * HOUR);
+        let carry = at
+            .library
+            .pending_replace_carry(at.target, at.appearance_pid)
+            .unwrap();
+        assert_eq!(carry, Some((5, TEST_HEART_RATING)));
+        at.sync_add_item(3, false, at.first(), NEW, [0xa2; 32], carry);
+
+        at.clock.set(T0 + 4 * HOUR);
+        let idle = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!((idle.plays, idle.loves), (0, 0));
+        assert!(!at.is_loved());
+    }
+}
+
+#[test]
+fn settled_retry_add_retires_old_gone_carry_across_unrelated_run_cleanup() {
+    const OLD: u128 = 0x1111_0001;
+    const RECOVERED: u128 = 0x2222_0001;
+    const OTHER: u128 = 0x3333_0001;
+    const INDEPENDENT: u128 = 0x4444_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+    // Run 2 leaves a failed OldGone Replace carrying (5, 8).
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let replace = at.replace_action(2, old, at.first(), Reason::Audio, [0xa2; 32]);
+    at.issue_and_cut_off(2, replace, Some((5, TEST_HEART_RATING)));
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    at.library
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            TEST_COUNTERS,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: None,
+                metadata_unverified: false,
+                old: None,
+            }],
+        )
+        .unwrap();
+
+    // Run 3 issues the retry Add carrying (5, 8), then crashes before closing.
+    at.clock.set(T0 + 3 * HOUR);
+    let retry_add = at.add_action(3, at.first(), [0xa2; 32]);
+    at.issue_and_cut_off(3, retry_add, Some((5, TEST_HEART_RATING)));
+
+    // Reconnection settles Run 3's retry Add as done and reads the 3 plays.
+    at.clock.set(T0 + 4 * HOUR);
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    at.library
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            TEST_COUNTERS,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: Some((ObjectKey::Persistent(RECOVERED), expected(3))),
+                metadata_unverified: false,
+                old: None,
+            }],
+        )
+        .unwrap();
+    at.set_read_plays(true);
+    let done = at.ingest(&[counters(RECOVERED, 5, TEST_HEART_RATING)]);
+    assert_eq!((done.plays, done.loves), (3, 1));
+    assert_eq!(at.recording_plays(), 5);
+
+    // Run 4 completes unrelated work on a second track; its cleanup must retire
+    // Run 2's consumed OldGone Replace rather than resurrecting it when Run 3's
+    // done Add row is pruned.
+    at.clock.set(T0 + 5 * HOUR);
+    at.sync_add_item(4, false, at.second(), OTHER, [0xb1; 32], None);
+    assert_eq!(
+        at.library
+            .pending_replace_carry(at.target, at.appearance_pid)
+            .unwrap(),
+        None
+    );
+
+    // If the recovered copy later goes missing and is re-added independently,
+    // the stale (5, 8) carry must NOT be resurrected or double-counted.
+    let recovered_obj = at
+        .library
+        .sync_recorded(at.target, ObjectKeyKind::Persistent)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|b| b.object_key == ObjectKey::Persistent(RECOVERED))
+        .unwrap()
+        .object;
+    at.close_object(recovered_obj, EndReason::Missing);
+    at.clock.set(T0 + 6 * HOUR);
+    at.sync_add_item(5, false, at.first(), INDEPENDENT, [0xa3; 32], None);
+    let fresh = at.ingest(&[counters(INDEPENDENT, 0, 0)]);
+    assert_eq!((fresh.plays, fresh.loves), (0, 0));
+    assert_eq!(at.recording_plays(), 5);
+}
+
+#[test]
+fn divergent_hearts_on_coexisting_copies_are_order_independent() {
+    for (old_key, new_key) in [(0x1111_0001, 0x2222_0001), (0x2222_0001, 0x1111_0001)] {
+        // Same-master coexisting copies: A still hearted, B unhearted.
+        // Regardless of key order, the still-hearted copy keeps the love.
+        let at = rig();
+        let old = at.sync_add(1, true, old_key, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(old_key, 2, 0)]).plays, 2);
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (new_key, [0xa2; 32]),
+            Some((5, TEST_HEART_RATING)),
+            true,
+        );
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let done = at.ingest(&[
+            counters(old_key, 5, TEST_HEART_RATING),
+            counters(new_key, 5, 0),
+        ]);
+        assert_eq!(done.plays, 3, "old={old_key:#x} new={new_key:#x}");
+        assert!(at.is_loved(), "old={old_key:#x} new={new_key:#x}");
+
+        // Removing the leftover hearted copy afterward leaves the love intact.
+        at.clock.set(T0 + 4 * HOUR);
+        at.close_object(old, EndReason::Removed);
+        let after_remove = at.ingest(&[counters(new_key, 5, 0)]);
+        assert_eq!((after_remove.plays, after_remove.loves), (0, 0));
+        assert!(at.is_loved(), "old={old_key:#x} new={new_key:#x}");
+
+        // When BOTH coexisting copies are unhearted, the love clears once in
+        // both key orders.
+        let at = rig();
+        let old = at.sync_add(1, true, old_key, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.ingest(&[counters(old_key, 2, TEST_HEART_RATING)]);
+        assert!(at.is_loved());
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        at.sync_replace_settled(
+            2,
+            old,
+            at.first(),
+            (new_key, [0xa2; 32]),
+            Some((2, TEST_HEART_RATING)),
+            true,
+        );
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let done = at.ingest(&[counters(old_key, 2, 0), counters(new_key, 2, 0)]);
+        assert_eq!((done.plays, done.loves), (0, 1));
+        assert!(!at.is_loved(), "old={old_key:#x} new={new_key:#x}");
+    }
 }
