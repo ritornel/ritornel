@@ -17,14 +17,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
-    div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumTile, ArtistRow, Id, ListKind, SearchParams, SearchResults, TrackFound,
+};
+use ritornel_ui::{
+    AnchorPlacement, OutsideDismiss, OverlayAnchor, OverlayHost, capture_bounds, popover,
 };
 
 use crate::icons::icon;
@@ -144,13 +147,21 @@ pub(crate) struct SearchBox {
     pictures: crate::covers::ImageCache,
     /// Where each row's picture is, for a record's cover to travel from.
     arts: Rc<std::cell::RefCell<HashMap<Id, Bounds<Pixels>>>>,
+    /// Where the search field sits, for anchoring the results popover.
+    box_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the dropdown is, so a press in it does not close it.
     drop_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Keeps the keyboard-selected result scrolled into view.
+    scroll: ScrollHandle,
+    scroll_needed: bool,
+    /// True when dismissed externally by `OverlayHost` so focus returns to `home` if still here.
+    return_home: bool,
     hovered_song: Option<usize>,
     /// What has the keys when the field lets them go: the window's own
     /// keys, so that its shortcuts work again.
     home: FocusHandle,
     _field: Subscription,
+    _blur: Subscription,
     _link: Subscription,
 }
 
@@ -164,6 +175,14 @@ impl SearchBox {
         cx: &mut Context<Self>,
     ) -> Self {
         let field = cx.new(|cx| Field::new("Search", cx));
+        let field_focus = field.read(cx).focus_handle(cx);
+        let blur = cx.on_blur(&field_focus, window, |search: &mut Self, window, cx| {
+            if search.view.open {
+                search.close(window, cx);
+            } else {
+                OverlayHost::close("search-results", false, window, cx);
+            }
+        });
         let followed = cx.subscribe_in(
             &field,
             window,
@@ -199,10 +218,15 @@ impl SearchBox {
             dropped: None,
             pictures: crate::covers::ImageCache::lru_count(MAX_PICTURES).immediate_retry(),
             arts: Rc::default(),
+            box_bounds: Rc::default(),
             drop_bounds: Rc::default(),
+            scroll: ScrollHandle::new(),
+            scroll_needed: false,
+            return_home: false,
             hovered_song: None,
             home,
             _field: followed,
+            _blur: blur,
             _link: session,
         }
     }
@@ -217,8 +241,40 @@ impl SearchBox {
         self.view.open
     }
 
+    fn register_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_home = false;
+        let this = cx.entity().downgrade();
+        OverlayHost::open(
+            "search-results",
+            None,
+            move |cx| {
+                let _ = this.update(cx, |search, cx| search.dismiss_from_host(cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn dismiss_from_host(&mut self, cx: &mut Context<Self>) {
+        self.asked += 1;
+        self.hovered_song = None;
+        self.asking = None;
+        self.pictures.cancel();
+        self.view = View {
+            settled: true,
+            ..View::default()
+        };
+        self.dropped = None;
+        self.scroll_needed = false;
+        self.return_home = true;
+        self.arts.borrow_mut().clear();
+        self.field.update(cx, |field, cx| field.clear_quiet(cx));
+        cx.notify();
+    }
+
     /// ⌘F, from anywhere: to the field, with what is in it selected.
     pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.register_overlay(window, cx);
         self.field
             .update(cx, |field, cx| field.focus_all(window, cx));
     }
@@ -235,9 +291,11 @@ impl SearchBox {
                 ..View::default()
             };
             self.dropped = None;
+            self.scroll_needed = false;
             cx.notify();
             return;
         }
+        self.register_overlay(window, cx);
         if !self.view.open {
             self.dropped = Some(Instant::now());
         }
@@ -291,6 +349,7 @@ impl SearchBox {
                             sent: true,
                             waiting: false,
                         };
+                        search.scroll_needed = true;
                         search.pictures_wanted(cx);
                         if waiting {
                             search.pick(selected, window, cx);
@@ -339,6 +398,7 @@ impl SearchBox {
         };
         let at = self.view.selected as i64 + i64::from(by);
         self.view.selected = at.clamp(0, last as i64) as usize;
+        self.scroll_needed = true;
         cx.notify();
     }
 
@@ -412,8 +472,11 @@ impl SearchBox {
             ..View::default()
         };
         self.dropped = None;
+        self.scroll_needed = false;
+        self.return_home = false;
         self.arts.borrow_mut().clear();
         self.field.update(cx, |field, cx| field.clear(window, cx));
+        OverlayHost::close("search-results", false, window, cx);
         if self.focused(window, cx) {
             window.focus(&self.home, cx);
         }
@@ -524,32 +587,30 @@ impl SearchBox {
         }
         let mut card = theme::card(theme::radius::CARD_LG)
             .id("search-results")
+            .debug_selector(|| "search-results".into())
             .role(gpui::Role::ListBox)
             .aria_label("Search results")
-            .absolute()
-            // 46 below the window's top and 16 in from its right, as the
-            // real one sits: the field is 10 down and ends 16 in.
-            .top(px(36. + 6. * (1. - risen)))
-            .right_0()
             .w(px(wide))
             .max_h(px(620f32.min(height - 140.)))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(theme::space::SM))
             .text_size(px(theme::text::BODY))
             .text_color(theme::ink())
             .opacity(risen)
-            // Nothing under it answers the pointer or the wheel.
-            .occlude()
             // A press in the list leaves the keys in the field.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
             });
+        let mut child_idx = 0usize;
         if self.view.failed {
             card = card
                 .child(empty("The library could not be searched.").text_color(theme::fail_text()));
+            child_idx += 1;
         } else if self.view.hits.is_empty() {
             card = card.child(empty("Nothing in your library matches."));
+            child_idx += 1;
         }
         let groups: [Group; 3] = [
             ("Artists", |hit| matches!(hit, Hit::Artist(_))),
@@ -557,6 +618,7 @@ impl SearchBox {
             ("Songs", |hit| matches!(hit, Hit::Song(_))),
         ];
         let hits = self.view.hits.clone();
+        let mut selected_child = None;
         for (label, of) in groups {
             let members: Vec<(usize, &Hit)> =
                 hits.iter().enumerate().filter(|(_, hit)| of(hit)).collect();
@@ -573,21 +635,38 @@ impl SearchBox {
                     .text_color(theme::dim())
                     .child(label),
             );
+            child_idx += 1;
             for (index, hit) in members {
+                if self.view.settled && index == self.view.selected {
+                    selected_child = Some(child_idx);
+                }
                 card = card.child(self.row(index, hit, window, cx));
+                child_idx += 1;
             }
         }
-        // Where the whole card is, for a press in it not to close it: from
-        // its top left, not after its rows, where it would otherwise sit.
-        let bounds = Rc::clone(&self.drop_bounds);
-        card = card.child(
-            canvas(move |at, _, _| bounds.set(Some(at)), |_, (), _, _| {})
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-        );
-        Some(deferred(card).with_priority(1).into_any_element())
+        if std::mem::take(&mut self.scroll_needed)
+            && let Some(idx) = selected_child
+        {
+            self.scroll.scroll_to_item(idx);
+        }
+        // Where the whole card is, for a press in it not to close it.
+        let card = card.child(capture_bounds(Rc::clone(&self.drop_bounds)));
+        let gap = 4. + 6. * (1. - risen);
+        let anchor = match self.box_bounds.get() {
+            Some(bounds) => OverlayAnchor::Bounds {
+                bounds,
+                placement: AnchorPlacement::BelowEnd,
+                gap,
+            },
+            None => OverlayAnchor::Point(point(size.width - px(wide + 16.), px(42. + gap))),
+        };
+        Some(popover(
+            "search-results",
+            anchor,
+            OutsideDismiss::Passthrough,
+            card,
+            window,
+        ))
     }
 
     fn row(
@@ -727,13 +806,20 @@ fn empty(text: &'static str) -> gpui::Div {
 
 impl Render for SearchBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.return_home) && self.focused(window, cx) {
+            window.focus(&self.home, cx);
+        }
         let focused = self.field.read(cx).focused(window);
+        if self.view.open && !focused {
+            self.close(window, cx);
+        }
         let width = f32::from(window.viewport_size().width);
         let wide = (width - 720.).clamp(180., 320.);
         let field = self.field.clone();
         let drop_bounds = Rc::clone(&self.drop_bounds);
         div()
             .id("search")
+            .relative()
             .role(gpui::Role::Search)
             .aria_label("Search library")
             .group("search")
@@ -760,6 +846,7 @@ impl Render for SearchBox {
                 MouseButton::Left,
                 cx.listener(|search, _, window, cx| {
                     cx.stop_propagation();
+                    search.register_overlay(window, cx);
                     search.field.update(cx, |field, cx| {
                         let focus = gpui::Focusable::focus_handle(field, cx);
                         window.focus(&focus, cx);
@@ -780,6 +867,7 @@ impl Render for SearchBox {
                     }
                 },
             ))
+            .child(capture_bounds(Rc::clone(&self.box_bounds)))
             .child(icon("search", 16., theme::faint()))
             .child(field)
             .when(!focused, |bar| {
@@ -1140,6 +1228,119 @@ mod tests {
         // Beside the card, the page has all of it.
         let beside = gpui::point(card.left() - px(20.), card.bottom() - px(3.));
         assert_eq!(reaches(beside, cx), ["hover", "click", "right", "scroll"]);
+    }
+
+    #[gpui::test]
+    fn arrowing_through_tall_results_scrolls_selected_hit_into_view(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+
+        let (host, cx) = open(cx);
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(860.), px(560.)));
+        assert!(cx.refresh().is_ok());
+        let search = host.read_with(cx, |host, _| host.search.clone());
+        let hits: Vec<Hit> = (1u8..=12)
+            .map(|n| {
+                Hit::Artist(ArtistRow {
+                    play_count: None,
+                    artist_id: Id::from_bytes([n; 16]).into(),
+                    name: Some(format!("Artist {n}")),
+                    sort_name: None,
+                    album_count: 1,
+                    track_count: 1,
+                    image_id: None,
+                    portrait: false,
+                })
+            })
+            .collect();
+        search.update(cx, |search, cx| {
+            search.view.hits = hits;
+            search.view.selected = 0;
+            search.view.settled = true;
+            search.scroll_needed = true;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            search.read_with(cx, |s, _| s.scroll.offset().y),
+            px(0.),
+            "top hit starts at scroll offset 0"
+        );
+        for _ in 0..11 {
+            cx.simulate_keystrokes("down");
+            assert!(cx.refresh().is_ok());
+        }
+        assert_eq!(search.read_with(cx, |s, _| s.view.selected), 11);
+        assert!(
+            search.read_with(cx, |s, _| s.scroll.offset().y) < px(0.),
+            "arrowing to the bottom hit must scroll the results list"
+        );
+    }
+
+    #[gpui::test]
+    fn tab_out_dismisses_search_results_and_moves_focus(cx: &mut gpui::TestAppContext) {
+        struct TabHost {
+            search: Entity<SearchBox>,
+            home: FocusHandle,
+            next: FocusHandle,
+        }
+        impl Render for TabHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.home)
+                    .on_key_down(|event, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .size_full()
+                    .child(self.search.clone())
+                    .child(div().id("next-stop").track_focus(&self.next).size(px(40.)))
+            }
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            crate::input::bind_keys(cx);
+            let home = cx.focus_handle();
+            let next = cx.focus_handle().tab_stop(true);
+            let link = crate::link::unlinked(cx);
+            TabHost {
+                search: cx.new(|cx| SearchBox::new(link, home.clone(), window, cx)),
+                home,
+                next,
+            }
+        });
+        let search = host.read_with(cx, |h, _| h.search.clone());
+        type_in(&search, "harbour", cx);
+        answer(&search, cx);
+        assert!(search.read_with(cx, |s, _| s.view.open));
+        let tab = gpui::Keystroke::parse("tab").unwrap_or_else(|e| unreachable!("bad key: {e}"));
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: tab.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: tab }),
+                cx,
+            );
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        let (open, field_focused, next_focused) = cx.update(|window, cx| {
+            (
+                search.read(cx).view.open,
+                search.read(cx).focused(window, cx),
+                host.read(cx).next.is_focused(window),
+            )
+        });
+        assert!(
+            !open && !field_focused && next_focused,
+            "Tab out must dismiss Search results and move focus \
+             (open={open}, field_focused={field_focused}, next_focused={next_focused})"
+        );
     }
 
     fn tiny_image() -> Arc<RenderImage> {

@@ -203,6 +203,19 @@ impl Field {
         cx.notify();
     }
 
+    /// Clears the field without emitting a change event or needing a window handle
+    /// (used when an external host dismisses Search).
+    pub(crate) fn clear_quiet(&mut self, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            return;
+        }
+        self.content = SharedString::default();
+        self.selected = 0..0;
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(FieldEvent::Changed(self.content.clone()));
         cx.notify();

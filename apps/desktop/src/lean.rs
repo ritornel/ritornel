@@ -1980,8 +1980,9 @@ impl Render for LeanBack {
             self.drift_tick = None;
         }
 
-        // Deferred above priority-1 popovers (Search, picker, Devices cards, menus).
-        gpui::deferred(
+        // Rendered at OverlayTier::Modal above popovers and drawn menus.
+        ritornel_ui::layer(
+            ritornel_ui::OverlayTier::Modal,
             div()
                 .absolute()
                 .size_full()
@@ -2002,7 +2003,6 @@ impl Render for LeanBack {
                 ))
                 .children(flying),
         )
-        .with_priority(2)
     }
 }
 

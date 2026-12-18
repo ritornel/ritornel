@@ -497,7 +497,10 @@ impl Render for Settings {
             .id("settings")
             .key_context("Settings")
             .track_focus(&self.focus)
-            .capture_any_mouse_down(cx.listener(|s, _, w, cx| {
+            .capture_any_mouse_down(cx.listener(|s, event: &gpui::MouseDownEvent, w, cx| {
+                if event.button != gpui::MouseButton::Left {
+                    return;
+                }
                 let keep = |f| f == s.focus || f == s.zones_focus;
                 if w.focused(cx).is_some_and(|f| !keep(f)) && crate::drawn::layer(w, cx).is_none() {
                     w.focus(&s.focus, cx);
@@ -855,6 +858,36 @@ mod tests {
         assert!(
             cx.update(|window, cx| settings.read(cx).tab_focus[2].is_focused(window)),
             "Right on focused toolbar tab must move focus to the next tab",
+        );
+
+        // Right-clicking on a focused child control (such as a toolbar tab or
+        // an input field) must not drop its focus back to Settings root;
+        // left-clicking on the Settings background still does.
+        let tab_at = cx
+            .debug_bounds("settings-tab-lastfm")
+            .map(|b| b.center())
+            .unwrap_or_else(|| unreachable!("settings-tab-lastfm bounds missing"));
+        cx.simulate_mouse_down(tab_at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tab_at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| settings.read(cx).tab_focus[2].is_focused(window)),
+            "right-click in Settings must not steal focus back to Settings root",
+        );
+        cx.simulate_mouse_down(
+            gpui::point(px(20.), px(200.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            gpui::point(px(20.), px(200.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| settings.read(cx).focus.is_focused(window)),
+            "left-click on Settings background returns focus to Settings root",
         );
     }
 }

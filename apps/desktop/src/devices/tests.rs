@@ -3791,19 +3791,20 @@ fn what_a_state_asks_for_is_in_a_card_opened_from_its_pill_and_forgetting_is_ask
     // What is known of the device is behind the mark beside when it synced.
     open.click("device-about");
     assert!(open.drawn("about-card") && open.drawn("about-Firmware"));
-    // Esc closes the About card, and also closes the State card.
-    let Ok(esc) = gpui::Keystroke::parse("escape") else {
-        unreachable!("not a key: escape");
-    };
-    assert!(open.page.update(open.cx, |page, cx| page.key(&esc, cx)));
+    // Esc closes the About card, and also closes the State card, via the
+    // card's own OverlayHost focus scope.
+    open.cx.simulate_keystrokes("escape");
     open.settle();
     assert!(!open.drawn("about-card"));
-    // One card at a time.
+    // Clicking outside an open card dismisses it without clicking through to
+    // controls underneath; opening the next card works on the following click.
     open.click("device-about");
     assert!(open.drawn("about-card"));
     open.click("device-state");
+    assert!(!open.drawn("about-card") && !open.drawn("state-card"));
+    open.click("device-state");
     assert!(open.drawn("state-card") && !open.drawn("about-card"));
-    assert!(open.page.update(open.cx, |page, cx| page.key(&esc, cx)));
+    open.cx.simulate_keystrokes("escape");
     open.settle();
     assert!(!open.drawn("state-card"));
     open.click("device-state");
@@ -5437,33 +5438,41 @@ fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext)
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     let page = open.page.clone();
-    let press = |open: &mut Open, source: &'static str| {
-        let Ok(key) = gpui::Keystroke::parse(source) else {
-            unreachable!("not a key: {source}");
-        };
-        let took = page.update(open.cx, |page, cx| page.key(&key, cx));
+    let press_key = |open: &mut Open, source: &'static str| {
+        open.cx.simulate_keystrokes(source);
         open.settle();
-        took
     };
     let show = |open: &mut Open| {
         let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
         assert!(choose(open, entries, "Icon…"), "Icon… is offered");
         assert!(open.drawn("icon-card") && !open.drawn("icon-marked"));
     };
-    // With no card open every key is the window's.
-    for key in ["space", "escape", "enter", "right"] {
-        assert!(!press(&mut open, key), "{key}");
+    // With no card open page.key consumes nothing.
+    for source in ["space", "escape", "enter", "right"] {
+        let Ok(key) = gpui::Keystroke::parse(source) else {
+            unreachable!("not a key: {source}");
+        };
+        assert!(
+            !page.update(open.cx, |page, cx| page.key(&key, cx)),
+            "{source}"
+        );
     }
 
     // The arrows go from the drawing it has, and the one they are on is
-    // ringed. A key held with another, and any other key, is the window's.
+    // ringed. A key held with another, and any other key, is left alone.
     show(&mut open);
-    assert!(press(&mut open, "right") && open.drawn("icon-marked"));
-    assert!(press(&mut open, "down"));
-    assert!(!press(&mut open, "cmd-right") && !press(&mut open, "a"));
+    press_key(&mut open, "right");
+    assert!(open.drawn("icon-marked"));
+    let marked_after_right = page.read_with(open.cx, |p, _| p.marked);
+    press_key(&mut open, "down");
+    let marked_after_down = page.read_with(open.cx, |p, _| p.marked);
+    assert_ne!(marked_after_right, marked_after_down);
+    press_key(&mut open, "cmd-right");
+    press_key(&mut open, "a");
+    assert_eq!(page.read_with(open.cx, |p, _| p.marked), marked_after_down);
     assert!(open.fake.asked("devices.set").is_empty());
     // Space chooses it rather than playing, and puts the card away.
-    assert!(press(&mut open, "space"));
+    press_key(&mut open, "space");
     assert_eq!(
         open.fake.last("devices.set")["iconKey"],
         json!("player.other")
@@ -5475,13 +5484,14 @@ fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext)
     let sent = open.fake.asked("devices.set").len();
     for key in ["escape", "enter"] {
         show(&mut open);
-        assert!(press(&mut open, key), "{key}");
+        press_key(&mut open, key);
         assert!(!open.drawn("icon-card"), "{key}");
     }
     // Moved and then put away, nothing is chosen either.
     show(&mut open);
-    assert!(press(&mut open, "right"));
-    assert!(press(&mut open, "escape"));
+    press_key(&mut open, "right");
+    press_key(&mut open, "escape");
+    assert!(!open.drawn("icon-card"));
     assert_eq!(open.fake.asked("devices.set").len(), sent);
 }
 
@@ -6352,4 +6362,69 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
     assert!(cx.refresh().is_ok());
     press(cx, "escape");
     assert_eq!(page.read_with(cx, |p, _| p.forgetting), None);
+}
+
+#[gpui::test]
+fn keyboard_icon_card_selects_on_return_without_reopening_and_closes_on_find(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let page = open.page.clone();
+    let press = |open: &mut Open, spec: &'static str| {
+        let keystroke =
+            Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+        open.cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+        open.settle();
+    };
+
+    // Focus the About button (a keyboard opener) before opening Icon… so a
+    // Return-reopen bug on KeyUp would reopen About or Icon card.
+    open.cx.update(|window, cx| {
+        window.focus_next(cx);
+        window.refresh();
+    });
+    open.settle();
+    let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
+    assert!(choose(&mut open, entries, "Icon…"), "Icon… is offered");
+    assert!(open.drawn("icon-card"));
+
+    // Move selection and confirm with full KeyDown + KeyUp of Return.
+    press(&mut open, "right");
+    press(&mut open, "enter");
+    assert!(!open.drawn("icon-card"), "Return must not reopen icon-card");
+    assert!(
+        !open.drawn("about-card"),
+        "Return KeyUp must not activate restored opener"
+    );
+    assert!(
+        !open.fake.asked("devices.set").is_empty(),
+        "Return must apply the selected icon"
+    );
+
+    // Mutual exclusion: opening another transient overlay (such as Search via
+    // Cmd+F) closes an open Devices card immediately.
+    open.click("device-about");
+    assert!(open.drawn("about-card"));
+    open.cx.update(|window, cx| {
+        ritornel_ui::OverlayHost::open("search-results", None, |_| {}, window, cx);
+    });
+    open.settle();
+    assert!(
+        !open.drawn("about-card"),
+        "opening Search via OverlayHost must close open Devices card"
+    );
 }

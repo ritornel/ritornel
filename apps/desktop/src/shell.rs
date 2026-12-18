@@ -291,6 +291,10 @@ pub(crate) struct Shell {
     /// Whether the pointer is on the title bar's connection, which then
     /// says how the library is reached.
     connection_hovered: bool,
+    /// Last measured window bounds of the title bar's connection label.
+    connection_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// This window's ID, for dismissing transient overlays on navigation.
+    window_id: gpui::WindowId,
     /// How the page now open arrives.
     arrival: Arrival,
     /// The page fading out, and how visible it was when we left it.
@@ -373,7 +377,6 @@ impl Render for MainWindow {
                 }),
             )
             .on_action(window.listener_for(&self.shell, |s, _: &Find, w, cx| {
-                s.places.update(cx, |p, cx| p.close_picker(cx));
                 s.clear_lean(w, cx);
                 s.search.update(cx, |search, cx| search.find(w, cx));
             }))
@@ -488,6 +491,8 @@ impl Shell {
             _choice: choice,
             _song: song,
             connection_hovered: false,
+            connection_bounds: Rc::default(),
+            window_id: window.window_handle().window_id(),
             arrival,
             leaving: None,
             tints: Vec::new(),
@@ -554,10 +559,10 @@ impl Shell {
             }
             return;
         }
-        // The picker's keys while it is open, and ⌥↑ and ⌥↓ while a volume slider is shown.
+        // ⌥↑ and ⌥↓ while a volume slider is shown.
         if self
             .places
-            .update(cx, |places, cx| places.key(&event.keystroke, cx))
+            .update(cx, |places, cx| places.volume_key(&event.keystroke, cx))
         {
             cx.stop_propagation();
             return;
@@ -620,12 +625,11 @@ impl Shell {
                 return;
             }
         }
-        // Esc puts the letter index or Up next away, or returns focus to root.
+        // Esc puts Library filters or Up next away, or returns focus to root.
         if keys.key == "escape" && bare && !mods.alt && !mods.shift {
-            let closed = self.wall.update(cx, |w, cx| w.close_index(cx))
-                || (self.lean.is_none()
-                    && matches!(self.pages.current(), Page::Library { .. })
-                    && self.wall.update(cx, |w, cx| w.close_filters(cx)))
+            let closed = (self.lean.is_none()
+                && matches!(self.pages.current(), Page::Library { .. })
+                && self.wall.update(cx, |w, cx| w.close_filters(cx)))
                 || (self.player.read(cx).open && {
                     self.toggle_card(Some(false), cx);
                     true
@@ -650,6 +654,7 @@ impl Shell {
         let root = self.root_focus(cx);
         if window.focused(cx).is_some_and(|f| f != root)
             && crate::drawn::layer(window, cx).is_none()
+            && !ritornel_ui::OverlayHost::owns_focus(window, cx)
             && !self.in_text_field(window, cx)
         {
             window.focus(&root, cx);
@@ -658,7 +663,7 @@ impl Shell {
 
     /// Opens Lean back while something is playing, or closes it.
     pub(crate) fn toggle_lean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.places.update(cx, |p, cx| p.close_picker(cx));
+        ritornel_ui::OverlayHost::dismiss(window, cx);
         if let Some((lean, _)) = &self.lean {
             if !lean.read(cx).leaving() {
                 lean.update(cx, |lean, cx| lean.close(cx));
@@ -816,6 +821,7 @@ impl Shell {
     /// which waits to be ready; between an artist and an album, at their
     /// tops, the headings share a position.
     fn moved(&mut self, left: Shown, left_top: f32, cx: &mut Context<Self>) {
+        ritornel_ui::OverlayHost::dismiss_in(self.window_id, cx);
         self.move_frames = vec![Instant::now()];
         // Lying over the page, Up next's card closes when you go somewhere.
         if self.player.read(cx).open && !self.pushed(cx) {
@@ -2230,6 +2236,7 @@ impl Render for Shell {
                 card: card
                     .flatten()
                     .map(|(first, then)| (first.into(), then.into())),
+                bounds: Rc::clone(&self.connection_bounds),
                 on_hover: std::rc::Rc::new(move |over, _, cx| {
                     let _ = shell.update(cx, |shell, cx| shell.hover_connection(over, cx));
                 }),
@@ -2445,7 +2452,6 @@ impl Render for Shell {
         if flying_card {
             window.request_animation_frame();
         }
-        let toast_priority = if self.lean.is_some() { 3 } else { 0 };
         let toast = self
             .notices
             .read(cx)
@@ -2499,6 +2505,7 @@ impl Render for Shell {
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         cx.listener(|shell, _, window, cx| shell.travel(Next, window, cx)),
                         on_tab,
+                        window,
                     ))
                     .child(div().flex_1().min_h_0().child(content))
                     .child(self.bar.clone()),
@@ -2508,7 +2515,7 @@ impl Render for Shell {
             .children(flying)
             .children(card)
             .children(self.lean.as_ref().map(|(lean, _)| lean.clone()))
-            .children(toast.map(|t| gpui::deferred(t).with_priority(toast_priority)))
+            .children(toast.map(|t| ritornel_ui::layer(ritornel_ui::OverlayTier::Toast, t)))
             .children(crate::drawn::layer(window, cx))
     }
 }
@@ -4167,6 +4174,69 @@ mod scrub_isolation_tests {
             cx.update(|window, cx| window.focused(cx)),
             Some(root.clone()),
             "Escape leaves Search and returns focus to shell root"
+        );
+
+        // OverlayHost mutual exclusion and navigation cleanup in Shell:
+        // 1. Cmd+F (Find) closes an open Wall letter index.
+        shell.update(cx, |s, cx| s.go(crate::stage::Tab::Library, cx));
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        wall.update(cx, |w, cx| {
+            w.seed_for_overlay_test(cx);
+        });
+        assert!(cx.refresh().is_ok());
+        cx.update(|window, cx| {
+            wall.update(cx, |w, cx| {
+                w.open_index(
+                    ritornel_ui::OverlayAnchor::Point(gpui::point(px(100.), px(120.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("index-panel").is_some(),
+            "letter index panel must be rendered before Find"
+        );
+        assert!(
+            cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "wall-index must be registered with OverlayHost"
+        );
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "Find must close open Wall letter index"
+        );
+        assert!(
+            cx.debug_bounds("index-panel").is_none(),
+            "letter index panel must disappear on Find"
+        );
+        press(cx, "escape");
+        assert!(cx.refresh().is_ok());
+
+        // 2. Switching tabs dismisses an open Wall letter index without leaving
+        //    stale Escape interception behind.
+        cx.update(|window, cx| {
+            wall.update(cx, |w, cx| {
+                w.open_index(
+                    ritornel_ui::OverlayAnchor::Point(gpui::point(px(100.), px(120.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("index-panel").is_some());
+        shell.update(cx, |s, cx| s.go(crate::stage::Tab::History, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "tab navigation must dismiss open Wall letter index"
+        );
+        assert!(
+            cx.debug_bounds("index-panel").is_none(),
+            "letter index panel must not remain drawn after tab switch"
         );
     }
 }

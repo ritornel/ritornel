@@ -21,15 +21,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, FontWeight, HitboxBehavior, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, TouchPhase, Window, canvas, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder, px,
+    Bounds, Context, Entity, FontWeight, HitboxBehavior, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    TouchPhase, Window, canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder,
+    px,
 };
 
 use ritornel_contract::Id;
-use ritornel_ui::InteractiveExt as _;
+use ritornel_ui::{
+    AnchorPlacement, InteractiveExt as _, OutsideDismiss, OverlayAnchor, OverlayHost,
+    capture_bounds, popover,
+};
 
 use crate::icons::icon;
 use crate::places::{Look, Places, line, plays, waves};
@@ -263,35 +266,6 @@ fn name_width(name: &str, window: &Window) -> f32 {
     )
 }
 
-/// What hovering the widget shows: the whole name, and in trouble the
-/// whole sentence, in the trouble's colour.
-struct HoverCard {
-    name: SharedString,
-    more: Option<(SharedString, Status)>,
-}
-
-impl Render for HoverCard {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        theme::card(10.)
-            .max_w(px(300.))
-            .px(px(10.))
-            .py(px(8.))
-            .text_size(px(12.5))
-            .line_height(px(17.))
-            .child(
-                div()
-                    .font_weight(FontWeight(600.))
-                    .text_color(theme::ink())
-                    .child(self.name.clone()),
-            )
-            .children(
-                self.more
-                    .clone()
-                    .map(|(more, status)| div().text_color(status.text()).child(more)),
-            )
-    }
-}
-
 pub(crate) struct Speaker {
     places: Entity<Places>,
     player: Entity<Player>,
@@ -317,8 +291,14 @@ pub(crate) struct Speaker {
     /// The name last lit, kept while it goes out.
     lit_name: Option<SharedString>,
     slider: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Where the speaker icon is: a click on it is its own, not one outside the picker.
+    /// Measured window bounds of the speaker icon button (anchor for the picker).
     icon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Measured window bounds of the place name (anchor for the hover card).
+    name_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    name_hovered: bool,
+    /// Focus scope owned by the output picker while open via `OverlayHost`.
+    picker_focus: gpui::FocusHandle,
+    picker_registered: bool,
     /// When the picker opened, for its moving bars.
     picker_opened: Option<Instant>,
     /// The picker's list, scrolled to the row the keys are on.
@@ -359,12 +339,38 @@ impl Speaker {
             lit_name: None,
             slider: Rc::default(),
             icon_bounds: Rc::default(),
+            name_bounds: Rc::default(),
+            name_hovered: false,
+            picker_focus: cx.focus_handle(),
+            picker_registered: false,
             picker_opened: None,
             scroll: gpui::ScrollHandle::new(),
             scrolled_to: None,
             _places: followed,
             _player: heard,
         }
+    }
+
+    fn register_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let places = self.places.downgrade();
+        let this = cx.entity().downgrade();
+        OverlayHost::open(
+            "output-picker",
+            Some(self.picker_focus.clone()),
+            move |cx| {
+                let _ = places.update(cx, |places, cx| places.close_picker(cx));
+                let _ = this.update(cx, |speaker, _| speaker.picker_registered = false);
+            },
+            window,
+            cx,
+        );
+        self.picker_registered = true;
+    }
+
+    fn close_picker(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_registered = false;
+        self.places.update(cx, |places, cx| places.close_picker(cx));
+        OverlayHost::close("output-picker", restore_focus, window, cx);
     }
 
     /// Shows `volume` at once, and sends it now or as soon as the throttle
@@ -706,10 +712,12 @@ impl Speaker {
                                     });
                                 }
                             }))
-                            .on_click(cx.listener(move |speaker, _, _, cx| {
+                            .on_click(cx.listener(move |speaker, _, window, cx| {
+                                speaker.picker_registered = false;
                                 speaker
                                     .places
                                     .update(cx, |places, cx| places.choose(id.into(), cx));
+                                OverlayHost::close("output-picker", false, window, cx);
                             }))
                     })
                     .child(faded(div().flex_none().child(icon(
@@ -759,56 +767,67 @@ impl Speaker {
                     })
             })
             .collect();
-        let widget = Rc::clone(&self.icon_bounds);
-        let closes = self.places.downgrade();
         let tallest = (f32::from(window.viewport_size().height)
             - crate::wall::TITLE_BAR
             - crate::wall::PLAYER_BAR
             - 12.)
             .max(4. * 48.);
-        Some(
-            gpui::deferred(
-                theme::card(theme::radius::CARD)
-                    .id("picker")
-                    .role(gpui::Role::Dialog)
-                    .aria_label("Playback outputs")
-                    // What is under the card takes no pointer while it is open.
-                    .occlude()
-                    .absolute()
-                    .bottom(px(HEIGHT + 8.))
-                    .right_0()
-                    .w(px(PICKER))
-                    .p(px(6.))
-                    .max_h(px(tallest))
+        let card = theme::card(theme::radius::CARD)
+            .id("picker")
+            .debug_selector(|| "picker".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Playback outputs")
+            .track_focus(&self.picker_focus)
+            .on_key_down(
+                cx.listener(|speaker, event: &gpui::KeyDownEvent, window, cx| {
+                    let took = speaker
+                        .places
+                        .update(cx, |places, cx| places.picker_key(&event.keystroke, cx));
+                    if took {
+                        if speaker.places.read(cx).picker.is_none() {
+                            speaker.picker_registered = false;
+                            OverlayHost::close("output-picker", true, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .w(px(PICKER))
+            .p(px(6.))
+            .max_h(px(tallest))
+            .flex()
+            .flex_col()
+            // A long list scrolls within the window's height.
+            .child(
+                div()
+                    .id("picker-rows")
+                    .role(gpui::Role::ListBox)
                     .flex()
                     .flex_col()
-                    // A click outside closes it; one on the speaker icon is
-                    // the icon's own, which toggles it.
-                    .on_mouse_down_out(move |event, _, cx| {
-                        if widget
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position))
-                        {
-                            return;
-                        }
-                        let _ = closes.update(cx, |places, cx| places.close_picker(cx));
-                    })
-                    // A long list scrolls within the window's height.
-                    .child(
-                        div()
-                            .id("picker-rows")
-                            .role(gpui::Role::ListBox)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .children(rows),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(rows),
+            );
+        let anchor = match self.icon_bounds.get() {
+            Some(bounds) => OverlayAnchor::Bounds {
+                bounds,
+                placement: AnchorPlacement::AboveEnd,
+                gap: 8.,
+            },
+            None => {
+                let vp = window.viewport_size();
+                OverlayAnchor::Point(gpui::point(
+                    vp.width - px(PICKER + 16.),
+                    vp.height - px(crate::wall::PLAYER_BAR + 200.),
+                ))
+            }
+        };
+        let this = cx.entity().downgrade();
+        let dismiss = OutsideDismiss::Block(Rc::new(move |window, cx| {
+            let _ = this.update(cx, |speaker, cx| speaker.close_picker(false, window, cx));
+        }));
+        Some(popover("output-picker", anchor, dismiss, card, window))
     }
 }
 
@@ -834,6 +853,12 @@ impl Render for Speaker {
             (true, None) => self.picker_opened = Some(Instant::now()),
             (false, Some(_)) => self.picker_opened = None,
             _ => {}
+        }
+        if open && !self.picker_registered {
+            self.register_picker(window, cx);
+        } else if !open && self.picker_registered {
+            self.picker_registered = false;
+            OverlayHost::sync_closed("output-picker", window, cx);
         }
         let now = Instant::now();
         let still = crate::platform::reduce_motion();
@@ -896,10 +921,16 @@ impl Render for Speaker {
         let slider = slider.map(|reported| self.held.unwrap_or(reported));
         let name = name.or_else(|| self.lit_name.clone().filter(|_| shown.tint > 0.));
 
-        let toggles = cx.listener(|speaker, _, _, cx| {
+        let toggles = cx.listener(|speaker, event: &gpui::ClickEvent, window, cx| {
             speaker
                 .places
                 .update(cx, |places, cx| places.toggle_picker(cx));
+            if speaker.places.read(cx).picker.is_some() {
+                speaker.register_picker(window, cx);
+            } else {
+                let restore = matches!(event, gpui::ClickEvent::Keyboard(_));
+                speaker.close_picker(restore, window, cx);
+            }
         });
         let icon_color = if shown.tint > 0. {
             theme::mix(theme::dim(), color, shown.tint)
@@ -935,14 +966,7 @@ impl Render for Speaker {
                 icon("speaker", 15., if open { theme::acc() } else { icon_color })
                     .group_hover("speaker-icon", theme::hovered_ink),
             )
-            .child(
-                canvas(
-                    move |bounds, _, _| icon_bounds.set(Some(bounds)),
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
+            .child(capture_bounds(icon_bounds));
 
         // The volume icon shows the level, and a click on it mutes or unmutes.
         let mute = |volume: f64, side: f32, cx: &mut Context<Self>| {
@@ -997,6 +1021,40 @@ impl Render for Speaker {
                     }),
                 )
             });
+        let hover_card = (self.name_hovered && hover.is_some())
+            .then(|| {
+                let (name, more) = hover?;
+                let bounds = self.name_bounds.get()?;
+                let card = theme::card(theme::radius::CARD_SM)
+                    .id("speaker-hover-card")
+                    .max_w(px(300.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(theme::text::LABEL))
+                    .line_height(px(17.))
+                    .child(
+                        div()
+                            .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(name),
+                    )
+                    .children(
+                        more.map(|(more, status)| div().text_color(status.text()).child(more)),
+                    );
+                Some(popover(
+                    "speaker-hover",
+                    OverlayAnchor::Bounds {
+                        bounds,
+                        placement: AnchorPlacement::AboveEnd,
+                        gap: 6.,
+                    },
+                    OutsideDismiss::Passthrough,
+                    card,
+                    window,
+                ))
+            })
+            .flatten();
+        let name_bounds = Rc::clone(&self.name_bounds);
         let body = match (&name, slider) {
             // Lit: the name, faded at its end, above the volume icon and the slider.
             (Some(name), slider) => div()
@@ -1024,6 +1082,12 @@ impl Render for Speaker {
                         .text_color(theme::ink())
                         .opacity(shown.name)
                         .top(px(shown.drop))
+                        .on_hover(cx.listener(|speaker, over: &bool, _, cx| {
+                            if speaker.name_hovered != *over {
+                                speaker.name_hovered = *over;
+                                cx.notify();
+                            }
+                        }))
                         .child(div().flex_none().whitespace_nowrap().child(name.clone()))
                         // A name that does not fit fades out at its end; one
                         // that fits is left whole.
@@ -1036,12 +1100,7 @@ impl Render for Speaker {
                                 ),
                             ))
                         })
-                        .when_some(hover, |text, (name, more)| {
-                            text.tooltip(move |_, cx| {
-                                let (name, more) = (name.clone(), more.clone());
-                                cx.new(|_| HoverCard { name, more }).into()
-                            })
-                        }),
+                        .child(capture_bounds(name_bounds)),
                 )
                 .children(slider.map(|volume| {
                     div()
@@ -1116,6 +1175,7 @@ impl Render for Speaker {
                     .when(icon_shown, |row| row.child(speaker_button)),
             )
             .children(picker)
+            .children(hover_card)
     }
 }
 
@@ -1356,9 +1416,6 @@ mod tests {
             cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::default());
             held
         };
-        // Past either end, though level with it: the icons beside it are there.
-        assert!(!press(gpui::point(slider.left() - px(2.), middle), cx));
-        assert!(!press(gpui::point(slider.right() + px(2.), middle), cx));
         // A little above or below it.
         let across = slider.center().x;
         assert!(press(gpui::point(across, slider.top() - px(GRAB - 1.)), cx));
@@ -1370,6 +1427,14 @@ mod tests {
             gpui::point(across, slider.top() - px(GRAB + 2.)),
             cx
         ));
+        // Past either end, though level with it: the icons beside it are there.
+        assert!(!press(gpui::point(slider.left() - px(2.), middle), cx));
+        assert!(!press(gpui::point(slider.right() + px(2.), middle), cx));
+        // Clicking the speaker icon opened the picker; pressing the slider now
+        // dismisses the picker without clicking through onto the slider.
+        assert!(speaker.read_with(cx, |s, cx| s.places.read(cx).picker.is_some()));
+        assert!(!press(gpui::point(across, middle), cx));
+        assert!(speaker.read_with(cx, |s, cx| s.places.read(cx).picker.is_none()));
     }
 
     #[gpui::test]
@@ -1501,5 +1566,97 @@ mod tests {
         assert!((halfway.warn - 0.5).abs() < 1e-3);
         assert!((halfway.reach - 1.).abs() < 1e-6);
         assert_eq!(light.shown(at(1300, t0), false).warn, 1.);
+    }
+
+    #[gpui::test]
+    fn keyboard_opened_picker_takes_arrows_over_slider_and_selects_without_reopening(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        let (rig, speaker, asked, cx) = widget(cx);
+        cx.update(|_, cx| {
+            crate::remember::set_volume_control(crate::places::VolumeControl::Always, cx);
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let press = |cx: &mut VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| panic!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        // Tab through Mute -> Volume slider -> Speaker icon button.
+        let tab = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.refresh();
+            });
+            cx.run_until_parked();
+        };
+        tab(cx); // mute
+        tab(cx); // volume slider
+        let vol_before = sent(&asked).len();
+        tab(cx); // speaker-icon button
+        let opener = cx.update(|window, cx| window.focused(cx));
+        assert!(opener.is_some(), "speaker icon button must hold focus");
+
+        // Open picker via keyboard Enter; picker focus moves off the opener.
+        press(cx, "enter");
+        assert!(
+            rig.places.read_with(cx, |p, _| p.picker.is_some()),
+            "Enter on speaker icon must open the output picker"
+        );
+        assert!(
+            cx.update(|window, cx| speaker.read(cx).picker_focus.is_focused(window)),
+            "OverlayHost must move focus into the output picker"
+        );
+
+        // Down/Up move the picker cursor without nudging the volume slider.
+        let cursor_before = rig
+            .places
+            .read_with(cx, |p, _| p.picker.as_ref().and_then(|k| k.at));
+        press(cx, "down");
+        let cursor_after = rig
+            .places
+            .read_with(cx, |p, _| p.picker.as_ref().and_then(|k| k.at));
+        assert_ne!(
+            cursor_before, cursor_after,
+            "Down must move the picker cursor"
+        );
+        assert_eq!(
+            sent(&asked).len(),
+            vol_before,
+            "Down while picker is open must not adjust volume"
+        );
+
+        // Full KeyDown + KeyUp of Return chooses the highlighted output, closes
+        // the picker, restores opener focus, and does NOT reopen on KeyUp.
+        press(cx, "enter");
+        assert!(
+            rig.places.read_with(cx, |p, _| p.picker.is_none()),
+            "Return must close picker and not reopen it on KeyUp"
+        );
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            opener,
+            "closing picker via Return must restore focus to speaker icon"
+        );
+        until(cx, "target moved to Living Room", |cx| {
+            target(&rig, cx) == Some(LIVING_ROOM)
+        });
     }
 }

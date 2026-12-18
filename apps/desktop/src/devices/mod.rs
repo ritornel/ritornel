@@ -32,14 +32,17 @@ use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
     Role as A11yRole, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, canvas, deferred, div, px, relative,
+    Subscription, Task, Window, canvas, div, point, px,
 };
 use ritornel_contract::{
     Device, DeviceActivity, DeviceAttentionCode, DeviceDetail, DeviceKind, DeviceOnConnect,
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceSetup, DeviceUnit, Id, SyncActionKind,
     SyncActionState,
 };
-use ritornel_ui::{InteractiveExt as _, step_focus};
+use ritornel_ui::{
+    AnchorPlacement, InteractiveExt as _, OutsideDismiss, OverlayAnchor, OverlayHost,
+    capture_bounds, popover, step_focus,
+};
 
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
@@ -108,8 +111,12 @@ pub(crate) struct DevicesPage {
     forgetting: Option<Id>,
     /// The card open over the page, and the device it is of.
     card: Option<(Id, Card)>,
-    /// Where what opened it is, whose own click puts it away again.
-    opener: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Focus scope owned by whichever header card is open.
+    card_focus: FocusHandle,
+    /// Last measured window bounds of the header's name/pill row (for State and Icon cards).
+    title_row_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Last measured window bounds of the header's last-sync/about row (for About card).
+    about_row_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The drawing the pointer is on in the card of drawings, which the card
     /// names.
     pointed: Option<&'static str>,
@@ -173,7 +180,9 @@ impl DevicesPage {
             found: rules::Found::default(),
             forgetting: None,
             card: None,
-            opener: Rc::new(Cell::new(None)),
+            card_focus: cx.focus_handle(),
+            title_row_bounds: Rc::default(),
+            about_row_bounds: Rc::default(),
             pointed: None,
             marked: None,
             thumbs: thumbs::Thumbs::default(),
@@ -484,8 +493,8 @@ impl DevicesPage {
             act("Rename", change, |page, window, cx| page.rename(window, cx)),
             // There are too many drawings for a menu, and they are told by
             // how they look: they open as a card.
-            act("Icon…", change, |page, _, cx| {
-                page.toggle_card(Card::Icon, cx)
+            act("Icon…", change, |page, window, cx| {
+                page.toggle_card(Card::Icon, window, cx)
             }),
             connected,
             log_clock,
@@ -683,6 +692,7 @@ impl DevicesPage {
         detail: &DeviceDetail,
         tiles: Vec<tiles::Tile>,
         clock: &Clock,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let devices = self.devices.read(cx);
@@ -748,7 +758,7 @@ impl DevicesPage {
         let about = icon_button("device-about", "info", "Device details")
             .size(24.)
             .lit(card == Some(Card::About))
-            .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::About, cx)));
+            .on_click(cx.listener(|page, _, window, cx| page.toggle_card(Card::About, window, cx)));
         // A run takes the bar of room's place, and what was last seen of a
         // device that is away is drawn quietly.
         let room = match (open.running(), &detail.room) {
@@ -827,6 +837,9 @@ impl DevicesPage {
                                             .items_center()
                                             .gap_x(px(12.))
                                             .gap_y(px(3.))
+                                            .child(capture_bounds(Rc::clone(
+                                                &self.title_row_bounds,
+                                            )))
                                             .child(name)
                                             .child(pill)
                                             .children(aside.map(|aside| {
@@ -843,11 +856,13 @@ impl DevicesPage {
                                                         self.card(
                                                             "state-card",
                                                             STATE_CARD,
+                                                            self.title_row_bounds.get(),
                                                             div()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(14.))
                                                                 .children(asked),
+                                                            window,
                                                             cx,
                                                         )
                                                     }),
@@ -856,7 +871,9 @@ impl DevicesPage {
                                                 self.card(
                                                     "icon-card",
                                                     ICON_CARD,
+                                                    self.title_row_bounds.get(),
                                                     self.icons(detail, cx),
+                                                    window,
                                                     cx,
                                                 )
                                             })),
@@ -868,6 +885,9 @@ impl DevicesPage {
                                             .flex()
                                             .items_center()
                                             .gap(px(3.))
+                                            .child(capture_bounds(Rc::clone(
+                                                &self.about_row_bounds,
+                                            )))
                                             .child(
                                                 div()
                                                     .debug_selector(|| "last-sync".into())
@@ -887,18 +907,15 @@ impl DevicesPage {
                                                         },
                                                     ),
                                             )
-                                            .child(div().relative().child(about).when(
-                                                card == Some(Card::About),
-                                                |about| {
-                                                    about.child(bounds_of(Rc::clone(&self.opener)))
-                                                },
-                                            ))
+                                            .child(about)
                                             .children((card == Some(Card::About)).then(|| {
                                                 let host = devices.host_name(device);
                                                 self.card(
                                                     "about-card",
                                                     ABOUT_CARD,
+                                                    self.about_row_bounds.get(),
                                                     facts(&words::about(detail, host.as_deref())),
+                                                    window,
                                                     cx,
                                                 )
                                             })),
@@ -934,7 +951,6 @@ impl DevicesPage {
     ) -> impl IntoElement + use<> {
         let status = state.mark.status;
         let (ground, words) = status.pill();
-        let opener = Rc::clone(&self.opener);
         div()
             .id("device-state")
             .debug_selector(|| "device-state".into())
@@ -958,28 +974,57 @@ impl DevicesPage {
                 pill.keyboard_disclosure(state.words.clone(), open, theme::focus_ring())
                     .child(icon("chevron", 12., words))
                     .active(theme::pressed)
-                    .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::State, cx)))
+                    .on_click(
+                        cx.listener(|page, _, window, cx| {
+                            page.toggle_card(Card::State, window, cx)
+                        }),
+                    )
             })
-            .when(open, |pill| pill.child(bounds_of(opener)))
     }
 
     /// Puts away whichever header card is open and resets its transient pointer
     /// and keyboard state.
     fn close_card(&mut self) {
         self.card = None;
-        self.opener.set(None);
         self.pointed = None;
         self.marked = None;
     }
 
+    fn close_card_in(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_card();
+        OverlayHost::close("device-card", restore_focus, window, cx);
+        cx.notify();
+    }
+
+    fn register_card_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        OverlayHost::open(
+            "device-card",
+            Some(self.card_focus.clone()),
+            move |cx| {
+                let _ = this.update(cx, |page, cx| {
+                    page.close_card();
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Opens a card of the header, or puts it away.
-    fn toggle_card(&mut self, card: Card, cx: &mut Context<Self>) {
+    fn toggle_card(&mut self, card: Card, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.devices.read(cx).open_id() else {
             return;
         };
         let next = (self.card != Some((id, card))).then_some((id, card));
         self.close_card();
         self.card = next;
+        if self.card.is_some() {
+            self.register_card_overlay(window, cx);
+        } else {
+            OverlayHost::close("device-card", true, window, cx);
+        }
         cx.notify();
     }
 
@@ -995,19 +1040,36 @@ impl DevicesPage {
         Some(drawings::key(&devices.icon(device), device.kind))
     }
 
-    /// Takes a key for an open header card: Esc closes any open card, and while
-    /// the card of drawings is open arrows move among the drawings and Return or
-    /// Space chooses the marked one. Returns whether the key was consumed so it
-    /// does not trigger a window shortcut.
+    /// Page-level Esc for the inline Forget confirmation banner.
     pub(crate) fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let mods = keystroke.modifiers;
         if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
             return false;
         }
-        if keystroke.key == "escape" && (self.card.is_some() || self.forgetting.is_some()) {
-            self.close_card();
+        if keystroke.key == "escape" && self.forgetting.is_some() {
             self.forgetting = None;
             cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// Overlay-owned keys for an open header card: Esc closes any open card and
+    /// restores focus to its opener; while the icon card is open, arrows move
+    /// among the drawings and Return or Space chooses the marked one without
+    /// letting KeyUp reopen the opener.
+    fn card_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
+            return false;
+        }
+        if keystroke.key == "escape" && self.card.is_some() {
+            self.close_card_in(true, window, cx);
             return true;
         }
         let Some(now) = self.drawing(cx) else {
@@ -1021,8 +1083,8 @@ impl DevicesPage {
             "enter" | "space" => {
                 // Until the keys have moved, the one it has: nothing to send.
                 match self.marked.filter(|marked| *marked != now) {
-                    Some(marked) => self.choose_drawing(marked, cx),
-                    None => self.toggle_card(Card::Icon, cx),
+                    Some(marked) => self.choose_drawing(marked, true, window, cx),
+                    None => self.close_card_in(true, window, cx),
                 }
                 return true;
             }
@@ -1036,14 +1098,19 @@ impl DevicesPage {
 
     /// Gives the device the card of drawings is open on that drawing, and
     /// puts the card away.
-    fn choose_drawing(&mut self, key: &'static str, cx: &mut Context<Self>) {
+    fn choose_drawing(
+        &mut self,
+        key: &'static str,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chosen = self.drawing(cx).is_some();
-        self.close_card();
+        self.close_card_in(restore_focus, window, cx);
         if chosen {
             self.devices
                 .update(cx, |devices, cx| devices.set_icon(Some(key), cx));
         }
-        cx.notify();
     }
 
     /// The drawings a device can be given, each a square under what it is a
@@ -1112,7 +1179,9 @@ impl DevicesPage {
                         }
                         cx.notify();
                     }))
-                    .on_click(cx.listener(move |page, _, _, cx| page.choose_drawing(key, cx)))
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.choose_drawing(key, false, window, cx)
+                    }))
                     .child(drawings::draw_keyed(key, 28.))
             });
             card = card.child(
@@ -1149,48 +1218,58 @@ impl DevicesPage {
         )
     }
 
-    /// A card over the page, under the line that opened it: it moves
-    /// nothing, and a click anywhere else puts it away.
-    fn card(&self, name: &'static str, width: f32, content: Div, cx: &Context<Self>) -> AnyElement {
-        // What opened it puts it away by its own click.
-        let opener = Rc::clone(&self.opener);
-        deferred(
-            theme::card(theme::radius::CARD_LG)
-                .id(name)
-                .role(A11yRole::Dialog)
-                .aria_label(name)
-                .debug_selector(move || name.into())
-                // What is under the card takes no pointer while it is open.
-                .occlude()
-                .absolute()
-                .top(relative(1.))
-                .left_0()
-                .mt(px(8.))
-                .w(px(width))
-                .max_h(px(CARD_MOST))
-                .overflow_y_scroll()
-                .px(px(CARD_PAD))
-                .py(px(14.))
-                .whitespace_normal()
-                .text_size(px(13.))
-                .line_height(px(19.))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(theme::ink())
-                .on_mouse_down_out(
-                    cx.listener(move |page, event: &gpui::MouseDownEvent, _, cx| {
-                        let on_opener = opener
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position));
-                        if !on_opener {
-                            page.close_card();
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(content),
+    /// A card over the page, anchored to the header row that opened it: it moves
+    /// nothing, stays inside the viewport, and a press outside puts it away
+    /// without clicking through.
+    fn card(
+        &self,
+        name: &'static str,
+        width: f32,
+        anchor_bounds: Option<Bounds<Pixels>>,
+        content: Div,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let card = theme::card(theme::radius::CARD_LG)
+            .id(name)
+            .role(A11yRole::Dialog)
+            .aria_label(name)
+            .debug_selector(move || name.into())
+            .track_focus(&self.card_focus)
+            .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
+                if page.card_key(&event.keystroke, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .w(px(width))
+            .max_h(px(CARD_MOST))
+            .overflow_y_scroll()
+            .px(px(CARD_PAD))
+            .py(px(14.))
+            .whitespace_normal()
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(theme::ink())
+            .child(content);
+        let anchor = match anchor_bounds {
+            Some(bounds) => OverlayAnchor::Bounds {
+                bounds,
+                placement: AnchorPlacement::BelowStart,
+                gap: 8.,
+            },
+            None => OverlayAnchor::Point(point(px(24.), px(120.))),
+        };
+        let this = cx.entity().downgrade();
+        popover(
+            "device-card",
+            anchor,
+            OutsideDismiss::Block(Rc::new(move |window, cx| {
+                let _ = this.update(cx, |page, cx| page.close_card_in(false, window, cx));
+            })),
+            card,
+            window,
         )
-        .with_priority(1)
-        .into_any_element()
     }
 
     /// What a device's state asks for or has to say, each with what to do
@@ -1497,7 +1576,14 @@ impl DevicesPage {
                     }
                 });
             }
-            ["icons"] => self.toggle_card(Card::Icon, cx),
+            ["icons"] => {
+                if let Some(id) = self.devices.read(cx).open_id() {
+                    let next = (self.card != Some((id, Card::Icon))).then_some((id, Card::Icon));
+                    self.close_card();
+                    self.card = next;
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -1614,6 +1700,7 @@ impl DevicesPage {
         open: &Open,
         clock: &Clock,
         width: f32,
+        window: &Window,
         cx: &Context<Self>,
     ) -> (Div, Option<Div>) {
         let (Some(detail), Some(settings)) = (&open.detail, model.settings()) else {
@@ -1635,7 +1722,10 @@ impl DevicesPage {
             View::Rules => self.rules_view(model, open, detail, width, cx),
             View::History => self.history_view(model, open, detail, clock, cx),
         };
-        (self.header(open, detail, tiles, clock, cx), Some(shown))
+        (
+            self.header(open, detail, tiles, clock, window, cx),
+            Some(shown),
+        )
     }
 }
 
@@ -1687,16 +1777,6 @@ fn stated(state: &words::State, words: String) -> Div {
             .child(div().min_w_0().truncate().child(words));
     }
     said(state.mark, words)
-}
-
-/// Where an element is in the window, kept as it is drawn: an element that
-/// fills its parent and draws nothing.
-fn bounds_of(kept: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    canvas(move |bounds, _, _| kept.set(Some(bounds)), |_, (), _, _| {})
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
 }
 
 /// One thing a device's state asks for or says, in its card: what it is,
@@ -1876,9 +1956,14 @@ impl Render for DevicesPage {
         });
         let (head, body) = match (&model.open, self.blank(model, cx)) {
             (_, Some(blank)) => (div().child(blank.render(viewport)), None),
-            (Some(open), None) => self.device(model, open, &clock, content, cx),
+            (Some(open), None) => self.device(model, open, &clock, content, window, cx),
             (None, None) => (div(), None),
         };
+        if self.card.is_some() && !OverlayHost::is_active("device-card", window, cx) {
+            self.register_card_overlay(window, cx);
+        } else if self.card.is_none() && OverlayHost::is_active("device-card", window, cx) {
+            OverlayHost::sync_closed("device-card", window, cx);
+        }
         self.want_thumbs(net.as_ref(), cx);
 
         let (height, room) = (Rc::clone(&self.height), Rc::clone(&self.room));
