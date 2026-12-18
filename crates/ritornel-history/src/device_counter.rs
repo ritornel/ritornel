@@ -146,12 +146,17 @@ pub(crate) fn ensure_counter_endpoint(
 /// neither adds nor replaces create an endpoint or seed snapshots, so untouched
 /// and replaced tracks behave identically if play import is enabled later. Once
 /// `read_plays` is on or an endpoint already exists, every `Add` and `Replace`
-/// seeds its `'written'` baseline. That is `carry`, the live counters the new
-/// object was written with, so already-recorded plays are never double-counted.
-/// A replace completed while `read_plays` is off takes the replaced object's last
-/// recorded counters and observation time instead, because `carry` then includes
-/// plays and hearts no read has recorded yet. It keeps `carry` if that already
-/// shows a counter reset or an implausible jump since the last recorded count.
+/// seeds its `'written'` baseline. For a normal `Add` (or a conflict-overruling
+/// replace, or an `old_remains` replace whose predecessor stays live), that is
+/// `carry`, the live counters the new object was written with, so
+/// already-recorded plays are never double-counted. For a completed replace or
+/// delete-first retry `Add` whose predecessor ended (`'replaced'` or
+/// `'missing'`), it seeds the replaced object's last recorded counters instead
+/// (with `at_ms` tightened when `carry` shows no unrecorded plays), so plays
+/// and hearts accumulated while `read_plays` was off—including across
+/// interrupted replaces settled or retried after `read_plays` resumes—are
+/// recorded once. It keeps `carry` if that already shows a counter reset or an
+/// implausible jump since the last recorded count.
 pub fn seed_written_snapshot(
     write: &Write<'_>,
     target_row: i64,
@@ -159,26 +164,35 @@ pub fn seed_written_snapshot(
     object_key: &str,
     at_ms: i64,
     carry: Option<(u32, u16)>,
+    trust_predecessor: bool,
 ) -> Result<(), Error> {
     let connection = write.connection();
     let (name, endpoint, read_plays): (String, Option<i64>, bool) = connection.query_row(
         "SELECT name, endpoint_id, read_plays FROM device WHERE id = ?1",
         [target_row],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| {
+            Ok((
+                row.get("name")?,
+                row.get("endpoint_id")?,
+                row.get("read_plays")?,
+            ))
+        },
     )?;
     if endpoint.is_none() && !read_plays {
         return Ok(());
     }
     let endpoint = ensure_counter_endpoint(write, target_row, &name)?;
-    let recorded = if read_plays {
-        None
-    } else {
-        recorded_baseline(connection, endpoint, sync_object_id)?.filter(|base| {
-            carry.is_none_or(|(plays, _)| {
-                plays >= base.play_count
-                    && plays.saturating_sub(base.play_count) <= MAX_PLAUSIBLE_DELTA
+    let recorded = if trust_predecessor {
+        recorded_baseline(connection, endpoint, sync_object_id)?
+            .filter(|base| is_plausible_carry(*base, carry))
+            .map(|mut base| {
+                if carry.is_some_and(|(plays, _)| plays == base.play_count) {
+                    base.at_ms = base.at_ms.max(at_ms);
+                }
+                base
             })
-        })
+    } else {
+        None
     };
     let baseline = recorded.unwrap_or_else(|| {
         let (play_count, rating) = carry.unwrap_or((0, 0));
@@ -206,56 +220,205 @@ pub fn seed_written_snapshot(
     Ok(())
 }
 
+fn is_plausible_carry(base: PreviousSnapshot, carry: Option<(u32, u16)>) -> bool {
+    carry.is_none_or(|(plays, _)| {
+        plays >= base.play_count && plays.saturating_sub(base.play_count) <= MAX_PLAUSIBLE_DELTA
+    })
+}
+
 ritornel_store::sql_row! {
-    /// The object a replace took over from.
-    struct ReplacedObject {
-        id: i64 = "prev.id",
-        epoch_id: i64 = "prev.epoch_id",
-        object_key: String = "prev.object_key",
-        written_at_ms: i64 = "prev.written_at_ms",
-        last_observed_at_ms: Option<i64> = "prev.last_observed_at_ms",
+    /// An object along a replacement chain.
+    struct AncestorObject {
+        id: i64 = "o.id",
+        epoch_id: i64 = "o.epoch_id",
+        object_key: String = "o.object_key",
+        written_at_ms: i64 = "o.written_at_ms",
+        last_observed_at_ms: Option<i64> = "o.last_observed_at_ms",
+        end_reason: Option<String> = "o.end_reason",
+        rev: i64 = "o.rev",
+        replaces_object_id: Option<i64> = "o.replaces_object_id",
     }
+}
+
+fn ancestor_object(
+    connection: &Connection,
+    epoch_id: i64,
+    object_id: i64,
+) -> Result<Option<AncestorObject>, Error> {
+    Ok(AncestorObject::query_optional(
+        connection,
+        "FROM device_object o WHERE o.id = ?1 AND o.epoch_id = ?2",
+        (object_id, epoch_id),
+    )?)
+}
+
+fn object_has_read_snapshot_after(
+    connection: &Connection,
+    endpoint_id: i64,
+    object_id: i64,
+    after_snapshot_id: i64,
+) -> Result<bool, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM device_counter_snapshot s
+                 WHERE s.device_object_id = ?1
+                   AND s.endpoint_id = ?2
+                   AND s.kind = 'read'
+                   AND s.id > ?3
+             )",
+        )?
+        .query_row((object_id, endpoint_id, after_snapshot_id), |row| {
+            row.get(0)
+        })?)
+}
+
+fn replace_action_carry(
+    connection: &Connection,
+    target_row: i64,
+    old_object_id: i64,
+    new_object_key: &str,
+) -> Result<Option<(u32, u16)>, Error> {
+    let row: Option<(i64, i64)> = connection
+        .prepare_cached(
+            "SELECT carry_play_count, carry_raw_device_rating
+             FROM sync_action
+             WHERE device_id = ?1
+               AND kind = 'replace'
+               AND state = 'done'
+               AND object_id = ?2
+               AND object_key = ?3
+               AND carry_play_count IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row((target_row, old_object_id, new_object_key), |row| {
+            Ok((
+                row.get("carry_play_count")?,
+                row.get("carry_raw_device_rating")?,
+            ))
+        })
+        .optional()?;
+    Ok(row.and_then(|(plays, rating)| u32::try_from(plays).ok().zip(u16::try_from(rating).ok())))
+}
+
+fn object_recorded_baseline(
+    connection: &Connection,
+    endpoint: i64,
+    obj: &AncestorObject,
+) -> Result<PreviousSnapshot, Error> {
+    let mut baseline = match previous_snapshot_stored(
+        connection,
+        endpoint,
+        obj.epoch_id,
+        &obj.object_key,
+        obj.id,
+    )? {
+        Some(stored) if !stored.is_read => unread_predecessor_baseline(
+            connection,
+            endpoint,
+            obj.epoch_id,
+            obj.replaces_object_id,
+            stored,
+        )?
+        .unwrap_or(stored.snapshot),
+        Some(stored) => stored.snapshot,
+        None => PreviousSnapshot {
+            play_count: 0,
+            rating: 0,
+            at_ms: earliest_written_at_ms(connection, obj.epoch_id, obj.id, obj.written_at_ms)?,
+        },
+    };
+    baseline.at_ms = baseline
+        .at_ms
+        .max(obj.last_observed_at_ms.unwrap_or(i64::MIN));
+    Ok(baseline)
+}
+
+/// If `stored` is an unread `'written'` snapshot seeded while an `old_remains`
+/// predecessor stayed live and that predecessor later ended without ever being
+/// read after `stored` was written, returns the predecessor's recorded
+/// baseline (provided `stored` shows neither a reset nor an implausible jump).
+fn unread_predecessor_baseline(
+    connection: &Connection,
+    endpoint: i64,
+    epoch_id: i64,
+    mut next_id: Option<i64>,
+    stored: StoredSnapshot,
+) -> Result<Option<PreviousSnapshot>, Error> {
+    let mut cutoff_id = stored.id;
+    let mut cutoff_rev = stored.rev;
+    let mut carried_samples = vec![stored.snapshot];
+    let mut visited = BTreeSet::new();
+    while let Some(prev_id) = next_id {
+        if !visited.insert(prev_id) {
+            break;
+        }
+        let Some(prev) = ancestor_object(connection, epoch_id, prev_id)? else {
+            break;
+        };
+        let Some(end_reason) = prev.end_reason.as_deref() else {
+            return Ok(None);
+        };
+        if object_has_read_snapshot_after(connection, endpoint, prev.id, cutoff_id)? {
+            return Ok(None);
+        }
+        if matches!(end_reason, "removed" | "missing" | "unmanaged") && prev.rev > cutoff_rev {
+            let mut base = object_recorded_baseline(connection, endpoint, &prev)?;
+            if carried_samples
+                .iter()
+                .all(|sample| is_plausible_carry(base, Some((sample.play_count, sample.rating))))
+            {
+                if stored.snapshot.play_count == base.play_count {
+                    base.at_ms = base.at_ms.max(stored.snapshot.at_ms);
+                }
+                return Ok(Some(base));
+            }
+            return Ok(None);
+        }
+        if end_reason == "replaced" {
+            if let Some(prev_stored) = previous_snapshot_stored(
+                connection,
+                endpoint,
+                prev.epoch_id,
+                &prev.object_key,
+                prev.id,
+            )? {
+                if prev_stored.is_read {
+                    return Ok(None);
+                }
+                cutoff_id = cutoff_id.min(prev_stored.id);
+                cutoff_rev = cutoff_rev.min(prev_stored.rev);
+                carried_samples.push(prev_stored.snapshot);
+            }
+            next_id = prev.replaces_object_id;
+        } else {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// What the next read would have compared the object `object_id` replaces
 /// with: its last recorded counters, or zero since it was first written, as of
 /// when it was last observed. `None` when `object_id` replaces no object that
-/// ended as `'replaced'`: a cut-off replace leaves the old copy live, and that
-/// copy still records its own plays.
+/// ended as `'replaced'` or `'missing'`: a cut-off replace leaves the old copy
+/// live, and that copy still records its own plays while it remains live.
 fn recorded_baseline(
     connection: &Connection,
     endpoint: i64,
     object_id: i64,
 ) -> Result<Option<PreviousSnapshot>, Error> {
-    let Some(prev) = ReplacedObject::query_optional(
+    let Some(prev) = AncestorObject::query_optional(
         connection,
         "FROM device_object cur
-         JOIN device_object prev ON prev.id = cur.replaces_object_id
-         WHERE cur.id = ?1 AND prev.end_reason = 'replaced'",
+         JOIN device_object o ON o.id = cur.replaces_object_id
+         WHERE cur.id = ?1 AND o.end_reason IN ('replaced', 'missing')",
         [object_id],
     )?
     else {
         return Ok(None);
     };
-    let key = &prev.object_key;
-    let mut baseline = match previous_snapshot(connection, endpoint, prev.epoch_id, key, prev.id)? {
-        Some(snapshot) => snapshot,
-        None => PreviousSnapshot {
-            play_count: 0,
-            rating: 0,
-            at_ms: earliest_written_at_ms(
-                connection,
-                prev.epoch_id,
-                key,
-                prev.id,
-                prev.written_at_ms,
-            )?,
-        },
-    };
-    baseline.at_ms = baseline
-        .at_ms
-        .max(prev.last_observed_at_ms.unwrap_or(i64::MIN));
-    Ok(Some(baseline))
+    Ok(Some(object_recorded_baseline(connection, endpoint, &prev)?))
 }
 
 /// Unique key for one counter-derived play observation.
@@ -276,6 +439,14 @@ struct PreviousSnapshot {
     at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StoredSnapshot {
+    id: i64,
+    rev: i64,
+    is_read: bool,
+    snapshot: PreviousSnapshot,
+}
+
 const OBJECT_LINEAGE_CTE: &str = "WITH RECURSIVE lineage(id) AS (
   SELECT ?3
   UNION ALL
@@ -285,6 +456,49 @@ const OBJECT_LINEAGE_CTE: &str = "WITH RECURSIVE lineage(id) AS (
   WHERE prev.epoch_id = ?1 AND prev.object_key = ?2 AND prev.end_reason = 'replaced'
 )";
 
+const REPLACE_LINEAGE_CTE: &str = "WITH RECURSIVE lineage(id) AS (
+  SELECT ?2
+  UNION ALL
+  SELECT prev.id FROM device_object cur
+  JOIN lineage l ON cur.id = l.id
+  JOIN device_object prev ON prev.id = cur.replaces_object_id
+  WHERE prev.epoch_id = ?1 AND prev.end_reason IN ('replaced', 'missing', 'removed')
+)";
+
+fn previous_snapshot_stored(
+    connection: &Connection,
+    endpoint_id: i64,
+    epoch_id: i64,
+    object_key: &str,
+    live_object_id: i64,
+) -> Result<Option<StoredSnapshot>, Error> {
+    connection
+        .prepare_cached(&format!(
+            "{OBJECT_LINEAGE_CTE}
+             SELECT s.id, s.rev, s.kind = 'read' AS is_read,
+                    s.play_count, s.raw_device_rating, s.taken_at_ms
+             FROM device_counter_snapshot s
+             JOIN lineage l ON l.id = s.device_object_id
+             WHERE s.endpoint_id = ?4 AND s.object_key = ?2
+             ORDER BY s.id DESC LIMIT 1"
+        ))?
+        .query_row((epoch_id, object_key, live_object_id, endpoint_id), |row| {
+            Ok(StoredSnapshot {
+                id: row.get("id")?,
+                rev: row.get("rev")?,
+                is_read: row.get("is_read")?,
+                snapshot: PreviousSnapshot {
+                    play_count: u32::try_from(row.get::<_, i64>("play_count")?).unwrap_or(u32::MAX),
+                    rating: u16::try_from(row.get::<_, i64>("raw_device_rating")?)
+                        .unwrap_or(u16::MAX),
+                    at_ms: row.get("taken_at_ms")?,
+                },
+            })
+        })
+        .optional()
+        .map_err(Error::from)
+}
+
 fn previous_snapshot(
     connection: &Connection,
     endpoint_id: i64,
@@ -292,23 +506,14 @@ fn previous_snapshot(
     object_key: &str,
     live_object_id: i64,
 ) -> Result<Option<PreviousSnapshot>, Error> {
-    connection
-        .prepare_cached(&format!(
-            "{OBJECT_LINEAGE_CTE}
-             SELECT s.play_count, s.raw_device_rating, s.taken_at_ms FROM device_counter_snapshot s
-             JOIN lineage l ON l.id = s.device_object_id
-             WHERE s.endpoint_id = ?4 AND s.object_key = ?2
-             ORDER BY s.id DESC LIMIT 1"
-        ))?
-        .query_row((epoch_id, object_key, live_object_id, endpoint_id), |row| {
-            Ok(PreviousSnapshot {
-                play_count: u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX),
-                rating: u16::try_from(row.get::<_, i64>(1)?).unwrap_or(u16::MAX),
-                at_ms: row.get(2)?,
-            })
-        })
-        .optional()
-        .map_err(Error::from)
+    Ok(previous_snapshot_stored(
+        connection,
+        endpoint_id,
+        epoch_id,
+        object_key,
+        live_object_id,
+    )?
+    .map(|stored| stored.snapshot))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,6 +524,7 @@ struct LiveObject {
     source_item_id: i64,
     written_at_ms: i64,
     last_observed_at_ms: Option<i64>,
+    replaces_object_id: Option<i64>,
 }
 
 fn live_object(
@@ -328,19 +534,21 @@ fn live_object(
 ) -> Result<Option<LiveObject>, Error> {
     connection
         .prepare_cached(
-            "SELECT id, epoch_id, track_id, source_item_id, written_at_ms, last_observed_at_ms
+            "SELECT id, epoch_id, track_id, source_item_id, written_at_ms,
+                    last_observed_at_ms, replaces_object_id
              FROM device_object
              WHERE device_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
              ORDER BY id DESC LIMIT 1",
         )?
         .query_row((target_row, object_key), |row| {
             Ok(LiveObject {
-                id: row.get(0)?,
-                epoch_id: row.get(1)?,
-                appearance_id: row.get(2)?,
-                source_item_id: row.get(3)?,
-                written_at_ms: row.get(4)?,
-                last_observed_at_ms: row.get(5)?,
+                id: row.get("id")?,
+                epoch_id: row.get("epoch_id")?,
+                appearance_id: row.get("track_id")?,
+                source_item_id: row.get("source_item_id")?,
+                written_at_ms: row.get("written_at_ms")?,
+                last_observed_at_ms: row.get("last_observed_at_ms")?,
+                replaces_object_id: row.get("replaces_object_id")?,
             })
         })
         .optional()
@@ -348,21 +556,20 @@ fn live_object(
 }
 
 /// Earliest `written_at_ms` across contiguous replaced lifetimes in the
-/// object's same-key replacement lineage (e.g. when a track was retagged
+/// object's replacement lineage (e.g. when a track was retagged or replaced
 /// before its first counter read).
 fn earliest_written_at_ms(
     connection: &Connection,
     epoch_id: i64,
-    object_key: &str,
     live_object_id: i64,
     fallback: i64,
 ) -> Result<i64, Error> {
     let earliest: Option<i64> = connection
         .prepare_cached(&format!(
-            "{OBJECT_LINEAGE_CTE}
+            "{REPLACE_LINEAGE_CTE}
              SELECT min(o.written_at_ms) FROM device_object o JOIN lineage l ON l.id = o.id"
         ))?
-        .query_row((epoch_id, object_key, live_object_id), |row| row.get(0))?;
+        .query_row((epoch_id, live_object_id), |row| row.get(0))?;
     Ok(earliest.unwrap_or(fallback))
 }
 
@@ -530,12 +737,38 @@ impl ToIngest {
                 changed: Vec::new(),
             });
         };
+        let present_counters: BTreeMap<i64, (u32, u16)> = live_entries
+            .iter()
+            .map(|&(_, play_count, rating, live)| (live.id, (play_count, rating)))
+            .collect();
         let mut changed = Vec::new();
         for (object_key, play_count, rating, live) in live_entries {
-            let previous =
-                previous_snapshot(connection, endpoint, live.epoch_id, object_key, live.id)?;
-            let unchanged =
-                previous.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
+            let direct =
+                previous_snapshot_stored(connection, endpoint, live.epoch_id, object_key, live.id)?;
+            let (previous, must_snapshot) = match direct {
+                Some(stored) if stored.is_read => (Some(stored.snapshot), false),
+                Some(stored) => {
+                    let inherited = unread_predecessor_baseline(
+                        connection,
+                        endpoint,
+                        live.epoch_id,
+                        live.replaces_object_id,
+                        stored,
+                    )?;
+                    (Some(inherited.unwrap_or(stored.snapshot)), false)
+                }
+                None => unseeded_predecessor_baseline(
+                    connection,
+                    target.row,
+                    endpoint,
+                    live,
+                    (object_key, play_count, rating),
+                    &present_counters,
+                )?,
+            };
+            let unchanged = !must_snapshot
+                && previous
+                    .is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
             if !unchanged {
                 changed.push(ChangedEntry {
                     object_key,
@@ -619,7 +852,6 @@ impl ToIngest {
             None => earliest_written_at_ms(
                 connection,
                 entry.live.epoch_id,
-                entry.object_key,
                 entry.live.id,
                 entry.live.written_at_ms,
             )?
@@ -707,14 +939,16 @@ impl ToIngest {
                 heart_rating,
                 self.read_at_ms,
             )?;
-            done.loves += cleared.len() as u64;
-            crate::totals::sync_for_source_items(
-                write.connection(),
-                write.rev(),
-                target.listener,
-                &cleared,
-            )?;
-            crate::history_store::inputs_changed(write)?;
+            if !cleared.is_empty() {
+                done.loves += cleared.len() as u64;
+                crate::totals::sync_for_source_items(
+                    write.connection(),
+                    write.rev(),
+                    target.listener,
+                    &cleared,
+                )?;
+                crate::history_store::inputs_changed(write)?;
+            }
             return Ok(());
         }
         write
@@ -744,11 +978,95 @@ impl ToIngest {
     }
 }
 
+/// When `live` has no snapshot yet (e.g. written before the target's first
+/// counter endpoint existed) and replaced an `old_remains` predecessor that is
+/// still live or was already read, returns the carried starting baseline so
+/// coexisting copies are not counted twice on first enable, plus whether `live`
+/// must still archive a `'read'` snapshot even when equal to that baseline.
+fn unseeded_predecessor_baseline(
+    connection: &Connection,
+    target_row: i64,
+    endpoint: i64,
+    live: LiveObject,
+    (object_key, play_count, rating): (&str, u32, u16),
+    present_counters: &BTreeMap<i64, (u32, u16)>,
+) -> Result<(Option<PreviousSnapshot>, bool), Error> {
+    let mut child_key = object_key.to_owned();
+    let mut child_written_at_ms = live.written_at_ms;
+    let mut next_id = live.replaces_object_id;
+    let mut visited = BTreeSet::new();
+    while let Some(prev_id) = next_id {
+        if !visited.insert(prev_id) {
+            break;
+        }
+        let Some(prev) = ancestor_object(connection, live.epoch_id, prev_id)? else {
+            break;
+        };
+        if prev.end_reason.is_none() {
+            let carry = replace_action_carry(connection, target_row, prev.id, &child_key)?;
+            let prev_present = present_counters.get(&prev.id).copied();
+            if let Some((plays, carried_rating)) = carry {
+                return Ok((
+                    Some(PreviousSnapshot {
+                        play_count: plays,
+                        rating: carried_rating,
+                        at_ms: child_written_at_ms,
+                    }),
+                    prev_present.is_some(),
+                ));
+            }
+            if let Some((prev_plays, prev_rating)) = prev_present {
+                return Ok((
+                    Some(PreviousSnapshot {
+                        play_count: prev_plays.min(play_count),
+                        rating: if prev_rating == rating { rating } else { 0 },
+                        at_ms: child_written_at_ms,
+                    }),
+                    true,
+                ));
+            }
+            return Ok((None, false));
+        }
+        if object_has_read_snapshot_after(connection, endpoint, prev.id, 0)? {
+            let carry = replace_action_carry(connection, target_row, prev.id, &child_key)?;
+            if let Some((plays, carried_rating)) = carry {
+                return Ok((
+                    Some(PreviousSnapshot {
+                        play_count: plays,
+                        rating: carried_rating,
+                        at_ms: child_written_at_ms,
+                    }),
+                    true,
+                ));
+            }
+            if let Some(prev_snap) = previous_snapshot(
+                connection,
+                endpoint,
+                prev.epoch_id,
+                &prev.object_key,
+                prev.id,
+            )? {
+                return Ok((Some(prev_snap), true));
+            }
+            return Ok((None, false));
+        }
+        if matches!(prev.end_reason.as_deref(), Some("replaced" | "missing")) {
+            child_key = prev.object_key;
+            child_written_at_ms = prev.written_at_ms;
+            next_id = prev.replaces_object_id;
+        } else {
+            break;
+        }
+    }
+    Ok((None, false))
+}
+
 /// Collects `live.source_item_id` plus any predecessor `source_item_id` in
 /// `live`'s continuous replacement/retag history on this target and epoch
-/// (same canonical `track`, stepping back only across same-key
-/// retags or carried-heart replaces so independent appearances of the same
-/// recording or previously removed copies are never cleared).
+/// (same canonical `track`, stepping back across explicit `replaces_object_id`
+/// links—and same-key retags or carried-heart replaces for older rows without
+/// one—so independent appearances of the same recording or previously removed
+/// copies are never cleared).
 fn love_lineage_items(
     connection: &Connection,
     target_row: i64,
@@ -757,9 +1075,11 @@ fn love_lineage_items(
     heart_rating: NonZeroU16,
 ) -> Result<BTreeSet<i64>, Error> {
     struct LineageRow {
+        id: i64,
         source_item_id: i64,
         object_key: String,
         end_reason: Option<String>,
+        replaces_object_id: Option<i64>,
         written_rating: Option<i64>,
     }
 
@@ -779,7 +1099,8 @@ fn love_lineage_items(
     };
 
     let mut statement = connection.prepare_cached(
-        "SELECT so.source_item_id, so.object_key, so.end_reason,
+        "SELECT so.id, so.source_item_id, so.object_key, so.end_reason,
+                so.replaces_object_id,
                 (SELECT dcs.raw_device_rating FROM device_counter_snapshot dcs
                  WHERE dcs.device_object_id = so.id
                    AND dcs.endpoint_id = ?4
@@ -804,10 +1125,12 @@ fn love_lineage_items(
             ],
             |row| {
                 Ok(LineageRow {
-                    source_item_id: row.get(0)?,
-                    object_key: row.get(1)?,
-                    end_reason: row.get(2)?,
-                    written_rating: row.get(3)?,
+                    id: row.get("id")?,
+                    source_item_id: row.get("source_item_id")?,
+                    object_key: row.get("object_key")?,
+                    end_reason: row.get("end_reason")?,
+                    replaces_object_id: row.get("replaces_object_id")?,
+                    written_rating: row.get("written_rating")?,
                 })
             },
         )?
@@ -816,21 +1139,36 @@ fn love_lineage_items(
     let Some(first) = rows.first() else {
         return Ok(items);
     };
-    let mut cur_key = first.object_key.as_str();
-    let mut cur_written_rating = first.written_rating;
+    let by_id: BTreeMap<i64, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (row.id, idx))
+        .collect();
+    let mut visited = BTreeSet::new();
+    visited.insert(first.id);
+    let mut cur_idx = 0usize;
     let heart = i64::from(heart_rating.get());
-    for prev in rows.iter().skip(1) {
-        let same_key_retag = cur_written_rating.is_none()
-            && prev.object_key == cur_key
-            && prev.end_reason.as_deref() == Some("replaced");
-        let carried_replace = cur_written_rating == Some(heart)
-            && matches!(prev.end_reason.as_deref(), Some("replaced" | "missing"));
-        if !same_key_retag && !carried_replace {
+    while let Some(cur) = rows.get(cur_idx) {
+        let next_idx = if let Some(prev_id) = cur.replaces_object_id {
+            by_id.get(&prev_id).copied()
+        } else {
+            rows.get(cur_idx + 1).and_then(|prev| {
+                let same_key_retag = cur.written_rating.is_none()
+                    && prev.object_key == cur.object_key
+                    && prev.end_reason.as_deref() == Some("replaced");
+                let carried_replace = cur.written_rating == Some(heart)
+                    && matches!(prev.end_reason.as_deref(), Some("replaced" | "missing"));
+                (same_key_retag || carried_replace).then_some(cur_idx + 1)
+            })
+        };
+        let Some(prev) = next_idx.and_then(|idx| rows.get(idx)) else {
+            break;
+        };
+        if !visited.insert(prev.id) {
             break;
         }
         items.insert(prev.source_item_id);
-        cur_key = prev.object_key.as_str();
-        cur_written_rating = prev.written_rating;
+        cur_idx = next_idx.unwrap_or(rows.len());
     }
     Ok(items)
 }
@@ -868,7 +1206,7 @@ fn clear_endpoint_loves(
     }
 
     let mut to_clear = Vec::new();
-    for (item_id, cleared) in latest_cleared {
+    for (&item_id, &cleared) in &latest_cleared {
         if cleared {
             continue;
         }
@@ -893,7 +1231,11 @@ fn clear_endpoint_loves(
         to_clear.push(item_id);
     }
     if to_clear.is_empty() {
-        to_clear.push(live.source_item_id);
+        if latest_cleared.is_empty() {
+            to_clear.push(live.source_item_id);
+        } else {
+            return Ok(Vec::new());
+        }
     }
 
     for &item_id in &to_clear {

@@ -1806,9 +1806,16 @@ impl LibraryStore {
                                         = coalesce(s_earlier.successor_id, earlier.track_id)
                                       AND own.kind IN ('add', 'replace', 'remove')
                                       AND (own.state = 'done'
-                                           OR (own.kind = 'add'
+                                           OR (earlier.kind = 'add'
+                                               AND own.kind = 'add'
                                                AND own.state = 'failed'
-                                               AND own.issued_at_ms IS NOT NULL))))",
+                                               AND own.issued_at_ms IS NOT NULL))))
+                       AND NOT (earlier.carry_play_count IS NOT NULL
+                                AND earlier.kind = 'replace'
+                                AND earlier.state = 'done'
+                                AND EXISTS (SELECT 1 FROM device_object so
+                                            WHERE so.id = earlier.object_id
+                                              AND so.ended_at_ms IS NULL))",
                     params![target, row, known_codes],
                 )?;
             }

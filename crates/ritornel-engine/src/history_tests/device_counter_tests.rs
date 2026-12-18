@@ -1119,6 +1119,11 @@ fn retag_and_replace_behave_consistently_when_read_plays_starts_off() {
 fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add() {
     let at = rig();
     let obj1 = at.sync_add(1, true, 0x1111_0001, [0xaa; 32]);
+    // In normal `read_plays = true` flow, `obj1`'s (5, 8) counters are read
+    // before the Replace runs.
+    at.clock.set(T0 + HOUR);
+    let initial = at.ingest(&[counters(0x1111_0001, 5, TEST_HEART_RATING)]);
+    assert_eq!((initial.plays, initial.loves), (5, 1));
     assert_eq!(
         at.library
             .pending_replace_carry(at.target, at.appearance_pid)
@@ -2767,4 +2772,540 @@ fn write_scope_for_counter_changes() {
             }]);
         });
     }
+}
+
+#[test]
+fn cut_off_replace_before_first_enable_records_plays_and_love_once() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let at = rig();
+    at.set_read_plays(false);
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+
+    at.clock.set(T0 + HOUR);
+    let carry = Some((3, TEST_HEART_RATING));
+    at.sync_replace_settled(2, old, at.first(), (NEW, [0xa2; 32]), carry, true);
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let both = [OLD, NEW].map(|key| counters(key, 3, TEST_HEART_RATING));
+    let done = at.ingest(&both);
+    assert_eq!((done.plays, done.loves), (3, 1));
+
+    // A second identical read writes nothing, and a subsequent play on the
+    // replacement counts once.
+    at.clock.set(T0 + 3 * HOUR);
+    assert_eq!(at.ingest(&both), DeviceCounterIngested::default());
+    at.clock.set(T0 + 4 * HOUR);
+    let plus_one = at.ingest(&[counters(NEW, 4, TEST_HEART_RATING)]);
+    assert_eq!((plus_one.plays, plus_one.loves), (1, 0));
+}
+
+#[test]
+fn cut_off_replace_whose_old_copy_is_removed_while_reads_are_off_keeps_plays_and_love() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let carry = Some((5, TEST_HEART_RATING));
+    at.sync_replace_settled(2, old, at.first(), (NEW, [0xa2; 32]), carry, true);
+
+    // Later cleanup removes the leftover old copy while reads are still off.
+    at.clock.set(T0 + 3 * HOUR);
+    at.library
+        .sync_close(
+            at.target,
+            vec![crate::sync::Closing {
+                object: old,
+                reason: crate::sync::EndReason::Removed,
+            }],
+        )
+        .unwrap();
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 4 * HOUR);
+    let done = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+    assert_eq!((done.plays, done.loves), (3, 1));
+    assert!(at.is_loved());
+    let title = ritornel_playback::test_helpers::ALBUM[0].title.to_owned();
+    assert_eq!(
+        play_windows(&at),
+        [
+            (title.clone(), T0, T0 + HOUR, 2),
+            (title, T0 + HOUR, T0 + 4 * HOUR, 3),
+        ]
+    );
+}
+
+#[test]
+fn delete_first_replace_retry_add_keeps_unrecorded_plays_and_love() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    for re_enable_before_retry in [false, true] {
+        let at = rig();
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+        // Issue a Replace carrying (5, 8) while reads are off, cut off as OldGone.
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        let run_replace = id(2);
+        at.library
+            .open_sync_run(OpenRun {
+                run: run_replace,
+                command: id(102),
+                job: id(152),
+                target: at.target,
+                host: at.server,
+                plan_revision: 2,
+                begin_again: false,
+                accept_cut: false,
+                skip_retags: false,
+            })
+            .unwrap();
+        at.library
+            .freeze_sync_run(
+                run_replace,
+                FrozenRun {
+                    session: Token([2; 16]),
+                    inventory: Token([3; 16]),
+                    inventory_at_ms: T0 + 2 * HOUR,
+                    library_revision: 2,
+                    probe: probe(),
+                    actions: vec![FrozenAction {
+                        row: PlanRow {
+                            id: id(52),
+                            kind: Kind::Replace,
+                            reason: Reason::Audio,
+                            rule: None,
+                            appearance: Some(at.appearance_pid),
+                            album: Some(Id::from_bytes([0x04; 16])),
+                            path: None,
+                            bytes: expected(2).signature.bytes,
+                            exact: true,
+                            state: None,
+                            error: None,
+                            ended: false,
+                            ordinal: 0,
+                            detail: RowDetail::default(),
+                        },
+                        appearance: Some(at.appearance),
+                        source: Some((at.item, at.revision)),
+                        object: Some(old),
+                        key: Some(ProjectionKey::from_bytes([0xa2; 32])),
+                        expect_old: Some(expected(1).signature),
+                        left_out: None,
+                    }],
+                },
+            )
+            .unwrap();
+        at.library
+            .sync_window(
+                run_replace,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                Vec::new(),
+                vec![Issue {
+                    ordinal: 0,
+                    expect_new: Some(expected(2)),
+                    exclude_keys: Vec::new(),
+                    carry: Some((5, TEST_HEART_RATING)),
+                }],
+            )
+            .unwrap();
+        at.library
+            .close_sync_run(
+                run_replace,
+                ritornel_contract::DeviceOutcome::CutOff,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let doubts = at
+            .library
+            .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+            .unwrap();
+        at.library
+            .sync_settle(
+                at.target,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![DoubtFound {
+                    row: doubts[0].row,
+                    new: None,
+                    metadata_unverified: false,
+                    old: None,
+                }],
+            )
+            .unwrap();
+
+        // A first retry Add fails after being issued, and its run closes.
+        at.clock.set(T0 + 3 * HOUR);
+        let run_fail = id(3);
+        at.library
+            .open_sync_run(OpenRun {
+                run: run_fail,
+                command: id(103),
+                job: id(153),
+                target: at.target,
+                host: at.server,
+                plan_revision: 3,
+                begin_again: false,
+                accept_cut: false,
+                skip_retags: false,
+            })
+            .unwrap();
+        at.library
+            .freeze_sync_run(
+                run_fail,
+                FrozenRun {
+                    session: Token([3; 16]),
+                    inventory: Token([4; 16]),
+                    inventory_at_ms: T0 + 3 * HOUR,
+                    library_revision: 3,
+                    probe: probe(),
+                    actions: vec![FrozenAction {
+                        row: PlanRow {
+                            id: id(53),
+                            kind: Kind::Add,
+                            reason: Reason::Rule,
+                            rule: None,
+                            appearance: Some(at.appearance_pid),
+                            album: Some(Id::from_bytes([0x04; 16])),
+                            path: None,
+                            bytes: expected(3).signature.bytes,
+                            exact: true,
+                            state: None,
+                            error: None,
+                            ended: false,
+                            ordinal: 0,
+                            detail: RowDetail::default(),
+                        },
+                        appearance: Some(at.appearance),
+                        source: Some((at.item, at.revision)),
+                        object: None,
+                        key: Some(ProjectionKey::from_bytes([0xa2; 32])),
+                        expect_old: None,
+                        left_out: None,
+                    }],
+                },
+            )
+            .unwrap();
+        at.library
+            .sync_window(
+                run_fail,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                Vec::new(),
+                vec![Issue {
+                    ordinal: 0,
+                    expect_new: Some(expected(3)),
+                    exclude_keys: Vec::new(),
+                    carry: Some((5, TEST_HEART_RATING)),
+                }],
+            )
+            .unwrap();
+        at.library
+            .sync_window(
+                run_fail,
+                ObjectKeyKind::Persistent,
+                TEST_COUNTERS,
+                vec![WindowResult {
+                    ordinal: 0,
+                    settled: None,
+                    written_key: None,
+                    failed: Some((
+                        "failed",
+                        ritornel_contract::SyncActionErrorCode::WriteFailed,
+                        Some("device busy".to_owned()),
+                    )),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        at.library
+            .close_sync_run(
+                run_fail,
+                ritornel_contract::DeviceOutcome::FailedInPart,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        if re_enable_before_retry {
+            at.set_read_plays(true);
+        }
+        at.clock.set(T0 + 4 * HOUR);
+        let carry = at
+            .library
+            .pending_replace_carry(at.target, at.appearance_pid)
+            .unwrap();
+        assert_eq!(carry, Some((5, TEST_HEART_RATING)));
+        at.sync_add_item(4, false, at.first(), NEW, [0xa2; 32], carry);
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 5 * HOUR);
+        let done = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+        assert_eq!(
+            (done.plays, done.loves),
+            (3, 1),
+            "re_enable_before_retry={re_enable_before_retry}"
+        );
+        assert!(at.is_loved());
+        let title = ritornel_playback::test_helpers::ALBUM[0].title.to_owned();
+        assert_eq!(
+            play_windows(&at),
+            [
+                (title.clone(), T0, T0 + HOUR, 2),
+                (title, T0 + HOUR, T0 + 5 * HOUR, 3),
+            ]
+        );
+    }
+}
+
+#[test]
+fn unheart_across_interrupted_master_switch_clears_predecessor_love() {
+    const OLD: u128 = 0x2222_0001;
+    const NEW: u128 = 0x1111_0001;
+    // Sub-case A: unhearted while reads are off, master switch leaves old copy
+    // live, then old copy is removed before reads resume.
+    {
+        let at = rig();
+        let (item_b, rev_b) = at.add_replacement_master("replacement-a.flac");
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.ingest(&[counters(OLD, 2, TEST_HEART_RATING)]);
+        assert!(at.is_loved());
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        let track_b = TrackRef {
+            item: item_b,
+            revision: rev_b,
+            ..at.first()
+        };
+        at.sync_replace_settled(2, old, track_b, (NEW, [0xa2; 32]), Some((2, 0)), true);
+        at.clock.set(T0 + 3 * HOUR);
+        at.library
+            .sync_close(
+                at.target,
+                vec![crate::sync::Closing {
+                    object: old,
+                    reason: crate::sync::EndReason::Removed,
+                }],
+            )
+            .unwrap();
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 4 * HOUR);
+        let done = at.ingest(&[counters(NEW, 2, 0)]);
+        assert_eq!((done.plays, done.loves), (0, 1));
+        assert!(!at.is_loved());
+    }
+
+    // Sub-case B: hearted across master switch with old_remains, old removed,
+    // then replacement is unhearted.
+    {
+        let at = rig();
+        let (item_b, rev_b) = at.add_replacement_master("replacement-b.flac");
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.ingest(&[counters(OLD, 2, TEST_HEART_RATING)]);
+        assert!(at.is_loved());
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        let track_b = TrackRef {
+            item: item_b,
+            revision: rev_b,
+            ..at.first()
+        };
+        at.sync_replace_settled(
+            2,
+            old,
+            track_b,
+            (NEW, [0xa2; 32]),
+            Some((2, TEST_HEART_RATING)),
+            true,
+        );
+        at.clock.set(T0 + 3 * HOUR);
+        at.library
+            .sync_close(
+                at.target,
+                vec![crate::sync::Closing {
+                    object: old,
+                    reason: crate::sync::EndReason::Removed,
+                }],
+            )
+            .unwrap();
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 4 * HOUR);
+        let done = at.ingest(&[counters(NEW, 2, 0)]);
+        assert_eq!((done.plays, done.loves), (0, 1));
+        assert!(!at.is_loved());
+    }
+
+    // Sub-case C: both copies remain live and both are unhearted when reads
+    // resume (with NEW sorting before OLD by key).
+    {
+        let at = rig();
+        let (item_b, rev_b) = at.add_replacement_master("replacement-c.flac");
+        let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+        at.clock.set(T0 + HOUR);
+        at.ingest(&[counters(OLD, 2, TEST_HEART_RATING)]);
+        assert!(at.is_loved());
+
+        at.set_read_plays(false);
+        at.clock.set(T0 + 2 * HOUR);
+        let track_b = TrackRef {
+            item: item_b,
+            revision: rev_b,
+            ..at.first()
+        };
+        at.sync_replace_settled(
+            2,
+            old,
+            track_b,
+            (NEW, [0xa2; 32]),
+            Some((2, TEST_HEART_RATING)),
+            true,
+        );
+
+        at.set_read_plays(true);
+        at.clock.set(T0 + 3 * HOUR);
+        let done = at.ingest(&[counters(NEW, 2, 0), counters(OLD, 2, 0)]);
+        assert_eq!((done.plays, done.loves), (0, 1));
+        assert!(!at.is_loved());
+    }
+}
+
+#[test]
+fn in_doubt_replace_settled_after_reads_resume_keeps_unrecorded_plays_and_love() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    assert_eq!(at.ingest(&[counters(OLD, 2, 0)]).plays, 2);
+
+    // Issue a Replace while reads are off, then cut off before settling.
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let run_replace = id(2);
+    at.library
+        .open_sync_run(OpenRun {
+            run: run_replace,
+            command: id(102),
+            job: id(152),
+            target: at.target,
+            host: at.server,
+            plan_revision: 2,
+            begin_again: false,
+            accept_cut: false,
+            skip_retags: false,
+        })
+        .unwrap();
+    at.library
+        .freeze_sync_run(
+            run_replace,
+            FrozenRun {
+                session: Token([2; 16]),
+                inventory: Token([3; 16]),
+                inventory_at_ms: T0 + 2 * HOUR,
+                library_revision: 2,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: PlanRow {
+                        id: id(52),
+                        kind: Kind::Replace,
+                        reason: Reason::Audio,
+                        rule: None,
+                        appearance: Some(at.appearance_pid),
+                        album: Some(Id::from_bytes([0x04; 16])),
+                        path: None,
+                        bytes: expected(2).signature.bytes,
+                        exact: true,
+                        state: None,
+                        error: None,
+                        ended: false,
+                        ordinal: 0,
+                        detail: RowDetail::default(),
+                    },
+                    appearance: Some(at.appearance),
+                    source: Some((at.item, at.revision)),
+                    object: Some(old),
+                    key: Some(ProjectionKey::from_bytes([0xa2; 32])),
+                    expect_old: Some(expected(1).signature),
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library
+        .sync_window(
+            run_replace,
+            ObjectKeyKind::Persistent,
+            TEST_COUNTERS,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: Some(expected(2)),
+                exclude_keys: Vec::new(),
+                carry: Some((5, TEST_HEART_RATING)),
+            }],
+        )
+        .unwrap();
+    at.library
+        .close_sync_run(
+            run_replace,
+            ritornel_contract::DeviceOutcome::CutOff,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // User re-enables read_plays BEFORE reconnecting, so read_session settles
+    // the in-doubt Replace while read_plays is already true.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    at.library
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            TEST_COUNTERS,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: Some((ObjectKey::Persistent(NEW), expected(2))),
+                metadata_unverified: false,
+                old: None,
+            }],
+        )
+        .unwrap();
+
+    let done = at.ingest(&[counters(NEW, 5, TEST_HEART_RATING)]);
+    assert_eq!((done.plays, done.loves), (3, 1));
+    assert!(at.is_loved());
+    let title = ritornel_playback::test_helpers::ALBUM[0].title.to_owned();
+    assert_eq!(
+        play_windows(&at),
+        [
+            (title.clone(), T0, T0 + HOUR, 2),
+            (title, T0 + HOUR, T0 + 3 * HOUR, 3),
+        ]
+    );
 }

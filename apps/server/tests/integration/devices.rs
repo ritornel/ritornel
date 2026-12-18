@@ -8424,6 +8424,197 @@ async fn zune_mtp_delete_first_replace_disconnect_carries_counters_on_retry_add(
 }
 
 #[tokio::test]
+async fn zune_mtp_interrupted_replace_while_reads_off_keeps_plays_after_resume() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let make_run = || Run {
+            devices: DevicesRun {
+                mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(make_run(), None).await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device.into()).await;
+        rig.want_everything(device.into()).await;
+        let (outcome, _) = rig
+            .synced(device.into(), |ask| ask.begin_again = true)
+            .await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+
+        // Record 2 initial plays on Paper Kites while read_plays is on.
+        let find_paper_kites = || {
+            driver
+                .tracks()
+                .into_iter()
+                .find(|(_, t)| {
+                    t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+                })
+                .unwrap()
+                .0
+        };
+        let key1 = find_paper_kites();
+        mtp.unplug();
+        rig.until(device.into(), "detached1", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        driver.set_usage(key1, 2, 0);
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&DevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 2);
+
+        // Turn read_plays off, accumulate 3 more plays + heart, and cut off a
+        // delete-first Replace as OldGone.
+        rig.set(device.into(), |set| set.read_plays = Some(false))
+            .await;
+        mtp.unplug();
+        rig.until(device.into(), "detached2", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        driver.set_usage(key1, 5, 8);
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+
+        let trim_frame = |music: &std::path::Path| {
+            let path = music.join("Tin Weather/01.mp3");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let pos = bytes
+                .windows(4)
+                .rposition(|w| w == [0xff, 0xf3, 0x48, 0xc4])
+                .expect("final MPEG frame sync");
+            bytes.truncate(pos);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        trim_frame(&rig.music());
+        rig.scan().await;
+        rig.until(device.into(), "planned replace1", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+        driver.set_delete_first_disconnect(true);
+        let (outcome, _) = rig.synced(device.into(), |_| {}).await;
+        assert_eq!(outcome, DeviceOutcome::CutOff);
+
+        // Reconnect and re-enable read_plays BEFORE the retry Add runs.
+        mtp.unplug();
+        rig.until(device.into(), "detached3", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        let after_old_gone = rig.ready(device.into()).await;
+        assert_eq!(after_old_gone.plan.unwrap().counts.add.tracks, 1);
+        rig.set(device.into(), |set| set.read_plays = Some(true))
+            .await;
+        let (outcome, _) = rig.synced(device.into(), |_| {}).await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+
+        // Next read after retry Add must recover the 3 plays made while
+        // read_plays was off (total = 5).
+        mtp.unplug();
+        rig.until(device.into(), "detached4", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&DevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 5);
+
+        // Now test Case 4: turn read_plays off again, add 2 more plays (5 -> 7),
+        // crash right after Replace finishes on the device, turn read_plays back
+        // on BEFORE reconnecting, and verify recovery settles and reads 7 plays.
+        rig.set(device.into(), |set| set.read_plays = Some(false))
+            .await;
+        let key2 = find_paper_kites();
+        mtp.unplug();
+        rig.until(device.into(), "detached5", |d| {
+            !d.device.connection.attached
+        })
+        .await;
+        driver.set_usage(key2, 7, 8);
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+
+        trim_frame(&rig.music());
+        rig.scan().await;
+        rig.until(device.into(), "planned replace2", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let hit = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::AfterAction(0),
+            move || {
+                hit.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        rig.stop().await;
+        rig.begin_with(make_run(), Some(hook)).await;
+        rig.ready(device.into()).await;
+        rig.sync(device.into(), |_| {}).await.unwrap();
+        set_soon(&reached).await;
+        rig.stop().await;
+
+        // Unplug before restart, turn read_plays on, then reconnect so
+        // read_session settles the in-doubt Replace while read_plays is true.
+        mtp.unplug();
+        rig.begin_with(make_run(), None).await;
+        rig.set(device.into(), |set| set.read_plays = Some(true))
+            .await;
+        mtp.plug("ZUNE-READOFF-INT-01");
+        rig.ready(device.into()).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&DevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 7);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn zune_mtp_failed_usage_read_skips_replace_without_wiping_device_counters() {
     bounded(async {
         let mtp = Arc::new(zune_mtp::FakeMtp::default());
