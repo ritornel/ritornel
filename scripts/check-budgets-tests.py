@@ -448,7 +448,11 @@ for source, want in [
     check(got == want, f"{source}: counted {got} poison recoveries, want {want}")
 
 # --- External dependencies: colour, markers and first-party paths.
-ws = "/repo/crates/ritornel-contract"
+anchor = pathlib.Path(os.path.abspath(os.sep))
+ws = str(anchor / "repo" / "crates" / "ritornel-contract")
+vendored = str(anchor / "repo" / "vendor" / "vendored")
+elsewhere = str(anchor / "elsewhere" / "ritornel-contract")
+escaped = str(anchor / "repo" / "\x1b[31mcrates" / "ritornel-contract")
 check(
     cb.parse_tree_line("async-trait v0.1.92 (proc-macro) \x1b[33m\x1b[2m(*)\x1b[39m\x1b[22m")
     == ("async-trait", "0.1.92", ""),
@@ -468,7 +472,7 @@ plain = "\n".join(
         f"ritornel-contract v0.1.0 ({ws})",
         "serde v1.0.0",
         "serde_derive v1.0.0 (proc-macro)",
-        "vendored v0.1.0 (/repo/vendor/vendored)",
+        f"vendored v0.1.0 ({vendored})",
         "gpui v0.3.0 (https://github.com/example/gpui?rev=abc#abc)",
         f"ritornel-contract v0.1.0 ({ws}) (*)",
         "serde v1.0.0 (*)",
@@ -484,11 +488,11 @@ check(
     "external packages must count the same under CARGO_TERM_COLOR=always",
 )
 check(
-    cb.count_external_packages(plain.replace(ws, "/elsewhere/ritornel-contract"), first_party) == 6,
+    cb.count_external_packages(plain.replace(ws, elsewhere), first_party) == 6,
     "a same-named path crate outside the workspace must count",
 )
 check(
-    cb.count_external_packages(plain.replace(ws, "/repo/\x1b[31mcrates/ritornel-contract"), first_party) == 6,
+    cb.count_external_packages(plain.replace(ws, escaped), first_party) == 6,
     "a path crate whose path holds an escape sequence must count",
 )
 check(
