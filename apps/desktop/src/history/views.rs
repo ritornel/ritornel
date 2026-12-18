@@ -15,7 +15,7 @@ use super::flow::{
     mix_rgba,
 };
 use super::periods::{render_period_albums, render_period_artists, render_songs_section};
-use super::route::{HistoryPeriod, HistorySubjectRef};
+use super::route::{DirectoryKind, HistoryPeriod, HistorySubjectRef};
 use super::{HistoryEvent, HistoryPage, THUMB_PX, this_day_block};
 use crate::covers::ImageCache;
 use crate::icons::icon;
@@ -162,16 +162,28 @@ pub(super) fn render_lifetime(
         artist_rows = artist_rows.child(lined_row(inner));
     }
 
+    let artists_heading = if v20 && read.artists_total > 0 {
+        section_heading_all(
+            "Most played artists",
+            heading_size,
+            read.artists_total,
+            waters.lit,
+            "all-artists",
+            cx.listener(|page, _, _, cx| page.open_directory(DirectoryKind::Artists, cx)),
+        )
+    } else {
+        section_heading(
+            "Most played artists",
+            heading_size,
+            (read.artists_total > 0).then(|| plural(read.artists_total, "artist")),
+        )
+    };
     let artists_section = (!read.artists.is_empty()).then(|| {
         div()
             .w(px(left_w))
             .flex()
             .flex_col()
-            .child(section_heading(
-                "Most played artists",
-                heading_size,
-                (read.artists_total > 0).then(|| plural(read.artists_total, "artist")),
-            ))
+            .child(artists_heading)
             .child(artist_rows)
     });
 
@@ -237,9 +249,9 @@ pub(super) fn render_lifetime(
     let songs_block = render_songs_section(
         songs_read,
         HistoryPeriod::Lifetime,
+        waters,
         heading_size,
-        false,
-        Some(5),
+        (false, Some(5)),
         cx,
     );
     let has_right = !read.albums.is_empty() || songs_block.is_some() || !read.remembered.is_empty();
@@ -251,17 +263,25 @@ pub(super) fn render_lifetime(
             .flex_col()
             .gap(px(theme::space::XXL))
             .when(!read.albums.is_empty(), |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(section_heading(
-                            "Most played albums",
-                            heading_size,
-                            (read.albums_total > 0).then(|| plural(read.albums_total, "album")),
-                        ))
-                        .child(album_rows),
-                )
+                let heading = if v20 && read.albums_total > 0 {
+                    section_heading_all(
+                        "Most played albums",
+                        heading_size,
+                        read.albums_total,
+                        waters.lit,
+                        "all-albums",
+                        cx.listener(|page, _, _, cx| {
+                            page.open_directory(DirectoryKind::Albums, cx);
+                        }),
+                    )
+                } else {
+                    section_heading(
+                        "Most played albums",
+                        heading_size,
+                        (read.albums_total > 0).then(|| plural(read.albums_total, "album")),
+                    )
+                };
+                col.child(div().flex().flex_col().child(heading).child(album_rows))
             })
             .children(songs_block)
             .when(!read.remembered.is_empty(), |col| {
@@ -348,10 +368,10 @@ pub(super) fn render_year(
         });
         let albums_block = (!read.albums.is_empty()).then(|| {
             render_period_albums(
-                &read.albums,
-                read.albums_total,
+                (&read.albums, read.albums_total),
                 &read.album_tiles,
                 thumbs,
+                waters,
                 true,
                 (right_w, two, heading_size),
                 cx,
@@ -360,9 +380,9 @@ pub(super) fn render_year(
         let songs_block = render_songs_section(
             songs_read,
             HistoryPeriod::Year(year),
+            waters,
             heading_size,
-            false,
-            Some(5),
+            (false, Some(5)),
             cx,
         );
         let right_col = (albums_block.is_some() || songs_block.is_some()).then(|| {
@@ -912,6 +932,58 @@ pub(super) fn section_heading(
                     .child(text),
             )
         })
+}
+
+/// Section heading with a clickable warm-accent `"All N >"` directory link.
+pub(super) fn section_heading_all(
+    title: impl Into<SharedString>,
+    size: f32,
+    total: u64,
+    accent: Rgba,
+    id: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_baseline()
+        .justify_between()
+        .pb(px(theme::space::MD))
+        .border_b_1()
+        .border_color(theme::line())
+        .child(
+            div()
+                .font_family(DISPLAY_FONT)
+                .text_size(px(size))
+                .line_height(px(size + 6.))
+                .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                .text_color(theme::ink())
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex()
+                .items_center()
+                .gap(px(theme::space::XXS))
+                .px(px(theme::space::SM))
+                .mr(px(-theme::space::SM))
+                .py(px(theme::space::XXS))
+                .rounded(px(theme::radius::SM))
+                .cursor_pointer()
+                .hover(theme::hovered)
+                .active(theme::pressed)
+                .on_click(on_click)
+                .child(
+                    div()
+                        .text_size(px(theme::text::LABEL))
+                        .font_weight(theme::text::WEIGHT_MEDIUM)
+                        .font_features(crate::bar::tabular())
+                        .text_color(accent)
+                        .child(format!("All {}", thousands(total))),
+                )
+                .child(icon("chevronRight", 11., accent)),
+        )
 }
 
 pub(super) fn thumb(

@@ -7,6 +7,7 @@
 //! twelve months as one continuous picture.
 
 mod context;
+mod directory;
 pub(crate) mod flow;
 mod jump;
 mod periods;
@@ -41,6 +42,9 @@ use ritornel_contract::{
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use self::context::{CONTEXT_HEADER_H, ContextRead, render_context_header, render_play_context};
+use self::directory::{
+    DIR_BAR_H, DirectoryItems, DirectoryRead, render_directory, render_directory_header,
+};
 use self::flow::{CalendarStream, Feel, RIVER_HUE, Spring, Stage, Waters, lerp, ramp};
 use self::jump::{JumpMode, JumpState, date_jump_popover, hover_readout};
 use self::periods::{
@@ -48,11 +52,14 @@ use self::periods::{
     render_v20_required,
 };
 use self::river::{MONTHS_OPEN, MONTHS_STRIP, RiverHover, RiverPick, axis_height, river};
-pub(crate) use self::route::{HistoryPeriod, HistoryScreen, HistorySubjectRef, HistoryVisit};
+pub(crate) use self::route::{
+    DirectoryKind, HistoryPeriod, HistoryScreen, HistorySubjectRef, HistoryVisit,
+};
 use self::route::{SongAlbumFilter, days_in_month, parse_quick_date, parse_ymd};
 use self::subject::{SUBJECT_BAR_H, SubjectRead, render_subject, render_subject_header};
 use crate::covers::ImageCache;
 use crate::icons::icon;
+use crate::input::{Field, FieldEvent};
 use crate::library_header::DISPLAY_FONT;
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, no_library};
@@ -203,6 +210,8 @@ pub(crate) struct HistoryPage {
     songs_read: SongsRead,
     context_read: Option<ContextRead>,
     subject_read: Option<SubjectRead>,
+    dir_read: Option<DirectoryRead>,
+    dir_field: Entity<Field>,
     problem: Option<Problem>,
     unheld: bool,
     revision: u64,
@@ -211,6 +220,7 @@ pub(crate) struct HistoryPage {
     songs_epoch: u64,
     context_epoch: u64,
     subject_epoch: u64,
+    dir_epoch: u64,
     freshness: crate::stage::Freshness,
     reading: Option<Task<()>>,
     reading_period: Option<Task<()>>,
@@ -218,9 +228,11 @@ pub(crate) struct HistoryPage {
     reading_context: Option<Task<()>>,
     reading_context_more: Option<Task<()>>,
     reading_subject: Option<Task<()>>,
+    reading_dir: Option<Task<()>>,
     enriching: Option<Task<()>>,
     enriching_period: Option<Task<()>>,
     enriching_subject: Option<Task<()>>,
+    enriching_dir: Option<Task<()>>,
     reading_jump_days: Option<Task<()>>,
     quiet: Option<Task<()>>,
     period: HistoryPeriod,
@@ -250,7 +262,7 @@ pub(crate) struct HistoryPage {
     pub(super) thumbs: ImageCache,
     pub(crate) scroll: Entity<ScrollState>,
     link: Entity<Link>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl HistoryPage {
@@ -271,6 +283,8 @@ impl HistoryPage {
                     page.reading_context_more = None;
                     page.reading_subject = None;
                     page.enriching_subject = None;
+                    page.reading_dir = None;
+                    page.enriching_dir = None;
                     page.reading_jump_days = None;
                     page.jump_days_cache.clear();
                     page.jump_days_loading = None;
@@ -295,6 +309,8 @@ impl HistoryPage {
                     page.reading_context_more = None;
                     page.reading_subject = None;
                     page.enriching_subject = None;
+                    page.reading_dir = None;
+                    page.enriching_dir = None;
                     page.reading_jump_days = None;
                     page.jump_days_cache.clear();
                     page.jump_days_loading = None;
@@ -353,6 +369,19 @@ impl HistoryPage {
         );
         let scroll = cx.new(|_| ScrollState::new());
         let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
+        let dir_field = cx.new(|cx| Field::new("Find in list", cx));
+        let typed = cx.subscribe(&dir_field, |page: &mut Self, _, event: &FieldEvent, cx| {
+            if let FieldEvent::Changed(text) = event
+                && let HistoryScreen::Directory { query, .. } = &mut page.screen
+            {
+                let next = text.to_string();
+                if *query != next {
+                    *query = next;
+                    page.scroll.update(cx, |s, _| s.shift(-s.top()));
+                    cx.notify();
+                }
+            }
+        });
         let mut freshness = crate::stage::Freshness::default();
         freshness.shown(false);
         let _ = freshness.heard(false);
@@ -366,6 +395,8 @@ impl HistoryPage {
             songs_read: SongsRead::default(),
             context_read: None,
             subject_read: None,
+            dir_read: None,
+            dir_field,
             problem: None,
             unheld: false,
             revision: 0,
@@ -374,6 +405,7 @@ impl HistoryPage {
             songs_epoch: 0,
             context_epoch: 0,
             subject_epoch: 0,
+            dir_epoch: 0,
             freshness,
             reading: None,
             reading_period: None,
@@ -381,9 +413,11 @@ impl HistoryPage {
             reading_context: None,
             reading_context_more: None,
             reading_subject: None,
+            reading_dir: None,
             enriching: None,
             enriching_period: None,
             enriching_subject: None,
+            enriching_dir: None,
             reading_jump_days: None,
             quiet: None,
             period: HistoryPeriod::Lifetime,
@@ -413,7 +447,7 @@ impl HistoryPage {
             thumbs: ImageCache::prune_over(MAX_THUMBS),
             scroll,
             link: link.clone(),
-            _subs: [followed, scrolled],
+            _subs: [followed, scrolled, typed],
         }
     }
 
@@ -469,9 +503,15 @@ impl HistoryPage {
         if self.period != visit.period {
             cx.emit(HistoryEvent::SyncPeriod(self.period));
         }
-        match self.screen {
+        match self.screen.clone() {
             HistoryScreen::Period => self.load_active_view(cx),
             HistoryScreen::PlayContext { play_id } => self.load_play_context(play_id, cx),
+            HistoryScreen::Directory { kind, query, order } => {
+                self.dir_field.update(cx, |field, cx| {
+                    field.fill(query, cx);
+                });
+                self.load_directory(kind, order, false, cx);
+            }
         }
         let top = visit.top.max(0.);
         if top <= 0. {
@@ -859,6 +899,265 @@ impl HistoryPage {
             return;
         }
         self.choose_period(HistoryPeriod::Lifetime, cx);
+    }
+
+    /// Opens a searchable, sortable "All" directory for the current period and optional subject.
+    pub(super) fn open_directory(&mut self, kind: DirectoryKind, cx: &mut Context<Self>) {
+        self.jump_open = false;
+        self.jump_query.clear();
+        let prev = self.snapshot_visit(cx);
+        let order = HeardOrder::Plays;
+        self.screen = HistoryScreen::Directory {
+            kind,
+            query: String::new(),
+            order,
+        };
+        self.dir_field.update(cx, |field, cx| {
+            field.clear_quiet(cx);
+            field.aria_label = kind.placeholder().into();
+        });
+        self.scroll_unfold = None;
+        self.pending_top = None;
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        self.load_directory(kind, order, false, cx);
+        let target = HistoryVisit::directory(self.period, self.subject.clone(), kind);
+        cx.emit(HistoryEvent::Visit {
+            target: Box::new(target),
+            prev: Box::new(prev),
+        });
+        cx.notify();
+    }
+
+    /// Returns from a searchable directory back to its originating Period or Subject view.
+    pub(super) fn close_directory(&mut self, cx: &mut Context<Self>) {
+        let prev = self.snapshot_visit(cx);
+        self.screen = HistoryScreen::Period;
+        self.scroll_unfold = None;
+        self.pending_top = None;
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        self.load_active_view(cx);
+        let target = HistoryVisit::of(self.period, self.subject.clone());
+        cx.emit(HistoryEvent::Visit {
+            target: Box::new(target),
+            prev: Box::new(prev),
+        });
+        cx.notify();
+    }
+
+    /// Changes sort order in the active searchable directory and reloads from offset 0.
+    pub(super) fn set_directory_order(&mut self, next: HeardOrder, cx: &mut Context<Self>) {
+        let HistoryScreen::Directory { kind, order, .. } = &mut self.screen else {
+            return;
+        };
+        if *order == next {
+            return;
+        }
+        *order = next;
+        let kind = *kind;
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        self.load_directory(kind, next, false, cx);
+        cx.notify();
+    }
+
+    /// Clears the directory search input.
+    pub(super) fn clear_directory_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dir_field
+            .update(cx, |field, cx| field.clear(window, cx));
+        if let HistoryScreen::Directory { query, .. } = &mut self.screen {
+            query.clear();
+        }
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        cx.notify();
+    }
+
+    /// Fetches the next page of directory items when `loaded < total`.
+    pub(super) fn load_directory_more(&mut self, cx: &mut Context<Self>) {
+        let HistoryScreen::Directory { kind, order, .. } = self.screen else {
+            return;
+        };
+        self.load_directory(kind, order, true, cx);
+    }
+
+    fn load_directory(
+        &mut self,
+        kind: DirectoryKind,
+        order: HeardOrder,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.v20 {
+            self.reading_dir = None;
+            self.enriching_dir = None;
+            self.dir_read = None;
+            return;
+        }
+        let Some(net) = &self.net else { return };
+        let offset = if append {
+            let Some(read) = &mut self.dir_read else {
+                return;
+            };
+            if read.loading_more {
+                return;
+            }
+            read.loading_more = true;
+            read.items.len() as u32
+        } else {
+            self.dir_read = Some(DirectoryRead::loading(kind));
+            0
+        };
+        self.dir_epoch = self.dir_epoch.wrapping_add(1);
+        let epoch = self.dir_epoch;
+        let period = self.period;
+        let subject = self.subject.clone();
+        let (from_date, to_date) = period.date_range();
+        let artist = subject.as_ref().and_then(HistorySubjectRef::artist_filter);
+        let params = HeardListParams {
+            order: Some(order),
+            limit: Some(250),
+            offset: (offset > 0).then_some(offset),
+            from_date,
+            to_date,
+            artist,
+            when: None,
+        };
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            match kind {
+                DirectoryKind::Artists => client
+                    .call::<HistoryArtists>(&params)
+                    .await
+                    .ok()
+                    .map(|r| (DirectoryItems::Artists(r.artists), r.total)),
+                DirectoryKind::Albums => client
+                    .call::<HistoryAlbums>(&params)
+                    .await
+                    .ok()
+                    .map(|r| (DirectoryItems::Albums(r.albums), r.total)),
+                DirectoryKind::Songs => client
+                    .call::<HistorySongs>(&params)
+                    .await
+                    .ok()
+                    .map(|r| (DirectoryItems::Songs(r.songs), r.total)),
+            }
+        });
+        self.reading_dir = Some(cx.spawn(async move |this, cx| {
+            if let Ok(resp) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.dir_epoch != epoch {
+                        return;
+                    }
+                    let Some(read) = &mut page.dir_read else {
+                        return;
+                    };
+                    read.loading = false;
+                    read.loading_more = false;
+                    if let Some((items, total)) = resp {
+                        read.total = total;
+                        if append {
+                            match (&mut read.items, items) {
+                                (DirectoryItems::Artists(dst), DirectoryItems::Artists(src)) => {
+                                    dst.extend(src);
+                                }
+                                (DirectoryItems::Albums(dst), DirectoryItems::Albums(src)) => {
+                                    dst.extend(src);
+                                }
+                                (DirectoryItems::Songs(dst), DirectoryItems::Songs(src)) => {
+                                    dst.extend(src);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            read.items = items;
+                        }
+                        page.enrich_directory(epoch, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn enrich_directory(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let (Some(net), Some(read)) = (&self.net, &self.dir_read) else {
+            return;
+        };
+        let (artist_ids, album_rgs): (Vec<ArtistId>, Vec<ReleaseGroupId>) = match &read.items {
+            DirectoryItems::Artists(list) => (
+                list.iter()
+                    .take(24)
+                    .filter_map(|a| a.artist_id)
+                    .filter(|id| !read.artist_art.contains_key(id))
+                    .collect(),
+                Vec::new(),
+            ),
+            DirectoryItems::Albums(list) => (
+                Vec::new(),
+                list.iter()
+                    .take(24)
+                    .filter_map(|a| a.release_group_id)
+                    .filter(|rg| !read.album_tiles.contains_key(rg))
+                    .collect(),
+            ),
+            DirectoryItems::Songs(_) => return,
+        };
+        if artist_ids.is_empty() && album_rgs.is_empty() {
+            return;
+        }
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            let a_futs = artist_ids.into_iter().map(|id| {
+                let c = Arc::clone(&client);
+                async move {
+                    let img = c
+                        .call::<ArtistsGet>(&ArtistGetParams { artist_id: id })
+                        .await
+                        .ok()
+                        .and_then(|p| p.artist.image_id.map(Id::from));
+                    (id, img)
+                }
+            });
+            let al_futs = album_rgs.into_iter().map(|rg| {
+                let c = Arc::clone(&client);
+                async move {
+                    let tile = c
+                        .call::<AlbumsGet>(&AlbumGetParams {
+                            album: AlbumRef::ReleaseGroup { id: rg },
+                        })
+                        .await
+                        .ok()
+                        .map(|p| p.tile);
+                    (rg, tile)
+                }
+            });
+            tokio::join!(
+                futures::future::join_all(a_futs),
+                futures::future::join_all(al_futs),
+            )
+        });
+        self.enriching_dir = Some(cx.spawn(async move |this, cx| {
+            if let Ok((a_res, al_res)) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.dir_epoch != epoch {
+                        return;
+                    }
+                    if let Some(read) = &mut page.dir_read {
+                        for (id, img) in a_res {
+                            if let Some(img) = img {
+                                read.artist_art.insert(id, img);
+                            }
+                        }
+                        for (rg, tile) in al_res {
+                            if let Some(tile) = tile {
+                                read.album_tiles.insert(rg, tile);
+                            }
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        }));
     }
 
     /// Sets or clears the "Heard on" album filter on the active Song subject.
@@ -2022,6 +2321,34 @@ impl HistoryPage {
             self.clear_subject(cx);
         } else if trimmed.eq_ignore_ascii_case("full-subject") {
             self.widen_subject_to_lifetime(cx);
+        } else if let Some(rest) = trimmed.strip_prefix("dir ") {
+            let kind = match rest.trim().to_ascii_lowercase().as_str() {
+                "artists" => Some(DirectoryKind::Artists),
+                "albums" => Some(DirectoryKind::Albums),
+                "songs" | "tracks" => Some(DirectoryKind::Songs),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                self.open_directory(k, cx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("dir-search ") {
+            let text = rest.trim().to_owned();
+            self.dir_field.update(cx, |f, cx| f.fill(text.clone(), cx));
+            if let HistoryScreen::Directory { query, .. } = &mut self.screen {
+                *query = text;
+                cx.notify();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("dir-sort ") {
+            let ord = match rest.trim().to_ascii_lowercase().as_str() {
+                "plays" => Some(HeardOrder::Plays),
+                "days" => Some(HeardOrder::Days),
+                "first" => Some(HeardOrder::First),
+                "last" => Some(HeardOrder::Last),
+                _ => None,
+            };
+            if let Some(o) = ord {
+                self.set_directory_order(o, cx);
+            }
         } else if let Some(cal) = self.calendar()
             && let Some(period) = parse_quick_date(trimmed, cal.first_year, cal.last_year)
         {
@@ -2597,6 +2924,36 @@ impl Render for HistoryPage {
                             CONTEXT_HEADER_H,
                             false,
                             (CONTEXT_HEADER_H - 4.).max(50.),
+                        )
+                    }
+                    (HistoryScreen::Directory { kind, query, order }, subj) => {
+                        let query = query.clone();
+                        let header = render_directory_header(
+                            self.period,
+                            subj.as_ref(),
+                            &waters,
+                            (width, gutter),
+                            self.jump_open,
+                            cx,
+                        );
+                        let body = if self.v20 {
+                            render_directory(
+                                self,
+                                (*kind, &query, *order),
+                                &waters,
+                                (content, gutter),
+                                cx,
+                            )
+                        } else {
+                            render_v20_required(self.period, &waters, gutter, cx)
+                        };
+                        (
+                            header,
+                            body,
+                            DIR_BAR_H,
+                            DIR_BAR_H,
+                            false,
+                            (DIR_BAR_H - 4.).max(50.),
                         )
                     }
                     (HistoryScreen::Period, Some(subject)) => {
@@ -3232,5 +3589,33 @@ mod tests {
                 && asked.of("history.plays").is_empty(),
             "must not call contract 20 methods on a contract 19 server"
         );
+    }
+
+    #[gpui::test]
+    fn restore_preserves_directory_query_order_subject_and_sessions(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
+        let visit = HistoryVisit {
+            period: HistoryPeriod::Month(2017, 2),
+            subject: Some(HistorySubjectRef::Artist {
+                name: "Alder".to_owned(),
+                artist_id: None,
+                key: Some("alder".to_owned()),
+            }),
+            screen: HistoryScreen::Directory {
+                kind: DirectoryKind::Albums,
+                query: "winter".to_owned(),
+                order: HeardOrder::Days,
+            },
+            top: 0.,
+            expanded_sessions: vec![0, 2],
+            expand_all_sessions: false,
+        };
+        page.update(cx, |page, cx| page.restore(visit.clone(), cx));
+        page.read_with(cx, |page, cx| {
+            let snap = page.snapshot_visit(cx);
+            assert_eq!(snap, visit);
+            assert_eq!(page.dir_field.read(cx).text().as_ref(), "winter");
+        });
     }
 }

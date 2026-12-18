@@ -831,17 +831,25 @@ fn render_artist_body(
 ) -> Option<Div> {
     let albums_block = (!read.albums.is_empty()).then(|| {
         render_period_albums(
-            &read.albums,
-            read.albums_total,
+            (&read.albums, read.albums_total),
             &read.album_tiles,
             thumbs,
+            waters,
             true,
             (right_w, false, heading_size),
             cx,
         )
     });
-    let songs_block = (!read.songs.is_empty())
-        .then(|| render_songs_list(&read.songs, read.songs_total, heading_size, true, true, cx));
+    let songs_block = (!read.songs.is_empty()).then(|| {
+        render_songs_list(
+            &read.songs,
+            read.songs_total,
+            waters,
+            heading_size,
+            (true, true),
+            cx,
+        )
+    });
     let right_col = (albums_block.is_some() || songs_block.is_some()).then(|| {
         div()
             .w(px(right_w))

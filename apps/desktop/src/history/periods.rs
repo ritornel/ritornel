@@ -15,12 +15,12 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{CalendarStream, Stage, Waters, lerp, mix_rgba, ramp};
 use super::route::{
-    DaySession, HistoryPeriod, HistorySubjectRef, days_in_month, format_clock_from_play,
-    format_short_date, group_sessions, parse_ymd,
+    DaySession, DirectoryKind, HistoryPeriod, HistorySubjectRef, days_in_month,
+    format_clock_from_play, format_short_date, group_sessions, parse_ymd,
 };
 use super::views::{
-    lined_row, mini_sparkline, play_count_column, row_inner, section_heading, split_columns, thumb,
-    trailing_chevron, two_columns,
+    lined_row, mini_sparkline, play_count_column, row_inner, section_heading, section_heading_all,
+    split_columns, thumb, trailing_chevron, two_columns,
 };
 use super::{HistoryEvent, HistoryPage};
 use crate::covers::ImageCache;
@@ -465,10 +465,10 @@ pub(super) fn render_month(
 
     let albums_block = (!read.albums.is_empty()).then(|| {
         render_period_albums(
-            &read.albums,
-            read.albums_total,
+            (&read.albums, read.albums_total),
             &read.album_tiles,
             thumbs,
+            waters,
             true,
             (right_w, two, heading_size),
             cx,
@@ -478,9 +478,9 @@ pub(super) fn render_month(
     let songs_block = render_songs_section(
         songs_read,
         HistoryPeriod::Month(year, month),
+        waters,
         heading_size,
-        false,
-        None,
+        (false, None),
         cx,
     );
 
@@ -858,16 +858,23 @@ pub(super) fn render_day(
     let albums_block = (!read.albums.is_empty()).then(|| {
         let top = read.albums.get(..album_cap).unwrap_or(&read.albums);
         render_period_albums(
-            top,
-            read.albums_total,
+            (top, read.albums_total),
             &read.album_tiles,
             thumbs,
+            waters,
             true,
             (right_w, false, heading_size),
             cx,
         )
     });
-    let songs_block = render_songs_section(songs_read, target, heading_size, one_artist, None, cx);
+    let songs_block = render_songs_section(
+        songs_read,
+        target,
+        waters,
+        heading_size,
+        (one_artist, None),
+        cx,
+    );
 
     let right_col = div()
         .w(px(right_w))
@@ -1461,24 +1468,32 @@ pub(super) fn render_period_artists(
             .child(trailing_chevron(true));
         rows = rows.child(lined_row(inner));
     }
+    let heading = if total > 0 {
+        section_heading_all(
+            "Most played artists",
+            heading_size,
+            total,
+            waters.lit,
+            "all-artists",
+            cx.listener(|page, _, _, cx| page.open_directory(DirectoryKind::Artists, cx)),
+        )
+    } else {
+        section_heading("Most played artists", heading_size, None)
+    };
     div()
         .w(px(width))
         .flex()
         .flex_col()
-        .child(section_heading(
-            "Most played artists",
-            heading_size,
-            (total > 0).then(|| plural(total, "artist")),
-        ))
+        .child(heading)
         .child(rows)
 }
 
 /// Renders a period's `Most played albums` block (reused by Year, Month, Day, and Subject views).
 pub(super) fn render_period_albums(
-    albums: &[HeardAlbum],
-    total: u64,
+    (albums, total): (&[HeardAlbum], u64),
     album_tiles: &HashMap<ReleaseGroupId, AlbumTile>,
     thumbs: &mut ImageCache,
+    waters: &Waters,
     open_history: bool,
     (width, wide, heading_size): (f32, bool, f32),
     cx: &mut Context<HistoryPage>,
@@ -1538,15 +1553,27 @@ pub(super) fn render_period_albums(
             .child(trailing_chevron(clickable));
         rows = rows.child(lined_row(inner));
     }
+    let heading = if open_history && total > 0 {
+        section_heading_all(
+            "Most played albums",
+            heading_size,
+            total,
+            waters.lit,
+            "all-albums",
+            cx.listener(|page, _, _, cx| page.open_directory(DirectoryKind::Albums, cx)),
+        )
+    } else {
+        section_heading(
+            "Most played albums",
+            heading_size,
+            (total > 0).then(|| plural(total, "album")),
+        )
+    };
     div()
         .w(px(width))
         .flex()
         .flex_col()
-        .child(section_heading(
-            "Most played albums",
-            heading_size,
-            (total > 0).then(|| plural(total, "album")),
-        ))
+        .child(heading)
         .child(rows)
 }
 
@@ -1554,9 +1581,9 @@ pub(super) fn render_period_albums(
 pub(super) fn render_songs_section(
     songs_read: &SongsRead,
     period: HistoryPeriod,
+    waters: &Waters,
     heading_size: f32,
-    one_artist: bool,
-    limit: Option<usize>,
+    (one_artist, limit): (bool, Option<usize>),
     cx: &mut Context<HistoryPage>,
 ) -> Option<Div> {
     if songs_read.period != period {
@@ -1586,9 +1613,9 @@ pub(super) fn render_songs_section(
     Some(render_songs_list(
         top,
         data.total,
+        waters,
         heading_size,
-        one_artist,
-        true,
+        (one_artist, true),
         cx,
     ))
 }
@@ -1597,9 +1624,9 @@ pub(super) fn render_songs_section(
 pub(super) fn render_songs_list(
     songs: &[HeardSong],
     total: u64,
+    waters: &Waters,
     heading_size: f32,
-    one_artist: bool,
-    clickable: bool,
+    (one_artist, clickable): (bool, bool),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let mut rows = div().flex().flex_col();
@@ -1608,15 +1635,23 @@ pub(super) fn render_songs_list(
             song, idx, one_artist, clickable, cx,
         )));
     }
-    div()
-        .flex()
-        .flex_col()
-        .child(section_heading(
+    let heading = if clickable && total > 0 {
+        section_heading_all(
+            "Most played tracks",
+            heading_size,
+            total,
+            waters.lit,
+            "all-tracks",
+            cx.listener(|page, _, _, cx| page.open_directory(DirectoryKind::Songs, cx)),
+        )
+    } else {
+        section_heading(
             "Most played tracks",
             heading_size,
             (total > 0).then(|| plural(total, "track")),
-        ))
-        .child(rows)
+        )
+    };
+    div().flex().flex_col().child(heading).child(rows)
 }
 
 fn render_song_row(

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use ritornel_contract::{
-    AlbumRef, ArtistId, HeardAlbum, HeardArtist, HeardSong, HistoryArtistParams, HistoryPlay,
-    HistorySubject, Play, PlayId, RecordingId, ReleaseGroupId,
+    AlbumRef, ArtistId, HeardAlbum, HeardArtist, HeardOrder, HeardSong, HistoryArtistParams,
+    HistoryPlay, HistorySubject, Play, PlayId, RecordingId, ReleaseGroupId,
 };
 
 use super::flow::{FULL_MONTHS, SHORT_MONTHS};
@@ -260,6 +260,40 @@ impl HistorySubjectRef {
     }
 }
 
+/// Which searchable "All" directory is open for a History period or subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryKind {
+    Artists,
+    Albums,
+    Songs,
+}
+
+impl DirectoryKind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Artists => "Artists",
+            Self::Albums => "Albums",
+            Self::Songs => "Tracks",
+        }
+    }
+
+    pub(crate) fn singular(self) -> &'static str {
+        match self {
+            Self::Artists => "artist",
+            Self::Albums => "album",
+            Self::Songs => "track",
+        }
+    }
+
+    pub(crate) fn placeholder(self) -> &'static str {
+        match self {
+            Self::Artists => "Find artists",
+            Self::Albums => "Find albums",
+            Self::Songs => "Find tracks",
+        }
+    }
+}
+
 /// Which screen is shown within the active History period.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HistoryScreen {
@@ -268,6 +302,25 @@ pub(crate) enum HistoryScreen {
     Period,
     /// Single play opened in its surrounding chronological timeline.
     PlayContext { play_id: PlayId },
+    /// Searchable, sortable "All" list scoped to the active period and optional subject.
+    Directory {
+        kind: DirectoryKind,
+        query: String,
+        order: HeardOrder,
+    },
+}
+
+impl HistoryScreen {
+    /// Whether two screens represent the same route on the Back/Forward stack
+    /// (ignoring transient search query and sort order edits within the same directory).
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Period, Self::Period) => true,
+            (Self::PlayContext { play_id: a }, Self::PlayContext { play_id: b }) => a == b,
+            (Self::Directory { kind: a, .. }, Self::Directory { kind: b, .. }) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// One navigable visit inside History, kept on Shell's Back/Forward stack.
@@ -311,9 +364,29 @@ impl HistoryVisit {
         }
     }
 
-    /// Whether two visits address the same screen (ignoring scroll and disclosure state).
+    /// Convenience constructor for opening a searchable directory.
+    pub(crate) fn directory(
+        period: HistoryPeriod,
+        subject: Option<HistorySubjectRef>,
+        kind: DirectoryKind,
+    ) -> Self {
+        Self {
+            period,
+            subject,
+            screen: HistoryScreen::Directory {
+                kind,
+                query: String::new(),
+                order: HeardOrder::Plays,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Whether two visits address the same screen (ignoring scroll, search, sort, and disclosure).
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.period == other.period && self.subject == other.subject && self.screen == other.screen
+        self.period == other.period
+            && self.subject == other.subject
+            && self.screen.same_route(&other.screen)
     }
 
     /// Whether this visit is the root Lifetime overview.
