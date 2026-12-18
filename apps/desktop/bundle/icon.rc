@@ -1,0 +1,4 @@
+// Resource ID 1 matches `gpui-pre-windows`'s `LoadImageW` lookup.
+// Regenerate `icon.ico` from `icon.png` (cropping the macOS outer margin to
+// the tile) with `python scripts/build-windows-icon.py`.
+1 ICON "icon.ico"

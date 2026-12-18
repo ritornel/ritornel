@@ -30,6 +30,29 @@ class DesktopScan(unittest.TestCase):
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("contains RITORNEL_TEST_", result.stderr)
 
+    @unittest.skipUnless(os.name == "nt", "Windows icon resource check runs on Windows")
+    def test_windows_pe_icon_check(self):
+        where = shutil.which("where.exe")
+        self.assertIsNotNone(where)
+        missing = subprocess.run(
+            [sys.executable, SCRIPTS / "check-shipped-server.py", "--desktop", where],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("missing RT_GROUP_ICON resource ID 1", missing.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_pe = Path(tmp) / "broken.exe"
+            bad_pe.write_bytes(b"MZ" + b"\0" * 64)
+            corrupt = subprocess.run(
+                [sys.executable, SCRIPTS / "check-shipped-server.py", "--desktop", bad_pe],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertIn("could not load Windows resources", corrupt.stderr)
+
 
 class Publication(unittest.TestCase):
     def setUp(self):
