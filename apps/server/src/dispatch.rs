@@ -949,6 +949,31 @@ impl Core {
         self.publish(&Event::Players);
     }
 
+    /// Notifies downstream sessions whose upstream hub subscriptions were
+    /// re-established after a drop, so clients subscribed to `servers`
+    /// (such as a CLI waiting on a hub job) reconcile missed hub events.
+    pub(crate) fn reconcile_sessions(
+        &self,
+        uplink: &Arc<crate::uplink::Uplink>,
+        sessions: &[Arc<Session>],
+    ) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.topology);
+        if !state
+            .topology
+            .uplink()
+            .is_some_and(|held| Arc::ptr_eq(held, uplink))
+        {
+            return;
+        }
+        let event = self.servers_change(&mut state);
+        for session in sessions {
+            session.publish(event.clone());
+        }
+    }
+
     /// Reschedules backed-off (non-quarantined) outbox deliveries after the
     /// hub transitions from unreachable back to answering, then wakes the
     /// delivery worker. Must run on a blocking thread.
@@ -1415,14 +1440,20 @@ impl Core {
         registry.map_err(Error::Library)
     }
 
+    /// Counts a change to this server's status and builds the `servers` event
+    /// carrying it.
+    fn servers_change(&self, state: &mut TopologyState) -> Event {
+        if !state.sync_hub() {
+            state.revision += 1;
+        }
+        Event::Servers(self.servers_event_for(state))
+    }
+
     /// Counts a change to this server's status and sends the new status to
     /// every session that subscribed to the `servers` topic. The event is a
     /// hint sent after the commit.
     fn changed(&self, state: &mut TopologyState) {
-        if !state.sync_hub() {
-            state.revision += 1;
-        }
-        let event = Event::Servers(self.servers_event_for(state));
+        let event = self.servers_change(state);
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }
@@ -5635,6 +5666,59 @@ mod tests {
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
         lock(&core.topology).topology = Topology::Satellite(Arc::clone(&uplink));
         uplink
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_sessions_notifies_only_restored_server_subscribers() {
+        let (core, _scratch) = crate::testing::core();
+        let uplink = commit_join(&core);
+        let waiting = core.open_session(SessionGrant::OWNER).unwrap();
+        waiting.subscribe(&[Topic::Jobs, Topic::Servers]);
+        let jobs_only = core.open_session(SessionGrant::OWNER).unwrap();
+        jobs_only.subscribe(&[Topic::Jobs]);
+        let untouched = core.open_session(SessionGrant::OWNER).unwrap();
+        untouched.subscribe(&[Topic::Jobs, Topic::Servers]);
+
+        core.reconcile_sessions(&uplink, &[Arc::clone(&waiting), Arc::clone(&jobs_only)]);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), waiting.next())
+            .await
+            .expect("restored session should receive reconcile event")
+            .expect("session should stay open");
+        let Frame::Notification(note) = frame else {
+            panic!("expected notification frame, got {frame:?}");
+        };
+        let event: Event = serde_json::from_value(note.params.unwrap()).unwrap();
+        match event {
+            Event::Servers(ev) => {
+                assert!(ev.server.is_this_server);
+                assert_eq!(ev.server.role, ServerRole::Satellite);
+            }
+            other => panic!("expected Servers event, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), jobs_only.next())
+                .await
+                .is_err(),
+            "session not subscribed to servers should not receive a servers event"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), untouched.next())
+                .await
+                .is_err(),
+            "untouched session should not receive a reconcile nudge"
+        );
+
+        // Once unlinked, a stale uplink must not emit a satellite reconcile event.
+        unlink(&core, &greeted(&core, SessionGrant::OWNER));
+        let _ = waiting.next().await;
+        core.reconcile_sessions(&uplink, &[Arc::clone(&waiting)]);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), waiting.next())
+                .await
+                .is_err(),
+            "stale uplink must not emit reconcile events after unlink"
+        );
     }
 
     fn unlink(core: &Core, session: &Session) {

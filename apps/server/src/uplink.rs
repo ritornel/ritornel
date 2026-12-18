@@ -795,9 +795,11 @@ impl Uplink {
             || self.session_client_async(session, Subscribe::OnConnect),
             |client| {
                 // Only the connection that was lost: another call may
-                // have opened a new one meanwhile. Its relay marks the
-                // session to be subscribed again.
+                // have opened a new one meanwhile. Mark the session cut even
+                // if the retry opens a replacement before the old relay exits,
+                // so downstream clients still receive a reconcile nudge.
                 self.evict_session_client(session, client);
+                self.cut.mark(session);
             },
         )
         .await
@@ -1044,11 +1046,14 @@ impl Uplink {
         }
     }
 
-    /// Subscribes each session that follows the hub's events but is not
-    /// subscribed at the hub: its connection closed, or none could be
-    /// opened or subscribed. A connection is opened where there is none.
-    /// One the hub does not answer for yet waits for the next try.
-    pub(crate) async fn restore_async(&self) {
+    /// Subscribes each session that follows the hub's events after its upstream
+    /// connection was lost or could not be subscribed. A connection is opened
+    /// where there is none. One the hub does not answer for yet waits for the
+    /// next try. Returns each session whose reconnect and subscribe pass
+    /// completed without a transport error (including sessions where the hub
+    /// refused an individual topic, so permanent refusals are not retried in a
+    /// loop).
+    pub(crate) async fn restore_async(&self) -> Vec<Arc<Session>> {
         // Draining before awaiting is safe while this future is only dropped
         // when the server is stopping or this uplink has ended: after a
         // re-join, `follow_hub` marks every open session that follows the hub's
@@ -1058,6 +1063,7 @@ impl Uplink {
             .drain()
             .map(|(_, held)| held)
             .collect();
+        let mut restored = Vec::new();
         for session in cut.iter().filter_map(Weak::upgrade) {
             // Closed, or no longer following the hub, since it was marked.
             if session.is_closed() || followed(&session).is_empty() {
@@ -1069,14 +1075,17 @@ impl Uplink {
                 .is_err()
             {
                 self.cut.mark(&session);
+            } else {
+                restored.push(session);
             }
         }
+        restored
     }
 
     /// Blocking wrapper over [`Self::restore_async`] for synchronous callers
     /// running off async workers.
-    pub(crate) fn restore(&self) {
-        self.runtime.block_on(self.restore_async());
+    pub(crate) fn restore(&self) -> Vec<Arc<Session>> {
+        self.runtime.block_on(self.restore_async())
     }
 
     /// Opens a hub event stream for the internal media-target follower,
@@ -1128,10 +1137,12 @@ impl Uplink {
     }
 }
 
-/// The sessions that follow the hub's events but are not subscribed at the
-/// hub. They are subscribed when the hub begins to answer again, or at the
-/// next check while it answers, never at once: a hub that closes each new
-/// connection is not dialled in a loop.
+/// The sessions that follow the hub's events and need their upstream
+/// subscriptions restored and/or a downstream reconcile nudge after a hub
+/// connection drop (including when a forwarded retry opened a replacement
+/// connection before the old relay exited). They are restored when the hub
+/// begins to answer again, or at the next check while it answers, never at
+/// once: a hub that closes each new connection is not dialled in a loop.
 #[derive(Debug, Default)]
 struct Cut {
     sessions: Mutex<HashMap<u64, Weak<Session>>>,
@@ -1271,11 +1282,16 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
                 tokio::select! {
                     changed = changes.changed() => {
                         if changed.is_err() { return; }
-                        // Subscribe before telling clients the hub is back.
-                        restore(&uplink).await;
+                        // Subscribe before telling clients the hub is back;
+                        // `notify_hub_changed` broadcasts `servers` to every
+                        // open session, so no per-session reconcile is needed.
+                        let _ = restore(&uplink).await;
                         notify_hub_changed(&core, &uplink).await;
                     }
-                    () = tokio::time::sleep(CHECK_EVERY) => restore(&uplink).await,
+                    () = tokio::time::sleep(CHECK_EVERY) => {
+                        let restored = restore(&uplink).await;
+                        core.reconcile_sessions(&uplink, &restored);
+                    }
                 }
             }
         };
@@ -1293,12 +1309,12 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
 /// Subscribes again the sessions whose connection the hub closed, if there are
 /// any and the hub answers as last found: a hub that does not is tried by the
 /// ping alone.
-async fn restore(uplink: &Arc<Uplink>) {
+async fn restore(uplink: &Arc<Uplink>) -> Vec<Arc<Session>> {
     let answers = lock(&uplink.reach).answers == Some(true);
     if !answers || lock(&uplink.cut.sessions).is_empty() || uplink.stopped() {
-        return;
+        return Vec::new();
     }
-    uplink.restore_async().await;
+    uplink.restore_async().await
 }
 
 /// Maximum concurrent read-only diagnostic calls (`ops.runtime`,
@@ -2014,7 +2030,9 @@ mod relay_tests {
         assert_eq!(players["players"], json!([]));
 
         uplink.cut.mark(&session);
-        uplink.restore_async().await;
+        let restored = uplink.restore_async().await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id(), session.id());
         uplink
             .unsubscribe_async(&session, None, &[Topic::Library])
             .await;
@@ -2026,6 +2044,72 @@ mod relay_tests {
             vec!["library.stats", "events.subscribe", "events.unsubscribe"]
         );
         assert_eq!(own_hub.await.unwrap(), vec!["players.list"]);
+    }
+
+    #[tokio::test]
+    async fn restore_returns_only_sessions_whose_resubscribe_succeeded() {
+        use ritornel_contract::{Response, Topic};
+
+        use crate::session::Session;
+
+        let (ok_to_hub, mut ok_from_client) = mpsc::channel::<String>(8);
+        let (ok_to_client, ok_from_hub) = mpsc::channel::<String>(8);
+        let ok_hub = tokio::spawn(async move {
+            while let Some(raw) = ok_from_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome: Ok(json!({ "topics": ["jobs"] })),
+                });
+                ok_to_client.send(reply.encode()).await.unwrap();
+            }
+        });
+
+        let (drop_to_hub, mut drop_from_client) = mpsc::channel::<String>(8);
+        let (drop_to_client, drop_from_hub) = mpsc::channel::<String>(8);
+        let drop_hub = tokio::spawn(async move {
+            if let Some(_raw) = drop_from_client.recv().await {
+                drop(drop_to_client);
+            }
+        });
+
+        let uplink = super::wait_tests::uplink();
+        let ok_session = Arc::new(Session::new(11, SessionGrant::OWNER));
+        ok_session.subscribe(&[Topic::Jobs, Topic::Servers]);
+        let drop_session = Arc::new(Session::new(12, SessionGrant::OWNER));
+        drop_session.subscribe(&[Topic::Jobs, Topic::Servers]);
+
+        {
+            let mut sessions = super::lock(&uplink.sessions);
+            sessions.insert(
+                ok_session.id(),
+                Arc::new(Client::over_memory(ok_to_hub, ok_from_hub)),
+            );
+            sessions.insert(
+                drop_session.id(),
+                Arc::new(Client::over_memory(drop_to_hub, drop_from_hub)),
+            );
+        }
+        uplink.cut.mark(&ok_session);
+        uplink.cut.mark(&drop_session);
+
+        let restored = uplink.restore_async().await;
+        let ids: Vec<u64> = restored.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, vec![ok_session.id()]);
+        assert!(
+            super::lock(&uplink.cut.sessions).contains_key(&drop_session.id()),
+            "failed resubscribe must stay queued for retry"
+        );
+        assert!(
+            !super::lock(&uplink.cut.sessions).contains_key(&ok_session.id()),
+            "restored session must be cleared from cut"
+        );
+
+        super::lock(&uplink.sessions).clear();
+        ok_hub.await.unwrap();
+        drop_hub.await.unwrap();
     }
 
     #[cfg(feature = "media-session")]
