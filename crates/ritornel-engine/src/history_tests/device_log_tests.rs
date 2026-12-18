@@ -42,6 +42,11 @@ struct Rig {
     target: Id,
 }
 
+const FULL_READ: ritornel_source::Span = ritornel_source::Span {
+    from_ms: 0,
+    to_ms: i64::MAX,
+};
+
 fn rig() -> Rig {
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
@@ -1012,7 +1017,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     assert!(at.due().is_empty(), "held until an import");
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
     super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
-        assert!(at.library.history().release_hold(at.account).unwrap());
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, FULL_READ)
+                .unwrap()
+        );
     });
     let sent: Vec<String> = at.due().into_iter().map(|due| due.title).collect();
     assert_eq!(sent, ["Lanternfish"]);
@@ -1024,7 +1034,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     let at = rig();
     restore(&at);
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(at.account, FULL_READ)
+            .unwrap()
+    );
     at.clock.set(T0 + HOUR);
     at.read_by(
         at.target,
@@ -1045,7 +1060,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     let at = rig();
     restore(&at);
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(at.account, FULL_READ)
+            .unwrap()
+    );
     at.clock.set(T0 + HOUR);
     at.read_by(at.target, &log, None);
     assert_eq!(
@@ -1084,7 +1104,12 @@ fn restored_delivery_matches_at_its_own_second_or_its_moved_plays() {
             .unwrap();
         // Corrected, so only the second can say it is the play's.
         at.scrobbled(ended - 240_000 + moved_by, "Paper Kites (Live)");
-        assert!(at.library.history().release_hold(at.account).unwrap());
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, FULL_READ)
+                .unwrap()
+        );
         assert_eq!(
             at.library.history().delivery_counts(at.account).unwrap(),
             [("accepted".to_owned(), 1)],
@@ -2734,7 +2759,7 @@ fn delivery_store_fails_closed_while_history_rebuild_pending() {
         Err(Error::HistoryRebuilding)
     ));
     assert!(matches!(
-        at.library.history().release_hold(at.account),
+        at.library.history().release_hold(at.account, FULL_READ),
         Err(Error::HistoryRebuilding)
     ));
 }

@@ -307,6 +307,127 @@ async fn restore_hold_stays_while_import_lists_fewer_than_lastfm_counts() {
     assert_eq!(hub.fake.scrobbled().len(), 1);
 }
 
+#[tokio::test]
+async fn restore_hold_stays_when_import_window_ends_before_unsent_play() {
+    let hub = Hub::new();
+    hub.sign_in().await;
+    hub.switch(0x63, true).await;
+    set_zone(&hub.core, &hub.cli);
+    // Simulate a restored hub whose system clock lags an hour behind the backup
+    // and its unsent play: the full import reads [0, now_s), which matches
+    // Last.fm's count for that span but stops before the play's second.
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let play_s = now_s + 3540;
+    let play_ms = i64::try_from(play_s * 1000).unwrap();
+    let backup_ms = i64::try_from((now_s + 3600) * 1000).unwrap();
+    hub.clock.set(play_ms + MINUTE);
+    listen(&hub, play_ms);
+    assert!(
+        ritornel_engine::backup::hold_sending(&hub.dir.path().join("data/library.db"), backup_ms)
+            .unwrap()
+    );
+    let held = || {
+        hub.core
+            .with_library(|server, library| {
+                let account = server.service_session(SERVICE).unwrap().unwrap().account;
+                library
+                    .history()
+                    .held_for_import(account)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap()
+    };
+    assert!(held());
+
+    // The pre-restore hub already sent the play to Last.fm at play_s.
+    hub.fake.add([FakeScrobble::new(
+        play_s,
+        hub.songs[0]["artistCredit"]["text"].as_str().unwrap(),
+        "Glasshouse",
+        hub.songs[0]["title"].as_str().unwrap(),
+    )]);
+
+    // Full import at the lagging system clock stops at now_s < play_s.
+    import(&hub, 0x64).await;
+    assert!(
+        held(),
+        "an import ending before the unsent play released the hold"
+    );
+    // Even after the hub clock catches up, the still-held play is not sent.
+    hub.clock.set(backup_ms + MINUTE);
+    scrobble(&hub).await;
+    assert!(
+        hub.fake.scrobbled().is_empty(),
+        "the play was scrobbled a second time"
+    );
+
+    // Once an import covering play_s and backup_ms brings back the echo,
+    // releasing the hold reconciles the play as accepted and sends nothing.
+    let account = hub
+        .core
+        .with_library(|server, library| {
+            let account = server.service_session(SERVICE).unwrap().unwrap().account;
+            let batch = ritornel_source::Batch {
+                records: vec![ritornel_source::ImportRecord {
+                    source_key: vec![0x73; 32],
+                    played_at_ms: play_ms,
+                    track: ritornel_source::TrackText {
+                        artist: hub.songs[0]["artistCredit"]["text"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        album: Some("Glasshouse".to_owned()),
+                        title: hub.songs[0]["title"].as_str().unwrap().to_owned(),
+                    },
+                    ids: ritornel_source::Identifiers::default(),
+                    payload_json: "{}".to_owned(),
+                }],
+                span: ritornel_source::Span {
+                    from_ms: 0,
+                    to_ms: backup_ms + MINUTE,
+                },
+                cursor: "{}".to_owned(),
+            };
+            library
+                .history()
+                .ingest(Observations::Imports {
+                    account,
+                    batch: &batch,
+                    full: true,
+                })
+                .unwrap();
+            assert!(
+                library
+                    .history()
+                    .release_hold(
+                        account,
+                        ritornel_source::Span {
+                            from_ms: 0,
+                            to_ms: backup_ms + MINUTE,
+                        },
+                    )
+                    .unwrap()
+            );
+            account
+        })
+        .unwrap();
+    assert!(!held());
+    scrobble(&hub).await;
+    assert!(
+        hub.fake.scrobbled().is_empty(),
+        "reconciled play must not be scrobbled again"
+    );
+    let counts = hub
+        .core
+        .with_library(|_, library| library.history().delivery_counts(account).unwrap())
+        .unwrap();
+    assert_eq!(counts, vec![("accepted".to_owned(), 1)]);
+}
+
 /// Only `library.db` is put back, beside the `server.db` in use: plays the
 /// hub sent after the backup wait in it again, under names Last.fm's may no
 /// longer match.
@@ -399,7 +520,17 @@ async fn library_restored_alone_never_sends_plays_from_before_the_restore() {
     let history = library.history();
     let held = history.held_for_import(account).unwrap().unwrap();
     assert!(held.since_ms.is_some());
-    assert!(history.release_hold(account).unwrap());
+    assert!(
+        history
+            .release_hold(
+                account,
+                ritornel_source::Span {
+                    from_ms: 0,
+                    to_ms: i64::MAX,
+                },
+            )
+            .unwrap()
+    );
     assert_eq!(history.plan_deliveries(account, from).unwrap(), 0);
     // From when it was turned on before the restore, both would be.
     assert_eq!(history.plan_deliveries(account, before).unwrap(), 2);

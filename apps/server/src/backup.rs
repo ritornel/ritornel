@@ -1867,7 +1867,18 @@ mod tests {
             Some(1),
             "held send_again row stays surfaced in lost_scrobbles"
         );
-        assert!(restored_lib.history().release_hold(account).unwrap());
+        assert!(
+            restored_lib
+                .history()
+                .release_hold(
+                    account,
+                    ritornel_source::Span {
+                        from_ms: 0,
+                        to_ms: i64::MAX,
+                    },
+                )
+                .unwrap()
+        );
         drop(restored_lib);
 
         let restored_db = rusqlite::Connection::open(restored.join("library.db")).unwrap();

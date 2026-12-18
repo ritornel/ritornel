@@ -1410,21 +1410,31 @@ mod enabled {
                             // A listing cut short may have left out the very
                             // scrobble a held play is, so the hold stays.
                             let mut wake = false;
-                            let released = if synced.as_counted {
+                            let released = if let Some(read) = read.filter(|_| synced.as_counted) {
                                 core.with_library(|_, library| {
-                                    library
-                                        .history()
-                                        .release_hold_guarded(account, cancel.clone())
+                                    library.history().release_hold_guarded(
+                                        account,
+                                        read,
+                                        cancel.clone(),
+                                    )
                                 })
                             } else {
                                 let held = core.with_library(|_, library| {
                                     library.history().held_for_import(account)
                                 });
                                 if let Some(Ok(Some(_))) = held {
-                                    warn!(
-                                        "Last.fm's listing did not match its scrobble count: \
-                                         scrobbling stays held until an import matches it"
-                                    );
+                                    if synced.as_counted {
+                                        warn!(
+                                            "Last.fm import read no time span: \
+                                             scrobbling stays held until an import covers the \
+                                             restore window"
+                                        );
+                                    } else {
+                                        warn!(
+                                            "Last.fm's listing did not match its scrobble count: \
+                                             scrobbling stays held until an import matches it"
+                                        );
+                                    }
                                 }
                                 None
                             };

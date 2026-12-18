@@ -4263,7 +4263,12 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
         4,
         "until it is recognised, the echo is a play of its own"
     );
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     // It is the first play's echo now, and the first is not sent again.
     assert_eq!(counted(), 3);
     assert_eq!(
@@ -4359,7 +4364,12 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
             title,
         );
     }
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     // The first is its echo's, and is not sent again; the others are sent.
     assert_eq!(
         at.library.history().delivery_counts(account).unwrap(),
@@ -5119,7 +5129,12 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
 
     // Releasing the hold reconciles A, B, C to `accepted`; E's echo already
     // joined via `unknown`; D stays pending to be sent.
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         5
@@ -5231,7 +5246,12 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
     );
 
     // Without calling `plan_deliveries` first, `release_hold` reconciles both.
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         2
@@ -5383,7 +5403,12 @@ fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_t
         "Other Song",
     );
 
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     // Our joined play plus the unrelated import = 2 counted plays.
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
@@ -5606,7 +5631,12 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
         "Moss Arcade",
         "Lanternfish",
     );
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
 
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
@@ -5713,7 +5743,7 @@ fn restore_holds_are_isolated_per_account() {
         "Moss Arcade",
         "Paper Kites",
     );
-    assert!(at.library.history().release_hold(first).unwrap());
+    assert!(at.library.history().release_hold(first, FULL_READ).unwrap());
     assert_eq!(at.library.history().held_for_import(first).unwrap(), None);
     assert!(
         at.library
@@ -5752,7 +5782,12 @@ fn restore_holds_are_isolated_per_account() {
         "Moss Arcade",
         "Lanternfish",
     );
-    assert!(at.library.history().release_hold(second).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(second, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(at.library.history().held_for_import(second).unwrap(), None);
     let due_second = at
         .library
@@ -5939,7 +5974,12 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
         "Moss Arcade",
         "Lanternfish",
     );
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         2
@@ -6098,7 +6138,12 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
         "Moss Arcade",
         "Lanternfish",
     );
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         2
@@ -6181,7 +6226,12 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
         "Moss Arcade",
         "Lanternfish",
     );
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(at.library.history().held_for_import(account).unwrap(), None);
 
     // Satellite reconnects later and delivers:
@@ -6350,7 +6400,12 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
     // Releasing the hold must NOT match the excluded duplicate (which would
     // falsely mark the delivery accepted and propagate `excluded = 1` onto
     // the local listen).
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
         1
@@ -6787,6 +6842,11 @@ fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_re
 const HOUR: i64 = 60 * MINUTE;
 
 /// What an import that began at `began_ms` and read a fortnight whole shows.
+const FULL_READ: ritornel_source::Span = ritornel_source::Span {
+    from_ms: 0,
+    to_ms: i64::MAX,
+};
+
 fn fortnight(began_ms: i64) -> Option<ritornel_source::Span> {
     Some(ritornel_source::Span {
         from_ms: began_ms - 14 * 24 * HOUR,
@@ -7090,7 +7150,12 @@ fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
         .unwrap();
     at.clock.set(start + 8 * HOUR);
     assert_eq!(recheck_now(&at, account, Some(0)), 0);
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     // The server restored from may have sent it until it went.
     assert_eq!(recheck_now(&at, account, Some(0)), 0);
     at.clock.set(start + 9 * HOUR - 1);
@@ -7260,7 +7325,7 @@ fn restored_deliveries_wait_for_plays_to_rebuild() {
         matches!(rechecked, Err(Error::HistoryRebuilding)),
         "{rechecked:?}"
     );
-    let released = history.release_hold(account);
+    let released = history.release_hold(account, FULL_READ);
     assert!(
         matches!(released, Err(Error::HistoryRebuilding)),
         "{released:?}"
@@ -7269,7 +7334,7 @@ fn restored_deliveries_wait_for_plays_to_rebuild() {
     // With no window after a restore to reconcile in, a listen is taken.
     ingest(&at.listen(2, 1, start + 5 * MINUTE, 250_000)).unwrap();
     pending(false);
-    assert!(history.release_hold(account).unwrap());
+    assert!(history.release_hold(account, FULL_READ).unwrap());
     // Within that window, a late listen waits until plays are whole.
     pending(true);
     let late = ingest(&at.listen(3, 0, start + 10 * MINUTE, 200_000));
@@ -7291,7 +7356,12 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
     assert_eq!(unknown_lost(&at), 1);
     let released = start + 10 * HOUR;
     at.clock.set(released);
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert!(due_seconds(&at, account).is_empty());
     assert_eq!(unknown_lost(&at), 1);
     // Whatever the import that released it showed, or if it showed
@@ -7321,7 +7391,12 @@ fn a_scrobble_the_server_restored_from_sent_again_is_accepted_by_its_echo() {
     hold(&at, start + 8 * HOUR);
     scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
     at.clock.set(start + 10 * HOUR);
-    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(account, FULL_READ)
+            .unwrap()
+    );
     assert_eq!(recheck_now(&at, account, Some(0)), 0);
     assert_eq!(
         at.library.history().delivery_counts(account).unwrap(),
@@ -7643,7 +7718,7 @@ fn restore_and_late_listens_never_reuse_import_paired_to_withdrawal() {
                 "Paper Kites",
             );
         }
-        assert!(h.release_hold(account).unwrap());
+        assert!(h.release_hold(account, FULL_READ).unwrap());
         if with_second_import {
             assert_eq!(
                 h.delivery_counts(account).unwrap(),
@@ -7697,7 +7772,7 @@ fn restore_and_late_listens_never_reuse_import_paired_to_withdrawal() {
             );
         }
         at.clock.set(start + 2 * MINUTE);
-        assert!(h.release_hold(account).unwrap());
+        assert!(h.release_hold(account, FULL_READ).unwrap());
 
         // Second listen arrives late inside the post-restore window.
         let late = at.listen(2, 0, start + 300, 200_000);
@@ -8010,7 +8085,7 @@ fn pre_release_continuation_restore_reconciles_without_requeueing() {
     );
 
     at.clock.set(start + 2 * MINUTE);
-    assert!(h.release_hold(account).unwrap());
+    assert!(h.release_hold(account, FULL_READ).unwrap());
     assert_eq!(
         h.delivery_counts(account).unwrap(),
         [("accepted".to_owned(), 1)]
@@ -8050,7 +8125,7 @@ fn pre_release_continuation_restore_reconciles_service_corrected_title_at_predec
         );
 
         at.clock.set(start + 2 * MINUTE);
-        assert!(h.release_hold(account).unwrap());
+        assert!(h.release_hold(account, FULL_READ).unwrap());
         assert_eq!(
             h.plan_deliveries(account, start - MINUTE).unwrap(),
             0,
@@ -8091,7 +8166,7 @@ fn restored_play_with_two_waiting_deliveries_takes_one_import() {
         let second = listen.started_at_ms / 1000;
         scrobble_keyed(&at, account, key, second, "Moss Arcade", "Lanternfish");
     }
-    assert!(h.release_hold(account).unwrap());
+    assert!(h.release_hold(account, FULL_READ).unwrap());
     assert_eq!(
         h.delivery_counts(account).unwrap(),
         [("accepted".to_owned(), 1), ("pending".to_owned(), 1)]
@@ -8123,7 +8198,7 @@ fn restored_wall_clock_listen_takes_closest_import_of_its_track() {
         let second = start / 1000 + off;
         scrobble_keyed(&at, account, key, second, "Moss Arcade", title);
     }
-    assert!(h.release_hold(account).unwrap());
+    assert!(h.release_hold(account, FULL_READ).unwrap());
     assert_eq!(
         at.count("SELECT sent_at_s FROM history_delivery WHERE state = 'accepted'"),
         start / 1000 - 2
@@ -8159,7 +8234,7 @@ fn restored_same_second_same_artist_plays_do_not_let_first_steal_seconds_scrobbl
             "Lanternfish",
         );
 
-        assert!(h.release_hold(account).unwrap());
+        assert!(h.release_hold(account, FULL_READ).unwrap());
         // The second play takes its exact-track echo; the first stays unmatched
         // instead of stealing it via `corrected_track` on the shared artist.
         assert_eq!(
@@ -8229,7 +8304,7 @@ fn post_release_continuation_restore_reconciles_service_corrected_title_at_prede
     );
 
     at.clock.set(start + 2 * MINUTE);
-    assert!(h.release_hold(account).unwrap());
+    assert!(h.release_hold(account, FULL_READ).unwrap());
     assert_eq!(
         h.delivery_counts(account).unwrap(),
         [("pending".to_owned(), 1)]
@@ -8254,4 +8329,248 @@ fn post_release_continuation_restore_reconciles_service_corrected_title_at_prede
     let incremental = derived_history(&h).unwrap();
     assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
     assert_eq!(derived_history(&h).unwrap(), incremental);
+}
+
+#[test]
+fn release_hold_requires_read_span_to_cover_backup_and_unsent_plays() {
+    use ritornel_source::Span;
+
+    // 1. Empty library: degenerate span, lagging to_ms, and too-recent from_ms
+    // all keep the hold without taking a library revision.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let backup_s = (T0 + HOUR) / 1000;
+        let backup_ms = backup_s * 1000;
+        hold(&at, backup_ms);
+        at.clock.set(backup_ms + MINUTE);
+        let rev = at.library.meta().unwrap().revision;
+
+        for bad in [
+            Span {
+                from_ms: backup_ms,
+                to_ms: backup_ms,
+            },
+            Span {
+                from_ms: 0,
+                to_ms: backup_ms,
+            },
+            Span {
+                from_ms: backup_ms - HOUR,
+                to_ms: backup_ms + MINUTE,
+            },
+        ] {
+            assert!(!h.release_hold(account, bad).unwrap(), "{bad:?}");
+            assert!(h.held_for_import(account).unwrap().is_some(), "{bad:?}");
+            assert_eq!(at.library.meta().unwrap().revision, rev, "{bad:?}");
+        }
+        assert!(
+            h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: (backup_s + 1) * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_none());
+    }
+
+    // 2. Unplanned listen after backup: read must strictly exceed the play's second.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let backup_s = (T0 + HOUR) / 1000;
+        let play_s = backup_s + 60;
+        let play_ms = play_s * 1000;
+        at.clock.set(play_ms + MINUTE);
+        let rec = at.listen(0x91, 0, play_ms, 120_000);
+        at.send(&rec, PlayRule::CURRENT);
+        hold(&at, backup_s * 1000);
+        scrobble_keyed(
+            &at,
+            account,
+            b"window-unplanned",
+            play_s,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+
+        let rev = at.library.meta().unwrap().revision;
+        assert!(
+            !h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: play_s * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
+        assert_eq!(at.library.meta().unwrap().revision, rev);
+
+        assert!(
+            h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: (play_s + 1) * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_none());
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("accepted".to_owned(), 1)]
+        );
+    }
+
+    // 3. `server_wall` unplanned listen requires coverage through `second + tolerance_s`.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let play_s = (T0 + HOUR) / 1000;
+        let play_ms = play_s * 1000;
+        at.clock.set(play_ms + MINUTE);
+        let rec = at.listen(0x92, 0, play_ms, 120_000);
+        let other_boot = Id::from_bytes([0xee; 16]);
+        at.library
+            .history()
+            .ingest(Observations::Listen {
+                record: &rec,
+                stamps: SendStamps {
+                    sent_at_ms: play_ms + MINUTE,
+                    sent_mono_ms: 0,
+                    sent_boot: other_boot,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            at.count("SELECT count(*) FROM play_event WHERE clock_basis = 'server_wall'"),
+            1
+        );
+        hold(&at, (play_s - 60) * 1000);
+
+        // `SERVER_WALL_PRECISION_MS` is 5s, so `second + 5` must be inside `[from, to)`.
+        assert!(
+            !h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: (play_s + 5) * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
+
+        assert!(
+            h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: (play_s + 6) * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_none());
+    }
+}
+
+#[test]
+fn release_hold_checks_refreshed_pending_second_and_allows_expired_pending_rows() {
+    use ritornel_source::Span;
+
+    // 1. A refreshable (`attempts == 0`) pending delivery whose play moved later
+    // requires `read` to cover both `sent_at_s` and the moved `event_at_ms`.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let orig_s = (T0 + HOUR) / 1000;
+        let moved_s = orig_s + 300;
+        at.clock.set(moved_s * 1000 + MINUTE);
+        let rec = at.listen(0x93, 0, moved_s * 1000, 120_000);
+        at.send(&rec, PlayRule::CURRENT);
+        assert_eq!(
+            h.plan_deliveries(account, orig_s * 1000 - MINUTE).unwrap(),
+            1
+        );
+        at.library
+            .write(
+                WriteRequest {
+                    method: "test.shiftQueuedSecond",
+                    command: None,
+                    client: None,
+                }
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+                move |write| {
+                    write
+                        .connection()
+                        .execute("UPDATE history_delivery SET sent_at_s = ?1", [orig_s])?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        hold(&at, (orig_s + 60) * 1000);
+        at.clock.set((moved_s + 60) * 1000);
+
+        // Covers `orig_s` and `backup_s`, stops before `moved_s`.
+        assert!(
+            !h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: moved_s * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
+
+        assert!(
+            h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: (moved_s + 1) * 1000,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_none());
+    }
+
+    // 2. A stale pending delivery already older than `SEND_WITHIN_MS` before
+    // the backup does not wedge an incremental 14-day restore sync.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let old_s = (T0 + HOUR) / 1000;
+        let old_ms = old_s * 1000;
+        at.clock.set(old_ms + MINUTE);
+        let rec = at.listen(0x94, 0, old_ms, 120_000);
+        at.send(&rec, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, old_ms - MINUTE).unwrap(), 1);
+
+        let day = 24 * HOUR;
+        let backup_ms = old_ms + 20 * day;
+        hold(&at, backup_ms);
+        at.clock.set(backup_ms + HOUR);
+
+        let incremental = Span {
+            from_ms: backup_ms - 14 * day,
+            to_ms: backup_ms + HOUR,
+        };
+        assert!(h.release_hold(account, incremental).unwrap());
+        assert!(h.held_for_import(account).unwrap().is_none());
+    }
 }

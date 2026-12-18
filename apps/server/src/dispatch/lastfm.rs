@@ -1670,8 +1670,15 @@ mod tests {
             status_a_held["waitingForImportSinceAtMs"],
             json!(restored_at)
         );
+        let full_span = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: i64::MAX,
+        };
         assert!(
-            core.with_library(|_, library| library.history().release_hold(first).unwrap())
+            core.with_library(|_, library| library
+                .history()
+                .release_hold(first, full_span)
+                .unwrap())
                 .unwrap()
         );
         let status_a_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
@@ -1697,8 +1704,10 @@ mod tests {
 
         // Once B reconciles and releases its hold, B is no longer waiting.
         assert!(
-            core.with_library(|_, library| library.history().release_hold(second).unwrap())
-                .unwrap()
+            core.with_library(|_, library| {
+                library.history().release_hold(second, full_span).unwrap()
+            })
+            .unwrap()
         );
         let status_b_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_b_free["waitingForImportSinceAtMs"], Value::Null);

@@ -2293,6 +2293,105 @@ pub(crate) fn reconcile_late_listens(
     Ok(())
 }
 
+/// Whether half-open import span `read` covers every whole second in `[lo_s, hi_s]`.
+fn covers_seconds(read: Span, lo_s: i64, hi_s: i64) -> bool {
+    read.from_ms < read.to_ms
+        && lo_s <= hi_s
+        && read.from_ms <= lo_s.saturating_mul(1000)
+        && hi_s.saturating_mul(1000) < read.to_ms
+}
+
+/// Every pending delivery of a counted, non-excluded play on `endpoint` with no
+/// echo or covering sibling delivery, primary observations first.
+fn pending_restore_rows(
+    connection: &Connection,
+    endpoint: i64,
+) -> Result<Vec<PendingRestoreRow>, Error> {
+    Ok(PendingRestoreRow::query_all(
+        connection,
+        &format!(
+            "FROM history_delivery d
+             JOIN play_event_observation peo
+               ON peo.observation_id = d.observation_id
+             JOIN play_event pe ON pe.id = peo.play_event_id
+             LEFT JOIN recording r ON r.id = pe.recording_id
+             LEFT JOIN track ta ON ta.id = pe.track_id
+             LEFT JOIN artist_credit ac
+               ON ac.id = coalesce(
+                 ta.display_artist_credit_id, r.display_artist_credit_id
+               )
+             WHERE d.endpoint_id = ?1 AND d.state = 'pending'
+               AND pe.counts = 1 AND pe.excluded = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM play_event_observation x
+                 JOIN history_observation xo ON xo.id = x.observation_id
+                 WHERE x.play_event_id = peo.play_event_id
+                   AND xo.endpoint_id = ?1
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM history_delivery other
+                 JOIN play_event_observation y
+                   ON y.observation_id = other.observation_id
+                 WHERE y.play_event_id = peo.play_event_id
+                   AND other.endpoint_id = ?1 AND other.id <> d.id
+                   AND {SIBLING_COVERS_PLAY}
+               )
+             ORDER BY peo.role = 'primary' DESC, d.sent_at_s, d.id"
+        ),
+        [endpoint],
+    )?)
+}
+
+/// Whether `read` covered the backup's second, the scrobble-eligible lower
+/// bound, and every non-expired unsent play being reconciled for this restore.
+fn read_covers_restore(
+    held: Held,
+    waiting: &[PendingRestoreRow],
+    unplanned: &[UnplannedListen],
+    read: Span,
+    now_ms: i64,
+) -> bool {
+    let backup_s = held.taken_at_ms.div_euclid(1000);
+    let min_from_ms = now_ms.saturating_sub(SEND_WITHIN_MS).max(0);
+    if read.from_ms >= read.to_ms
+        || read.from_ms > min_from_ms
+        || backup_s.saturating_mul(1000) >= read.to_ms
+    {
+        return false;
+    }
+    let held_cutoff = held.taken_at_ms.min(now_ms).saturating_sub(SEND_WITHIN_MS);
+    for row in waiting {
+        if row.sent_at_s.saturating_mul(1000) >= held_cutoff
+            && !covers_seconds(read, row.sent_at_s, row.sent_at_s)
+        {
+            return false;
+        }
+        if row.can_refresh
+            && let Some(event_at_ms) = row.event_at_ms
+            && row.current_artist.is_some()
+            && row.current_title.is_some()
+            && event_at_ms >= held_cutoff
+        {
+            let second = event_at_ms.div_euclid(1000);
+            if !covers_seconds(read, second, second) {
+                return false;
+            }
+        }
+    }
+    for listen in unplanned {
+        let second = listen.at_ms.div_euclid(1000);
+        let tolerance_s = restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
+        if !covers_seconds(
+            read,
+            second.saturating_sub(tolerance_s),
+            second.saturating_add(tolerance_s),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 impl crate::History<'_> {
     /// Whether scrobbling for `account` is held back until an import has run
     /// for that account, as it is in a library restored from a backup.
@@ -2361,17 +2460,19 @@ impl crate::History<'_> {
         }
     }
 
-    /// An import from `account` has run and brought back what the service
-    /// has: scrobbling for `account` is held back no longer (other accounts'
-    /// holds stay untouched). First, pending deliveries and unplanned listens
+    /// An import from `account` has run over `read` and brought back what the
+    /// service has: scrobbling for `account` is held back no longer (other
+    /// accounts' holds stay untouched), provided `read` covered the backup's
+    /// second, the scrobble-eligible lower bound, and every non-expired unsent
+    /// play being reconciled. First, pending deliveries and unplanned listens
     /// for `account` within `SEND_WITHIN_MS` of the backup are each looked up
     /// among the returning imports, so every matched play is recorded as
     /// accepted and joins its echo without being sent again. A bounded
     /// post-restore window is kept so late-arriving satellite or deferred
-    /// outbox listens still reconcile on ingest. Returns whether `account`
-    /// was held.
-    pub fn release_hold(&self, account: Id) -> Result<bool, Error> {
-        self.release_hold_with(account, None)
+    /// outbox listens still reconcile on ingest. Returns whether `account`'s
+    /// hold was released.
+    pub fn release_hold(&self, account: Id, read: Span) -> Result<bool, Error> {
+        self.release_hold_with(account, read, None)
     }
 
     /// As [`release_hold`](Self::release_hold), checking `cancel` inside
@@ -2379,20 +2480,54 @@ impl crate::History<'_> {
     pub fn release_hold_guarded(
         &self,
         account: Id,
+        read: Span,
         cancel: crate::JobCancel,
     ) -> Result<bool, Error> {
-        self.release_hold_with(account, Some(cancel))
+        self.release_hold_with(account, read, Some(cancel))
     }
 
     fn release_hold_with(
         &self,
         account: Id,
+        read: Span,
         cancel: Option<crate::JobCancel>,
     ) -> Result<bool, Error> {
         if let Some(cancel) = &cancel {
             cancel.check()?;
         }
-        if self.held_for_import(account)?.is_none() {
+        let now_ms = self.clock_now_ms();
+        let can_release = self.read_snapshot(move |connection| {
+            let Some(held) = held_of(connection, account)? else {
+                return Ok(false);
+            };
+            // Never reconcile against plays a rebuild has half derived:
+            // the hold stays until it can.
+            let whole = HistorySnapshotToken::take(connection)?;
+            let (endpoint, listener) = endpoint_of(connection, account)?;
+            let waiting = pending_restore_rows(connection, endpoint)?;
+            let unplanned = unplanned_listens(
+                connection,
+                &whole,
+                endpoint,
+                listener,
+                held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
+                ScrobbleClockScope::OrWall,
+            )?;
+            let covered = read_covers_restore(held, &waiting, &unplanned, read, now_ms);
+            if !covered {
+                tracing::warn!(
+                    from_ms = read.from_ms,
+                    to_ms = read.to_ms,
+                    taken_at_ms = held.taken_at_ms,
+                    waiting = waiting.len(),
+                    unplanned = unplanned.len(),
+                    "Last.fm import span did not cover the restore window or unsent plays: \
+                     scrobbling stays held"
+                );
+            }
+            Ok(covered)
+        })?;
+        if !can_release {
             return Ok(false);
         }
         let written = self.write_guarded(
@@ -2412,45 +2547,28 @@ impl crate::History<'_> {
                     return Ok("0".to_owned());
                 };
                 let (endpoint, listener) = endpoint_of(connection, account)?;
-                unmark_restored(connection, endpoint, write.now_ms(), write.rev())?;
-
-                // Every pending delivery of a counted, non-excluded play, those
-                // on its primary observation first: a predecessor that arrived
-                // since may have made another a continuation. One never tried
-                // may have been sent at its play's current second and names.
-                let waiting = PendingRestoreRow::query_all(
+                let waiting = pending_restore_rows(connection, endpoint)?;
+                let unplanned = unplanned_listens(
                     connection,
-                    &format!(
-                        "FROM history_delivery d
-                         JOIN play_event_observation peo
-                           ON peo.observation_id = d.observation_id
-                         JOIN play_event pe ON pe.id = peo.play_event_id
-                         LEFT JOIN recording r ON r.id = pe.recording_id
-                         LEFT JOIN track ta ON ta.id = pe.track_id
-                         LEFT JOIN artist_credit ac
-                           ON ac.id = coalesce(
-                             ta.display_artist_credit_id, r.display_artist_credit_id
-                           )
-                         WHERE d.endpoint_id = ?1 AND d.state = 'pending'
-                           AND pe.counts = 1 AND pe.excluded = 0
-                           AND NOT EXISTS (
-                             SELECT 1 FROM play_event_observation x
-                             JOIN history_observation xo ON xo.id = x.observation_id
-                             WHERE x.play_event_id = peo.play_event_id
-                               AND xo.endpoint_id = ?1
-                           )
-                           AND NOT EXISTS (
-                             SELECT 1 FROM history_delivery other
-                             JOIN play_event_observation y
-                               ON y.observation_id = other.observation_id
-                             WHERE y.play_event_id = peo.play_event_id
-                               AND other.endpoint_id = ?1 AND other.id <> d.id
-                               AND {SIBLING_COVERS_PLAY}
-                           )
-                         ORDER BY peo.role = 'primary' DESC, d.sent_at_s, d.id"
-                    ),
-                    [endpoint],
+                    &whole,
+                    endpoint,
+                    listener,
+                    held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
+                    ScrobbleClockScope::OrWall,
                 )?;
+                if !read_covers_restore(held, &waiting, &unplanned, read, write.now_ms()) {
+                    tracing::warn!(
+                        from_ms = read.from_ms,
+                        to_ms = read.to_ms,
+                        taken_at_ms = held.taken_at_ms,
+                        waiting = waiting.len(),
+                        unplanned = unplanned.len(),
+                        "Last.fm import span did not cover the restore window or unsent plays: \
+                         scrobbling stays held"
+                    );
+                    return Ok("0".to_owned());
+                }
+                unmark_restored(connection, endpoint, write.now_ms(), write.rev())?;
 
                 // The delivery each play was matched by: one play takes one
                 // import. Plays are derived again only once all are matched,
@@ -2520,17 +2638,12 @@ impl crate::History<'_> {
                     matched.insert(row.play_event_id, row.delivery);
                 }
 
-                // Then the listens with no delivery, which leaves out every
-                // play matched above.
-                let unplanned = unplanned_listens(
-                    connection,
-                    &whole,
-                    endpoint,
-                    listener,
-                    held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                    ScrobbleClockScope::OrWall,
-                )?;
+                // Then the listens with no delivery, skipping every play
+                // already matched above.
                 for listen in unplanned {
+                    if matched.contains_key(&listen.play_event_id) {
+                        continue;
+                    }
                     if let Some(import) =
                         unplanned_echo(connection, &whole, endpoint, listener, &listen)?
                     {
