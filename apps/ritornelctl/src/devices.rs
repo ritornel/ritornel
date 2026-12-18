@@ -21,10 +21,11 @@ use ritornel_client::contract::{
     DeviceFormats, DeviceGroupBy, DeviceHiRes, DeviceId, DeviceKind, DeviceList, DeviceLogClock,
     DeviceLogging, DeviceLossyTarget, DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome,
     DevicePageParams, DeviceParams, DevicePlays, DevicePurpose, DeviceResolution, DeviceRow,
-    DeviceSetup, DeviceSyncParams, DeviceUnmanaged, DeviceUpdated, DeviceWhenFull, ErrorCode, Id,
-    JobState, NoParams, OpenValue, Patch, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
-    SyncActionId, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncRuleSpec,
-    SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
+    DeviceSetup, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged, DeviceUpdated,
+    DeviceWhenFull, ErrorCode, Id, Job, JobState, MAX_SYNC_DEVICE_ROWS, NoParams, OpenValue, Patch,
+    Receipt, ResolveDeviceParams, RpcError, SetDeviceParams, SyncActionErrorCode, SyncActionId,
+    SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncRuleSpec, SyncRun,
+    SyncRunId, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 use ritornel_client::local;
 use serde::Serialize;
@@ -849,88 +850,191 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
             if args.no_wait {
                 return Ok((started, None));
             }
-            let mut show = sync_progress(device_id, started.sync_run_id.into(), out);
-            if !quiet {
-                client.subscribe(&[Topic::Devices]).await?;
-                let snapshot = client
-                    .call::<DevicesGet>(&DeviceParams {
-                        device_id: device_id.into(),
-                    })
-                    .await?;
-                show(
-                    device_id,
-                    snapshot.device.device_revision,
-                    snapshot.run.as_ref(),
-                );
-            }
-            let job = crate::jobs::wait(
-                client,
-                started.job.job_id.into(),
-                |_| {},
-                |event| {
-                    show(
-                        event.device_id.into(),
-                        event.device_revision,
-                        event.run.as_ref(),
-                    );
-                },
-            )
-            .await?;
-            let detail = client
-                .call::<DevicesGet>(&DeviceParams {
-                    device_id: device_id.into(),
-                })
-                .await?;
-            // Tie the partial-failure exit code strictly to `started.sync_run_id`,
-            // even if another sync began before our final `devices.get`.
-            let outcome = match detail
-                .run
-                .as_ref()
-                .filter(|r| r.sync_run_id == started.sync_run_id)
-            {
-                Some(run) => run.outcome,
-                None if job.state == JobState::Succeeded => {
-                    let failed = client
-                        .call::<DevicesActions>(&SyncActionsParams {
-                            device_id: device_id.into(),
-                            plan_revision: None,
-                            sync_run_id: Some(started.sync_run_id),
-                            kind: None,
-                            state: Some(SyncActionState::Failed),
-                            exclude_done: false,
-                            sync_rule_id: None,
-                            group_by: None,
-                            parent_key: None,
-                            offset: 0,
-                            limit: 1,
-                        })
-                        .await
-                        .ok()
-                        .map(|page| page.total)
-                        .unwrap_or(0);
-                    Some(if failed > 0 {
-                        DeviceOutcome::FailedInPart
-                    } else {
-                        DeviceOutcome::Complete
-                    })
-                }
-                None => None,
-            };
-            Ok((started, Some((detail, job, outcome))))
+            let done = wait_for_sync(client, device_id, &started, quiet, out).await?;
+            Ok((started, Some(done)))
         },
     )?;
-    let Some((detail, job, outcome)) = done else {
+    let Some(report) = done else {
         return server::print(&args.server, out, &started, |started| {
             format!("A sync has begun. Its job is {}.\n", started.job.job_id)
         });
     };
-    server::print(&args.server, out, &detail, render)?;
-    if job.state != JobState::Succeeded {
-        return Err(Error::Job(job.state.as_str()));
+    finish_sync(&args.server, out, &report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOutcome {
+    Known(DeviceOutcome),
+    Unknown,
+}
+
+struct SyncReport {
+    detail: DeviceDetail,
+    job: Job,
+    outcome: RunOutcome,
+    replaced: bool,
+}
+
+/// Whether a non-done action row was intentionally left out when the run was
+/// frozen (so it does not turn an otherwise clean run into a partial failure).
+fn planned_skip(row: &DeviceTrackRow) -> bool {
+    row.state == SyncActionState::Skipped
+        && matches!(
+            row.error.as_ref().map(|error| &error.code),
+            Some(
+                SyncActionErrorCode::Undecided
+                    | SyncActionErrorCode::Blocked
+                    | SyncActionErrorCode::SkipRetags
+            )
+        )
+}
+
+/// Infer the outcome of a succeeded run whose `SyncRun` record was replaced
+/// before `devices.get`, by paging through its non-done action rows. Fails
+/// closed to [`RunOutcome::Unknown`] if the action list has expired or the
+/// query fails.
+async fn infer_run_outcome(client: &mut Client, device_id: Id, run_id: SyncRunId) -> RunOutcome {
+    let mut offset = 0u64;
+    loop {
+        let Ok(page) = client
+            .call::<DevicesActions>(&SyncActionsParams {
+                device_id: device_id.into(),
+                plan_revision: None,
+                sync_run_id: Some(run_id),
+                kind: None,
+                state: None,
+                exclude_done: true,
+                sync_rule_id: None,
+                group_by: None,
+                parent_key: None,
+                offset,
+                limit: MAX_SYNC_DEVICE_ROWS,
+            })
+            .await
+        else {
+            return RunOutcome::Unknown;
+        };
+        if page.offset != offset {
+            return RunOutcome::Unknown;
+        }
+        for row in &page.rows {
+            match row {
+                DeviceRow::Track(track) if !planned_skip(track) => {
+                    return RunOutcome::Known(DeviceOutcome::FailedInPart);
+                }
+                DeviceRow::Track(_) => {}
+                DeviceRow::Group(_) => return RunOutcome::Unknown,
+            }
+        }
+        let next = offset.saturating_add(page.rows.len() as u64);
+        if next >= page.total {
+            return RunOutcome::Known(DeviceOutcome::Complete);
+        }
+        if page.rows.is_empty() {
+            return RunOutcome::Unknown;
+        }
+        offset = next;
     }
-    match outcome {
-        Some(DeviceOutcome::FailedInPart) => Err(Error::SyncInPart),
-        _ => Ok(()),
+}
+
+async fn wait_for_sync(
+    client: &mut Client,
+    device_id: Id,
+    started: &DeviceStarted,
+    quiet: bool,
+    out: &mut dyn Write,
+) -> Result<SyncReport, ritornel_client::Error> {
+    let run_id = started.sync_run_id;
+    let mut show = sync_progress(device_id, run_id.into(), out);
+    let mut observed_run: Option<SyncRun> = None;
+    let mut observe = |id: Id, revision: u64, run: Option<&SyncRun>| {
+        if id != device_id {
+            return;
+        }
+        if let Some(run) = run
+            && run.sync_run_id == run_id
+            && run.outcome.is_some()
+        {
+            observed_run = Some(run.clone());
+        }
+        if !quiet {
+            show(id, revision, run);
+        }
+    };
+    client.subscribe(&[Topic::Devices]).await?;
+    if !quiet {
+        let snapshot = client
+            .call::<DevicesGet>(&DeviceParams {
+                device_id: device_id.into(),
+            })
+            .await?;
+        observe(
+            device_id,
+            snapshot.device.device_revision,
+            snapshot.run.as_ref(),
+        );
+    }
+    let job = crate::jobs::wait(
+        client,
+        started.job.job_id.into(),
+        |_| {},
+        |event| {
+            observe(
+                event.device_id.into(),
+                event.device_revision,
+                event.run.as_ref(),
+            );
+        },
+    )
+    .await?;
+    let mut detail = client
+        .call::<DevicesGet>(&DeviceParams {
+            device_id: device_id.into(),
+        })
+        .await?;
+    // Tie both the reported run and the exit code strictly to
+    // `started.sync_run_id`, even if another sync began before `devices.get`.
+    let matched = detail
+        .run
+        .as_ref()
+        .is_some_and(|run| run.sync_run_id == run_id);
+    let replaced = !matched && detail.run.is_some();
+    if !matched {
+        detail.run = observed_run;
+        detail.device.last_sync = None;
+    } else if detail.run.as_ref().is_some_and(|run| run.outcome.is_none())
+        && let Some(ended) = observed_run
+    {
+        detail.run = Some(ended);
+    }
+    let outcome = match detail.run.as_ref().and_then(|run| run.outcome) {
+        Some(outcome) => RunOutcome::Known(outcome),
+        None if job.state == JobState::Succeeded => {
+            let inferred = infer_run_outcome(client, device_id, run_id).await;
+            if let (Some(run), RunOutcome::Known(known)) = (&mut detail.run, inferred) {
+                run.outcome = Some(known);
+            }
+            inferred
+        }
+        None => RunOutcome::Unknown,
+    };
+    Ok(SyncReport {
+        detail,
+        job,
+        outcome,
+        replaced,
+    })
+}
+
+fn finish_sync(server: &ServerArgs, out: &mut dyn Write, report: &SyncReport) -> Result<(), Error> {
+    server::print(server, out, &report.detail, |_| render_sync(report))?;
+    if report.job.state != JobState::Succeeded {
+        return Err(Error::Job(report.job.state.as_str()));
+    }
+    match report.outcome {
+        RunOutcome::Known(DeviceOutcome::Complete) => Ok(()),
+        RunOutcome::Known(DeviceOutcome::FailedInPart) => Err(Error::SyncInPart),
+        RunOutcome::Known(_) | RunOutcome::Unknown => Err(Error::SyncOutcomeUnknown),
     }
 }
 
@@ -1017,6 +1121,28 @@ fn render_list(list: &DeviceList) -> String {
 }
 
 fn render(detail: &DeviceDetail) -> String {
+    render_with_last_sync(detail, None)
+}
+
+fn render_sync(report: &SyncReport) -> String {
+    let fallback = report.detail.run.is_none().then(|| {
+        let state = match report.outcome {
+            RunOutcome::Known(outcome) => said(&outcome),
+            RunOutcome::Unknown if report.job.state != JobState::Succeeded => {
+                report.job.state.as_str().to_owned()
+            }
+            RunOutcome::Unknown => "unknown".to_owned(),
+        };
+        if report.replaced {
+            format!("{state} (replaced by a later sync)")
+        } else {
+            state
+        }
+    });
+    render_with_last_sync(&report.detail, fallback)
+}
+
+fn render_with_last_sync(detail: &DeviceDetail, fallback_last_sync: Option<String>) -> String {
     let device = &detail.device;
     let mut lines = vec![
         ("Device", device.device_id.to_string()),
@@ -1159,6 +1285,8 @@ fn render(detail: &DeviceDetail) -> String {
                 )
             },
         ));
+    } else if let Some(last_sync) = fallback_last_sync {
+        lines.push(("Last sync", last_sync));
     }
     if let Some(plays) = &detail.plays {
         lines.push(("Plays read", plays.count.to_string()));
@@ -1511,5 +1639,509 @@ mod tests {
         ] {
             assert_eq!(took(ms), text);
         }
+    }
+
+    fn device_detail_json(
+        device: Id,
+        revision: u64,
+        run: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "deviceId": DeviceId::from(device),
+            "kind": "folder",
+            "family": "folder",
+            "name": "The car",
+            "icon": { "default": "folder" },
+            "setup": "ready",
+            "connection": { "attached": true },
+            "activity": "idle",
+            "attention": { "level": "none", "reasons": [] },
+            "deviceRevision": revision,
+            "facts": { "tracks": 2, "albums": 1, "musicRoot": "Music" },
+            "capabilities": {
+                "plays": false,
+                "scrobble": false,
+                "id3v1": false,
+                "embeddedCover": false,
+                "removable": false,
+                "eject": false,
+                "coverSizes": []
+            },
+            "settings": {
+                "format": { "type": "lossless", "hiRes": "as_is" },
+                "id3v1": false,
+                "whenFull": "ask",
+                "onConnect": "ask",
+                "onLibraryChange": "nothing",
+                "readPlays": false,
+                "scrobblePlays": false
+            },
+            "rules": [],
+            "rulesRevision": 1,
+            "start": {
+                "canSync": true,
+                "requiresBeginAgain": false,
+                "requiresAcceptCut": false
+            },
+            "run": run
+        })
+    }
+
+    fn run_json(
+        run: Id,
+        job_id: Id,
+        state: &str,
+        outcome: Option<&str>,
+        done: u64,
+        total: u64,
+        failed: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "syncRunId": SyncRunId::from(run),
+            "jobId": JobId::from(job_id),
+            "state": state,
+            "outcome": outcome,
+            "steps": [],
+            "actionsDone": done,
+            "actionsTotal": total,
+            "actionsFailed": failed,
+            "bytesDone": 0,
+            "bytesTotal": 0,
+            "working": []
+        })
+    }
+
+    fn track_row_json(id: Id, state: &str, error_code: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "type": "track",
+            "syncActionId": SyncActionId::from(id),
+            "kind": "remove",
+            "reason": "no_longer_wanted",
+            "title": "Lanternfish",
+            "artist": "Moss Arcade",
+            "bytes": 0,
+            "state": state,
+            "bytesDone": 0,
+            "error": error_code.map(|code| serde_json::json!({ "code": code, "detail": "" }))
+        })
+    }
+
+    struct ScriptedSync {
+        device: Id,
+        run1: Id,
+        json: bool,
+        events: Vec<serde_json::Value>,
+        final_detail: serde_json::Value,
+    }
+
+    async fn run_scripted_sync(
+        case: ScriptedSync,
+        actions_reply: impl Fn(serde_json::Value, serde_json::Value) -> serde_json::Value
+        + Send
+        + 'static,
+    ) -> (Result<(), Error>, String) {
+        use crate::jobs::tests::job;
+        use serde_json::{Value, json};
+        use tokio::sync::mpsc;
+
+        let job1 = job();
+        let started = DeviceStarted {
+            receipt: Receipt::accepted(Id::from_bytes([9; 16]).into(), None),
+            sync_run_id: case.run1.into(),
+            job: job1.clone(),
+        };
+        let (outgoing, mut requests) = mpsc::channel::<String>(8);
+        let (replies, incoming) = mpsc::channel(16);
+        let mut client = Client::over_memory(outgoing, incoming);
+
+        let serve = async move {
+            let mut reply = async |expected: &str, result: Result<Value, Value>| {
+                let Some(raw) = requests.recv().await else {
+                    return Value::Null;
+                };
+                let call: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(call["method"], expected, "{call}");
+                let frame = match result {
+                    Ok(res) => json!({"jsonrpc": "2.0", "id": call["id"], "result": res}),
+                    Err(err) => json!({"jsonrpc": "2.0", "id": call["id"], "error": err}),
+                };
+                replies.send(frame.to_string()).await.unwrap();
+                call["params"].clone()
+            };
+            reply("events.subscribe", Ok(json!({"topics": ["devices"]}))).await;
+            reply(
+                "events.subscribe",
+                Ok(json!({"topics": ["jobs", "servers"]})),
+            )
+            .await;
+            let has_events = !case.events.is_empty();
+            let first_state = if has_events {
+                JobState::Running
+            } else {
+                JobState::Succeeded
+            };
+            reply(
+                "jobs.get",
+                Ok(json!({
+                    "job": Job {
+                        state: first_state,
+                        ..job1.clone()
+                    },
+                    "failedItems": []
+                })),
+            )
+            .await;
+            if has_events {
+                for event in case.events {
+                    let frame = json!({"jsonrpc": "2.0", "method": "event", "params": event});
+                    replies.send(frame.to_string()).await.unwrap();
+                }
+                let done_event = json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "topic": "jobs",
+                        "job": Job {
+                            state: JobState::Succeeded,
+                            ..job1
+                        }
+                    }
+                });
+                replies.send(done_event.to_string()).await.unwrap();
+            }
+            reply("devices.get", Ok(case.final_detail)).await;
+            while let Some(raw) = requests.recv().await {
+                let call: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(call["method"], "devices.actions", "{call}");
+                let frame = actions_reply(call["id"].clone(), call["params"].clone());
+                replies.send(frame.to_string()).await.unwrap();
+            }
+        };
+
+        let mut out = Vec::new();
+        let server_args = ServerArgs {
+            json: case.json,
+            ..ServerArgs::default()
+        };
+        let (done, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let run = async {
+                let r = wait_for_sync(&mut client, case.device, &started, true, &mut out).await;
+                drop(client);
+                r
+            };
+            tokio::join!(run, serve)
+        })
+        .await
+        .expect("scripted sync timed out");
+        let report = done.unwrap();
+        let res = finish_sync(&server_args, &mut out, &report);
+        (res, String::from_utf8(out).unwrap())
+    }
+
+    fn filter_actions_page(
+        id: serde_json::Value,
+        params: &serde_json::Value,
+        all_rows: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let state = params["state"].as_str();
+        let exclude_done = params["excludeDone"].as_bool().unwrap_or(false);
+        let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+        let filtered: Vec<_> = all_rows
+            .iter()
+            .filter(|row| {
+                let row_state = row["state"].as_str().unwrap_or("");
+                if let Some(wanted) = state
+                    && row_state != wanted
+                {
+                    return false;
+                }
+                !(exclude_done && row_state == "done")
+            })
+            .cloned()
+            .collect();
+        let total = filtered.len() as u64;
+        let rows: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "rows": rows,
+                "total": total,
+                "offset": offset as u64
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn skipped_only_partial_run_replaced_by_later_run_reports_partial_failure() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job2 = Id::from_bytes([4; 16]);
+        let final_detail = device_detail_json(
+            device,
+            8,
+            Some(run_json(run2, job2, "running", None, 0, 1, 0)),
+        );
+        let rows = vec![track_row_json(
+            Id::from_bytes([5; 16]),
+            "skipped",
+            Some("master_unavailable"),
+        )];
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, params| filter_actions_page(id, &params, &rows),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::SyncInPart)),
+            "expected SyncInPart, got {res:?}; output:\n{shown}"
+        );
+        assert!(!shown.contains("under way"), "showed second run:\n{shown}");
+        assert!(
+            shown.contains("failed in part (replaced by a later sync)"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_actions_after_later_run_reports_unknown_outcome_and_fails() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job2 = Id::from_bytes([4; 16]);
+        let final_detail = device_detail_json(
+            device,
+            9,
+            Some(run_json(run2, job2, "ended", Some("complete"), 1, 1, 0)),
+        );
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, _| {
+                let err = RpcError::new(
+                    ErrorCode::NotFound,
+                    "a later run's rows have taken their place",
+                )
+                .with_reason(ritornel_client::contract::ErrorReason::ActionsExpired);
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": err })
+            },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::SyncOutcomeUnknown)),
+            "expected SyncOutcomeUnknown, got {res:?}; output:\n{shown}"
+        );
+        assert!(!shown.contains("complete"), "showed second run:\n{shown}");
+        assert!(
+            shown.contains("unknown (replaced by a later sync)"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_actions_query_after_missing_run_reports_unknown_outcome_and_fails() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let final_detail = device_detail_json(device, 9, None);
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, _| {
+                let err = RpcError::new(ErrorCode::Unavailable, "database busy");
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": err })
+            },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::SyncOutcomeUnknown)),
+            "expected SyncOutcomeUnknown, got {res:?}; output:\n{shown}"
+        );
+        assert!(shown.contains("Last sync         unknown\n"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn planned_skips_only_replaced_by_later_run_still_succeeds() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job2 = Id::from_bytes([4; 16]);
+        let final_detail = device_detail_json(
+            device,
+            10,
+            Some(run_json(run2, job2, "running", None, 0, 2, 0)),
+        );
+        let rows = vec![
+            track_row_json(Id::from_bytes([5; 16]), "done", None),
+            track_row_json(Id::from_bytes([6; 16]), "skipped", Some("skip_retags")),
+            track_row_json(Id::from_bytes([7; 16]), "skipped", Some("undecided")),
+            track_row_json(Id::from_bytes([8; 16]), "skipped", Some("blocked")),
+        ];
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, params| filter_actions_page(id, &params, &rows),
+        )
+        .await;
+        assert!(res.is_ok(), "expected Ok, got {res:?}; output:\n{shown}");
+        assert!(!shown.contains("under way"), "showed second run:\n{shown}");
+        assert!(
+            shown.contains("complete (replaced by a later sync)"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_page_non_done_actions_find_skipped_failure_on_later_page() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job2 = Id::from_bytes([4; 16]);
+        let final_detail = device_detail_json(
+            device,
+            11,
+            Some(run_json(run2, job2, "running", None, 0, 1, 0)),
+        );
+        let mut rows: Vec<_> = (0..MAX_SYNC_DEVICE_ROWS)
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&i.to_le_bytes());
+                track_row_json(Id::from_bytes(bytes), "skipped", Some("skip_retags"))
+            })
+            .collect();
+        rows.push(track_row_json(
+            Id::from_bytes([0xff; 16]),
+            "skipped",
+            Some("no_space"),
+        ));
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, params| filter_actions_page(id, &params, &rows),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::SyncInPart)),
+            "expected SyncInPart, got {res:?}; output:\n{shown}"
+        );
+        assert!(
+            shown.contains("failed in part (replaced by a later sync)"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_terminal_run_event_is_reported_after_later_run_replaces_detail() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job1 = crate::jobs::tests::job().job_id.into();
+        let job2 = Id::from_bytes([4; 16]);
+        let final_detail = device_detail_json(
+            device,
+            12,
+            Some(run_json(run2, job2, "ended", Some("complete"), 1, 1, 0)),
+        );
+        let run1_ended = serde_json::json!({
+            "topic": "devices",
+            "deviceId": DeviceId::from(device),
+            "deviceRevision": 11,
+            "changed": ["run"],
+            "run": run_json(run1, job1, "ended", Some("failed_in_part"), 1, 2, 0)
+        });
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: false,
+                events: vec![run1_ended],
+                final_detail,
+            },
+            move |_, _| panic!("devices.actions should not be queried when run1 was observed"),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::SyncInPart)),
+            "expected SyncInPart, got {res:?}; output:\n{shown}"
+        );
+        assert!(
+            shown.contains("failed in part, 1 of 2 tracks"),
+            "missing observed run1:\n{shown}"
+        );
+        assert!(!shown.contains("complete"), "showed second run:\n{shown}");
+    }
+
+    #[tokio::test]
+    async fn json_output_omits_replacing_run_and_last_sync_when_run_was_replaced() {
+        let device = Id::from_bytes([1; 16]);
+        let run1 = Id::from_bytes([2; 16]);
+        let run2 = Id::from_bytes([3; 16]);
+        let job2 = Id::from_bytes([4; 16]);
+        let mut final_detail = device_detail_json(
+            device,
+            13,
+            Some(run_json(run2, job2, "ended", Some("complete"), 1, 1, 0)),
+        );
+        final_detail["lastSync"] = serde_json::json!({
+            "atMs": 1_700_000_000_000i64,
+            "outcome": "complete",
+            "actionsDone": 1,
+            "actionsTotal": 1,
+            "actionsFailed": 0,
+            "bytesDone": 0,
+            "bytesTotal": 0
+        });
+        let (res, shown) = run_scripted_sync(
+            ScriptedSync {
+                device,
+                run1,
+                json: true,
+                events: Vec::new(),
+                final_detail,
+            },
+            move |id, _| {
+                let err = RpcError::new(
+                    ErrorCode::NotFound,
+                    "a later run's rows have taken their place",
+                )
+                .with_reason(ritornel_client::contract::ErrorReason::ActionsExpired);
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": err })
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(Error::SyncOutcomeUnknown)), "{res:?}");
+        let emitted: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert!(emitted.get("run").is_none(), "leaked run2:\n{shown}");
+        assert!(
+            emitted.get("lastSync").is_none(),
+            "leaked lastSync:\n{shown}"
+        );
     }
 }
