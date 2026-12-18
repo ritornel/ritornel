@@ -80,6 +80,11 @@ pub(crate) struct Lastfm {
     /// Sign-ins in progress or finished, by the ID handed out for each.
     #[cfg(feature = "lastfm")]
     sign_ins: std::sync::Mutex<std::collections::HashMap<ritornel_contract::Id, SignInSlot>>,
+    /// Monotonic sequence assigned to each started sign-in so finishing an
+    /// older attempt clears only older abandoned entries and preserves newer
+    /// sign-ins started while it was waiting on Last.fm.
+    #[cfg(feature = "lastfm")]
+    next_sign_in_seq: std::sync::atomic::AtomicU64,
     /// One pending track per player, in the order their starts were reported.
     #[cfg(feature = "lastfm")]
     playing: Slots,
@@ -95,7 +100,10 @@ pub(crate) struct Lastfm {
 #[cfg(feature = "lastfm")]
 #[derive(Debug, Clone)]
 enum SignInSlot {
-    Pending(Arc<tokio::sync::Mutex<PendingSignIn>>),
+    Pending {
+        seq: u64,
+        entry: Arc<tokio::sync::Mutex<PendingSignIn>>,
+    },
     Done(String),
 }
 
@@ -172,6 +180,7 @@ impl Lastfm {
                 client,
                 problem,
                 sign_ins: std::sync::Mutex::default(),
+                next_sign_in_seq: std::sync::atomic::AtomicU64::new(0),
                 playing: Slots::default(),
                 state: ScrobbleState::default(),
             }
@@ -1012,11 +1021,16 @@ mod enabled {
                 .begin_sign_in()
                 .await
                 .map_err(|error| unavailable(&error.to_string()))?;
-            lock(&self.sign_ins).insert(
+            let mut map = lock(&self.sign_ins);
+            let seq = self.next_sign_in_seq.fetch_add(1, Ordering::SeqCst);
+            map.insert(
                 id,
-                SignInSlot::Pending(Arc::new(tokio::sync::Mutex::new(PendingSignIn::Waiting(
-                    started.token,
-                )))),
+                SignInSlot::Pending {
+                    seq,
+                    entry: Arc::new(tokio::sync::Mutex::new(PendingSignIn::Waiting(
+                        started.token,
+                    ))),
+                },
             );
             Ok(started.approval_url)
         }
@@ -1026,7 +1040,7 @@ mod enabled {
         /// retains the approved account across persistence errors so retrying
         /// never re-exchanges Last.fm's one-shot token, and persists it under
         /// the session turn only if this sign-in has not been invalidated by a
-        /// concurrent sign-out or newer sign-in.
+        /// concurrent sign-out or newer finished sign-in.
         pub(crate) async fn finish_sign_in<F, Fut>(
             &self,
             id: Id,
@@ -1042,9 +1056,9 @@ mod enabled {
                     "no such sign-in on this server: start another",
                 )
             };
-            let entry = match lock(&self.sign_ins).get(&id).cloned() {
+            let (seq, entry) = match lock(&self.sign_ins).get(&id).cloned() {
                 Some(SignInSlot::Done(account)) => return Ok(Some(account)),
-                Some(SignInSlot::Pending(entry)) => entry,
+                Some(SignInSlot::Pending { seq, entry }) => (seq, entry),
                 None => return Err(not_found()),
             };
             let mut state = entry.lock().await;
@@ -1052,7 +1066,8 @@ mod enabled {
             // finish completed or a sign-out invalidated this slot meanwhile.
             match lock(&self.sign_ins).get(&id) {
                 Some(SignInSlot::Done(account)) => return Ok(Some(account.clone())),
-                Some(SignInSlot::Pending(current)) if Arc::ptr_eq(current, &entry) => {}
+                Some(SignInSlot::Pending { entry: current, .. })
+                    if Arc::ptr_eq(current, &entry) => {}
                 _ => return Err(not_found()),
             }
             let account = match &*state {
@@ -1077,7 +1092,7 @@ mod enabled {
             // committed while this call waited.
             let still_current = matches!(
                 lock(&self.sign_ins).get(&id),
-                Some(SignInSlot::Pending(current)) if Arc::ptr_eq(current, &entry)
+                Some(SignInSlot::Pending { entry: current, .. }) if Arc::ptr_eq(current, &entry)
             );
             if !still_current {
                 return Err(not_found());
@@ -1089,7 +1104,12 @@ mod enabled {
             {
                 let mut map = lock(&self.sign_ins);
                 map.insert(id, SignInSlot::Done(name.clone()));
-                map.retain(|_, slot| matches!(slot, SignInSlot::Done(_)));
+                // Drop older abandoned pending sign-ins, but preserve any newer
+                // pending sign-in that started while this finish waited on HTTP.
+                map.retain(|_, slot| match slot {
+                    SignInSlot::Done(_) => true,
+                    SignInSlot::Pending { seq: other, .. } => *other > seq,
+                });
             }
             drop(change);
             drop(state);
@@ -3029,6 +3049,110 @@ mod enabled {
             assert!(!saved.sign_in_again);
             assert!(!lastfm.state.is_refused(SESSION_KEY));
             assert_eq!(store.refuse_calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn delayed_sign_in_finish_preserves_newer_pending_sign_in() {
+            use ritornel_lastfm::fake::{API_KEY, API_SECRET};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+            let tokens = Arc::new(AtomicUsize::new(0));
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let entered_tx = Arc::clone(&entered_tx);
+                    let release_rx = Arc::clone(&release_rx);
+                    let tokens = Arc::clone(&tokens);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        let body = if req.contains("method=auth.getToken") {
+                            let idx = tokens.fetch_add(1, Ordering::SeqCst) + 1;
+                            format!(r#"{{"token":"tok{idx}"}}"#)
+                        } else if req.contains("token=tok1") {
+                            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            r#"{"session":{"name":"old-user","key":"k1","subscriber":0}}"#
+                                .to_owned()
+                        } else {
+                            r#"{"session":{"name":"new-user","key":"k2","subscriber":0}}"#
+                                .to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             content-type: application/json\r\n\
+                             content-length: {}\r\n\
+                             connection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let scratch = crate::testing::Scratch::new();
+            let lastfm = Arc::new(Lastfm::new(
+                super::super::LastfmRun {
+                    credentials: Some(ritornel_lastfm::ApiCredentials::new(API_KEY, API_SECRET)),
+                    base_url: Some(format!("http://{addr}/2.0/")),
+                    ..Default::default()
+                },
+                scratch.path(),
+            ));
+
+            let first = Id::from_bytes([0x61; 16]);
+            let second = Id::from_bytes([0x62; 16]);
+            lastfm.begin_sign_in(first).await.unwrap();
+
+            let finish_first = {
+                let lastfm = Arc::clone(&lastfm);
+                tokio::spawn(
+                    async move { lastfm.finish_sign_in(first, |_| async { Ok(()) }).await },
+                )
+            };
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+                .await
+                .expect("first finish_sign_in did not reach auth.getSession")
+                .unwrap();
+
+            // A replacement sign-in starts while the first finish is waiting on
+            // HTTP; when the delayed first finish commits, it must preserve the
+            // newer pending sign-in so the replacement does not fail NotFound.
+            lastfm.begin_sign_in(second).await.unwrap();
+            release_tx.send(()).unwrap();
+
+            assert_eq!(
+                finish_first.await.unwrap().unwrap(),
+                Some("old-user".to_owned())
+            );
+            let second_result = lastfm
+                .finish_sign_in(second, |_| async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(second_result, Some("new-user".to_owned()));
+            server.abort();
         }
     }
 }
