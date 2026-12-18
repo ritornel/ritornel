@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, Bounds, BoxShadow, Context, Entity, EventEmitter, FocusHandle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    canvas, deferred, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
+    div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
@@ -513,13 +513,16 @@ impl SearchBox {
             1.
         } else {
             self.dropped.map_or(1., |at| {
-                crate::moves::progress(crate::moves::since(at, Instant::now()), 140.)
+                crate::moves::progress(
+                    crate::moves::since(at, Instant::now()),
+                    theme::motion::POPOVER_MS,
+                )
             })
         };
         if risen < 1. {
             window.request_animation_frame();
         }
-        let mut card = theme::card(14.)
+        let mut card = theme::card(theme::radius::CARD_LG)
             .id("search-results")
             .role(gpui::Role::ListBox)
             .aria_label("Search results")
@@ -531,8 +534,8 @@ impl SearchBox {
             .w(px(wide))
             .max_h(px(620f32.min(height - 140.)))
             .overflow_y_scroll()
-            .p(px(6.))
-            .text_size(px(14.))
+            .p(px(theme::space::SM))
+            .text_size(px(theme::text::BODY))
             .text_color(theme::ink())
             .opacity(risen)
             // Nothing under it answers the pointer or the wheel.
@@ -632,8 +635,8 @@ impl SearchBox {
             face = face.child(
                 div()
                     .text_size(px(15.))
-                    .font_weight(FontWeight(650.))
-                    .text_color(gpui::rgba(0xffffffeb))
+                    .font_weight(theme::text::WEIGHT_DEMI)
+                    .text_color(theme::on_media::initial())
                     .child(initial(&title)),
             );
         }
@@ -646,7 +649,7 @@ impl SearchBox {
                     .absolute()
                     .size_full()
                     .rounded(px(radius))
-                    .bg(gpui::rgba(0x00000073))
+                    .bg(theme::scrim::cover_overlay())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -661,7 +664,7 @@ impl SearchBox {
                             }
                         }),
                     )
-                    .child(icon("play", 14., gpui::rgb(0xffffff))),
+                    .child(icon("play", 14., theme::on_media::white())),
             );
         }
         div()
@@ -672,10 +675,10 @@ impl SearchBox {
             .when(lit, |row| row.aria_active_descendant())
             .h(px(50.))
             .px(px(10.))
-            .rounded(px(9.))
+            .rounded(px(theme::radius::ROW))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(theme::space::LG))
             .when(lit, |row| row.bg(theme::fill()))
             .when(settled, |row| {
                 row.on_mouse_move(cx.listener(move |search, _, _, cx| {
@@ -736,9 +739,9 @@ impl Render for SearchBox {
             .group("search")
             .w(px(wide))
             .flex_none()
-            .h(px(32.))
-            .px(px(12.))
-            .rounded(px(9.))
+            .h(px(theme::control::INPUT))
+            .px(px(theme::space::LG))
+            .rounded(px(theme::radius::ROW))
             .bg(if focused {
                 theme::raised()
             } else {
@@ -746,17 +749,7 @@ impl Render for SearchBox {
             })
             .when(!focused, |field| field.hover(theme::hovered_on_fill))
             .when(focused, |field| {
-                field.shadow(vec![
-                    BoxShadow::new(
-                        px(0.),
-                        px(0.),
-                        Hsla::from(gpui::Rgba {
-                            a: 0.55,
-                            ..theme::acc()
-                        }),
-                    )
-                    .spread_radius(px(2.)),
-                ])
+                field.shadow(theme::elevation::field_focus())
             })
             .flex()
             .items_center()

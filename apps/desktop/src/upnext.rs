@@ -50,9 +50,9 @@ pub(crate) const ROOM_FOR_CARD: f32 = 1180.;
 /// out in 160 ms, eased by [`cubic_out`].
 pub(crate) const FLY_X: f32 = 24.;
 pub(crate) const FLY_IN_MS: f32 = 260.;
-pub(crate) const FLY_OUT_MS: f32 = 160.;
+pub(crate) const FLY_OUT_MS: f32 = theme::motion::EXIT_MS;
 /// The card's corners.
-const RADIUS: f32 = 16.;
+const RADIUS: f32 = theme::radius::SHEET;
 /// How long a song just added shows in the accent (`arrived`).
 const ARRIVED_MS: f32 = 1400.;
 /// Covers kept beyond what the queue currently shows before pruning.
@@ -467,7 +467,7 @@ impl UpNextCard {
                 .size_full(),
             )
             .child(self.art(track, 44., 7.))
-            .child(words(track, FontWeight(650.)))
+            .child(words(track, theme::text::WEIGHT_DEMI))
             .child(
                 div()
                     .w(px(24.))
@@ -941,9 +941,9 @@ impl Render for UpNextCard {
             (1., theme::line())
         };
         let shadow = if self.over && !carrying {
-            css_shadow(24., 70., gpui::rgba(0x0000006b))
+            theme::elevation::sheet_floating()
         } else {
-            css_shadow(10., 30., gpui::rgba(0x00000033))
+            theme::elevation::sheet_docked()
         };
         let height = f32::from(window.viewport_size().height) - TOP - BOTTOM;
 
@@ -1002,7 +1002,7 @@ impl Render for UpNextCard {
                                 .pt(px(10.))
                                 .px(px(18.))
                                 .pb(px(6.))
-                                .text_size(px(12.5))
+                                .text_size(px(theme::text::LABEL))
                                 .text_color(theme::faint())
                                 .child("Now playing"),
                         )
@@ -1044,20 +1044,17 @@ impl UpNextCard {
             .pr(px(12.))
             .pb(px(4.))
             .pl(px(18.))
-            .child(div().flex_1().child(crate::tracked::tracked(
-                "Up next",
-                18.,
-                18. * 1.4,
-                FontWeight(650.),
-                theme::ink(),
-                -0.01,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .child(theme::text::PANEL_TITLE.tracked("Up next", theme::ink())),
+            )
             .child(
                 div()
                     .id("up-next-close")
                     .group("up-next-close")
                     .keyboard_button("Close Up next", theme::focus_ring())
-                    .size(px(28.))
+                    .size(px(theme::control::COMPACT))
                     .rounded_full()
                     .flex()
                     .items_center()
@@ -1074,13 +1071,6 @@ impl UpNextCard {
                     ),
             )
     }
-}
-
-/// A shadow `y` points down with CSS's `blur` radius. CSS blurs by a
-/// Gaussian of half its blur radius; GPUI's blur radius is that Gaussian's
-/// own deviation, so it takes half.
-fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
-    BoxShadow::new(px(0.), px(y), Hsla::from(color)).blur_radius(px(blur / 2.))
 }
 
 /// A box's outer shadow, approximately as CSS draws one, outside the box:

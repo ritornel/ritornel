@@ -167,7 +167,7 @@ impl Wall {
             .flex()
             .gap(px(GAP))
             .items_center()
-            .text_size(px(14.))
+            .text_size(px(theme::text::ROW_TITLE))
             .text_color(theme::ink())
             .rounded(px(7.))
             .hover(theme::hovered)

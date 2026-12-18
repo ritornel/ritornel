@@ -204,9 +204,9 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
                         div()
                             .absolute()
                             .size_full()
-                            .rounded(px(10.))
+                            .rounded(px(theme::radius::CARD_SM))
                             .border_1()
-                            .border_color(gpui::rgba(0x80808024)),
+                            .border_color(theme::on_media::art_edge()),
                     )
                 })
                 .when(menu > 0. && !away, |art| {
@@ -328,7 +328,7 @@ pub(crate) fn balanced(
 /// A shelf's or a section's heading: 18 points, a little drawn in.
 pub(crate) fn heading(text: impl Into<SharedString>, window: &gpui::Window) -> impl IntoElement {
     let _ = window;
-    heading_sized(text, 18.)
+    heading_sized(text, theme::text::PANEL_TITLE.size)
 }
 
 /// A heading of `size` points, at 650 and drawn in by a hundredth.
@@ -336,8 +336,8 @@ pub(crate) fn heading_sized(text: impl Into<SharedString>, size: f32) -> impl In
     tracked(
         text.into(),
         size,
-        size * 1.4,
-        FontWeight(650.),
+        size * theme::text::BODY_LINE_HEIGHT,
+        theme::text::WEIGHT_DEMI,
         theme::ink(),
         -0.01,
     )

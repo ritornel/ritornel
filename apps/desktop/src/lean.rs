@@ -80,7 +80,7 @@ const LONG_HEAD: usize = 60;
 const OPEN_MS: f32 = 500.;
 const CLOSE_MS: f32 = crate::moves::FLY_MS;
 /// A fact gives way before the next comes up.
-const FADE_MS: f32 = 240.;
+const FADE_MS: f32 = theme::motion::EMPHASIS_MS;
 /// The largest the cover is drawn, in points: at 2,000 points across, 30% of the window.
 const COVER: f32 = 600.;
 /// How long the group takes to find its new middle when a new record's
@@ -1249,20 +1249,6 @@ fn face(
         .into_any_element()
 }
 
-/// The large cover's shadow, in each palette.
-fn cover_shadow(opacity: f32, scale: f32) -> BoxShadow {
-    let (y, blur, color) = if theme::dark() {
-        (30., 80., gpui::rgba(0x00000073))
-    } else {
-        (18., 44., gpui::rgba(0x28261e38))
-    };
-    let color = gpui::Rgba {
-        a: color.a * opacity,
-        ..color
-    };
-    theme::css_shadow(y * scale, blur * scale, color)
-}
-
 /// The player bar cover's ring: `0 0 0 1px var(--line)`.
 fn ring_shadow(opacity: f32, scale: f32) -> BoxShadow {
     let line = theme::line();
@@ -1461,7 +1447,7 @@ impl Render for LeanBack {
                             cover_bounds,
                             t,
                             (8., 16.),
-                            (ring_shadow, cover_shadow),
+                            (ring_shadow, theme::elevation::stage_cover),
                             top.soft,
                             top.fill.as_ref(),
                             top.large.as_ref(),
@@ -1485,7 +1471,7 @@ impl Render for LeanBack {
                         bar_cover,
                         t,
                         (16., 8.),
-                        (cover_shadow, ring_shadow),
+                        (theme::elevation::stage_cover, ring_shadow),
                         top.soft,
                         top.fill.as_ref(),
                         top.large.as_ref(),
@@ -1681,7 +1667,7 @@ impl Render for LeanBack {
                     .size(px(sizes.cover))
                     .rounded(px(16.))
                     .bg(theme::fill())
-                    .shadow(vec![cover_shadow(1., 1.)])
+                    .shadow(vec![theme::elevation::stage_cover(1., 1.)])
                     .children(faces)
                     .when(cover_hidden, |cover| cover.invisible())
                     .into_any_element(),
@@ -1868,13 +1854,15 @@ impl Render for LeanBack {
             let row = |text: SharedString, strong: bool| {
                 let row = div().truncate();
                 if strong {
-                    row.text_size(px(17.))
-                        .line_height(px(line(17. * 1.4)))
-                        .font_weight(FontWeight(650.))
+                    row.text_size(px(theme::text::SUB_HEADING))
+                        .line_height(px(line(
+                            theme::text::SUB_HEADING * theme::text::BODY_LINE_HEIGHT,
+                        )))
+                        .font_weight(theme::text::WEIGHT_DEMI)
                         .child(text)
                 } else {
                     row.text_size(px(13.5))
-                        .line_height(px(line(13.5 * 1.4)))
+                        .line_height(px(line(13.5 * theme::text::BODY_LINE_HEIGHT)))
                         .text_color(theme::dim())
                         .font_features(tabular())
                         .child(text)

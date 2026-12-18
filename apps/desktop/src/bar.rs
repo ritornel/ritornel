@@ -1307,10 +1307,10 @@ pub(crate) fn toast(
                 .rounded_full()
                 .bg(theme::ink())
                 .text_color(theme::bg())
-                .text_size(px(13.5))
-                .font_weight(FontWeight(500.))
+                .text_size(px(theme::text::NOTICE))
+                .font_weight(theme::text::WEIGHT_MEDIUM)
                 .opacity(opacity)
-                .shadow(vec![theme::css_shadow(10., 30., gpui::rgba(0x00000059))]),
+                .shadow(theme::elevation::toast()),
         )
 }
 

@@ -325,7 +325,7 @@ pub(super) fn chip(label: &'static str, count: Option<u64>, on: bool) -> gpui::S
         .child(label)
         .children(count.map(|count| {
             div()
-                .font_weight(FontWeight(650.))
+                .font_weight(theme::text::WEIGHT_DEMI)
                 .text_color(theme::ink())
                 .child(crate::words::thousands(count))
         }))

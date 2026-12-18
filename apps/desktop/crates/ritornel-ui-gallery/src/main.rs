@@ -2,9 +2,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    WindowAppearance, WindowBounds, WindowOptions, div, px, size,
 };
 use ritornel_ui::{
     ScrollState, ScrollView, accent,
@@ -131,12 +131,17 @@ fn group() -> Div {
 }
 
 fn section(title: &'static str) -> Div {
-    div().flex().flex_col().gap(px(16.)).pb(px(24.)).child(
-        div()
-            .text_size(px(17.))
-            .font_weight(FontWeight(650.))
-            .child(title),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::XL))
+        .pb(px(theme::space::XXL))
+        .child(
+            div()
+                .text_size(px(theme::text::SUB_HEADING))
+                .font_weight(theme::text::WEIGHT_DEMI)
+                .child(title),
+        )
 }
 
 impl Gallery {
@@ -432,14 +437,19 @@ impl Gallery {
             .child(row(
                 "Raised surface",
                 group()
-                    .child(theme::card(12.).px(px(20.)).py(px(14.)).child("Options"))
+                    .child(
+                        theme::card(theme::radius::CARD)
+                            .px(px(20.))
+                            .py(px(14.))
+                            .child("Options"),
+                    )
                     .child(
                         div()
-                            .rounded(px(12.))
+                            .rounded(px(theme::radius::CARD))
                             .bg(theme::ink())
                             .text_color(theme::bg())
-                            .px(px(16.))
-                            .py(px(12.))
+                            .px(px(theme::space::XL))
+                            .py(px(theme::space::LG))
                             .child(marks::said_on_ink(Mark::here(Status::Ok), "Saved")),
                     ),
             ))
@@ -504,7 +514,7 @@ impl Render for Gallery {
             .track_focus(&self.focus)
             .bg(theme::bg())
             .text_color(theme::ink())
-            .text_size(px(14.))
+            .text_size(px(theme::text::BODY))
             .line_height(px(20.))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if handle_tab_navigation(event, None, window, cx) {

@@ -232,8 +232,8 @@ pub(crate) fn is_open(key: &str, cx: &App) -> bool {
         .is_some_and(|m| m.open && m.key.as_deref() == Some(key))
 }
 
-const MARK_IN_MS: f32 = 200.;
-const MARK_OUT_MS: f32 = 250.;
+const MARK_IN_MS: f32 = crate::theme::motion::MEDIUM_MS;
+const MARK_OUT_MS: f32 = crate::theme::motion::SETTLE_MS;
 
 /// How strongly the thing `key` names is marked now, from 0 to 1. While the
 /// mark moves, the window draws again.

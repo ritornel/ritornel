@@ -2892,14 +2892,7 @@ impl Wall {
                                 .left(px(gutter))
                                 .top(px(group_top + 12.))
                                 .font_family(DISPLAY_FONT)
-                                .child(crate::tracked::tracked(
-                                    label,
-                                    24.,
-                                    30.,
-                                    FontWeight::SEMIBOLD,
-                                    theme::ink(),
-                                    -0.015,
-                                ))
+                                .child(theme::text::GROUP_HEADING.tracked(label, theme::ink()))
                                 .into_any_element(),
                         );
                     }
@@ -3640,7 +3633,7 @@ fn tile(
                 .text_size(px(side * 0.44))
                 .line_height(px(side * 0.44))
                 .font_weight(FontWeight::BOLD)
-                .text_color(gpui::rgb(0xffffff))
+                .text_color(theme::on_media::white())
                 .child(row.initial.clone()),
         );
     }
@@ -3654,7 +3647,7 @@ fn tile(
                 .size(px(side))
                 .rounded(px(radius))
                 .border_1()
-                .border_color(gpui::rgba(0x80808024)),
+                .border_color(theme::on_media::art_edge()),
         )
     });
     if ring > 0. && !away {

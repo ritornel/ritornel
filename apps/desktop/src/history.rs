@@ -432,7 +432,7 @@ impl HistoryPage {
                     crate::tracked::paint_centred(
                         layer.name.clone(),
                         label.size,
-                        FontWeight(650.),
+                        theme::text::WEIGHT_DEMI,
                         color,
                         -0.01,
                         f32::from(at.x) + label.x,
@@ -478,7 +478,7 @@ impl HistoryPage {
                                 .text_color(bg)
                                 .text_size(px(11.5))
                                 .line_height(line(11.5, 1.4))
-                                .font_weight(FontWeight(650.))
+                                .font_weight(theme::text::WEIGHT_DEMI)
                                 .whitespace_nowrap()
                                 .child(stream::month_name(&read.stream, hover.month)),
                         ),
@@ -676,9 +676,9 @@ fn this_day(remembered: &[Remembered], room: f32, window: &Window) -> gpui::Div 
         .flex_col()
         .child(div().mt(px(3.)).mb(px(10.)).child(crate::tracked::tracked(
             "On this day",
-            12.5,
-            f32::from(line(12.5, 1.4)),
-            FontWeight(600.),
+            theme::text::LABEL,
+            f32::from(line(theme::text::LABEL, theme::text::BODY_LINE_HEIGHT)),
+            theme::text::WEIGHT_SEMIBOLD,
             theme::faint(),
             0.01,
         )));
@@ -704,7 +704,7 @@ fn this_day(remembered: &[Remembered], room: f32, window: &Window) -> gpui::Div 
                 .child(
                     div()
                         .text_size(px(17.))
-                        .line_height(line(17., 1.4))
+                        .line_height(line(17., theme::text::BODY_LINE_HEIGHT))
                         .text_color(quiet_ink())
                         .child(rich(
                             &thisday::say_remembered(one),
@@ -715,9 +715,9 @@ fn this_day(remembered: &[Remembered], room: f32, window: &Window) -> gpui::Div 
                 )
                 .child(
                     div()
-                        .mt(px(2.))
+                        .mt(px(theme::space::XXS))
                         .text_size(px(13.5))
-                        .line_height(line(13.5, 1.4))
+                        .line_height(line(13.5, theme::text::BODY_LINE_HEIGHT))
                         .text_color(theme::faint())
                         .child(rich(std::slice::from_ref(&said), italic, None, window)),
                 ),
@@ -768,7 +768,7 @@ impl Render for HistoryPage {
                     div()
                         .relative()
                         .top(px(-4.))
-                        .text_size(px(14.))
+                        .text_size(px(theme::text::BODY))
                         .text_color(theme::dim())
                         .child(format!(
                             "{}, and what they were made of",
@@ -820,8 +820,8 @@ impl Render for HistoryPage {
                             .py(px(2.))
                             .flex()
                             .justify_center()
-                            .text_size(px(12.5))
-                            .line_height(line(12.5, 1.4))
+                            .text_size(px(theme::text::LABEL))
+                            .line_height(line(theme::text::LABEL, theme::text::BODY_LINE_HEIGHT))
                             .text_color(theme::faint())
                             .font_features(crate::bar::tabular())
                             .child(mark.year.to_string()),

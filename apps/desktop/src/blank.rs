@@ -92,7 +92,7 @@ impl Blank {
                         blank.child(
                             div()
                                 .mt(px(22.))
-                                .text_size(px(12.5))
+                                .text_size(px(theme::text::LABEL))
                                 .text_color(theme::faint())
                                 .child(facts),
                         )
@@ -124,7 +124,7 @@ pub(crate) fn not_built(tab: crate::stage::Tab, height: f32) -> AnyElement {
             div()
                 .absolute()
                 .top(px(20.))
-                .left(px(40.))
+                .left(px(theme::space::PAGE_X))
                 .child(crate::controls::page_title(tab.label())),
         )
         .child(

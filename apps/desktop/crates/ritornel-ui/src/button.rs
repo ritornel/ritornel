@@ -9,9 +9,9 @@
 //! contrast over darkened artwork.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
+    Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::InteractiveExt as _;
@@ -64,10 +64,10 @@ fn look(role: Role) -> Look {
             arc: theme::working(),
         },
         Role::MediaPrimary | Role::MediaOptions => Look {
-            ground: Some(gpui::rgb(0xf5f5f6)),
-            words: gpui::rgb(0x17181b),
+            ground: Some(theme::on_media::ink()),
+            words: theme::on_media::dark(),
             edge: None,
-            arc: gpui::rgb(0x17181b),
+            arc: theme::on_media::dark(),
         },
         Role::Quiet => Look {
             ground: None,
@@ -198,9 +198,13 @@ impl RenderOnce for Button {
             arc,
         } = look(role);
         let (height, pad, text) = if self.compact {
-            (28., 12., 13.)
+            (
+                theme::control::COMPACT,
+                theme::space::LG,
+                theme::text::CONTROL,
+            )
         } else {
-            (36., 18., 14.)
+            (theme::control::REGULAR, 18., theme::text::BODY)
         };
         // Fade the whole word before taking any space from it. Scrolling can
         // stop at any fraction, including halfway through a long label.
@@ -222,7 +226,7 @@ impl RenderOnce for Button {
                 self.label.clone(),
                 text,
                 text,
-                FontWeight(600.),
+                theme::text::WEIGHT_SEMIBOLD,
                 words,
                 0.,
             )
@@ -277,7 +281,7 @@ impl RenderOnce for Button {
                     .when(self.menu_open, |b| b.opacity(theme::PRESSED))
                     .rounded_l(px(0.))
                     .border_l_1()
-                    .border_color(gpui::rgba(0x17181b30))
+                    .border_color(theme::on_media::divider())
             })
             .flex()
             .flex_none()
@@ -285,7 +289,7 @@ impl RenderOnce for Button {
             .gap(px(7.))
             .whitespace_nowrap()
             .text_size(px(text))
-            .font_weight(FontWeight(600.))
+            .font_weight(theme::text::WEIGHT_SEMIBOLD)
             .text_color(words)
             .when_some(ground, |button, ground| {
                 // Fade the fill outside the trailing curve with the adjoining
@@ -349,7 +353,7 @@ pub fn icon_button(
         id: id.into(),
         name,
         aria_label: label.into(),
-        size: 28.,
+        size: theme::control::COMPACT,
         lit: false,
         enabled: true,
         on_click: None,
@@ -416,7 +420,7 @@ impl RenderOnce for IconButton {
             .group(GROUP)
             .size(px(self.size))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(theme::radius::MD))
             .flex()
             .items_center()
             .justify_center()

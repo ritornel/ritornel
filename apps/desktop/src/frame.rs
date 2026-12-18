@@ -402,18 +402,18 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
             // Over the page, as the search's results are, under the name
             // and ending where it ends.
             gpui::deferred(
-                theme::card(12.)
+                theme::card(theme::radius::CARD)
                     .absolute()
                     .top(px(24.))
                     .right_0()
                     .w(px(300.))
-                    .p(px(12.))
+                    .p(px(theme::space::LG))
                     .whitespace_normal()
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .child(
                         div()
-                            .font_weight(FontWeight(600.))
+                            .font_weight(theme::text::WEIGHT_SEMIBOLD)
                             .text_color(theme::ink())
                             .child(first),
                     )
