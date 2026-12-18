@@ -854,6 +854,11 @@ pub trait Renderer: Debug + Send {
         false
     }
 
+    /// Whether a host-side audio gate currently holds this renderer's output.
+    fn host_held(&self) -> bool {
+        false
+    }
+
     /// Whether the output's stream is stale, as one is that a sound server
     /// restarted under: not told to play, it has stopped asking for frames,
     /// or told to play, it has not asked once since. Playing on through it

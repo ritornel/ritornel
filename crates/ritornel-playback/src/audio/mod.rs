@@ -36,8 +36,8 @@ pub(crate) use self::decode::NOT_ARRIVED;
 use self::decode::{Opened, OutputSpec, Source};
 #[cfg(any(test, feature = "test-support"))]
 pub use self::null::StepDriver;
-pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
+pub use self::output::{HostAudio, VolumeCurve};
 use crate::arriving::{Arriving, GaveUp, Starving, Wait};
 use crate::renderer::{
     End, Event, FileFacts, Format, OpenCancel, OpenScope, OutputRuntime, PendingAudioGlitches,
@@ -538,12 +538,13 @@ impl AudioRenderer {
     pub fn open_with_curve(output: Output, volume_curve: VolumeCurve) -> Result<Self, RenderError> {
         let cancel = Arc::new(OpenCancel::default());
         let scope = cancel.enter()?;
-        Self::open_with_cancel(output, volume_curve, &cancel, &scope)
+        Self::open_with_cancel(output, volume_curve, HostAudio::new(), &cancel, &scope)
     }
 
     fn open_with_cancel(
         output: Output,
         volume_curve: VolumeCurve,
+        host: HostAudio,
         cancel: &Arc<OpenCancel>,
         scope: &OpenScope<'_>,
     ) -> Result<Self, RenderError> {
@@ -553,14 +554,18 @@ impl AudioRenderer {
                     rate: 48_000,
                     channels: 2,
                 };
-                Self::null(spec, speed, volume_curve, None, None)
+                Self::null_with_host(spec, speed, volume_curve, host, None, None)
             }
-            Output::Default => {
-                Self::open_device(Arc::new(Shared::default()), volume_curve, cancel, scope)
-            }
+            Output::Default => Self::open_device(
+                Arc::new(Shared::with_host(host)),
+                volume_curve,
+                cancel,
+                scope,
+            ),
         }
     }
 
+    #[cfg(test)]
     fn null(
         spec: OutputSpec,
         speed: u32,
@@ -568,7 +573,18 @@ impl AudioRenderer {
         tap: Option<null::Tap>,
         hold: Option<Arc<null::Hold>>,
     ) -> Result<Self, RenderError> {
-        let shared = Arc::new(Shared::default());
+        Self::null_with_host(spec, speed, volume_curve, HostAudio::new(), tap, hold)
+    }
+
+    fn null_with_host(
+        spec: OutputSpec,
+        speed: u32,
+        volume_curve: VolumeCurve,
+        host: HostAudio,
+        tap: Option<null::Tap>,
+        hold: Option<Arc<null::Hold>>,
+    ) -> Result<Self, RenderError> {
+        let shared = Arc::new(Shared::with_host(host));
         let (ends, callback) = queues(spec, &shared);
         let running = null::start(callback, spec, speed.max(1), tap, hold)?;
         Ok(Self::new(
@@ -701,7 +717,7 @@ impl AudioRenderer {
         if self.running.is_none() {
             return Some("the output stopped answering");
         }
-        if self.shared.lost.load(Ordering::SeqCst) {
+        if self.shared.lost.load(Ordering::SeqCst) || self.shared.host.is_lost() {
             return Some(WENT_AWAY);
         }
         if self.stalled() {
@@ -717,7 +733,9 @@ impl AudioRenderer {
     /// [`stall_after`](Self::stall_after): since it last asked, or since it
     /// was told to play if that was later.
     fn stalled(&self) -> bool {
-        self.playing && self.silent_since(self.played_at) >= self.stall_after
+        self.playing
+            && !self.shared.host.is_held()
+            && self.silent_since(self.played_at) >= self.stall_after
     }
 
     /// How long the output has asked for no frames: since it last asked,
@@ -890,6 +908,12 @@ impl AudioRenderer {
                 other => other,
             };
             self.said.push(event);
+        }
+        let held_paused = self.shared.host.take_held_paused();
+        if (held_paused || self.shared.host.is_held()) && self.playing {
+            self.playing = false;
+            self.send(Message::Pause);
+            self.said.push(Event::RemotePaused);
         }
     }
 
@@ -1166,6 +1190,7 @@ impl Renderer for AudioRenderer {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
+        self.shared.host.check_allowed()?;
         self.make_way()?;
         self.load_opened(Opened::open(path, Some(facts))?, start_ms, span)
     }
@@ -1178,6 +1203,7 @@ impl Renderer for AudioRenderer {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
+        self.shared.host.check_allowed()?;
         self.make_way()?;
         let opened = Opened::arriving(path, Arc::clone(arriving), &Arc::default())?;
         self.load_opened(opened, start_ms, span)
@@ -1270,6 +1296,10 @@ impl Renderer for AudioRenderer {
         output::now()
     }
 
+    fn host_held(&self) -> bool {
+        self.shared.host.is_held()
+    }
+
     fn stale(&self) -> bool {
         if self.running.is_none() {
             return false;
@@ -1354,6 +1384,9 @@ impl Renderer for AudioRenderer {
     }
 
     fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
+        if !self.playing {
+            self.shared.host.check_allowed()?;
+        }
         let Some(opened) = self.decoding.as_ref().and_then(|decoding| {
             decoding
                 .spans
@@ -1449,6 +1482,7 @@ impl Drop for AudioRenderer {
         }
         self.running = None;
         self.report_glitches(Instant::now(), true);
+        self.shared.host.deactivate();
     }
 }
 
@@ -1508,6 +1542,7 @@ pub struct LocalAudioBackend {
     report: Report,
     output: Output,
     volume_curve: VolumeCurve,
+    host: HostAudio,
     #[cfg(any(test, feature = "test-support"))]
     opener: Option<OutputOpener>,
     cancel: Arc<OpenCancel>,
@@ -1528,6 +1563,7 @@ impl LocalAudioBackend {
             output,
             report: Report::default(),
             volume_curve: VolumeCurve::default(),
+            host: HostAudio::new(),
             #[cfg(any(test, feature = "test-support"))]
             opener: None,
             cancel: Arc::new(OpenCancel::default()),
@@ -1537,6 +1573,12 @@ impl LocalAudioBackend {
             said: Vec::new(),
             closed: None,
         }
+    }
+
+    /// Attaches a host-side audio gate controlling silence, activation, and resets.
+    pub fn with_host_audio(mut self, host: HostAudio) -> Self {
+        self.host = host;
+        self
     }
 
     /// Installs a custom output opener (for stalled-open isolation tests).
@@ -1550,14 +1592,20 @@ impl LocalAudioBackend {
     /// output, outside `audio-output`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn stepped(rate: u32, channels: usize) -> (Self, StepDriver) {
+        Self::stepped_with_host(rate, channels, HostAudio::new())
+    }
+
+    /// As [`stepped`](Self::stepped), with a shared [`HostAudio`] gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stepped_with_host(rate: u32, channels: usize, host: HostAudio) -> (Self, StepDriver) {
         let spec = OutputSpec {
             rate: rate.max(1),
             channels: channels.max(1),
         };
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::with_host(host.clone()));
         let (ends, callback) = queues(spec, &shared);
         let (running, driver) = null::start_stepped(callback);
-        let mut backend = Self::new(Output::Null { speed: 1 });
+        let mut backend = Self::new(Output::Null { speed: 1 }).with_host_audio(host);
         let opened = backend.opened.insert(AudioRenderer::new(
             "null".to_owned(),
             spec,
@@ -1597,6 +1645,8 @@ impl LocalAudioBackend {
             lost.unload();
             self.said.extend(lost.drain());
             self.closed = None;
+            drop(lost);
+            self.host.clear_lost();
         }
     }
 
@@ -1605,17 +1655,44 @@ impl LocalAudioBackend {
         if let Some(opener) = &self.opener {
             return (opener.0)(self.output, self.volume_curve, scope);
         }
-        AudioRenderer::open_with_cancel(self.output, self.volume_curve, &self.cancel, scope)
+        AudioRenderer::open_with_cancel(
+            self.output,
+            self.volume_curve,
+            self.host.clone(),
+            &self.cancel,
+            scope,
+        )
     }
 
     /// The output, opened if it is not open, to load a track on.
     fn open(&mut self) -> Result<&mut AudioRenderer, RenderError> {
+        self.host.check_allowed()?;
         self.let_go_if_lost();
         let opened = match self.opened.take() {
-            Some(opened) => opened,
+            Some(opened) => {
+                if !opened.playing
+                    && let Err(error) = self.host.activate()
+                {
+                    self.opened = Some(opened);
+                    return Err(error);
+                }
+                opened
+            }
             None => {
                 let scope = self.cancel.enter()?;
-                let mut opened = self.open_output(&scope)?;
+                self.host.clear_lost();
+                self.host.activate()?;
+                let mut opened = match self.open_output(&scope) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        self.host.deactivate();
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.host.check_allowed() {
+                    drop(opened);
+                    return Err(error);
+                }
                 opened.report = self.report.clone();
                 opened.set_volume(self.volume);
                 opened
@@ -1730,7 +1807,12 @@ impl Renderer for LocalAudioBackend {
             opened.unload();
             self.said.extend(opened.drain());
         }
+        self.host.clear_lost();
         true
+    }
+
+    fn host_held(&self) -> bool {
+        self.host.is_held()
     }
 
     fn stale(&self) -> bool {
@@ -1790,8 +1872,13 @@ impl Renderer for LocalAudioBackend {
 
     fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
         match &self.opened {
-            Some(opened) => opened.check_unchanged(of),
-            None => Ok(()),
+            Some(opened) => {
+                if !opened.playing {
+                    self.host.activate()?;
+                }
+                opened.check_unchanged(of)
+            }
+            None => self.host.activate(),
         }
     }
 

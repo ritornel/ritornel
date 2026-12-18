@@ -11,19 +11,19 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_contract::methods::{
-    Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, PlayerLoadTracks, QueueEdit, TracksList, TracksLocate,
+    Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
+    PlaybackSet, PlaybackSkip, PlaybackStop, PlayerLoadTracks, QueueEdit, TracksList, TracksLocate,
 };
 use ritornel_contract::{
     ContextKind, CopyInUse, ErrorCode, ErrorReason, Filter, Id, LinkPlayerEvent, ListParams,
     LoadTracksAction, Located, OutputInfo, OutputMode, OutputProblem, Page, PlayContext,
-    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams,
-    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
-    PlaybackStatus, PlayerLoadTracksParams, ProgressEvent, QueryCollection, QueueAddParams,
-    QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
-    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
-    SkipDirection, SortKey, Source, SourceItems, SourcesItemsParams, TrackId, TrackLocateTarget,
-    TrackRow, TrackSummary, TracksLocateParams,
+    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackGetParams,
+    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
+    PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerLoadTracksParams, ProgressEvent,
+    QueryCollection, QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry, QueueEvent,
+    QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams,
+    Receipt, Repeat, RpcError, SkipDirection, SortKey, Source, SourceItems, SourcesItemsParams,
+    TokenRole, TrackId, TrackLocateTarget, TrackRow, TrackSummary, TracksLocateParams,
 };
 use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore, unsigned};
 use ritornel_playback::{
@@ -38,7 +38,25 @@ use crate::hub_catalog::{FetchFailure, HubCatalog, LocalHubCatalog};
 use super::external::{External, LiveView, PlayerGuard, Slot};
 use super::lists::list_error;
 use super::{Core, StoreHandles, Stores, fingerprint};
-use crate::session::Session;
+use crate::session::{Caller, Session, SessionGrant};
+
+/// A system media-control command (lock screen, headphones, Control Center)
+/// executed directly against this server's own player in-process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalMediaKey {
+    /// Play if paused or stopped, pause if playing or buffering.
+    Toggle,
+    /// Resume or start playback.
+    Play,
+    /// Pause playback.
+    Pause,
+    /// Skip to the next entry.
+    Next,
+    /// Skip to the previous entry or restart the current one.
+    Previous,
+    /// Seek within the current entry, in milliseconds.
+    Seek(u64),
+}
 
 /// What the player reads the library through while the player lock is held:
 /// `library.db` on a hub, and the non-blocking local cache on a satellite so
@@ -347,6 +365,160 @@ impl Core {
     /// Whether the server has a player.
     pub(crate) fn has_player(&self) -> bool {
         self.has_player.load(Ordering::SeqCst)
+    }
+
+    /// Applies a host-side audio hold (e.g. an OS interruption or headphone
+    /// disconnect). Sets the lock-free audio gate first so the callback emits
+    /// silence within one buffer without consuming ring frames, then pauses
+    /// the local player under lock.
+    pub(crate) fn host_audio_hold(&self, resumable: bool) {
+        let _in_flight = self.enter_in_flight();
+        if let Some(host) = &self.services.host_audio {
+            host.hold();
+        }
+        if self.is_stopping() || !self.has_player() {
+            return;
+        }
+        let Some(handles) = self.store_handles() else {
+            return;
+        };
+        let Ok(guard) = self.own.cancel_and_lock_player() else {
+            return;
+        };
+        if let Err(error) = self.with_player(guard, &handles, &self.own, |player, server, _| {
+            let events = player.host_hold(resumable, server)?;
+            Ok(((), events))
+        }) {
+            warn!(%error, "host audio hold could not update local player");
+        }
+    }
+
+    /// Releases a host-side audio hold under the local player lock, resuming
+    /// playback only if `may_resume` is true and no controller command or
+    /// non-resumable hold cleared the resume intent.
+    pub(crate) fn host_audio_release(&self, may_resume: bool) {
+        let _in_flight = self.enter_in_flight();
+        if self.is_stopping() || !self.has_player() {
+            if let Some(host) = &self.services.host_audio {
+                host.release();
+            }
+            return;
+        }
+        let Some(handles) = self.store_handles() else {
+            if let Some(host) = &self.services.host_audio {
+                host.release();
+            }
+            return;
+        };
+        let Ok(guard) = self.own.lock_player() else {
+            if let Some(host) = &self.services.host_audio {
+                host.release();
+            }
+            return;
+        };
+        if let Some(host) = &self.services.host_audio {
+            host.release();
+        }
+        if let Err(error) =
+            self.with_player(guard, &handles, &self.own, |player, server, library| {
+                let events = player.host_release(may_resume, server, library)?;
+                Ok(((), events))
+            })
+        {
+            warn!(%error, "host audio release could not update local player");
+        }
+    }
+
+    /// Handles an OS media-services reset: marks the current audio output
+    /// lost, closes any open listen as `OutputLost`, tears down the dead
+    /// output, and leaves the local player paused until the next Play.
+    pub(crate) fn host_audio_reset(&self) {
+        let _in_flight = self.enter_in_flight();
+        if let Some(host) = &self.services.host_audio {
+            host.mark_lost();
+        }
+        if self.is_stopping() || !self.has_player() {
+            return;
+        }
+        let Some(handles) = self.store_handles() else {
+            return;
+        };
+        let Ok(guard) = self.own.cancel_and_lock_player() else {
+            return;
+        };
+        if let Err(error) = self.with_player(guard, &handles, &self.own, |player, server, _| {
+            let events = player.host_reset(server)?;
+            Ok(((), events))
+        }) {
+            warn!(%error, "host audio reset could not update local player");
+        }
+    }
+
+    fn ask_local<M: Method>(&self, params: &M::Params) -> Result<M::Result, RpcError> {
+        let internal =
+            |error: serde_json::Error| RpcError::new(ErrorCode::Internal, error.to_string());
+        let encoded = serde_json::to_value(params).map_err(internal)?;
+        let caller = Caller {
+            client: None,
+            grant: SessionGrant::for_role(TokenRole::Guest),
+        };
+        let session = Session::linked(0, caller, None);
+        session.greet();
+        let answer = self.call(&session, M::NAME, Some(encoded))?;
+        serde_json::from_value(answer).map_err(internal)
+    }
+
+    /// Runs a system media command directly against this server's own player
+    /// without opening a socket or client session.
+    pub(crate) fn local_media_key(&self, key: LocalMediaKey) -> Result<(), RpcError> {
+        let _in_flight = self.enter_in_flight();
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let state = self.ask_local::<PlaybackGet>(&PlaybackGetParams { player_id: None })?;
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let idempotency_key =
+            ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy).map_err(refused)?;
+        let command = PlaybackCommandParams {
+            player_id: None,
+            command_id: idempotency_key.into(),
+        };
+        let playing = matches!(
+            state.status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering
+        );
+        match (key, state.entry_id) {
+            (LocalMediaKey::Toggle, _) if playing => {
+                self.ask_local::<PlaybackPause>(&command).map(|_| ())
+            }
+            (LocalMediaKey::Toggle | LocalMediaKey::Play, _) => {
+                self.ask_local::<PlaybackResume>(&command).map(|_| ())
+            }
+            (LocalMediaKey::Pause, _) => self.ask_local::<PlaybackPause>(&command).map(|_| ()),
+            (LocalMediaKey::Next | LocalMediaKey::Previous, Some(from_entry_id)) => self
+                .ask_local::<PlaybackSkip>(&PlaybackSkipParams {
+                    player_id: None,
+                    command_id: idempotency_key.into(),
+                    from_entry_id,
+                    direction: if key == LocalMediaKey::Previous {
+                        SkipDirection::Previous
+                    } else {
+                        SkipDirection::Next
+                    },
+                })
+                .map(|_| ()),
+            (LocalMediaKey::Seek(position_ms), Some(entry_id)) => self
+                .ask_local::<PlaybackSeek>(&PlaybackSeekParams {
+                    player_id: None,
+                    command_id: idempotency_key.into(),
+                    entry_id,
+                    position_ms,
+                })
+                .map(|_| ()),
+            (_, None) => Ok(()),
+        }
     }
 
     /// What wakes the thread that delivers listens.
