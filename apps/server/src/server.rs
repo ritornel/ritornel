@@ -18,8 +18,8 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-use crate::credential::{self, Credential};
-use crate::data_dir::HeldDir;
+use crate::credential::{self, Credential, Verifier};
+use crate::data_dir::{DataDir, HeldDir};
 #[cfg(feature = "transcode")]
 use crate::dispatch::Transcodes;
 use crate::dispatch::{Core, CoreServices, OpenedStores};
@@ -100,6 +100,237 @@ pub struct Server {
     _held: HeldDir,
 }
 
+struct PreparedStores {
+    steps: Steps,
+    store: ServerStore,
+    identity: ritornel_engine::ServerIdentity,
+    verifier: Verifier,
+    library: Option<ritornel_engine::LibraryStore>,
+    boot_id: Id,
+    audio_telemetry: Arc<playback::AudioTelemetry>,
+    player: Option<ritornel_playback::Player>,
+}
+
+fn prepare_stores(
+    dir: &DataDir,
+    clock: &Arc<dyn Clock>,
+    entropy: &Arc<dyn Entropy>,
+    run: &Run,
+) -> Result<PreparedStores, Error> {
+    // What takes more than a moment before the server listens is said
+    // in `preparing.json`, until `server.json` replaces it.
+    let steps = Steps::new(&dir.preparing_json());
+    // Nothing is migrated without a copy of it.
+    let started_ms = clock.now_ms();
+    let before =
+        crate::backup::before_migrating(dir, run.backup_dir.as_deref(), started_ms, &|step| {
+            steps.say(step)
+        })?;
+    let store = ServerStore::open(&dir.server_db(), clock.clone(), entropy.clone())?;
+    info!(
+        sqlite = SQLITE_VERSION,
+        schema_version = store.schema_version(),
+        migrations_applied = store.migrations_applied(),
+        "server.db is open"
+    );
+
+    let first_name = run.name.as_deref().unwrap_or(DEFAULT_NAME);
+    let (mut identity, issued) = store.ensure_identity(first_name)?;
+    if issued.is_some() {
+        info!(server_id = %identity.server_id, "first start: created this server's identity");
+    }
+    // A name given in the settings wins over the stored one at every
+    // start, so a machine nobody sits at is called what its settings
+    // say. Without one, a server is named after its computer while it
+    // still has the default name, so that a hub's satellites and a
+    // satellite's hub say which machine each is; a name someone chose
+    // is kept.
+    if let Some(name) = run.name.as_deref() {
+        if name != identity.name
+            && let Some(renamed) = store.rename(name)?
+        {
+            info!(name, "renamed by the name setting");
+            identity = renamed;
+        }
+    } else if let Some(name) = run.computer_name.as_deref()
+        && name != identity.name
+        && identity.name == DEFAULT_NAME
+        && let Some(renamed) = store.rename(name)?
+    {
+        info!(name = %renamed.name, "this server is named after its computer");
+        identity = renamed;
+    }
+    let (credential, verifier) = credential::ensure(&store, &dir.credential(), issued)?;
+    match credential {
+        Credential::Replaced => warn!(
+            "the credential file was missing or not the local credential: the old session is \
+             revoked and a new token is in the file"
+        ),
+        kept_or_issued => info!(credential = kept_or_issued.as_str(), "local credential"),
+    }
+
+    let (identity, library) = library::open(dir, &store, identity, clock, entropy)?;
+    store.prune_receipts()?;
+    crate::dispatch::record_backup(
+        &store,
+        started_ms,
+        before.taken.as_ref(),
+        before.failed.as_deref(),
+    );
+    crate::backup::migrations_finished(dir);
+    // A hub renamed at start, as after its computer's name, keeps the
+    // library's registry of servers in step, and one a crash or a
+    // failed write left behind catches up.
+    if let Some(library) = &library
+        && let Err(error) = library::keep_registry_name(library, &identity)
+    {
+        warn!(%error, "the library's registry of servers could not be kept in step with this server's name");
+    }
+
+    // This run holds the directory's lock, so whatever run claimed a
+    // job before it is gone: each such job goes back in the queue, and
+    // carries on from what it had committed.
+    let boot_id = match run.boot_id {
+        Some(boot_id) => boot_id,
+        None => ritornel_engine::new_id(clock.now_ms(), &**entropy)?,
+    };
+    #[cfg(not(feature = "portable-sync"))]
+    store.fail_jobs_left(
+        <ritornel_contract::methods::DevicesSync as ritornel_contract::methods::Method>::NAME,
+        "this server was built without portable sync",
+    )?;
+    #[cfg(not(feature = "transcode"))]
+    settle_disabled_transcode_jobs(&store)?;
+    let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
+    if requeued > 0 {
+        info!(requeued, "jobs that an earlier run left are queued again");
+    }
+
+    // Scrobbling goes on only where it was turned on: a copy of the data
+    // directory, or one put back from a backup, would send as the same
+    // session as the server it came from.
+    match store.check_scrobbling_place("lastfm", dir.place().as_ref())? {
+        PlaceCheck::Same => {}
+        PlaceCheck::Moved { from } => warn!(
+            turned_on_in = %from,
+            "Last.fm scrobbling was turned on in another data directory or on another \
+             machine, which this one was copied or moved from: it is off here until you \
+             turn it on again with `ritornelctl lastfm scrobbling on`"
+        ),
+        PlaceCheck::Unknown => warn!(
+            "this machine's identity, or where Last.fm scrobbling was turned on, cannot be \
+             read, so scrobbling, which is bound to both, is off"
+        ),
+        PlaceCheck::Restored => warn!(
+            "this data directory was put back from a backup: Last.fm scrobbling is off \
+             until you turn it on again with `ritornelctl lastfm scrobbling on`"
+        ),
+    }
+
+    let restored_held = if let Some(library) = &library {
+        // The catalog first, since plays are derived against it. The
+        // server does not start on either unfinished: what it would
+        // serve is derived under another build's rules, while what it
+        // derived from then on would be under this one's.
+        catalog_catch_up(library).inspect_err(|failed| {
+            error!(
+                error = %failed,
+                "the derived catalog projections could not catch up at startup: \
+                 the server does not start on it"
+            );
+        })?;
+        // A rebuild commits in batches and stays marked until its last
+        // one, so one cut off is begun again at the next start.
+        history_rule(library, &steps).inspect_err(|failed| {
+            error!(
+                error = %failed,
+                "the listening history could not be derived again under this build's play \
+                 rule: it is derived again at the next start, and the server does not \
+                 start on it"
+            );
+        })?;
+        // Nothing served today stands on it, and what is not read yet
+        // is said, so the server starts without it.
+        match library.read_replay_gain() {
+            Ok(0) => {}
+            Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
+            Err(failed) => warn!(
+                error = %failed,
+                "the ReplayGain of files scanned before could not be read"
+            ),
+        }
+        // A scrobble a dead run was sending may have arrived: only an
+        // import can say.
+        let abandoned = library.history().abandon_sending()?;
+        if abandoned > 0 {
+            warn!(
+                abandoned,
+                "scrobbles an earlier run was sending are marked unknown"
+            );
+        }
+        // A library put back from a backup: what Last.fm took after it
+        // is not known until an import has run.
+        let session = store.service_session("lastfm")?;
+        // The backup's own `server.db` has scrobbling off. Where only
+        // `library.db` was put back, it is turned off here, so that
+        // plays from before the restore stay before the time it is next
+        // turned on. This comes before the library is stamped as opened:
+        // a start cut off between the two does it again.
+        if session
+            .as_ref()
+            .is_some_and(|session| session.scrobble_from_ms.is_some())
+            && library.history().newly_restored()?
+        {
+            store.set_scrobbling("lastfm", None)?;
+            warn!(
+                "the library was put back from a backup: Last.fm scrobbling is off until \
+                 you turn it on again with `ritornelctl lastfm scrobbling on`"
+            );
+        }
+        let active_account = session.map(|session| session.account);
+        if let Some(held) = library.history().opened_restored(active_account)? {
+            info!(
+                backup_taken_at = %crate::logs::utc(held.taken_at_ms),
+                "the library was restored from a backup: nothing is scrobbled until an \
+                 import from Last.fm has run"
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let audio_telemetry = Arc::new(playback::AudioTelemetry::default());
+    let player = playback::restore(
+        &store,
+        library.as_ref(),
+        &run.playback,
+        identity.server_id,
+        boot_id,
+        clock,
+        entropy,
+        Arc::clone(&audio_telemetry),
+    )?;
+    // Drain local staged/outbox listens into a restored library before
+    // background workers start so Last.fm restore reconciliation sees them.
+    #[cfg(any(test, feature = "test-hooks"))]
+    let restored_held = restored_held && !run.playback.fail_after_ingest;
+    if restored_held && let Some(library) = &library {
+        playback::deliver_startup_outbox(&store, library, &**clock, boot_id);
+    }
+    Ok(PreparedStores {
+        steps,
+        store,
+        identity,
+        verifier,
+        library,
+        boot_id,
+        audio_telemetry,
+        player,
+    })
+}
+
 impl Server {
     /// Starts a server on a data directory this process holds: opens and
     /// migrates `server.db`, makes sure the server has its identity and the
@@ -143,218 +374,47 @@ impl Server {
     ) -> Result<Self, Error> {
         let dir = held.dir();
         let tickets = Tickets::new(Arc::clone(&entropy), bounds.ticket_life);
-        // What takes more than a moment before the server listens is said
-        // in `preparing.json`, until `server.json` replaces it.
-        let steps = Steps::new(&dir.preparing_json());
-        // Nothing is migrated without a copy of it.
-        let started_ms = clock.now_ms();
-        let before =
-            crate::backup::before_migrating(dir, run.backup_dir.as_deref(), started_ms, &|step| {
-                steps.say(step)
-            })?;
-        let store = ServerStore::open(&dir.server_db(), clock.clone(), entropy.clone())?;
-        info!(
-            sqlite = SQLITE_VERSION,
-            schema_version = store.schema_version(),
-            migrations_applied = store.migrations_applied(),
-            "server.db is open"
-        );
-
-        let first_name = run.name.as_deref().unwrap_or(DEFAULT_NAME);
-        let (mut identity, issued) = store.ensure_identity(first_name)?;
-        if issued.is_some() {
-            info!(server_id = %identity.server_id, "first start: created this server's identity");
-        }
-        // A name given in the settings wins over the stored one at every
-        // start, so a machine nobody sits at is called what its settings
-        // say. Without one, a server is named after its computer while it
-        // still has the default name, so that a hub's satellites and a
-        // satellite's hub say which machine each is; a name someone chose
-        // is kept.
-        if let Some(name) = run.name.as_deref() {
-            if name != identity.name
-                && let Some(renamed) = store.rename(name)?
-            {
-                info!(name, "renamed by the name setting");
-                identity = renamed;
-            }
-        } else if let Some(name) = run.computer_name.as_deref()
-            && name != identity.name
-            && identity.name == DEFAULT_NAME
-            && let Some(renamed) = store.rename(name)?
-        {
-            info!(name = %renamed.name, "this server is named after its computer");
-            identity = renamed;
-        }
-        let (credential, verifier) = credential::ensure(&store, &dir.credential(), issued)?;
-        match credential {
-            Credential::Replaced => warn!(
-                "the credential file was missing or not the local credential: the old session is \
-                 revoked and a new token is in the file"
-            ),
-            kept_or_issued => info!(credential = kept_or_issued.as_str(), "local credential"),
-        }
-
-        let (identity, library) = library::open(dir, &store, identity, &clock, &entropy)?;
-        store.prune_receipts()?;
-        crate::dispatch::record_backup(
-            &store,
-            started_ms,
-            before.taken.as_ref(),
-            before.failed.as_deref(),
-        );
-        crate::backup::migrations_finished(dir);
-        // A hub renamed at start, as after its computer's name, keeps the
-        // library's registry of servers in step, and one a crash or a
-        // failed write left behind catches up.
-        if let Some(library) = &library
-            && let Err(error) = library::keep_registry_name(library, &identity)
-        {
-            warn!(%error, "the library's registry of servers could not be kept in step with this server's name");
-        }
-
-        // This run holds the directory's lock, so whatever run claimed a
-        // job before it is gone: each such job goes back in the queue, and
-        // carries on from what it had committed.
-        let boot_id = match run.boot_id {
-            Some(boot_id) => boot_id,
-            None => ritornel_engine::new_id(clock.now_ms(), &*entropy)?,
+        let (prepared, run) = {
+            let dir = dir.clone();
+            let clock = Arc::clone(&clock);
+            let entropy = Arc::clone(&entropy);
+            run_blocking(move || {
+                let prepared = prepare_stores(&dir, &clock, &entropy, &run)?;
+                Ok::<_, Error>((prepared, run))
+            })
+            .await??
         };
-        #[cfg(not(feature = "portable-sync"))]
-        store.fail_jobs_left(
-            <ritornel_contract::methods::DevicesSync as ritornel_contract::methods::Method>::NAME,
-            "this server was built without portable sync",
-        )?;
-        #[cfg(not(feature = "transcode"))]
-        settle_disabled_transcode_jobs(&store)?;
-        let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
-        if requeued > 0 {
-            info!(requeued, "jobs that an earlier run left are queued again");
-        }
-
-        // Scrobbling goes on only where it was turned on: a copy of the data
-        // directory, or one put back from a backup, would send as the same
-        // session as the server it came from.
-        match store.check_scrobbling_place("lastfm", dir.place().as_ref())? {
-            PlaceCheck::Same => {}
-            PlaceCheck::Moved { from } => warn!(
-                turned_on_in = %from,
-                "Last.fm scrobbling was turned on in another data directory or on another \
-                 machine, which this one was copied or moved from: it is off here until you \
-                 turn it on again with `ritornelctl lastfm scrobbling on`"
-            ),
-            PlaceCheck::Unknown => warn!(
-                "this machine's identity, or where Last.fm scrobbling was turned on, cannot be \
-                 read, so scrobbling, which is bound to both, is off"
-            ),
-            PlaceCheck::Restored => warn!(
-                "this data directory was put back from a backup: Last.fm scrobbling is off \
-                 until you turn it on again with `ritornelctl lastfm scrobbling on`"
-            ),
-        }
-
-        let restored_held = if let Some(library) = &library {
-            // The catalog first, since plays are derived against it. The
-            // server does not start on either unfinished: what it would
-            // serve is derived under another build's rules, while what it
-            // derived from then on would be under this one's.
-            catalog_catch_up(library).inspect_err(|failed| {
-                error!(
-                    error = %failed,
-                    "the derived catalog projections could not catch up at startup: \
-                     the server does not start on it"
-                );
-            })?;
-            // A rebuild commits in batches and stays marked until its last
-            // one, so one cut off is begun again at the next start.
-            history_rule(library, &steps).inspect_err(|failed| {
-                error!(
-                    error = %failed,
-                    "the listening history could not be derived again under this build's play \
-                     rule: it is derived again at the next start, and the server does not \
-                     start on it"
-                );
-            })?;
-            // Nothing served today stands on it, and what is not read yet
-            // is said, so the server starts without it.
-            match library.read_replay_gain() {
-                Ok(0) => {}
-                Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
-                Err(failed) => warn!(
-                    error = %failed,
-                    "the ReplayGain of files scanned before could not be read"
-                ),
-            }
-            // A scrobble a dead run was sending may have arrived: only an
-            // import can say.
-            let abandoned = library.history().abandon_sending()?;
-            if abandoned > 0 {
-                warn!(
-                    abandoned,
-                    "scrobbles an earlier run was sending are marked unknown"
-                );
-            }
-            // A library put back from a backup: what Last.fm took after it
-            // is not known until an import has run.
-            let session = store.service_session("lastfm")?;
-            // The backup's own `server.db` has scrobbling off. Where only
-            // `library.db` was put back, it is turned off here, so that
-            // plays from before the restore stay before the time it is next
-            // turned on. This comes before the library is stamped as opened:
-            // a start cut off between the two does it again.
-            if session
-                .as_ref()
-                .is_some_and(|session| session.scrobble_from_ms.is_some())
-                && library.history().newly_restored()?
-            {
-                store.set_scrobbling("lastfm", None)?;
-                warn!(
-                    "the library was put back from a backup: Last.fm scrobbling is off until \
-                     you turn it on again with `ritornelctl lastfm scrobbling on`"
-                );
-            }
-            let active_account = session.map(|session| session.account);
-            if let Some(held) = library.history().opened_restored(active_account)? {
-                info!(
-                    backup_taken_at = %crate::logs::utc(held.taken_at_ms),
-                    "the library was restored from a backup: nothing is scrobbled until an \
-                     import from Last.fm has run"
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let audio_telemetry = Arc::new(playback::AudioTelemetry::default());
-        let player = playback::restore(
-            &store,
-            library.as_ref(),
-            &run.playback,
-            identity.server_id,
+        let PreparedStores {
+            steps,
+            store,
+            identity,
+            verifier,
+            library,
             boot_id,
-            &clock,
-            &entropy,
-            Arc::clone(&audio_telemetry),
-        )?;
-        // Drain local staged/outbox listens into a restored library before
-        // background workers start so Last.fm restore reconciliation sees them.
-        #[cfg(any(test, feature = "test-hooks"))]
-        let restored_held = restored_held && !run.playback.fail_after_ingest;
-        if restored_held && let Some(library) = &library {
-            playback::deliver_startup_outbox(&store, library, &*clock, boot_id);
-        }
+            audio_telemetry,
+            player,
+        } = prepared;
 
         let listener = listener::bind(listen).await?;
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
         #[cfg(feature = "transcode")]
         let transcodes = {
-            let transcode_cache =
-                TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
-            let transcode_pool =
-                TranscodePool::new(store.inner_arc(), transcode_cache, run.transcode.workers)?;
+            let transcode_pool = {
+                let store = Arc::clone(&store);
+                let dir = dir.clone();
+                let budget = run.transcode.budget;
+                let workers = run.transcode.workers;
+                run_blocking(move || -> Result<TranscodePool, Error> {
+                    let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, budget)?;
+                    Ok(TranscodePool::new(
+                        store.inner_arc(),
+                        transcode_cache,
+                        workers,
+                    )?)
+                })
+                .await??
+            };
             Arc::new(Transcodes {
                 pool: Arc::new(transcode_pool),
                 config: run.transcode,
@@ -402,9 +462,16 @@ impl Server {
                 devices: run.devices,
             },
         )?;
-        core.tidy_audio_cache(player.as_ref());
-        if let Some(player) = player {
-            core.set_player(player);
+        {
+            let tidy_core = Arc::clone(&core);
+            let player = run_blocking(move || {
+                tidy_core.tidy_audio_cache(player.as_ref());
+                player
+            })
+            .await?;
+            if let Some(player) = player {
+                core.set_player(player);
+            }
         }
         // Before a move left unfinished is taken up again: it may be theirs.
         core.start_external_players()?;
@@ -436,11 +503,12 @@ impl Server {
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
-        let server_json = ServerJson::publish(
-            &dir.server_json(),
-            listening.local_endpoint(),
-            identity.server_id,
-        )?;
+        let server_json = {
+            let path = dir.server_json();
+            let local_endpoint = listening.local_endpoint();
+            let server_id = identity.server_id;
+            run_blocking(move || ServerJson::publish(&path, local_endpoint, server_id)).await??
+        };
         drop(steps);
         Ok(Self {
             #[cfg(feature = "transcode")]
@@ -620,11 +688,11 @@ impl Server {
     /// closes its databases, which empties their logs, then removes
     /// `server.json`.
     ///
-    /// When this returns nothing of the server is running. A connection or
-    /// a transport that has not ended by itself within the stop grace is
-    /// ended, and waited for until it is gone. The one thing waited for
-    /// without a bound is a call that has started: closing the database
-    /// waits for it to finish.
+    /// When this returns nothing of the server is running. A connection,
+    /// transport, actor, disposal, or in-flight call that has not ended by
+    /// itself within its phase's stop grace is bounded so shutdown still
+    /// completes; closing the database then fails cleanly if an orphaned
+    /// holder still retains a store handle.
     pub async fn stop(mut self) -> Result<(), Error> {
         // Phase 1 — Ingress: stop accepting new connections and close client
         // sessions before tearing down external renderers, keeping active
@@ -647,37 +715,63 @@ impl Server {
                 task.abort();
             }
         }
-        self.core.wait_disposals().await;
+        if tokio::time::timeout_at(stop_by, self.core.wait_disposals())
+            .await
+            .is_err()
+        {
+            warn!("external player disposals did not finish within stop grace");
+        }
         self.core.close_sessions();
         self.listening.stop().await;
-        // Share one remaining stop-grace budget across transports, media
-        // followers, and background loops so total grace stays at most twice
-        // `STOP_GRACE`.
+        // Share one stop-grace budget across transports and media followers.
         let drain_by = tokio::time::Instant::now() + self.bounds.stop_grace;
-        let remaining = || drain_by.saturating_duration_since(tokio::time::Instant::now());
-        self.core.end_transports(remaining()).await;
+        let drain_remaining = || drain_by.saturating_duration_since(tokio::time::Instant::now());
+        self.core.end_transports(drain_remaining()).await;
         #[cfg(feature = "media-session")]
-        self.core.stop_media_target(remaining()).await;
+        self.core.stop_media_target(drain_remaining()).await;
 
-        // Phase 2 — Control & background work: join server-owned async loops,
-        // pause playback before jobs so quit silences audio at once, finish
-        // external stops, stop media controls, watcher, job worker, portable
-        // sync, scrobbler, and any detached in-flight calls.
-        if !crate::transport::end_within(&mut self.background, remaining()).await {
+        // Phase 2 — Control & background work: give phase 2 its own stop-grace
+        // budget so an expired phase 1 deadline cannot collapse background,
+        // actor, disposal, or in-flight waits to zero, while keeping stuck
+        // waits bounded. Stop OS media controls/keys before pausing playback so
+        // no late key press can race `playback.stop()` or `deliver_final()`.
+        let phase2_by = tokio::time::Instant::now() + self.bounds.stop_grace;
+        let phase2_remaining = || phase2_by.saturating_duration_since(tokio::time::Instant::now());
+        if !crate::transport::end_within(&mut self.background, phase2_remaining()).await {
             warn!("a background server task did not end in time and was aborted");
+        }
+        // A media session served from the runtime (MPRIS) leaves the
+        // session bus while the runtime still runs, and Windows' controls
+        // are let go while the hidden window they are tied to is open. On
+        // a Mac the session's thread is left to end by itself, as souvlaki
+        // may need the main run loop, which has stopped by now, while the
+        // key worker still stops and joins before playback tears down.
+        #[cfg(feature = "media-session")]
+        {
+            let core = Arc::clone(&self.core);
+            if crate::platform::STOP_MEDIA_SESSION_WITH_SERVER {
+                run_blocking(move || core.stop_media_session()).await?;
+            } else {
+                run_blocking(move || core.stop_media_keys()).await?;
+            }
         }
         // The player pauses, saves where it is, and closes its listen as a
         // shutdown. It goes before the jobs so a quit silences the music at once.
         let (run_id, local_actor) = run_blocking(move || self.playback.stop()).await?;
         if let Some(mut task) = local_actor
-            && tokio::time::timeout_at(stop_by, &mut task).await.is_err()
+            && tokio::time::timeout_at(phase2_by, &mut task).await.is_err()
         {
             warn!("the local player actor did not exit in time and was aborted");
             task.abort();
         }
-        self.core.wait_disposals().await;
+        if tokio::time::timeout_at(phase2_by, self.core.wait_disposals())
+            .await
+            .is_err()
+        {
+            warn!("local player disposals did not finish within stop grace");
+        }
         drop(self.transports);
-        // What tells each device to stop has had the same grace from phase 1.
+        // What tells each device to stop has had its grace from phase 1.
         for mut task in external_devices {
             if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
                 warn!("a device did not answer its stop in time");
@@ -686,16 +780,6 @@ impl Server {
         }
         let core = Arc::clone(&self.core);
         run_blocking(move || playback::deliver_final(&core, run_id)).await?;
-        // A media session served from the runtime (MPRIS) leaves the
-        // session bus while the runtime still runs, and Windows' controls
-        // are let go while the hidden window they are tied to is open. On
-        // a Mac the session's thread is left to end by itself, as souvlaki
-        // may need the main run loop, which has stopped by now.
-        #[cfg(feature = "media-session")]
-        if crate::platform::STOP_MEDIA_SESSION_WITH_SERVER {
-            let core = Arc::clone(&self.core);
-            run_blocking(move || core.stop_media_session()).await?;
-        }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
         self.watcher.stop().await;
@@ -709,7 +793,12 @@ impl Server {
         // The scrobbler ends after the batch it is sending, before the stores
         // close (see `lastfm::Turn`).
         self.scrobbler.stop().await;
-        self.core.wait_in_flight().await;
+        if tokio::time::timeout_at(phase2_by, self.core.wait_in_flight())
+            .await
+            .is_err()
+        {
+            warn!("detached in-flight calls did not finish within stop grace");
+        }
 
         // Phase 3 — Media & storage: every task holding a transcode lease or
         // store reference has been joined, so closing the pool releases its
@@ -1767,5 +1856,28 @@ mod tests {
                 Some(crate::dispatch::DISABLED_TRANSCODE_REASON)
             );
         }
+    }
+
+    #[test]
+    fn a_stop_bounds_stuck_disposal_and_in_flight_waits() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let bounds = Bounds {
+                stop_grace: Duration::from_millis(60),
+                ..Bounds::default()
+            };
+            let server = start_with(&scratch, bounds).await;
+            let core = Arc::clone(server.core());
+            let _disposal = core.enter_disposal();
+            let _in_flight = core.enter_in_flight();
+
+            let started = std::time::Instant::now();
+            let stopped = tokio::time::timeout(Duration::from_millis(800), server.stop()).await;
+            let elapsed = started.elapsed();
+            assert!(
+                stopped.is_ok(),
+                "Server::stop hung past 800ms with stuck guards (elapsed {elapsed:?})"
+            );
+        });
     }
 }

@@ -39,7 +39,8 @@ use ritornel_sync::device::{
 use serde_json::Value;
 use tracing::warn;
 
-use super::{Core, Stores, failed, fingerprint, lock, revision, run};
+use super::calls::no_library;
+use super::{Core, StoreHandles, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
 use crate::backup::Backups;
 use crate::devices::{
@@ -1152,6 +1153,46 @@ impl Core {
         })
     }
 
+    fn on_the_hub_with_handles<M: Method>(
+        &self,
+        handles: &StoreHandles,
+        params: Option<Value>,
+        work: impl FnOnce(&Shown<'_>, M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
+        run::<M>(params, |params| {
+            self.ensure_hub()?;
+            let library = handles.library.as_ref().ok_or_else(no_library)?;
+            let at = Shown {
+                core: self,
+                server: &handles.server,
+                library,
+            };
+            work(&at, params)
+        })
+    }
+
+    /// Slow `devices.*` calls (`eject`, `forget`) that run on cloned store
+    /// handles without holding `Core.stores` read-locked across OS or claim waits.
+    pub(super) fn devices_call_unlocked(
+        &self,
+        handles: &StoreHandles,
+        session: &Session,
+        method: super::DeviceMethod,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        use super::DeviceMethod;
+        match method {
+            DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(handles, p)),
+            DeviceMethod::Forget => {
+                let both = self.backups().map(Backups::writing_both);
+                self.on_the_hub_with_handles::<DevicesForget>(handles, params, |at, p| {
+                    self.devices_forget(at, both, session, p)
+                })
+            }
+            _ => unreachable!("only eject and forget route through devices_call_unlocked"),
+        }
+    }
+
     /// Any `devices.*` call, on the hub it is answered by.
     pub(super) fn devices_call(
         &self,
@@ -1205,12 +1246,8 @@ impl Core {
             DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
-            DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(stores, p)),
-            DeviceMethod::Forget => {
-                let both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
-                    self.devices_forget(at, both, session, p)
-                })
+            DeviceMethod::Eject | DeviceMethod::Forget => {
+                unreachable!("eject and forget route through devices_call_unlocked")
             }
         }
     }
@@ -2182,11 +2219,12 @@ impl Core {
 
     fn devices_eject(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         params: DeviceCommandParams,
     ) -> Result<Receipt, RpcError> {
         self.ensure_hub()?;
-        let server = stores.server();
+        let server = &handles.server;
+        let library = handles.library.as_ref().ok_or_else(no_library)?;
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<DevicesEject>(&params)?,
@@ -2198,10 +2236,10 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        // Hold `Backups::writing_both` (and the cloned library handle) only
-        // around the paired `Done` + `ejected_at_ms` write, never across the
-        // slow OS eject call (`eject_claimed`), preserving
-        // `writing_both` -> topology lock ordering.
+        // Hold `Backups::writing_both` only around the paired `Done` +
+        // `ejected_at_ms` write, never across the slow OS eject call
+        // (`eject_claimed`), preserving `writing_both` -> topology lock
+        // ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
                 let _both = if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
@@ -2209,11 +2247,9 @@ impl Core {
                 } else {
                     None
                 };
-                self.library(stores, |library| {
-                    server
-                        .end_eject(library, command, came_to, stamp_at)
-                        .map_err(stored)
-                })
+                server
+                    .end_eject(library, command, came_to, stamp_at)
+                    .map_err(stored)
             };
         let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {
             let held = end_eject_guarded(Some(Eject::Refused), None)?;
@@ -2229,12 +2265,10 @@ impl Core {
         {
             return over;
         }
-        let target = self.library(stores, |library| {
-            library
-                .sync_target(params.device_id.into())
-                .map_err(in_library)?
-                .ok_or_else(no_device)
-        })?;
+        let target = library
+            .sync_target(params.device_id.into())
+            .map_err(in_library)?
+            .ok_or_else(no_device)?;
         let device = self.synced().known(target.id);
         if !target.removable {
             return Err(RpcError::new(

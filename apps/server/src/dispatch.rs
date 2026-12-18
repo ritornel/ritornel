@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use ritornel_contract::methods::{
     self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport, ImportsStage,
-    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
+    LastfmSignInFinish, LibraryCreate, LinkManage, Method, MethodId, OpsLogsCall, OpsRuntime,
+    PlaybackMove, PlayersListCall, ServerBackup,
 };
 use ritornel_contract::{
     CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
@@ -164,7 +165,10 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
+            | LastfmSignInFinish::NAME
+            | LinkManage::NAME
             | PlaybackMove::NAME
+            | PlayersListCall::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
             | OpsRuntime::NAME
@@ -720,6 +724,11 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn waiting_in_flight(&self) -> bool {
         self.in_flight.receiver_count() > 0
+    }
+
+    #[cfg(all(test, feature = "media-session"))]
+    pub(crate) fn in_flight_rx(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.in_flight.subscribe()
     }
 
     pub(super) fn cache_bytes(&self) -> u64 {
@@ -1995,11 +2004,11 @@ impl Core {
                 params,
                 |stores, params| self.library_set_watching(stores, &params),
             ),
-            MethodId::ServerBackup => {
-                self.run_stored::<methods::ServerBackup>(external, params, |stores, params| {
-                    self.server_backup(stores, &params, show_paths)
-                })
-            }
+            MethodId::ServerBackup => self.run_with_handles::<methods::ServerBackup>(
+                external,
+                params,
+                |handles, params| self.server_backup(handles, &params, show_paths),
+            ),
             MethodId::ImagesFolders => {
                 self.run_stored::<methods::ImagesFolders>(external, params, |stores, _| {
                     self.artists_picture_folders(stores)
@@ -2247,11 +2256,11 @@ impl Core {
                     self.history_rebuild(stores, session, &params)
                 })
             }
-            MethodId::HistoryExport => {
-                self.run_stored::<methods::HistoryExport>(external, params, |stores, params| {
-                    self.history_export(stores, &params)
-                })
-            }
+            MethodId::HistoryExport => self.run_with_handles::<methods::HistoryExport>(
+                external,
+                params,
+                |handles, params| self.history_export(handles, &params),
+            ),
             MethodId::HealthDismiss => {
                 self.run_stored::<methods::HealthDismiss>(external, params, |stores, params| {
                     self.record_dismiss(stores, &params)
@@ -2263,13 +2272,13 @@ impl Core {
                 })
             }
             MethodId::LinkManage => {
-                self.run_stored::<methods::LinkManage>(external, params, |stores, params| {
-                    self.link_manage(stores, session, &params)
+                self.run_with_handles::<methods::LinkManage>(external, params, |handles, params| {
+                    self.link_manage(handles, session, &params)
                 })
             }
             MethodId::LinkStatusCall => {
                 self.run_stored::<methods::LinkStatusCall>(external, params, |stores, _| {
-                    self.link_status(stores)
+                    self.link_status(stores.server())
                 })
             }
             MethodId::LinkTracksCall => {
@@ -2451,6 +2460,26 @@ impl Core {
         })
     }
 
+    /// Clones active store handles under a brief read lock, releasing
+    /// `Core.stores` and `Core.topology` before running slow disk, device, or
+    /// network work for one typed method.
+    fn run_with_handles<M: Method>(
+        &self,
+        external: Option<Id>,
+        params: Option<Value>,
+        work: impl FnOnce(&StoreHandles, M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
+        let handles = self
+            .store_handles()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        if let Some(id) = external
+            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
+        {
+            return answer;
+        }
+        run::<M>(params, |params| work(&handles, params))
+    }
+
     /// Acquires the stores lock (which shutdown waits on) and runs `work` for
     /// one typed method.
     fn run_stored<M: Method>(
@@ -2477,6 +2506,13 @@ impl Core {
         method: DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
+        #[cfg(feature = "portable-sync")]
+        if matches!(method, DeviceMethod::Eject | DeviceMethod::Forget) {
+            let handles = self
+                .store_handles()
+                .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+            return self.devices_call_unlocked(&handles, session, method, params);
+        }
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores
             .as_ref()
@@ -3161,6 +3197,85 @@ mod tests {
     #[test]
     fn playback_move_is_a_slow_call() {
         assert!(is_slow_call(PlaybackMove::NAME));
+    }
+
+    #[test]
+    fn slow_calls_include_lastfm_finish_link_manage_and_players_list() {
+        assert!(is_slow_call(methods::LastfmSignInFinish::NAME));
+        assert!(is_slow_call(methods::LinkManage::NAME));
+        assert!(is_slow_call(methods::PlayersListCall::NAME));
+    }
+
+    #[test]
+    fn link_manage_does_not_hold_stores_read_lock_across_network() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().to_path_buf()).unwrap();
+        let store = Arc::new(
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap(),
+        );
+        let (identity, issued) = store.ensure_identity("Test").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let invite = ritornel_contract::InviteLink {
+            hub: Id::from_bytes([0x5a; 16]).into(),
+            key: [0x22; 32],
+            secret: [0x33; 32],
+            routes: vec![addr.to_string()],
+        }
+        .to_string();
+        let join_core = Arc::clone(&core);
+        let join_session = Arc::clone(&session);
+        let join_worker = std::thread::spawn(move || {
+            let params = serde_json::to_value(ritornel_contract::LinkManageParams::Join {
+                command_id: CommandId::from(Id::from_bytes([0x5b; 16])),
+                link: ritornel_contract::SecretUrl::new(invite),
+            })
+            .unwrap();
+            call(
+                &join_core,
+                &join_session,
+                methods::LinkManage::NAME,
+                Some(params),
+            )
+        });
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("link.manage did not dial the hub route");
+        let write_guard = core.stores.try_write();
+        assert!(
+            write_guard.is_ok(),
+            "Core.stores read lock must not be held while link.manage waits on network I/O"
+        );
+        drop(write_guard);
+        let _ = release_tx.send(());
+        let _ = join_worker.join();
+        let _ = peer.join();
     }
 
     #[test]

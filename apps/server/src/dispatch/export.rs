@@ -10,7 +10,8 @@ use ritornel_contract::{
 use ritornel_engine::EXPORT_VERSION;
 use tracing::{info, warn};
 
-use super::{Core, Stores};
+use super::calls::no_library;
+use super::{Core, StoreHandles};
 use crate::backup::{is_inside, publish, reserve_named, stamp};
 use crate::platform::close_to_others;
 
@@ -21,7 +22,7 @@ impl Core {
     /// stored.
     pub(super) fn history_export(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         params: &HistoryExportParams,
     ) -> Result<HistoryExported, RpcError> {
         let folder = Path::new(&params.folder);
@@ -53,48 +54,46 @@ impl Core {
             .with_reason(ErrorReason::ExportFolderMissing));
         }
         let at_ms = self.clock.now_ms();
-        self.library(stores, |library| {
-            let unwritten = |error: String| {
-                warn!(%error, "an export failed");
-                RpcError::new(ErrorCode::Unavailable, error).with_reason(ErrorReason::ExportFailed)
-            };
-            let (name, partial) =
-                reserve_named(folder, &format!("ritornel-record-{}", stamp(at_ms)))
-                    .map_err(|error| unwritten(error.to_string()))?;
-            // A listening history is its owner's alone, as a backup is, and
-            // stays so when its files are copied out of the folder.
-            let exported = library
-                .history()
-                .export_record(&partial, at_ms)
-                .map_err(|error| format!("cannot export the record: {error}"))
-                .and_then(|exported| {
-                    let files = std::fs::read_dir(&partial).map_err(|error| error.to_string())?;
-                    for file in files {
-                        let path = file.map_err(|error| error.to_string())?.path();
-                        close_to_others(&path)
-                            .map_err(|error| format!("cannot close {}: {error}", path.display()))?;
-                    }
-                    Ok(exported)
-                });
-            let exported = match exported {
-                Ok(exported) => exported,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&partial);
-                    return Err(unwritten(error));
+        let library = handles.library.as_ref().ok_or_else(no_library)?;
+        let unwritten = |error: String| {
+            warn!(%error, "an export failed");
+            RpcError::new(ErrorCode::Unavailable, error).with_reason(ErrorReason::ExportFailed)
+        };
+        let (name, partial) = reserve_named(folder, &format!("ritornel-record-{}", stamp(at_ms)))
+            .map_err(|error| unwritten(error.to_string()))?;
+        // A listening history is its owner's alone, as a backup is, and
+        // stays so when its files are copied out of the folder.
+        let exported = library
+            .history()
+            .export_record(&partial, at_ms)
+            .map_err(|error| format!("cannot export the record: {error}"))
+            .and_then(|exported| {
+                let files = std::fs::read_dir(&partial).map_err(|error| error.to_string())?;
+                for file in files {
+                    let path = file.map_err(|error| error.to_string())?.path();
+                    close_to_others(&path)
+                        .map_err(|error| format!("cannot close {}: {error}", path.display()))?;
                 }
-            };
-            let path =
-                publish(&partial, folder, &name).map_err(|error| unwritten(error.to_string()))?;
-            info!(path = %path.display(), observations = exported.observations, "exported the record");
-            Ok(HistoryExported {
-                receipt: Receipt::done(params.command_id, None),
-                path: path.to_string_lossy().into_owned(),
-                version: EXPORT_VERSION,
-                observations: exported.observations,
-                ratings: exported.ratings,
-                deliveries: exported.deliveries,
-                plays: exported.plays,
-            })
+                Ok(exported)
+            });
+        let exported = match exported {
+            Ok(exported) => exported,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(unwritten(error));
+            }
+        };
+        let path =
+            publish(&partial, folder, &name).map_err(|error| unwritten(error.to_string()))?;
+        info!(path = %path.display(), observations = exported.observations, "exported the record");
+        Ok(HistoryExported {
+            receipt: Receipt::done(params.command_id, None),
+            path: path.to_string_lossy().into_owned(),
+            version: EXPORT_VERSION,
+            observations: exported.observations,
+            ratings: exported.ratings,
+            deliveries: exported.deliveries,
+            plays: exported.plays,
         })
     }
 }

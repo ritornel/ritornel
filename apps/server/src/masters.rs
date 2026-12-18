@@ -3,7 +3,7 @@
 //! whole. See "Progressive masters" in docs/internals/playback.md.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::SeekFrom;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::{HubCopy, Id, route};
 use ritornel_playback::Arriving;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::dispatch::lock;
@@ -506,9 +507,10 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
         copy.source_item_id,
         copy.revision
     );
-    let mut writer = File::options()
+    let mut writer = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&master.part)
+        .await
         .map_err(|error| CutOff::Gone(error.to_string()))?;
     let mut brought = false;
     let mut failing: Option<Instant> = None;
@@ -538,12 +540,10 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
             }
         }
     }
-    let synced = tokio::task::spawn_blocking(move || writer.sync_all()).await;
-    match synced {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(CutOff::Gone(error.to_string())),
-        Err(error) => Err(CutOff::Gone(error.to_string())),
-    }
+    writer
+        .sync_all()
+        .await
+        .map_err(|error| CutOff::Gone(error.to_string()))
 }
 
 /// Brings `range` of a master, or leaves it for what a reader wants more. How
@@ -552,7 +552,7 @@ async fn fetch_range(
     master: &Master,
     path: &str,
     range: Range<u64>,
-    writer: &mut File,
+    writer: &mut tokio::fs::File,
 ) -> (u64, Result<(), Failed>) {
     let asked = master.through.get_media_range(path, range).await;
     let mut media = match asked {
@@ -585,7 +585,7 @@ fn range_failed(error: ritornel_client::Error, in_order: bool) -> Failed {
 async fn write_range(
     master: &Master,
     body: &mut ritornel_client::Ranged,
-    writer: &mut File,
+    writer: &mut tokio::fs::File,
 ) -> (u64, Result<bool, Failed>) {
     let size = master.copy.size_bytes;
     if body.total() != size {
@@ -600,7 +600,7 @@ async fn write_range(
     let in_order = body.is_whole();
     let actual = body.range();
     let (mut at, end) = (actual.start, actual.end);
-    let written = writer.seek(SeekFrom::Start(at));
+    let written = writer.seek(SeekFrom::Start(at)).await;
     if let Err(error) = written {
         return (0, Err(Failed::Refused(error.to_string())));
     }
@@ -630,7 +630,7 @@ async fn write_range(
             let why = "the hub sent more of a master than it was asked for".to_owned();
             return (arrived_bytes, Err(Failed::Refused(why)));
         }
-        if let Err(error) = writer.write_all(&chunk) {
+        if let Err(error) = writer.write_all(&chunk).await {
             return (arrived_bytes, Err(Failed::Refused(error.to_string())));
         }
         if to < end {
@@ -722,6 +722,7 @@ mod tests {
     use super::*;
     use crate::testing::Scratch;
     use crate::uplink::wait_tests::uplink;
+    use std::io::Write;
 
     const TRACK: Id = Id::from_bytes([7; 16]);
 
@@ -993,7 +994,7 @@ mod tests {
             };
             let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
             let (part, file) = partial(&kept).unwrap();
-            let mut writer = file.try_clone().unwrap();
+            let writer = file.try_clone().unwrap();
             let arriving = Arc::new(Arriving::new(file, 4, 1).unwrap());
             let master = Master {
                 copy,
@@ -1024,6 +1025,7 @@ mod tests {
                     .get_range("/v1/audio", &ritornel_client::Credential::new("test"), 0..4)
                     .await
                     .unwrap();
+                let mut writer = tokio::fs::File::from_std(writer);
                 write_range(&master, &mut ranged, &mut writer).await
             };
             let ((bytes, result), ()) = tokio::join!(client, server);
