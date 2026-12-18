@@ -666,7 +666,25 @@ pub(crate) fn squared(image: image::DynamicImage, down: f32) -> image::DynamicIm
 }
 
 /// Where a picture is cut square for its tile (`squared`).
-const TILE_DOWN: f32 = 0.3;
+pub(crate) const TILE_DOWN: f32 = 0.3;
+
+/// Fetches cover bytes for a square slot `px` pixels wide, re-fetching at a
+/// larger bucket when the cover is non-square and would be cropped short.
+pub(crate) async fn fetch_square_bytes(
+    http: &crate::net::ArtHttp,
+    sizes: &[u32],
+    art: Id,
+    px: u32,
+) -> Result<Vec<u8>, NoArt> {
+    let bucket = crate::net::bucket_in(sizes, px);
+    let mut bytes = http.get(art, bucket).await?;
+    if let Some(larger) = sharper(&bytes, px, bucket, sizes)
+        && let Ok(again) = http.get(art, larger).await
+    {
+        bytes = again;
+    }
+    Ok(bytes)
+}
 
 /// The size to ask for again when a picture fetched at `bucket`, `jpeg`, is
 /// not square and so too short once cut square for a slot `px` pixels: the
@@ -698,13 +716,7 @@ pub(crate) async fn fetch_square(
     art: Id,
     px: u32,
 ) -> Result<(RenderImage, Rgba, usize), NoArt> {
-    let bucket = crate::net::bucket_in(sizes, px);
-    let mut bytes = http.get(art, bucket).await?;
-    if let Some(larger) = sharper(&bytes, px, bucket, sizes)
-        && let Ok(again) = http.get(art, larger).await
-    {
-        bytes = again;
-    }
+    let bytes = fetch_square_bytes(http, sizes, art, px).await?;
     decode(move || decode_cover(&bytes, px))
         .await
         .ok_or(NoArt::Missing)

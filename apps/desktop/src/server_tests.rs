@@ -312,13 +312,27 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
     cx.executor().allow_parking();
     let rig = must(RealServerRig::new(), "real server rig setup");
     let music_root = rig.root.join("music");
-    must(copy_fixture_album(&music_root), "copy audio fixtures");
+    let album_dir = must(copy_fixture_album(&music_root), "copy audio fixtures");
+    let mut cover_img = image::RgbImage::from_pixel(128, 128, image::Rgb([40, 140, 210]));
+    cover_img.put_pixel(64, 64, image::Rgb([220, 180, 50]));
+    let mut cover_bytes = Vec::new();
+    must(
+        cover_img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut cover_bytes,
+            90,
+        )),
+        "encode cover jpeg",
+    );
+    must(
+        std::fs::write(album_dir.join("cover.jpg"), &cover_bytes),
+        "write cover.jpg fixture",
+    );
 
     let link = rig.link(cx);
     let model = cx.update(|cx| crate::settings::new_model(link.clone(), true, cx));
     let notices = cx.new(|_| Notices::default());
     let player = cx.new(|cx| Player::new(&link, notices, cx));
-    let wall = cx.new(|cx| Wall::new(link.clone(), player, 1., cx));
+    let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
 
     wait_until(
         cx,
@@ -378,6 +392,91 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
     );
     let missing_art = rt().block_on(net.art.get(Id::from_bytes([0xAB; 16]), 256));
     assert_eq!(missing_art, Err(NoArt::Missing));
+
+    // Fetch the scanned album's real image_id and exercise DockIcon's full
+    // async HTTP fetch, render, pause retention, restore, and mid-fetch cancel.
+    let art_id = must_some(
+        rt().block_on(async {
+            let list = net
+                .client
+                .call::<ritornel_contract::methods::AlbumsList>(
+                    &ritornel_contract::ListParams::default(),
+                )
+                .await
+                .ok()?;
+            list.items.into_iter().find_map(|r| r.image_id)
+        }),
+        "scanned Tin Weather release carries cover.jpg image_id",
+    );
+    let icon_events = Rc::new(std::cell::RefCell::new(Vec::<Option<(u32, u32)>>::new()));
+    let seen_icons = Rc::clone(&icon_events);
+    cx.update(|cx| {
+        crate::dock::observe_icon_with(
+            &link,
+            &player,
+            move |pixels| {
+                seen_icons
+                    .borrow_mut()
+                    .push(pixels.map(|p| (p.width, p.height)));
+            },
+            cx,
+        );
+    });
+    let emit_cover_state = |rev: u64, status: &str, cx: &mut gpui::TestAppContext| {
+        let state: ritornel_contract::PlaybackState = serde_json::from_value(serde_json::json!({
+            "revision": rev,
+            "status": status,
+            "positionMs": 0,
+            "durationMs": 180_000,
+            "volume": 1.0,
+            "muted": false,
+            "shuffle": false,
+            "repeat": "off",
+            "queueRevision": 1,
+            "queueLength": 1,
+            "entryId": ritornel_contract::QueueEntryId::from(Id::from_bytes([0x41; 16])),
+            "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2},
+            "track": {
+                "trackId": ritornel_contract::TrackId::from(Id::from_bytes([0x42; 16])),
+                "recordingId": ritornel_contract::RecordingId::from(Id::from_bytes([0x43; 16])),
+                "title": "Cover Test",
+                "artist": "Tin Weather",
+                "album": "Tin Weather",
+                "imageId": art_id,
+                "loved": false
+            }
+        }))
+        .unwrap_or_else(|err| unreachable!("valid playback state: {err}"));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                ritornel_contract::PlaybackEvent {
+                    player_id: None,
+                    state,
+                },
+            ))));
+        });
+        cx.run_until_parked();
+    };
+    emit_cover_state(100, "playing", cx);
+    assert!(icon_events.borrow().is_empty());
+    cx.update(|cx| crate::remember::set_dock_cover(true, cx));
+    wait_until(
+        cx,
+        "Dock cover fetched and rendered from real server",
+        |_| icon_events.borrow().as_slice() == [Some((512, 512))],
+    );
+    emit_cover_state(101, "paused", cx);
+    assert_eq!(icon_events.borrow().as_slice(), [Some((512, 512))]);
+    cx.update(|cx| crate::remember::set_dock_cover(false, cx));
+    cx.run_until_parked();
+    assert_eq!(icon_events.borrow().as_slice(), [Some((512, 512)), None]);
+    // Enable and immediately disable before async fetch completes: no stale cover applied.
+    cx.update(|cx| {
+        crate::remember::set_dock_cover(true, cx);
+        crate::remember::set_dock_cover(false, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(icon_events.borrow().as_slice(), [Some((512, 512)), None]);
 
     drop(net);
     futures::executor::block_on(link.read_with(cx, |link, _| link.stop_started()));

@@ -2,7 +2,9 @@
 //! on the server, and the main window follows a change at once
 //! (`remember::Looks`).
 
-use gpui::{App, InteractiveElement, IntoElement, ParentElement, Styled, div};
+use gpui::{
+    App, InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder,
+};
 
 use super::controls::{boxed, group, grow, heading, pop_up, row, sub_wraps, switch_row};
 use crate::places::VolumeControl;
@@ -11,6 +13,7 @@ use crate::remember;
 pub(super) fn render(active: bool, cx: &App) -> impl IntoElement {
     let looks = remember::looks(cx);
     let letters = looks.letters;
+    let dock_cover = looks.dock_cover;
     div()
         .id("appearance")
         .flex()
@@ -58,4 +61,20 @@ pub(super) fn render(active: bool, cx: &App) -> impl IntoElement {
                     },
                 )),
         ])))
+        .when(crate::platform::HAS_DOCK, |page| {
+            page.child(
+                group(false)
+                    .child(heading("Dock"))
+                    .child(boxed(vec![switch_row(
+                        "dock-cover",
+                        grow()
+                            .child("Album cover as icon")
+                            .child(sub_wraps("While a song plays or is paused.")),
+                        dock_cover,
+                        true,
+                        active,
+                        move |_, _, cx| remember::set_dock_cover(!dock_cover, cx),
+                    )])),
+            )
+        })
 }
