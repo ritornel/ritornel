@@ -314,8 +314,10 @@ async fn restore_hold_stays_when_import_window_ends_before_unsent_play() {
     hub.switch(0x63, true).await;
     set_zone(&hub.core, &hub.cli);
     // Simulate a restored hub whose system clock lags an hour behind the backup
-    // and its unsent play: the full import reads [0, now_s), which matches
-    // Last.fm's count for that span but stops before the play's second.
+    // and its unsent play by placing both ahead of `SystemTime::now()` (which
+    // `LastfmSource` uses as its read upper bound): the full import reads
+    // [0, now_s), matching Last.fm's count for that span while stopping before
+    // the play's second.
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

@@ -6841,12 +6841,12 @@ fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_re
 
 const HOUR: i64 = 60 * MINUTE;
 
-/// What an import that began at `began_ms` and read a fortnight whole shows.
 const FULL_READ: ritornel_source::Span = ritornel_source::Span {
     from_ms: 0,
     to_ms: i64::MAX,
 };
 
+/// What an import that began at `began_ms` and read a fortnight whole shows.
 fn fortnight(began_ms: i64) -> Option<ritornel_source::Span> {
     Some(ritornel_source::Span {
         from_ms: began_ms - 14 * 24 * HOUR,
@@ -8571,6 +8571,89 @@ fn release_hold_checks_refreshed_pending_second_and_allows_expired_pending_rows(
             to_ms: backup_ms + HOUR,
         };
         assert!(h.release_hold(account, incremental).unwrap());
+        assert!(h.held_for_import(account).unwrap().is_none());
+    }
+
+    // 3. Playing music on the restored hub while the first import runs does not
+    // block hold release when the import already covered up through the backup.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let backup_ms = T0 + HOUR;
+        hold(&at, backup_ms);
+        let opened_ms = backup_ms + HOUR;
+        at.clock.set(opened_ms);
+        assert!(h.opened_restored(Some(account)).unwrap().is_some());
+
+        // Import starts at `opened_ms` (read ends at `opened_ms`). While it runs,
+        // the listener plays a track at `opened_ms + 30s` and planning queues it.
+        let play_ms = opened_ms + 30_000;
+        at.clock.set(play_ms + MINUTE);
+        let rec = at.listen(0x95, 0, play_ms, 120_000);
+        at.send(&rec, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, opened_ms).unwrap(), 1);
+
+        // Import finishes at `opened_ms + 5m` with `read = [0, opened_ms)`.
+        at.clock.set(opened_ms + 5 * MINUTE);
+        assert!(
+            h.release_hold(
+                account,
+                Span {
+                    from_ms: 0,
+                    to_ms: opened_ms,
+                },
+            )
+            .unwrap()
+        );
+        assert!(h.held_for_import(account).unwrap().is_none());
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("pending".to_owned(), 1)]
+        );
+    }
+
+    // 4. An interrupted first restore sync 2 days after the backup leaves an
+    // unplanned `server_wall` play and a pending delivery from `backup - 12.5d`
+    // older than `SEND_WITHIN_MS` at retry time; the next incremental 14-day
+    // sync still releases the hold instead of wedging.
+    {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let day = 24 * HOUR;
+        let backup_ms = T0 + 15 * day;
+        let aged_ms = backup_ms - 12 * day - 12 * HOUR;
+
+        at.clock.set(aged_ms + MINUTE);
+        let pending_rec = at.listen(0x96, 0, aged_ms, 120_000);
+        at.send(&pending_rec, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, aged_ms - MINUTE).unwrap(), 1);
+
+        let wall_rec = at.listen(0x97, 1, aged_ms + MINUTE, 120_000);
+        at.library
+            .history()
+            .ingest(Observations::Listen {
+                record: &wall_rec,
+                stamps: SendStamps {
+                    sent_at_ms: aged_ms + 2 * MINUTE,
+                    sent_mono_ms: 0,
+                    sent_boot: Id::from_bytes([0xef; 16]),
+                },
+            })
+            .unwrap();
+        hold(&at, backup_ms);
+
+        // Restored 2 days later; a retry incremental sync reads [backup - 12d, backup + 2d + 6h),
+        // starting after `aged_ms` (which is now 14.75 days old and unscrobbleable).
+        let retry_now = backup_ms + 2 * day + 6 * HOUR;
+        at.clock.set(retry_now);
+        assert!(h.opened_restored(Some(account)).unwrap().is_some());
+        let retry_incremental = Span {
+            from_ms: backup_ms - 12 * day,
+            to_ms: retry_now,
+        };
+        assert!(h.release_hold(account, retry_incremental).unwrap());
         assert!(h.held_for_import(account).unwrap().is_none());
     }
 }

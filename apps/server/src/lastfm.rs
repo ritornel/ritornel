@@ -1423,18 +1423,10 @@ mod enabled {
                                     library.history().held_for_import(account)
                                 });
                                 if let Some(Ok(Some(_))) = held {
-                                    if synced.as_counted {
-                                        warn!(
-                                            "Last.fm import read no time span: \
-                                             scrobbling stays held until an import covers the \
-                                             restore window"
-                                        );
-                                    } else {
-                                        warn!(
-                                            "Last.fm's listing did not match its scrobble count: \
-                                             scrobbling stays held until an import matches it"
-                                        );
-                                    }
+                                    warn!(
+                                        "Last.fm's listing did not match its scrobble count: \
+                                         scrobbling stays held until an import matches it"
+                                    );
                                 }
                                 None
                             };

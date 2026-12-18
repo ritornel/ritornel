@@ -2295,10 +2295,7 @@ pub(crate) fn reconcile_late_listens(
 
 /// Whether half-open import span `read` covers every whole second in `[lo_s, hi_s]`.
 fn covers_seconds(read: Span, lo_s: i64, hi_s: i64) -> bool {
-    read.from_ms < read.to_ms
-        && lo_s <= hi_s
-        && read.from_ms <= lo_s.saturating_mul(1000)
-        && hi_s.saturating_mul(1000) < read.to_ms
+    read.from_ms <= lo_s.saturating_mul(1000) && hi_s.saturating_mul(1000) < read.to_ms
 }
 
 /// Every pending delivery of a counted, non-excluded play on `endpoint` with no
@@ -2342,8 +2339,9 @@ fn pending_restore_rows(
     )?)
 }
 
-/// Whether `read` covered the backup's second, the scrobble-eligible lower
-/// bound, and every non-expired unsent play being reconciled for this restore.
+/// Whether `read` covered the scrobble-eligible window (`now_ms - SEND_WITHIN_MS`)
+/// through the backup's second and every scrobble-eligible unsent play not
+/// recorded after the restore opened.
 fn read_covers_restore(
     held: Held,
     waiting: &[PendingRestoreRow],
@@ -2352,25 +2350,28 @@ fn read_covers_restore(
     now_ms: i64,
 ) -> bool {
     let backup_s = held.taken_at_ms.div_euclid(1000);
-    let min_from_ms = now_ms.saturating_sub(SEND_WITHIN_MS).max(0);
+    let eligible_from_ms = now_ms.saturating_sub(SEND_WITHIN_MS);
     if read.from_ms >= read.to_ms
-        || read.from_ms > min_from_ms
+        || read.from_ms > eligible_from_ms.max(0)
         || backup_s.saturating_mul(1000) >= read.to_ms
     {
         return false;
     }
-    let held_cutoff = held.taken_at_ms.min(now_ms).saturating_sub(SEND_WITHIN_MS);
+    let post_restore = |at_ms: i64| {
+        held.since_ms
+            .is_some_and(|since| at_ms >= since && at_ms <= now_ms)
+    };
+    let needs_coverage = |at_ms: i64| at_ms >= eligible_from_ms && !post_restore(at_ms);
     for row in waiting {
-        if row.sent_at_s.saturating_mul(1000) >= held_cutoff
-            && !covers_seconds(read, row.sent_at_s, row.sent_at_s)
-        {
+        let queued_ms = row.sent_at_s.saturating_mul(1000);
+        if needs_coverage(queued_ms) && !covers_seconds(read, row.sent_at_s, row.sent_at_s) {
             return false;
         }
         if row.can_refresh
             && let Some(event_at_ms) = row.event_at_ms
             && row.current_artist.is_some()
             && row.current_title.is_some()
-            && event_at_ms >= held_cutoff
+            && needs_coverage(event_at_ms)
         {
             let second = event_at_ms.div_euclid(1000);
             if !covers_seconds(read, second, second) {
@@ -2379,6 +2380,9 @@ fn read_covers_restore(
         }
     }
     for listen in unplanned {
+        if !needs_coverage(listen.at_ms) {
+            continue;
+        }
         let second = listen.at_ms.div_euclid(1000);
         let tolerance_s = restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
         if !covers_seconds(
@@ -2390,6 +2394,63 @@ fn read_covers_restore(
         }
     }
     true
+}
+
+struct RestoreCandidates {
+    held: Held,
+    endpoint: i64,
+    listener: i64,
+    waiting: Vec<PendingRestoreRow>,
+    unplanned: Vec<UnplannedListen>,
+}
+
+/// Loads `account`'s restore hold and unsent plays, returning `None` (without
+/// mutating anything) if the account is not held or if `read` does not cover
+/// the required restore window.
+fn restore_candidates(
+    connection: &Connection,
+    account: Id,
+    read: Span,
+    now_ms: i64,
+) -> Result<Option<(HistorySnapshotToken, RestoreCandidates)>, Error> {
+    let Some(held) = held_of(connection, account)? else {
+        return Ok(None);
+    };
+    // Never reconcile against plays a rebuild has half derived:
+    // the hold stays until it can.
+    let whole = HistorySnapshotToken::take(connection)?;
+    let (endpoint, listener) = endpoint_of(connection, account)?;
+    let waiting = pending_restore_rows(connection, endpoint)?;
+    let unplanned = unplanned_listens(
+        connection,
+        &whole,
+        endpoint,
+        listener,
+        held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
+        ScrobbleClockScope::OrWall,
+    )?;
+    if !read_covers_restore(held, &waiting, &unplanned, read, now_ms) {
+        tracing::warn!(
+            from_ms = read.from_ms,
+            to_ms = read.to_ms,
+            taken_at_ms = held.taken_at_ms,
+            waiting = waiting.len(),
+            unplanned = unplanned.len(),
+            "Last.fm import span did not cover the restore window or unsent plays: \
+             scrobbling stays held"
+        );
+        return Ok(None);
+    }
+    Ok(Some((
+        whole,
+        RestoreCandidates {
+            held,
+            endpoint,
+            listener,
+            waiting,
+            unplanned,
+        },
+    )))
 }
 
 impl crate::History<'_> {
@@ -2497,35 +2558,7 @@ impl crate::History<'_> {
         }
         let now_ms = self.clock_now_ms();
         let can_release = self.read_snapshot(move |connection| {
-            let Some(held) = held_of(connection, account)? else {
-                return Ok(false);
-            };
-            // Never reconcile against plays a rebuild has half derived:
-            // the hold stays until it can.
-            let whole = HistorySnapshotToken::take(connection)?;
-            let (endpoint, listener) = endpoint_of(connection, account)?;
-            let waiting = pending_restore_rows(connection, endpoint)?;
-            let unplanned = unplanned_listens(
-                connection,
-                &whole,
-                endpoint,
-                listener,
-                held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                ScrobbleClockScope::OrWall,
-            )?;
-            let covered = read_covers_restore(held, &waiting, &unplanned, read, now_ms);
-            if !covered {
-                tracing::warn!(
-                    from_ms = read.from_ms,
-                    to_ms = read.to_ms,
-                    taken_at_ms = held.taken_at_ms,
-                    waiting = waiting.len(),
-                    unplanned = unplanned.len(),
-                    "Last.fm import span did not cover the restore window or unsent plays: \
-                     scrobbling stays held"
-                );
-            }
-            Ok(covered)
+            Ok(restore_candidates(connection, account, read, now_ms)?.is_some())
         })?;
         if !can_release {
             return Ok(false);
@@ -2539,35 +2572,20 @@ impl crate::History<'_> {
             .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| {
-                // Never reconcile against plays a rebuild has half derived:
-                // the hold stays until it can.
-                let whole = HistorySnapshotToken::take(write.connection())?;
                 let connection = write.connection();
-                let Some(held) = held_of(connection, account)? else {
+                let Some((
+                    whole,
+                    RestoreCandidates {
+                        held,
+                        endpoint,
+                        listener,
+                        waiting,
+                        unplanned,
+                    },
+                )) = restore_candidates(connection, account, read, write.now_ms())?
+                else {
                     return Ok("0".to_owned());
                 };
-                let (endpoint, listener) = endpoint_of(connection, account)?;
-                let waiting = pending_restore_rows(connection, endpoint)?;
-                let unplanned = unplanned_listens(
-                    connection,
-                    &whole,
-                    endpoint,
-                    listener,
-                    held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                    ScrobbleClockScope::OrWall,
-                )?;
-                if !read_covers_restore(held, &waiting, &unplanned, read, write.now_ms()) {
-                    tracing::warn!(
-                        from_ms = read.from_ms,
-                        to_ms = read.to_ms,
-                        taken_at_ms = held.taken_at_ms,
-                        waiting = waiting.len(),
-                        unplanned = unplanned.len(),
-                        "Last.fm import span did not cover the restore window or unsent plays: \
-                         scrobbling stays held"
-                    );
-                    return Ok("0".to_owned());
-                }
                 unmark_restored(connection, endpoint, write.now_ms(), write.rev())?;
 
                 // The delivery each play was matched by: one play takes one
