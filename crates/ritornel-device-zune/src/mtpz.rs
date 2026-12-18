@@ -22,7 +22,7 @@ use std::path::Path;
 #[cfg(any(test, feature = "bundled-mtpz-keys"))]
 use std::sync::OnceLock;
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Block};
 use num_bigint::BigUint;
 use ritornel_device::{DeviceError, Result};

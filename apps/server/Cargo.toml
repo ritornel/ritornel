@@ -80,7 +80,7 @@ futures-util = { version = "0.3.34", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws", "matched-path"] }
 # Holds a master kept in a satellite's cache to what was pulled. It is
 # already in the lock file, under the engine.
-blake3 = "=1.8.7"
+blake3 = "=1.8.9"
 # Parses the command line. The help it prints and the messages for a wrong
 # command line are this program's own, so clap's colours, suggestions and
 # usage lines are left out. `help` is what gives it a --help flag at all, and
@@ -120,7 +120,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # standard library cannot list a machine's addresses.
 if-addrs = "0.15.0"
 # LAN discovery and renderer control. Plain HTTP goes directly to the device.
-mdns-sd = { version = "0.22", default-features = false, features = ["async"], optional = true }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"], optional = true }
 socket2 = "0.6.5"
 roxmltree = { version = "0.21.2", default-features = false, features = ["std"], optional = true }
 url = "2.5.9"
@@ -155,7 +155,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The kernel's word that something was mounted or unmounted.
 rustix = { version = "1.1.6", features = ["event"] }
-zbus = { version = "=6.3.0", default-features = false, features = ["tokio", "service"], optional = true }
+zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "service"], optional = true }
 
 [dev-dependencies]
 ritornel-diff = { path = "../../crates/ritornel-diff" }
@@ -185,7 +185,7 @@ rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled
 # The MPRIS tests' bus: the player and a bus that stops reading, as two
 # ends of one socket.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "=6.3.0", default-features = false, features = ["tokio", "service", "p2p"] }
+zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "service", "p2p"] }
 
 [lints]
 workspace = true

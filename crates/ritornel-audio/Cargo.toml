@@ -15,7 +15,7 @@ opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap
 # Resampling a track to the output's rate, with the fixed-ratio FFT
 # resampler ("Audio pipeline" in docs/internals/playback.md). Pinned exactly:
 # three major versions came out in four months.
-rubato = "=5.1.0"
+rubato = "=5.1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 symphonia = { workspace = true, features = ["all", "opt-simd"] }
 

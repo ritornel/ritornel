@@ -19,7 +19,7 @@ clap = { version = "4.6.7", default-features = false, features = ["std", "derive
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 serde = "1.0.229"
 # Reads the time each Spotify stream ended, and prints its day.
-jiff = { version = "=0.2.43", default-features = false, features = ["std"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 # Reads the zip file Spotify sends where it is, without unpacking it. Only
 # what its history files use: deflate, with the Rust zlib.
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

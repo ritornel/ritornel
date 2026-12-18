@@ -57,7 +57,7 @@ impl Group {
             Count if quick => vec![Plays(10), Plays(50), Plays(100)],
             Count => [2, 5, 10, 25, 50, 100, 250, 500, 1000].map(Plays).to_vec(),
             Period if quick => {
-                let now = jiff::Zoned::now();
+                let now = ZonedDateTime::now();
                 let year = now.year() as u16;
                 vec![
                     During(year, Some(now.month() as u8)),
@@ -69,7 +69,7 @@ impl Group {
                 .chain((1..=12).map(|m| During(y, Some(m))))
                 .collect(),
             Year if quick => {
-                let first = jiff::Zoned::now().year() as u16 / 10 * 10;
+                let first = ZonedDateTime::now().year() as u16 / 10 * 10;
                 [first, first - 10, first - 20]
                     .map(|n| Released(n, n + 9))
                     .to_vec()
@@ -114,7 +114,7 @@ impl Group {
 
 impl Wall {
     pub(in crate::wall) fn prepare_filters(&mut self) {
-        let now = jiff::Zoned::now().year() as u16;
+        let now = ZonedDateTime::now().year() as u16;
         self.panel.year = match self.rules.choice(Period) {
             Some(During(y, _)) => y,
             _ => now,
@@ -312,7 +312,7 @@ impl Wall {
 
     fn browse_dates(&mut self, g: Group, forward: bool, cx: &mut Context<Self>) {
         let (number, step, max) = if g == Period {
-            (&mut self.panel.year, 1, jiff::Zoned::now().year() as u16)
+            (&mut self.panel.year, 1, ZonedDateTime::now().year() as u16)
         } else {
             (&mut self.panel.decade, 10, 9990)
         };
@@ -575,7 +575,7 @@ impl Wall {
                     Period => (
                         p.year.to_string(),
                         p.year > 1000,
-                        p.year < jiff::Zoned::now().year() as u16,
+                        p.year < ZonedDateTime::now().year() as u16,
                     ),
                     Year => (format!("{}s", p.decade), p.decade > 1000, p.decade < 9990),
                     _ => (

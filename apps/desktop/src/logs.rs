@@ -112,7 +112,7 @@ pub(crate) fn init(flag: Option<&Path>) {
         let stamp = Timestamp::now();
         // A panic can interrupt the logger itself. Append independently.
         if let Some(dir) = &dir
-            && let Ok(mut file) = open_log(dir, stamp.to_zoned(TimeZone::UTC).date())
+            && let Ok(mut file) = open_log(dir, stamp.to_zoned_datetime(TimeZone::UTC).date())
         {
             let record = line(
                 stamp,
@@ -144,7 +144,7 @@ pub(crate) fn event(level: &'static str, message: &'static str, fields: Value) {
     let record = line(stamp, level, message, fields);
     if let Some(log) = log.as_mut()
         && log
-            .write(stamp.to_zoned(TimeZone::UTC).date(), &record)
+            .write(stamp.to_zoned_datetime(TimeZone::UTC).date(), &record)
             .is_ok()
     {
         return;
@@ -238,7 +238,7 @@ mod tests {
         }
         let mut write = |stamp: Timestamp| {
             let record = line(stamp, "warn", "first\nsecond", json!({"count": 2}));
-            log.write(stamp.to_zoned(TimeZone::UTC).date(), &record)
+            log.write(stamp.to_zoned_datetime(TimeZone::UTC).date(), &record)
         };
         write("2026-01-15T23:59:59Z".parse()?)?;
         assert!(!scratch.path().join("desktop.2026-01-01.jsonl").exists());
