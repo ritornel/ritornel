@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn select_keyboard_open_choose_cancel_and_clamping_with_drawn_menu(
+    fn select_opens_drawn_menu_at_bounds_supports_keyboard_and_clamps(
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, VisualContext as _};
@@ -736,7 +736,7 @@ mod tests {
                 let chosen = self.chosen;
                 let label = LABELS.get(chosen).copied().unwrap_or("");
                 let select = Select::new("order-select", label, 148.)
-                    .open(self.open)
+                    .expanded(self.open)
                     .on_open(
                         cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
                             host.open = true;
@@ -750,10 +750,12 @@ mod tests {
                                     checked: i == host.chosen,
                                 })
                                 .collect();
-                            let at = menu_anchor(*bounds, window.viewport_size(), true);
+                            let checked = crate::menu::checked_action(&items);
+                            let at =
+                                menu_anchor(*bounds, window.viewport_size(), checked.is_some());
                             let handle = window.window_handle();
                             cx.spawn(async move |host, cx| {
-                                let picked = pop_up(handle, items, Some(chosen), at, cx).await;
+                                let picked = pop_up(handle, items, checked, at, cx).await;
                                 let _ = host.update(cx, |host, cx| {
                                     host.open = false;
                                     if let Some(index) = picked {

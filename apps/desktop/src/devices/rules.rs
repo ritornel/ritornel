@@ -778,7 +778,7 @@ impl DevicesPage {
             },
             244.,
         )
-        .open(menu::is_open("device-format", cx))
+        .expanded(menu::is_open("device-format", cx))
         .disabled(!may_change)
         .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
             page.open_formats(*bounds, window, cx);
@@ -789,44 +789,46 @@ impl DevicesPage {
             sizes.push(cover);
         }
         let embedded_art = detail.capabilities.embedded_cover;
-        let covers = Select::new("device-covers", words::cover(cover, embedded_art), 172.)
-            .open(menu::is_open("device-covers", cx))
-            .disabled(!may_change)
-            .on_open(
-                cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
-                    let entries = setting_entries(
-                        &page.devices,
-                        &sizes,
-                        Some(cover),
-                        true,
-                        |size| words::cover(size, embedded_art),
-                        |d, v, cx| {
-                            d.set(
-                                cx,
-                                |s| s.cover_px = v,
-                                |p| p.cover_px = Patch::from_option(v),
-                            )
-                        },
-                    );
-                    menu::select("device-covers", entries, *bounds, window, cx);
-                }),
-            );
-        let fulls = Select::new("device-full", words::when_full(full), 146.)
-            .open(menu::is_open("device-full", cx))
-            .disabled(!may_change)
-            .on_open(
-                cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
-                    let entries = setting_entries(
-                        &page.devices,
-                        &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
-                        Some(full),
-                        true,
-                        |one| words::when_full(one).to_owned(),
-                        |d, v, cx| d.set(cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
-                    );
-                    menu::select("device-full", entries, *bounds, window, cx);
-                }),
-            );
+        let covers = menu::select_button(
+            "device-covers",
+            words::cover(cover, embedded_art),
+            172.,
+            may_change,
+            move |page, _| {
+                setting_entries(
+                    &page.devices,
+                    &sizes,
+                    Some(cover),
+                    true,
+                    |size| words::cover(size, embedded_art),
+                    |d, v, cx| {
+                        d.set(
+                            cx,
+                            |s| s.cover_px = v,
+                            |p| p.cover_px = Patch::from_option(v),
+                        )
+                    },
+                )
+            },
+            cx,
+        );
+        let fulls = menu::select_button(
+            "device-full",
+            words::when_full(full),
+            146.,
+            may_change,
+            move |page, _| {
+                setting_entries(
+                    &page.devices,
+                    &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
+                    Some(full),
+                    true,
+                    |one| words::when_full(one).to_owned(),
+                    |d, v, cx| d.set(cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
+                )
+            },
+            cx,
+        );
         let reserve = self.room_choice(
             Typing::Reserve,
             settings.reserve_bytes,
@@ -847,41 +849,39 @@ impl DevicesPage {
         });
         // A folder that is always here is synced as the library changes.
         let on_change = settings.on_library_change.map(|now| {
-            Select::new("device-on-change", words::on_library_change(now), 112.)
-                .open(menu::is_open("device-on-change", cx))
-                .disabled(!may_change)
-                .on_open(
-                    cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
-                        let entries = setting_entries(
-                            &page.devices,
-                            &[DeviceOnLibraryChange::Nothing, DeviceOnLibraryChange::Sync],
-                            Some(now),
-                            true,
-                            |one| words::on_library_change(one).to_owned(),
-                            |d, v, cx| {
-                                d.set(
-                                    cx,
-                                    |s| s.on_library_change = Some(v),
-                                    |p| p.on_library_change = Some(v),
-                                );
-                            },
-                        );
-                        menu::select("device-on-change", entries, *bounds, window, cx);
-                    }),
-                )
+            menu::select_button(
+                "device-on-change",
+                words::on_library_change(now),
+                112.,
+                may_change,
+                move |page, _| {
+                    setting_entries(
+                        &page.devices,
+                        &[DeviceOnLibraryChange::Nothing, DeviceOnLibraryChange::Sync],
+                        Some(now),
+                        true,
+                        |one| words::on_library_change(one).to_owned(),
+                        |d, v, cx| {
+                            d.set(
+                                cx,
+                                |s| s.on_library_change = Some(v),
+                                |p| p.on_library_change = Some(v),
+                            );
+                        },
+                    )
+                },
+                cx,
+            )
         });
         // What a folder is made for sets its format and covers to begin
         // with, so it is chosen beside them.
         let made_for = (detail.device.kind == DeviceKind::Folder).then(|| {
-            Select::new(
+            menu::select_button(
                 "device-purpose",
                 purpose.map_or("Nothing in particular", words::purpose),
                 if purpose.is_some() { 138. } else { 190. },
-            )
-            .open(menu::is_open("device-purpose", cx))
-            .disabled(!may_change)
-            .on_open(
-                cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
+                may_change,
+                move |page, _| {
                     let mut entries = vec![
                         super::menu_note("Also sets format and album art"),
                         Some(Entry::Separator),
@@ -901,8 +901,9 @@ impl DevicesPage {
                             );
                         },
                     ));
-                    menu::select("device-purpose", entries, *bounds, window, cx);
-                }),
+                    entries
+                },
+                cx,
             )
         });
         let mp3 = format.known().is_some_and(words::makes_mp3);
@@ -986,34 +987,33 @@ impl DevicesPage {
         } else {
             "device-limit"
         };
-        div().child(
-            Select::new(id, said(now), 142.)
-                .open(menu::is_open(id, cx))
-                .disabled(!may_change)
-                .on_open(
-                    cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
-                        let mut entries = setting_entries(
-                            &page.devices,
-                            &offered,
-                            Some(now),
-                            true,
-                            said,
-                            move |d, v, cx| d.set_room_bound(typing == Typing::Reserve, v, cx),
-                        );
-                        entries.push(Some(Entry::Separator));
-                        let this = cx.entity().downgrade();
-                        entries.push(choice("Other…", false, move |window, cx| {
-                            let text = now.map_or_else(String::new, |bytes| {
-                                (bytes as f64 / GB as f64).to_string()
-                            });
-                            let _ = this.update(cx, |page, cx| {
-                                page.type_into(typing, text, window, cx);
-                            });
-                        }));
-                        menu::select(id, entries, *bounds, window, cx);
-                    }),
-                ),
-        )
+        div().child(menu::select_button(
+            id,
+            said(now),
+            142.,
+            may_change,
+            move |page, cx| {
+                let mut entries = setting_entries(
+                    &page.devices,
+                    &offered,
+                    Some(now),
+                    true,
+                    said,
+                    move |d, v, cx| d.set_room_bound(typing == Typing::Reserve, v, cx),
+                );
+                entries.push(Some(Entry::Separator));
+                let this = cx.entity().downgrade();
+                entries.push(choice("Other…", false, move |window, cx| {
+                    let text = now
+                        .map_or_else(String::new, |bytes| (bytes as f64 / GB as f64).to_string());
+                    let _ = this.update(cx, |page, cx| {
+                        page.type_into(typing, text, window, cx);
+                    });
+                }));
+                entries
+            },
+            cx,
+        ))
     }
 
     /// Opens the menu of formats, each with what it would come to: at once

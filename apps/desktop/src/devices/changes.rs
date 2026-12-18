@@ -4,8 +4,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
     DeviceChoice, DeviceConflict, DeviceConflictSide, DeviceCounts, DeviceDetail, DeviceGroupBy,
@@ -411,21 +411,23 @@ impl DevicesPage {
         on_pick: fn(&mut Devices, DeviceGroupBy, &mut Context<Devices>),
         cx: &Context<Self>,
     ) -> Select {
-        Select::new(id, words::group_by(by), 116.)
-            .open(menu::is_open(id, cx))
-            .on_open(
-                cx.listener(move |page, bounds: &Bounds<Pixels>, window, cx| {
-                    let entries = super::setting_entries(
-                        &page.devices,
-                        &GROUPS,
-                        Some(by),
-                        true,
-                        |one| words::group_by(one).to_owned(),
-                        on_pick,
-                    );
-                    menu::select(id, entries, *bounds, window, cx);
-                }),
-            )
+        menu::select_button(
+            id,
+            words::group_by(by),
+            116.,
+            true,
+            move |page, _| {
+                super::setting_entries(
+                    &page.devices,
+                    &GROUPS,
+                    Some(by),
+                    true,
+                    |one| words::group_by(one).to_owned(),
+                    on_pick,
+                )
+            },
+            cx,
+        )
     }
 
     /// A track's row. Within an open group, `within` says whether the

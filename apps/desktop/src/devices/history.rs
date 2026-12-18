@@ -2,7 +2,7 @@
 //! became of sending each to Last.fm, under the settings for importing and
 //! scrobbling its plays.
 
-use gpui::{Bounds, Context, Div, InteractiveElement, ParentElement, Pixels, Styled, div, px};
+use gpui::{Context, Div, InteractiveElement, ParentElement, Styled, div, px};
 use ritornel_contract::{
     DeviceAttentionCode, DeviceDelivery, DeviceDetail, DeviceLogClock, DeviceLogging,
     DeviceNotSent, DevicePlay, DeviceSettings, Patch,
@@ -11,7 +11,6 @@ use ritornel_contract::{
 use super::model::{Devices, Open};
 use super::rows::{self, Row};
 use super::{DevicesPage, label, setting_entries, words};
-use crate::controls::Select;
 use crate::marks::said;
 use crate::menu;
 use crate::settings::words::Clock;
@@ -141,34 +140,30 @@ impl DevicesPage {
                         .items_center()
                         .gap(px(10.))
                         .child(label("Remind to connect"))
-                        .child(
-                            Select::new("device-remind", remind(remind_after), 138.)
-                                .open(menu::is_open("device-remind", cx))
-                                .disabled(!may_change)
-                                .on_open(cx.listener(
-                                    move |page, bounds: &Bounds<Pixels>, window, cx| {
-                                        let entries = setting_entries(
-                                            &page.devices,
-                                            &reminders(remind_after),
-                                            Some(remind_after),
-                                            true,
-                                            remind,
-                                            move |d, days, cx| {
-                                                d.set_on(
-                                                    id,
-                                                    cx,
-                                                    |s| s.remind_after_days = days,
-                                                    |p| {
-                                                        p.remind_after_days =
-                                                            Patch::from_option(days)
-                                                    },
-                                                );
-                                            },
+                        .child(menu::select_button(
+                            "device-remind",
+                            remind(remind_after),
+                            138.,
+                            may_change,
+                            move |page, _| {
+                                setting_entries(
+                                    &page.devices,
+                                    &reminders(remind_after),
+                                    Some(remind_after),
+                                    true,
+                                    remind,
+                                    move |d, days, cx| {
+                                        d.set_on(
+                                            id,
+                                            cx,
+                                            |s| s.remind_after_days = days,
+                                            |p| p.remind_after_days = Patch::from_option(days),
                                         );
-                                        menu::select("device-remind", entries, *bounds, window, cx);
                                     },
-                                )),
-                        ),
+                                )
+                            },
+                            cx,
+                        )),
                 ),
         );
         let scrobble_capable = detail.capabilities.scrobble;

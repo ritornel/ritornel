@@ -54,7 +54,7 @@ pub struct Select {
     id: ElementId,
     label: SharedString,
     width: f32,
-    open: bool,
+    expanded: bool,
     disabled: bool,
     on_open: Option<SelectHandler>,
 }
@@ -65,7 +65,7 @@ impl std::fmt::Debug for Select {
             .field("id", &self.id)
             .field("label", &self.label)
             .field("width", &self.width)
-            .field("open", &self.open)
+            .field("expanded", &self.expanded)
             .field("disabled", &self.disabled)
             .finish_non_exhaustive()
     }
@@ -77,15 +77,15 @@ impl Select {
             id: id.into(),
             label: label.into(),
             width,
-            open: false,
+            expanded: false,
             disabled: false,
             on_open: None,
         }
     }
 
     /// Whether this select's menu is currently open (`aria_expanded`).
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
         self
     }
 
@@ -109,11 +109,11 @@ impl Select {
     /// Builds the configured `Stateful<Div>` for callers that attach a custom
     /// focus handle (such as the UI gallery).
     pub fn into_div(self) -> Stateful<gpui::Div> {
-        let selector = self.id.to_string();
+        let debug_id = self.id.clone();
         let bounds = Rc::new(Cell::new(None));
         let mut control = div()
             .id(self.id)
-            .debug_selector(move || selector.clone())
+            .debug_selector(move || debug_id.to_string())
             .relative()
             .flex()
             .flex_none()
@@ -136,7 +136,7 @@ impl Select {
         } else {
             let captured = Rc::clone(&bounds);
             control = control
-                .keyboard_disclosure(self.label.clone(), self.open, theme::focus_ring())
+                .keyboard_disclosure(self.label.clone(), self.expanded, theme::focus_ring())
                 .hover(theme::hovered_on_fill)
                 .active(theme::pressed)
                 .when_some(self.on_open, move |div, handler| {
@@ -332,7 +332,7 @@ mod tests {
                 .flex_col()
                 .child(
                     Select::new("pop-up", "Recently added", 141.)
-                        .open(self.opened.is_some())
+                        .expanded(self.opened.is_some())
                         .on_open(cx.listener(|host, bounds: &Bounds<Pixels>, _, cx| {
                             host.opened = Some(*bounds);
                             cx.notify();
@@ -371,34 +371,8 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn select_keyboard_open_disabled_blocking_aria_expanded_and_clamping(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::{Element as _, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
-
-        // AccessKit metadata: open reflects aria_expanded; disabled is false.
-        let closed = Select::new("sort", "Title", 120.).open(false).into_div();
-        let mut node = Default::default();
-        closed.write_a11y_info(&mut node);
-        assert_eq!(closed.a11y_role(), Some(A11yRole::Button));
-        assert_eq!(node.label(), Some("Title"));
-        assert_eq!(node.is_expanded(), Some(false));
-
-        let opened = Select::new("sort", "Title", 120.).open(true).into_div();
-        let mut node = Default::default();
-        opened.write_a11y_info(&mut node);
-        assert_eq!(node.is_expanded(), Some(true));
-
-        let locked = Select::new("sort", "Title", 120.)
-            .open(true)
-            .disabled(true)
-            .into_div();
-        let mut node = Default::default();
-        locked.write_a11y_info(&mut node);
-        assert_eq!(node.is_expanded(), Some(false));
-
-        // menu_anchor clamps inside EDGE_MARGIN on both axes.
+    #[test]
+    fn menu_anchor_clamps_within_viewport() {
         let viewport = size(px(860.), px(560.));
         let normal = Bounds::new(point(px(40.), px(100.)), size(px(148.), px(30.)));
         assert_eq!(
@@ -419,13 +393,45 @@ mod tests {
             menu_anchor(negative, viewport, true),
             point(px(EDGE_MARGIN), px(EDGE_MARGIN))
         );
+    }
+
+    #[test]
+    fn select_exposes_a11y_role_label_and_expanded() {
+        use gpui::Element as _;
+
+        let closed = Select::new("sort", "Title", 120.)
+            .expanded(false)
+            .into_div();
+        let mut node = Default::default();
+        closed.write_a11y_info(&mut node);
+        assert_eq!(closed.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Title"));
+        assert_eq!(node.is_expanded(), Some(false));
+
+        let opened = Select::new("sort", "Title", 120.).expanded(true).into_div();
+        let mut node = Default::default();
+        opened.write_a11y_info(&mut node);
+        assert_eq!(node.is_expanded(), Some(true));
+
+        let locked = Select::new("sort", "Title", 120.)
+            .expanded(true)
+            .disabled(true)
+            .into_div();
+        let mut node = Default::default();
+        locked.write_a11y_info(&mut node);
+        assert_eq!(node.is_expanded(), Some(false));
+    }
+
+    #[gpui::test]
+    fn select_keyboard_activation_uses_bounds_while_disabled_blocks_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
         struct SelectHost {
             focus: FocusHandle,
-            open: bool,
-            anchored: Option<Bounds<Pixels>>,
+            anchored: Vec<Bounds<Pixels>>,
             disabled_clicks: usize,
-            picked: &'static str,
         }
 
         impl Render for SelectHost {
@@ -437,37 +443,23 @@ mod tests {
                     .p(px(32.))
                     .flex()
                     .gap(px(12.))
-                    .on_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
-                        if host.open && event.keystroke.key == "escape" {
-                            host.open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if host.open && event.keystroke.key == "down" {
-                            host.picked = "By year";
-                            host.open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                            return;
-                        }
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
                         if crate::handle_tab_navigation(event, None, window, cx) {
                             cx.stop_propagation();
                         }
-                    }))
+                    })
                     .child(
                         Select::new("disabled-select", "Locked", 120.)
                             .disabled(true)
                             .on_open(cx.listener(|host, _, _, _| host.disabled_clicks += 1)),
                     )
                     .child(
-                        Select::new("active-select", self.picked, 140.)
-                            .open(self.open)
-                            .on_open(cx.listener(|host, bounds: &Bounds<Pixels>, _, cx| {
-                                host.open = !host.open;
-                                host.anchored = Some(*bounds);
+                        Select::new("active-select", "By artist", 140.).on_open(cx.listener(
+                            |host, bounds: &Bounds<Pixels>, _, cx| {
+                                host.anchored.push(*bounds);
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
                         Select::new("second-select", "Artist", 120.)
@@ -481,16 +473,13 @@ mod tests {
             window.focus(&focus, cx);
             SelectHost {
                 focus,
-                open: false,
-                anchored: None,
+                anchored: Vec::new(),
                 disabled_clicks: 0,
-                picked: "By artist",
             }
         });
         cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(400.)));
         assert!(cx.refresh().is_ok());
 
-        // Clicking the disabled select does nothing.
         let disabled = cx
             .debug_bounds("disabled-select")
             .unwrap_or_else(|| unreachable!("disabled-select"));
@@ -515,30 +504,21 @@ mod tests {
             cx.run_until_parked();
         };
 
-        // Tab skips disabled-select and lands on active-select; Return opens it anchored
-        // to its measured bounds (never (0, 0)).
+        // Tab skips disabled-select and lands on active-select; Enter and Space both
+        // pass the control's measured bounds (never (0, 0)).
         let active = cx
             .debug_bounds("active-select")
             .unwrap_or_else(|| unreachable!("active-select"));
         press(cx, "tab");
         press(cx, "enter");
-        assert!(host.read_with(cx, |h, _| h.open));
-        assert_eq!(host.read_with(cx, |h, _| h.anchored), Some(active));
+        press(cx, "space");
+        assert_eq!(
+            host.read_with(cx, |h, _| h.anchored.clone()),
+            vec![active, active]
+        );
         assert_ne!(active.origin, point(px(0.), px(0.)));
 
-        // Escape cancels without changing the choice.
-        press(cx, "escape");
-        assert!(!host.read_with(cx, |h, _| h.open));
-        assert_eq!(host.read_with(cx, |h, _| h.picked), "By artist");
-
-        // Space opens again, and choosing updates the label and closes.
-        press(cx, "space");
-        assert!(host.read_with(cx, |h, _| h.open));
-        press(cx, "down");
-        assert!(!host.read_with(cx, |h, _| h.open));
-        assert_eq!(host.read_with(cx, |h, _| h.picked), "By year");
-
-        // Cycling focus visits only the two enabled selects (disabled is never a tab stop).
+        // Focus wraps across only the two enabled selects (disabled is never a tab stop).
         let first = cx.update(|w, cx| w.focused(cx));
         press(cx, "tab");
         let second = cx.update(|w, cx| w.focused(cx));

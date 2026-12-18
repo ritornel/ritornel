@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Bounds, Context, Global, Pixels, Point, Window};
+use gpui::{App, Bounds, Context, Global, Pixels, Point, SharedString, Window};
 use ritornel_contract::{AlbumRef, Credit, Id, PlayContext, PlaySource, QueuePlace, TrackSummary};
 
 use crate::platform::MenuItem;
@@ -312,13 +312,18 @@ pub(crate) fn popup(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_menu(key, entries, None, at, window, cx);
+    let entries = tidy(entries);
+    if entries.is_empty() {
+        return;
+    }
+    let mut runs = Vec::new();
+    let items = native(entries, &mut runs);
+    present_menu(key, items, runs, None, at, window, cx);
 }
 
 /// Pops up `entries` anchored to a `Select` control's measured `bounds`,
-/// aligning its checked item over the control (native `NSMenu` positioning on
-/// macOS, `OverlayHost`-tier drawn flyout on Linux/Windows) and dismissing any
-/// active transient popover first.
+/// aligning its checked item over the control and dismissing any active
+/// transient popover first.
 pub(crate) fn select(
     key: impl Into<String>,
     entries: Vec<Option<Entry>>,
@@ -338,21 +343,25 @@ pub(crate) fn select(
     present_menu(key.into(), items, runs, checked, at, window, cx);
 }
 
-fn open_menu(
-    key: String,
-    entries: Vec<Option<Entry>>,
-    under: Option<usize>,
-    at: Point<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let entries = tidy(entries);
-    if entries.is_empty() {
-        return;
-    }
-    let mut runs = Vec::new();
-    let items = native(entries, &mut runs);
-    present_menu(key, items, runs, under, at, window, cx);
+/// A `Select` wired to one `id` for its open state (`aria_expanded`), disabled
+/// state, and lazy bounds-anchored menu.
+pub(crate) fn select_button<V: 'static>(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    width: f32,
+    enabled: bool,
+    build: impl Fn(&mut V, &mut Context<V>) -> Vec<Option<Entry>> + 'static,
+    cx: &Context<V>,
+) -> crate::controls::Select {
+    crate::controls::Select::new(id, label, width)
+        .expanded(is_open(id, cx))
+        .disabled(!enabled)
+        .on_open(
+            cx.listener(move |view, bounds: &Bounds<Pixels>, window, cx| {
+                let entries = build(view, cx);
+                select(id, entries, *bounds, window, cx);
+            }),
+        )
 }
 
 fn present_menu(
@@ -365,6 +374,7 @@ fn present_menu(
     cx: &mut App,
 ) {
     crate::debug(format_args!("menu: {key}: {}", described(&items)));
+    let close_key = key.clone();
     cx.set_global(Marked {
         key: Some(key),
         since: Some(std::time::Instant::now()),
@@ -380,9 +390,11 @@ fn present_menu(
                 .and_then(Option::take);
             let _ = handle.update(cx, |_, window, cx| {
                 let marked = cx.global_mut::<Marked>();
-                marked.open = false;
-                marked.since = Some(std::time::Instant::now());
-                window.refresh();
+                if marked.key.as_deref() == Some(close_key.as_str()) {
+                    marked.open = false;
+                    marked.since = Some(std::time::Instant::now());
+                    window.refresh();
+                }
                 if let Some(run) = run {
                     run(window, cx);
                 }

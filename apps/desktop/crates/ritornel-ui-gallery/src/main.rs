@@ -249,7 +249,7 @@ impl Gallery {
 
     fn selection(&self, cx: &Context<Self>) -> Div {
         let sort = Select::new("sort", self.order, 148.)
-            .open(self.menu)
+            .expanded(self.menu)
             .on_open(cx.listener(|view, _, window, cx| {
                 if view.menu {
                     view.close_sort(window, cx);
