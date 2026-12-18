@@ -175,10 +175,11 @@ impl Core {
                     .map_or(101, |local| local.month_day)
             }
         };
+        let now_ms = self.clock.now_ms();
         let plays = self.library(stores, |library| {
             library
                 .history()
-                .plays_on_this_day(Self::listener(library)?, wanted)
+                .plays_on_this_day(Self::listener(library)?, wanted, now_ms)
                 .map_err(refused)
         })?;
         Ok(OnThisDay {

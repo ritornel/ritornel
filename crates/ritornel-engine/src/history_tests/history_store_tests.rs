@@ -754,10 +754,6 @@ fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
     late.zone_name = Some("Europe/Berlin".into());
     at.send(&late, PlayRule::CURRENT);
     let history = at.library.history();
-    assert_eq!(
-        history.plays_on_this_day(at.listener, 1201).unwrap().len(),
-        1
-    );
     let november = crate::Today {
         now_ms: start + 10 * MINUTE,
         date: 20261130,
@@ -769,6 +765,13 @@ fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
         date: 20261201,
         ..TODAY
     };
+    assert_eq!(
+        history
+            .plays_on_this_day(at.listener, 1201, november.now_ms)
+            .unwrap()
+            .len(),
+        1
+    );
     let totals = |day| history.history_stream(at.listener, day).unwrap().total;
     assert_eq!(totals(november), [1]);
     assert_eq!(totals(december), [1, 1]);
@@ -788,7 +791,7 @@ fn on_this_day_reads_the_plays_that_count_on_that_month_and_day_of_any_year() {
     let plays = at
         .library
         .history()
-        .plays_on_this_day(at.listener, 1115)
+        .plays_on_this_day(at.listener, 1115, T0 + 48 * 60 * MINUTE)
         .unwrap();
     let dates: Vec<Option<i64>> = plays.iter().map(|play| play.local_date).collect();
     assert_eq!(dates, [Some(20_261_115), Some(20_251_115)]);
