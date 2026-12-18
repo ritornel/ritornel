@@ -48,7 +48,7 @@ pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
 
 use crate::blank::Blank;
-use crate::button::{Button, Role, icon_button};
+use crate::button::{Button, IconSize, Role, icon_button};
 use crate::icons::icon;
 use crate::input::{Field, FieldEvent};
 use crate::layout::Step;
@@ -741,7 +741,8 @@ impl DevicesPage {
                 .on_click(cx.listener(|page, _, _, cx| page.devices.update(cx, Devices::eject)))
         });
         let more = icon_button("device-more", "dots", "Device actions")
-            .size(36.)
+            .size(IconSize::Lg)
+            .icon_size(18.)
             .on_click(self.popup_click("device-more", |page, cx| page.device_entries(cx), cx));
         let asked = self.asked(open, detail, clock, cx);
         let card = match self
@@ -759,7 +760,8 @@ impl DevicesPage {
         };
         let aside = words::away(device, &state, clock);
         let about = icon_button("device-about", "info", "Device details")
-            .size(24.)
+            .size(IconSize::Xs)
+            .expanded(card == Some(Card::About))
             .lit(card == Some(Card::About))
             .on_click(cx.listener(|page, _, window, cx| page.toggle_card(Card::About, window, cx)));
         // A run takes the bar of room's place, and what was last seen of a

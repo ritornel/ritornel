@@ -8,10 +8,12 @@
 //! AppKit's (`settings/controls.rs`), and the two media roles keep their own
 //! contrast over darkened artwork.
 
+use std::time::Duration;
+
 use gpui::{
-    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
-    Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    App, AppContext as _, ClickEvent, Context, ElementId, InteractiveElement, IntoElement,
+    ParentElement, Render, RenderOnce, Rgba, Role as A11yRole, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::InteractiveExt as _;
@@ -342,20 +344,118 @@ impl RenderOnce for Button {
     }
 }
 
-/// A button that is an icon alone, by name (`icons.rs`): its icon turns to
-/// the ink under the pointer, and to the accent on its tint while lit.
+/// Native-feel hover delay before an [`IconButton`]'s tooltip appears.
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(700);
+
+/// Visual style of an [`IconButton`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconVariant {
+    #[default]
+    Ghost,
+    Subtle,
+    Solid,
+    Toggle,
+}
+
+/// Named square sizes for an [`IconButton`] (`(box, icon)` in points).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconSize {
+    Xs,
+    #[default]
+    Sm,
+    Md,
+    Lg,
+}
+
+impl IconSize {
+    const fn metrics(self) -> (f32, f32) {
+        match self {
+            Self::Xs => (24., 12.),
+            Self::Sm => (theme::control::COMPACT, 14.),
+            Self::Md => (32., 15.),
+            Self::Lg => (theme::control::REGULAR, 16.),
+        }
+    }
+}
+
+/// Corner shape of an [`IconButton`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconShape {
+    #[default]
+    Rounded,
+    Circle,
+}
+
+/// Native hover tooltip with pointer clearance above and below so it clears the cursor downward
+/// and floats cleanly above when GPUI flips it near the bottom bar.
+struct IconTooltip {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+}
+
+impl Render for IconTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pt(px(18.)).pb(px(8.)).px(px(8.)).child(
+            theme::card(theme::radius::SM)
+                .debug_selector(|| "icon-tooltip".into())
+                .max_w(px(260.))
+                .flex()
+                .items_center()
+                .gap(px(theme::space::MD))
+                .px(px(theme::space::MD))
+                .py(px(4.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(theme::ink())
+                .child(div().min_w_0().child(self.label.clone()))
+                .when_some(self.shortcut.clone(), |tip, key| {
+                    tip.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .font_weight(theme::text::WEIGHT_MEDIUM)
+                            .text_color(theme::dim())
+                            .child(key),
+                    )
+                }),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IconHover {
+    Default,
+    Surface(Rgba),
+    Fade,
+    Still,
+}
+
+/// A button that is an icon alone, by name (`icons.rs`), with a required accessible label and a
+/// built-in hover tooltip.
 pub fn icon_button(
     id: impl Into<ElementId>,
     name: &'static str,
     label: impl Into<SharedString>,
 ) -> IconButton {
+    let (side, glyph) = IconSize::Sm.metrics();
     IconButton {
         id: id.into(),
         name,
         aria_label: label.into(),
-        size: theme::control::COMPACT,
+        variant: IconVariant::Ghost,
+        size: (side, side),
+        default_icon: glyph,
+        icon_size: None,
+        shape: IconShape::Rounded,
+        radius: None,
         lit: false,
-        enabled: true,
+        expanded: None,
+        disabled: false,
+        busy: false,
+        shortcut: None,
+        icon_color: None,
+        fill: None,
+        hover: IconHover::Default,
         on_click: None,
     }
 }
@@ -365,9 +465,20 @@ pub struct IconButton {
     id: ElementId,
     name: &'static str,
     aria_label: SharedString,
-    size: f32,
+    variant: IconVariant,
+    size: (f32, f32),
+    default_icon: f32,
+    icon_size: Option<f32>,
+    shape: IconShape,
+    radius: Option<f32>,
     lit: bool,
-    enabled: bool,
+    expanded: Option<bool>,
+    disabled: bool,
+    busy: bool,
+    shortcut: Option<SharedString>,
+    icon_color: Option<Rgba>,
+    fill: Option<Rgba>,
+    hover: IconHover,
     on_click: Option<OnClick>,
 }
 
@@ -380,9 +491,48 @@ impl std::fmt::Debug for IconButton {
 }
 
 impl IconButton {
-    /// How big it is, in points square: 28 unless said. Its icon is half that.
-    pub fn size(mut self, size: f32) -> Self {
-        self.size = size;
+    /// Visual variant (`Ghost`, `Subtle`, `Solid`, or `Toggle`).
+    pub fn variant(mut self, variant: IconVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// Named square size (`Xs`, `Sm`, `Md`, or `Lg`); preserves any explicit [`Self::icon_size`].
+    pub fn size(mut self, size: IconSize) -> Self {
+        let (side, glyph) = size.metrics();
+        self.size = (side, side);
+        self.default_icon = glyph;
+        self
+    }
+
+    /// Custom square size in points; scales the default icon to half the side.
+    pub fn square(mut self, side: f32) -> Self {
+        self.size = (side, side);
+        self.default_icon = (side / 2.).round();
+        self
+    }
+
+    /// Custom rectangular hit box in points.
+    pub fn dimensions(mut self, width: f32, height: f32) -> Self {
+        self.size = (width, height);
+        self
+    }
+
+    /// Explicit icon size in points, independent of builder call order.
+    pub fn icon_size(mut self, side: f32) -> Self {
+        self.icon_size = Some(side);
+        self
+    }
+
+    /// Corner shape (`Rounded` or `Circle`).
+    pub fn shape(mut self, shape: IconShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    /// Corner radius in points for [`IconShape::Rounded`].
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
         self
     }
 
@@ -392,9 +542,57 @@ impl IconButton {
         self
     }
 
-    /// Whether it can be used now.
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
+    /// Disclosure state (`aria_expanded`); suppresses the hover tooltip while open.
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.expanded = Some(open);
+        self
+    }
+
+    /// Whether the button cannot be used now: dims it and blocks hover, focus, and clicks.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Whether its work is under way: replaces the icon with a working arc and blocks input.
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
+    }
+
+    /// Keyboard shortcut hint shown quietly beside the tooltip label.
+    pub fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
+    }
+
+    /// Resting icon colour override.
+    pub fn icon_color(mut self, color: Rgba) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    /// Background override for `Solid` or `lit` states.
+    pub fn fill(mut self, color: Rgba) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    /// Hover surface fill override (e.g. `theme::fill2()` on a filled row).
+    pub fn hover_bg(mut self, color: Rgba) -> Self {
+        self.hover = IconHover::Surface(color);
+        self
+    }
+
+    /// Lightens the button with `theme::hovered_solid` under the pointer instead of tinting.
+    pub fn hover_fade(mut self) -> Self {
+        self.hover = IconHover::Fade;
+        self
+    }
+
+    /// Keeps the resting look unchanged under the pointer.
+    pub fn hover_none(mut self) -> Self {
+        self.hover = IconHover::Still;
         self
     }
 
@@ -405,40 +603,109 @@ impl IconButton {
         self.on_click = Some(Box::new(on_click));
         self
     }
-}
 
-impl RenderOnce for IconButton {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        // A name is the nearest element's that has it, so every icon button
-        // can have the same.
+    /// Builds the configured `Stateful<Div>` for callers that attach extra GPUI hooks (such as
+    /// `on_drop`, `capture_bounds`, or row-hover visibility).
+    pub fn into_div(self) -> Stateful<gpui::Div> {
         const GROUP: &str = "icon-button";
         let selector = self.id.to_string();
-        let color = if self.lit { theme::acc() } else { theme::dim() };
-        div()
+        let active = !self.disabled && !self.busy;
+        let is_solid = self.variant == IconVariant::Solid;
+        let is_subtle = self.variant == IconVariant::Subtle;
+        let glyph_size = self.icon_size.unwrap_or(self.default_icon);
+        let color = self.icon_color.unwrap_or_else(|| {
+            if is_solid {
+                theme::bg()
+            } else if self.lit {
+                theme::acc()
+            } else {
+                theme::dim()
+            }
+        });
+        let fade_hover =
+            self.hover == IconHover::Fade || (self.hover == IconHover::Default && is_solid);
+        let surface_hover = match self.hover {
+            IconHover::Surface(bg) => Some(Some(bg)),
+            IconHover::Default if is_subtle => Some(None),
+            _ => None,
+        };
+        let ink_hover = active
+            && self.hover != IconHover::Still
+            && !fade_hover
+            && !(surface_hover.is_some() && self.icon_color.is_some());
+        let ground = if is_solid {
+            Some(self.fill.unwrap_or_else(theme::ink))
+        } else if self.lit {
+            Some(self.fill.unwrap_or_else(theme::lit))
+        } else {
+            None
+        };
+        let tip_label = self.aria_label.clone();
+        let tip_key = self.shortcut;
+        let arc_color = if is_solid { color } else { theme::working() };
+        let glyph = if self.busy {
+            let arc = format!("{selector}-arc");
+            div()
+                .debug_selector(move || arc.clone())
+                .child(Mark::here(Status::Working).draw_in(glyph_size, arc_color))
+                .into_any_element()
+        } else {
+            icon(self.name, glyph_size, color)
+                .when(ink_hover, |icon| {
+                    icon.group_hover(GROUP, theme::hovered_ink)
+                })
+                .into_any_element()
+        };
+
+        let mut button = div()
             .id(self.id)
-            .debug_selector(|| selector)
+            .debug_selector(move || selector.clone())
             .group(GROUP)
-            .size(px(self.size))
+            .w(px(self.size.0))
+            .h(px(self.size.1))
             .flex_none()
-            .rounded(px(theme::radius::MD))
             .flex()
             .items_center()
             .justify_center()
             .role(A11yRole::Button)
             .aria_label(self.aria_label)
-            .when(self.lit, |button| button.bg(theme::lit()))
-            .when(!self.enabled, |button| button.opacity(theme::DISABLED))
-            .when(self.enabled, |button| {
-                button
-                    .keyboard_focus(theme::focus_ring())
-                    .active(theme::pressed)
-                    .when_some(self.on_click, |button, on_click| button.on_click(on_click))
+            .when(self.shape == IconShape::Circle, Styled::rounded_full)
+            .when(self.shape == IconShape::Rounded, |b| {
+                b.rounded(px(self.radius.unwrap_or(theme::radius::MD)))
             })
-            .child(
-                icon(self.name, (self.size / 2.).round(), color).when(self.enabled, |icon| {
-                    icon.group_hover(GROUP, theme::hovered_ink)
-                }),
-            )
+            .when(self.variant == IconVariant::Toggle, |b| {
+                b.aria_toggled(self.lit.into())
+            })
+            .when_some(self.expanded, StatefulInteractiveElement::aria_expanded)
+            .when_some(ground, Styled::bg)
+            .when(self.disabled, |b| b.opacity(theme::DISABLED));
+
+        if active {
+            button = button
+                .keyboard_focus(theme::focus_ring())
+                .active(theme::pressed)
+                .when(fade_hover, |b| b.hover(theme::hovered_solid))
+                .when_some(surface_hover, |b, custom| match custom {
+                    Some(bg) => b.hover(move |style| style.bg(bg)),
+                    None => b.hover(theme::hovered),
+                })
+                .when_some(self.on_click, StatefulInteractiveElement::on_click);
+        }
+        if self.expanded != Some(true) {
+            button = button
+                .tooltip_show_delay(TOOLTIP_DELAY)
+                .tooltip(move |_, cx| {
+                    let (label, shortcut) = (tip_label.clone(), tip_key.clone());
+                    cx.new(|_| IconTooltip { label, shortcut }).into()
+                });
+        }
+        button.child(glyph)
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.into_div()
     }
 }
 
@@ -629,9 +896,9 @@ mod tests {
                 .child(icon_button("plain", "dots", "More"))
                 .child(
                     icon_button("close", "close", "Close")
-                        .size(32.)
+                        .size(IconSize::Md)
                         .lit(self.lit)
-                        .enabled(self.enabled)
+                        .disabled(!self.enabled)
                         .on_click(click),
                 )
         }
@@ -701,5 +968,244 @@ mod tests {
         let mut sized = |name| cx.debug_bounds(name).map(|bounds| bounds.size);
         assert_eq!(sized("plain"), Some(gpui::size(px(28.), px(28.))));
         assert_eq!(sized("close"), Some(gpui::size(px(32.), px(32.))));
+    }
+
+    struct IconVariantsHost {
+        lit: bool,
+        disabled: bool,
+        busy: bool,
+        expanded: bool,
+        clicks: usize,
+    }
+
+    impl gpui::Render for IconVariantsHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let click = cx.listener(|host: &mut Self, _, _, _| host.clicks += 1);
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    icon_button("toggle-btn", "shuffle", "Shuffle")
+                        .variant(IconVariant::Toggle)
+                        .lit(self.lit)
+                        .disabled(self.disabled)
+                        .busy(self.busy)
+                        .shortcut("S")
+                        .on_click(click),
+                )
+                .child(
+                    icon_button("disclosure-btn", "speaker", "Playback output")
+                        .size(IconSize::Md)
+                        .expanded(self.expanded)
+                        .lit(self.expanded),
+                )
+                .child(
+                    icon_button("solid-btn", "play", "Play")
+                        .variant(IconVariant::Solid)
+                        .shape(IconShape::Circle)
+                        .size(IconSize::Lg),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn icon_button_disabled_and_busy_block_clicks_and_focus(cx: &mut gpui::TestAppContext) {
+        for (disabled, busy) in [(true, false), (false, true), (true, true)] {
+            let (host, cx) = cx.add_window_view(|_, _| IconVariantsHost {
+                lit: false,
+                disabled,
+                busy,
+                expanded: false,
+                clicks: 0,
+            });
+            assert!(cx.refresh().is_ok());
+            let bounds = cx
+                .debug_bounds("toggle-btn")
+                .unwrap_or_else(|| unreachable!("toggle-btn"));
+            assert_eq!(cx.debug_bounds("toggle-btn-arc").is_some(), busy);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            assert_eq!(host.read_with(cx, |h, _| h.clicks), 0);
+            // Disabled/busy toggle is excluded from the tab ring, so cycling focus visits
+            // only the two enabled buttons (disclosure + solid) and wraps on the 3rd step.
+            let step = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| window.focus_next(cx));
+                assert!(cx.refresh().is_ok());
+                cx.update(|window, cx| window.focused(cx))
+            };
+            let first = step(cx);
+            let second = step(cx);
+            let third = step(cx);
+            assert!(first.is_some());
+            assert_ne!(first, second, "both enabled buttons must be focusable");
+            assert_eq!(
+                third, first,
+                "disabled/busy button must not be a third tab stop"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_button_exposes_a11y_label_pressed_and_expanded() {
+        use gpui::Element as _;
+
+        let shuffle_on = icon_button("shuffle", "shuffle", "Shuffle")
+            .variant(IconVariant::Toggle)
+            .lit(true)
+            .shortcut("S")
+            .into_div();
+        let mut node = Default::default();
+        shuffle_on.write_a11y_info(&mut node);
+        assert_eq!(shuffle_on.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Shuffle"));
+        assert_eq!(node.toggled(), Some(gpui::Toggled::True));
+
+        let shuffle_off = icon_button("shuffle", "shuffle", "Shuffle")
+            .variant(IconVariant::Toggle)
+            .lit(false)
+            .into_div();
+        let mut node = Default::default();
+        shuffle_off.write_a11y_info(&mut node);
+        assert_eq!(node.toggled(), Some(gpui::Toggled::False));
+
+        let output = icon_button("speaker-icon", "speaker", "Playback output")
+            .expanded(true)
+            .into_div();
+        let mut node = Default::default();
+        output.write_a11y_info(&mut node);
+        assert_eq!(output.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Playback output"));
+        assert_eq!(node.is_expanded(), Some(true));
+    }
+
+    #[gpui::test]
+    fn icon_button_shows_tooltip_after_delay_and_suppresses_when_expanded(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::VisualContext as _;
+
+        let (host, cx) = cx.add_window_view(|_, _| IconVariantsHost {
+            lit: false,
+            disabled: false,
+            busy: false,
+            expanded: false,
+            clicks: 0,
+        });
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(600.), px(400.)));
+        assert!(cx.refresh().is_ok());
+
+        let toggle = cx
+            .debug_bounds("toggle-btn")
+            .unwrap_or_else(|| unreachable!("toggle-btn"));
+        cx.simulate_mouse_move(toggle.center(), None, gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_none(),
+            "tooltip must wait for native hover delay before appearing"
+        );
+
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_some(),
+            "tooltip must appear after hover delay"
+        );
+
+        // Moving away hides the tooltip.
+        cx.simulate_mouse_move(
+            gpui::point(px(500.), px(300.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_none(),
+            "tooltip must disappear when pointer leaves"
+        );
+
+        // An expanded disclosure button suppresses its hover tooltip so it does not compete with
+        // its open popover.
+        host.update(cx, |h, cx| {
+            h.expanded = true;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        let disclosure = cx
+            .debug_bounds("disclosure-btn")
+            .unwrap_or_else(|| unreachable!("disclosure-btn"));
+        cx.simulate_mouse_move(disclosure.center(), None, gpui::Modifiers::none());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("icon-tooltip").is_none(),
+            "expanded disclosure button must suppress its tooltip"
+        );
+    }
+
+    #[gpui::test]
+    fn icon_tooltip_wraps_long_labels_within_max_width(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+
+        struct LongTooltipHost;
+
+        impl gpui::Render for LongTooltipHost {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(icon_button("short-btn", "play", "Play").shortcut("Space"))
+                    .child(
+                        icon_button(
+                            "long-btn",
+                            "close",
+                            "Remove Album artist contains The Very Long Band Name With Many Words",
+                        )
+                        .shortcut("⌘K"),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| LongTooltipHost);
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(600.), px(400.)));
+        assert!(cx.refresh().is_ok());
+
+        let short = cx
+            .debug_bounds("short-btn")
+            .unwrap_or_else(|| unreachable!("short-btn"));
+        cx.simulate_mouse_move(short.center(), None, gpui::Modifiers::none());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let short_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("short tooltip"));
+        assert!(
+            f32::from(short_tip.size.height) <= 28.,
+            "short label should remain single-line, got {:?}",
+            short_tip.size
+        );
+
+        let long = cx
+            .debug_bounds("long-btn")
+            .unwrap_or_else(|| unreachable!("long-btn"));
+        cx.simulate_mouse_move(long.center(), None, gpui::Modifiers::none());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let long_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("long tooltip"));
+        assert!(
+            f32::from(long_tip.size.width) <= 261.,
+            "long tooltip must stay within 260 pt max width, got {:?}",
+            long_tip.size
+        );
+        assert!(
+            f32::from(long_tip.size.height) > 32.,
+            "long tooltip must wrap onto multiple lines, got {:?}",
+            long_tip.size
+        );
     }
 }

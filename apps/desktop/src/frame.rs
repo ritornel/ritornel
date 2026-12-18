@@ -16,7 +16,7 @@ use ritornel_ui::{
     AnchorPlacement, InteractiveExt as _, OutsideDismiss, OverlayAnchor, capture_bounds, popover,
 };
 
-use crate::icons::icon;
+use crate::button::{IconVariant, icon_button};
 use crate::marks::{Mark, said};
 use crate::platform;
 use crate::stage::Tab;
@@ -190,35 +190,49 @@ pub(crate) struct DevicesTab {
 /// Told whether the pointer is on something.
 pub(crate) type OnHover = Rc<dyn Fn(bool, &mut gpui::Window, &mut App)>;
 
+/// Formats the first bound shortcut for `action` in `window` (`⌘[`, `⌥⌘U`, `Ctrl+Alt+U`, etc.).
+pub(crate) fn shortcut(action: &dyn Action, window: &Window) -> Option<SharedString> {
+    window
+        .bindings_for_action(action)
+        .into_iter()
+        .next()
+        .and_then(|binding| binding.keystrokes().first().map(platform::key_text))
+        .map(SharedString::from)
+}
+
+/// Formats the skip-track shortcut (`⌥←`/`⌥→` on macOS, `Ctrl+Left`/`Ctrl+Right` elsewhere).
+pub(crate) fn skip_shortcut(forward: bool) -> SharedString {
+    let key = gpui::Keystroke {
+        modifiers: platform::KEYS.skip,
+        key: if forward { "right" } else { "left" }.to_owned(),
+        key_char: None,
+    };
+    platform::key_text(&gpui::KeybindingKeystroke::from_keystroke(key)).into()
+}
+
 fn navigation_button(
     id: &'static str,
     label: &'static str,
+    action: &dyn Action,
     enabled: bool,
     click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+    window: &Window,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(px(24.))
-        .h(px(28.))
+    let mut button = icon_button(id, id, label)
+        .variant(IconVariant::Subtle)
+        .dimensions(24., 28.)
+        .icon_size(16.)
+        .radius(theme::radius::SM)
+        .disabled(!enabled)
+        .on_click(click);
+    if let Some(key) = shortcut(action, window) {
+        button = button.shortcut(key);
+    }
+    button
+        .into_div()
         .mx(px(-6.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(theme::dim())
-        .role(A11yRole::Button)
-        .aria_label(label)
-        .when(!enabled, |button| button.opacity(theme::DISABLED))
-        .when(enabled, |button| {
-            button
-                .keyboard_focus(theme::focus_ring())
-                .on_click(click)
-                .hover(theme::hovered)
-                .active(theme::pressed)
-        })
         // The press must not start a window drag.
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(id, 16., theme::dim()))
 }
 
 #[allow(
@@ -339,12 +353,21 @@ pub(crate) fn title_bar(
                 })
                 // With no menu bar, the app's menus are a button away.
                 .when(!platform::CHROME.menu_bar, |left| left.child(menu_button()))
-                .child(navigation_button("back", "Back", can_go_back, on_back))
+                .child(navigation_button(
+                    "back",
+                    "Back",
+                    &Back,
+                    can_go_back,
+                    on_back,
+                    window,
+                ))
                 .child(navigation_button(
                     "forward",
                     "Forward",
+                    &Forward,
                     can_go_forward,
                     on_forward,
+                    window,
                 ))
                 .child(
                     div()
@@ -449,29 +472,23 @@ fn connection(
 /// bar, as Back is drawn; they open below it on a press, as a menu bar's do.
 fn menu_button() -> impl IntoElement {
     let at = gpui::point(px(platform::CHROME.padding.0 - 6.), px(TITLE_BAR - 10.));
-    div()
-        .id("menus")
-        .keyboard_disclosure("Menu", false, theme::focus_ring())
-        .w(px(28.))
-        .h(px(28.))
-        .mx(px(-6.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(theme::hovered)
-        .active(theme::pressed)
-        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-            // The press must not start a window drag.
-            cx.stop_propagation();
-            crate::drawn::app_menus(at, window, cx);
-        })
+    icon_button("menus", "menu", "Menu")
+        .variant(IconVariant::Subtle)
+        .icon_size(16.)
+        .radius(theme::radius::SM)
+        .expanded(false)
         .on_click(move |event, window, cx| {
             if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                 crate::drawn::app_menus(at, window, cx);
             }
         })
-        .child(icon("menu", 16., theme::dim()))
+        .into_div()
+        .mx(px(-6.))
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            // The press must not start a window drag.
+            cx.stop_propagation();
+            crate::drawn::app_menus(at, window, cx);
+        })
 }
 
 /// Standard Windows 11 caption button width and compact title-bar height, in points.

@@ -34,6 +34,7 @@ use ritornel_ui::{
     capture_bounds, popover,
 };
 
+use crate::button::icon_button;
 use crate::icons::icon;
 use crate::places::{Look, Places, line, plays, waves};
 use crate::player::Player;
@@ -918,72 +919,51 @@ impl Render for Speaker {
                 speaker.close_picker(restore, window, cx);
             }
         });
-        let icon_color = if shown.tint > 0. {
+        let icon_color = if open {
+            theme::acc()
+        } else if shown.tint > 0. {
             theme::mix(theme::dim(), color, shown.tint)
         } else {
             theme::dim()
         };
         let icon_bounds = Rc::clone(&self.icon_bounds);
-        // Only the speaker icon opens the picker.
-        let speaker_button = div()
-            .id("speaker-icon")
-            .group("speaker-icon")
-            .keyboard_disclosure("Playback output", open, theme::focus_ring())
-            .relative()
-            .size(px(ICON))
-            .flex_none()
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            // Open, it is lit as Up next's button is while its card is;
-            // inside the lit widget, whose tint it already wears, it takes
-            // the ground a control on a ground takes instead.
-            .when(open, |button| {
-                if shown.tint > 0. {
-                    button.bg(theme::fill2())
-                } else {
-                    button.bg(theme::lit())
-                }
+        // Only the speaker icon opens the picker. Open, it is lit as Up next's
+        // button is while its card is; inside the lit widget, whose tint it
+        // already wears, it takes the ground a control on a ground takes.
+        let mut speaker_button = icon_button("speaker-icon", "speaker", "Playback output")
+            .icon_size(15.)
+            .expanded(open)
+            .lit(open)
+            .fill(if shown.tint > 0. {
+                theme::fill2()
+            } else {
+                theme::lit()
             })
-            .active(theme::pressed)
-            .on_click(toggles)
-            .child(
-                icon("speaker", 15., if open { theme::acc() } else { icon_color })
-                    .group_hover("speaker-icon", theme::hovered_ink),
-            )
+            .on_click(toggles);
+        if !open && shown.tint > 0. {
+            speaker_button = speaker_button.icon_color(icon_color);
+        }
+        let speaker_button = speaker_button
+            .into_div()
+            .relative()
             .child(capture_bounds(icon_bounds));
 
         // The volume icon shows the level, and a click on it mutes or unmutes.
         let mute = |volume: f64, side: f32, cx: &mut Context<Self>| {
-            div()
-                .id("mute")
-                .group("mute")
-                .rounded(px(6.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .role(gpui::Role::Button)
-                .aria_label(if volume <= 0.001 { "Unmute" } else { "Mute" })
-                .when(dimmed, |button| button.opacity(theme::DISABLED))
-                .child(
-                    icon(
-                        match waves(volume) {
-                            0 => "volume0",
-                            1 => "volume1",
-                            _ => "volume2",
-                        },
-                        side,
-                        theme::dim(),
-                    )
-                    .when(answers, |icon| icon.group_hover("mute", theme::hovered_ink)),
-                )
-                .when(answers, |button| {
-                    button
-                        .keyboard_focus(theme::focus_ring())
-                        .active(theme::pressed)
-                        .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
-                })
+            let name = match waves(volume) {
+                0 => "volume0",
+                1 => "volume1",
+                _ => "volume2",
+            };
+            let label = if volume <= 0.001 { "Unmute" } else { "Mute" };
+            icon_button("mute", name, label)
+                .square(side)
+                .icon_size(side)
+                .radius(theme::radius::SM)
+                .disabled(!answers)
+                .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
+                .into_div()
+                .when(!dimmed, |button| button.opacity(1.))
         };
 
         // Hovering the name shows it whole when it does not fit, and the
