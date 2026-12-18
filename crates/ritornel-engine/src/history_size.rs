@@ -185,9 +185,9 @@ impl Mix {
     }
 }
 
-/// Imports `plays` invented plays, from 2008 to the library's present, a
-/// fifth of them of music the library does not have, the rest leaning on
-/// a few favourites as a real history does.
+/// Imports `plays` invented plays, from 2008 to the library's present, two
+/// thirds of them of music the library does not have (matching a long scrobble
+/// history), the rest leaning on a few favourites as a real history does.
 fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Duration {
     let tracks = tracks(library);
     let mut mix = Mix(7);
@@ -198,7 +198,7 @@ fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Durat
     let mut batch = Vec::new();
     for n in 0..plays {
         let roll = mix.next();
-        let pick = if roll.is_multiple_of(5) {
+        let pick = if !roll.is_multiple_of(3) {
             tracks.len() + usize::try_from(mix.next() % 1_000_000).unwrap()
         } else {
             // Squared, so the low end of the library is played most.
@@ -307,8 +307,8 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
         .unwrap();
     assert_eq!(total, by_hand);
     assert!(
-        total > 2_000,
-        "four fifths of the plays are of the library: {total}"
+        total > 800,
+        "roughly a third of the plays are of the library: {total}"
     );
     let artist = favourite(store);
     let years = store.artist_plays_by_year(listener, artist).unwrap();
@@ -488,6 +488,20 @@ fn imported_size() {
                 > 0
         );
     });
+    let read_lifetime_songs = || {
+        assert!(
+            store
+                .history()
+                .heard_songs(listener, heard.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    };
+    let began_first_lifetime_songs = Instant::now();
+    read_lifetime_songs();
+    let first_lifetime_songs = began_first_lifetime_songs.elapsed();
+    let lifetime_songs = slowest(3, read_lifetime_songs);
     let weekend_params = ritornel_contract::HeardListParams {
         when: Some(ritornel_contract::HistoryWhen {
             weekdays: Some(vec![
@@ -567,6 +581,10 @@ fn imported_size() {
         "year songs too slow: {year_songs:?}"
     );
     assert!(
+        lifetime_songs.as_millis() < 300,
+        "lifetime songs too slow: {lifetime_songs:?}"
+    );
+    assert!(
         lifetime_weekend_artists.as_millis() < 500,
         "lifetime weekend artists too slow: {lifetime_weekend_artists:?}"
     );
@@ -623,6 +641,7 @@ fn imported_size() {
          History's albums: {albums:?}\n\
          month artists / albums: {month_artists:?} / {month_albums:?}\n\
          year artists / songs: {year_artists:?} / {year_songs:?}\n\
+         lifetime songs (first / warm): {first_lifetime_songs:?} / {lifetime_songs:?}\n\
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day span: {lifetime_days_span:?}\n\
          plays around (30): {around_plays:?}\n\
