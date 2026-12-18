@@ -595,6 +595,10 @@ impl Lines {
 struct Outbox {
     pending: Mutex<(BTreeSet<Id>, bool)>,
     woken: Condvar,
+    /// Orders ordinary outbox event publication against a device's terminal
+    /// forget event so an older event extracted before `forget` can never be
+    /// published after it.
+    publishing: Mutex<()>,
 }
 
 /// What is being ejected.
@@ -753,7 +757,24 @@ impl Devices {
     pub(crate) fn forget(&self, device: &Device) {
         device.state().here = None;
         lock(&self.known).remove(&device.id);
-        lock(&self.outbox.pending).0.remove(&device.id);
+    }
+
+    /// Lets go of a device that is forgotten and publishes its terminal event,
+    /// serialized against [`publish_outbox_event`] so no earlier outbox event
+    /// can overtake it.
+    pub(crate) fn forget_and_publish(&self, core: &Core, device: &Device) {
+        let _publishing = lock(&self.outbox.publishing);
+        self.forget(device);
+        // Read after removing from `known` under `outbox.publishing` so the
+        // terminal revision is strictly greater than any outbox event published
+        // before it, and no later outbox event can publish after it.
+        let device_revision = device.state().revision() + 1;
+        core.publish(&Event::Devices(Box::new(DevicesEvent {
+            device_id: device.id.into(),
+            device_revision,
+            changed: vec![DeviceChange::State, DeviceChange::Music],
+            run: None,
+        })));
     }
 
     /// Claims a device for `activity`, unless something is done with it or
@@ -1022,6 +1043,18 @@ fn tend(core: &Arc<Core>) {
     }
 }
 
+/// Publishes one outbox event unless its device has been forgotten (removed
+/// from `known`), serialized against [`Devices::forget_and_publish`] so an
+/// extracted event cannot overtake the terminal forget event.
+pub(crate) fn publish_outbox_event(core: &Core, event: DevicesEvent) {
+    let devices = core.synced();
+    let _publishing = lock(&devices.outbox.publishing);
+    if devices.get(event.device_id.into()).is_none() {
+        return;
+    }
+    core.publish(&Event::Devices(Box::new(event)));
+}
+
 /// Sends each device's events, at most four a second.
 fn send(core: &Arc<Core>) {
     let devices = core.synced();
@@ -1032,7 +1065,7 @@ fn send(core: &Arc<Core>) {
         }
         let (mut due_next, mut events) = (None::<Instant>, Vec::new());
         pending.0.retain(|id| {
-            let Some(device) = devices.held(*id) else {
+            let Some(device) = devices.get(*id) else {
                 return false;
             };
             let now = Instant::now();
@@ -1054,7 +1087,7 @@ fn send(core: &Arc<Core>) {
         if !events.is_empty() {
             drop(pending);
             for event in events {
-                core.publish(&Event::Devices(Box::new(event)));
+                publish_outbox_event(core, event);
             }
             pending = lock(&devices.outbox.pending);
             continue;

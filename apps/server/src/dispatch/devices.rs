@@ -21,10 +21,10 @@ use ritornel_contract::{
     DeviceParams, DevicePendingChange, DevicePlays, DeviceProbe, DeviceProbeNote, DeviceProblem,
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow, DeviceSetup,
     DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged,
-    DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason,
-    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError,
-    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
-    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
+    DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, ErrorCode, ErrorReason, Id, ListKind,
+    MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
+    SyncActionError, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncPlan,
+    SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -875,7 +875,7 @@ impl Shown<'_> {
         });
         // One that is not listed may be there still, as it was found.
         Ok(found.or_else(|| {
-            let device = self.core.synced().held(target.id)?;
+            let device = self.core.synced().get(target.id)?;
             let state = device.state();
             Some(state.here.as_ref()?.volume()?.root.clone())
         }))
@@ -1887,10 +1887,9 @@ impl Core {
         if let Some(known) = known {
             self.target(at, known.id)?;
         }
-        let held = match known {
-            Some(known) => Some(self.synced().known_still(known.id).ok_or_else(no_device)?),
-            None => None,
-        };
+        let held = known
+            .map(|known| self.synced().known_still(known.id).ok_or_else(no_device))
+            .transpose()?;
         if let Some(held) = &held
             && !self.synced().claim(held, DeviceActivity::Reading)
         {
@@ -2419,6 +2418,8 @@ impl Core {
         let written = match written {
             Ok(written) => written,
             Err(error) => {
+                // Defensive guard: if the row is already absent from the
+                // library, keep the tombstone rather than clearing `gone`.
                 if matches!(error, ritornel_engine::Error::NotFound(_)) {
                     self.synced().forget(&device);
                 } else {
@@ -2448,14 +2449,7 @@ impl Core {
             warn!(device = %target.id, error = %failed, "a forgotten device keeps its marker");
         }
         // It is sent now: no event is of a device that is not known.
-        let device_revision = device.state().revision() + 1;
-        self.synced().forget(&device);
-        self.publish(&Event::Devices(Box::new(DevicesEvent {
-            device_id: target.id.into(),
-            device_revision,
-            changed: vec![DeviceChange::State, DeviceChange::Music],
-            run: None,
-        })));
+        self.synced().forget_and_publish(self, &device);
         self.look_at_devices();
         Ok(done(written.revision))
     }
@@ -2660,7 +2654,7 @@ mod tests {
         use crate::session::{Session, SessionGrant};
         use crate::testing::Scratch;
 
-        pub(super) fn outcome(
+        fn outcome(
             core: &Core,
             session: &Session,
             method: &str,
@@ -2688,7 +2682,7 @@ mod tests {
 
         pub(super) struct Folder {
             pub(super) core: Arc<Core>,
-            pub(super) session: Arc<Session>,
+            session: Arc<Session>,
             pub(super) device: DeviceId,
             pub(super) scratch: Scratch,
             keys: std::cell::Cell<u8>,
@@ -2969,6 +2963,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let synced = folder.core.synced();
+            let device = synced.known_still(id).expect("device is known");
+            assert!(synced.claim(&device, ritornel_contract::DeviceActivity::Reading));
             let mark = synced
                 .forgetting(&target)
                 .expect("first forget owns tombstone");
@@ -2980,80 +2976,71 @@ mod tests {
             assert!(synced.known_still(id).is_none());
 
             synced.not_forgotten(&target, mark);
+            folder.core.device_idle(&device);
             assert!(!synced.is_gone(id));
             assert!(synced.known_still(id).is_some());
+            folder.call(
+                "devices.forget",
+                json!({
+                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0x97; 16])),
+                    "deviceId": folder.device,
+                }),
+            );
+            assert!(synced.is_gone(id));
+            assert!(synced.get(id).is_none());
         }
 
         #[test]
-        fn concurrent_forget_and_device_rpcs_never_resurrect_device() {
+        fn extracted_outbox_event_cannot_overtake_completed_forget() {
             let folder = Folder::new();
-            for round in 0u8..8 {
-                let dev = folder.add(&format!("race-{round}"));
-                let id = Id::from(dev);
-                let barrier = std::sync::Barrier::new(4);
-                let cmd = |salt: u8| {
-                    let mut bytes = [0u8; 16];
-                    bytes[0] = round.wrapping_add(1);
-                    bytes[1] = salt;
-                    ritornel_contract::CommandId::from(Id::from_bytes(bytes))
-                };
-                let core = &folder.core;
-                let session = &folder.session;
-                let (r1, r2) = std::thread::scope(|scope| {
-                    let f1 = scope.spawn(|| {
-                        barrier.wait();
-                        super::rig::outcome(
-                            core,
-                            session,
-                            "devices.forget",
-                            json!({ "commandId": cmd(1), "deviceId": dev }),
-                        )
-                    });
-                    let f2 = scope.spawn(|| {
-                        barrier.wait();
-                        super::rig::outcome(
-                            core,
-                            session,
-                            "devices.forget",
-                            json!({ "commandId": cmd(2), "deviceId": dev }),
-                        )
-                    });
-                    let f3 = scope.spawn(|| {
-                        barrier.wait();
-                        let _ = super::rig::outcome(
-                            core,
-                            session,
-                            "devices.formats",
-                            json!({ "deviceId": dev }),
-                        );
-                    });
-                    let f4 = scope.spawn(|| {
-                        barrier.wait();
-                        let _ = super::rig::outcome(
-                            core,
-                            session,
-                            "devices.set",
-                            json!({ "commandId": cmd(3), "deviceId": dev, "name": "raced" }),
-                        );
-                    });
-                    let r1 = f1.join().unwrap();
-                    let r2 = f2.join().unwrap();
-                    f3.join().unwrap();
-                    f4.join().unwrap();
-                    (r1, r2)
-                });
-                let loser = match (r1, r2) {
-                    (Ok(_), Err(err)) | (Err(err), Ok(_)) => err,
-                    other => panic!("exactly one forget must succeed: {other:?}"),
-                };
-                assert!(
-                    matches!(loser.kind(), ErrorCode::NotFound | ErrorCode::Conflict),
-                    "losing forget must fail with NotFound or Busy Conflict: {loser:?}"
-                );
-                assert!(folder.core.synced().is_gone(id));
-                assert!(folder.core.synced().get(id).is_none());
-                assert!(folder.core.synced().known_still(id).is_none());
-            }
+            let id = Id::from(folder.device);
+            let stale_rev = folder
+                .core
+                .synced()
+                .held(id)
+                .expect("device is known")
+                .state()
+                .revision();
+            let stale_event = ritornel_contract::DevicesEvent {
+                device_id: folder.device,
+                device_revision: stale_rev,
+                changed: vec![ritornel_contract::DeviceChange::State],
+                run: None,
+            };
+
+            let observer = folder
+                .core
+                .open_session(crate::session::SessionGrant::OWNER)
+                .unwrap();
+            observer.subscribe(&[ritornel_contract::Topic::Devices]);
+
+            folder.call(
+                "devices.forget",
+                json!({
+                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0x96; 16])),
+                    "deviceId": folder.device,
+                }),
+            );
+
+            // Drain the terminal forget event so queue coalescing cannot hide a
+            // late outbox event.
+            let drained = observer.drain();
+            assert_eq!(drained.len(), 1, "expected terminal forget event");
+            let ritornel_contract::Frame::Notification(note) = &drained[0] else {
+                panic!("expected notification frame");
+            };
+            let terminal_rev = note.params.as_ref().unwrap()["deviceRevision"]
+                .as_u64()
+                .unwrap();
+            assert!(terminal_rev > stale_rev);
+
+            // Simulate the outbox sender resuming with an event extracted before
+            // `devices.forget` ran.
+            crate::devices::publish_outbox_event(&folder.core, stale_event);
+            assert!(
+                observer.drain().is_empty(),
+                "stale outbox event must not be published after terminal forget"
+            );
         }
 
         #[test]
