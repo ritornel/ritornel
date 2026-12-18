@@ -409,8 +409,7 @@ pub(super) fn render_month(
     page: &mut HistoryPage,
     (year, month): (i32, u8),
     waters: &Waters,
-    content: f32,
-    gutter: f32,
+    (content, gutter, viewport): (f32, f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let loading = page
@@ -444,7 +443,7 @@ pub(super) fn render_month(
         &read.day_counts,
         hovered_day,
         waters,
-        content,
+        (content, viewport),
         cx,
     );
 
@@ -458,7 +457,7 @@ pub(super) fn render_month(
             thumbs,
             waters,
             (left_w, two, heading_size, usize::from(total_days)),
-            hovered_day.map(|d| usize::from(d.saturating_sub(1))),
+            (hovered_day.map(|d| usize::from(d.saturating_sub(1))), true),
             cx,
         )
     });
@@ -527,11 +526,11 @@ fn render_month_chart(
     day_counts: &HashMap<u8, u64>,
     hovered_day: Option<u8>,
     waters: &Waters,
-    content: f32,
+    (content, viewport): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let peak = day_counts.values().copied().max().unwrap_or(0);
-    let chart_h = 156.;
+    let chart_h = (viewport * 0.22).clamp(104., 156.);
     let bar_gap = if content >= 900. { 6. } else { 3. };
     let bar_grad = linear_gradient(
         0.,
@@ -850,7 +849,7 @@ pub(super) fn render_day(
             thumbs,
             waters,
             (right_w, false, heading_size, 0),
-            None,
+            (None, false),
             cx,
         )
     });
@@ -1267,7 +1266,7 @@ fn render_day_sessions(
                         .child(toggle_label),
                 )
                 .child(icon(
-                    if is_open { "chevronUp" } else { "chevron" },
+                    if is_open { "up" } else { "chevron" },
                     11.,
                     theme::dim(),
                 ))
@@ -1403,7 +1402,7 @@ pub(super) fn render_period_artists(
     thumbs: &mut ImageCache,
     waters: &Waters,
     (width, wide, heading_size, spark_bins): (f32, bool, f32, usize),
-    highlight_bin: Option<usize>,
+    (highlight_bin, show_days): (Option<usize>, bool),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let show_sparkline = wide && spark_bins > 0 && width >= 460.;
@@ -1417,9 +1416,9 @@ pub(super) fn render_period_artists(
     for (idx, artist) in artists.iter().enumerate() {
         let art = artist.artist_id.and_then(|id| artist_art.get(&id).copied());
         let portrait = thumb(thumbs, art, portrait_size, portrait_size / 2., "person");
-        let sub = artist
-            .heard
-            .days
+        let sub = show_days
+            .then_some(artist.heard.days)
+            .flatten()
             .filter(|&d| d > 0)
             .map(|d| plural(d, "listening day"));
         let spark = show_sparkline.then(|| {

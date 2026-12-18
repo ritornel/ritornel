@@ -508,6 +508,7 @@ impl HistoryPage {
             HistoryScreen::PlayContext { play_id } => self.load_play_context(play_id, cx),
             HistoryScreen::Directory { kind, query, order } => {
                 self.dir_field.update(cx, |field, cx| {
+                    field.set_placeholder(kind.placeholder(), cx);
                     field.fill(query, cx);
                 });
                 self.load_directory(kind, order, false, cx);
@@ -914,7 +915,7 @@ impl HistoryPage {
         };
         self.dir_field.update(cx, |field, cx| {
             field.clear_quiet(cx);
-            field.aria_label = kind.placeholder().into();
+            field.set_placeholder(kind.placeholder(), cx);
         });
         self.scroll_unfold = None;
         self.pending_top = None;
@@ -1515,11 +1516,15 @@ impl HistoryPage {
                     read.older = page_data.older;
                     read.newer = page_data.newer;
                     read.loading = false;
+                    let scroll_y = read.focal_scroll_y();
                     let meta = read.focal_index().and_then(|idx| {
                         let hp = read.plays.get(idx)?;
                         Some((hp.play.track.artist.clone(), hp.play.track.album.clone()))
                     });
                     page.context_read = Some(read);
+                    if page.pending_top.is_none() && scroll_y > 0. {
+                        page.pending_top = Some((scroll_y, 3));
+                    }
                     if let Some((artist, album)) = meta {
                         page.lookup_context_art(play_id, artist, album, cx);
                     }
@@ -1595,6 +1600,15 @@ impl HistoryPage {
             }
         })
         .detach();
+    }
+
+    /// Scrolls the Play-in-context timeline back onto the focal play row.
+    pub(super) fn center_context_focal(&mut self, cx: &mut Context<Self>) {
+        if let Some(read) = &self.context_read {
+            let y = read.focal_scroll_y();
+            self.pending_top = Some((y, 2));
+            cx.notify();
+        }
     }
 
     /// Loads earlier (`older = true`) or later (`older = false`) plays in Listening in context.
@@ -2901,7 +2915,7 @@ impl Render for HistoryPage {
                 target
             });
 
-            let (header, body, top_inset, spacer_h, anchor_left, anchor_top) =
+            let (header, pinned_aside, body, top_inset, spacer_h, anchor_left, anchor_top) =
                 match (&self.screen, self.subject.clone()) {
                     (HistoryScreen::PlayContext { .. }, _) => {
                         let header = render_context_header(
@@ -2912,13 +2926,14 @@ impl Render for HistoryPage {
                             self.jump_open,
                             cx,
                         );
-                        let body = if self.v20 {
+                        let (aside, body) = if self.v20 {
                             render_play_context(self, &waters, (content, gutter), cx)
                         } else {
-                            render_v20_required(self.period, &waters, gutter, cx)
+                            (None, render_v20_required(self.period, &waters, gutter, cx))
                         };
                         (
                             header,
+                            aside,
                             body,
                             CONTEXT_HEADER_H,
                             CONTEXT_HEADER_H,
@@ -2949,6 +2964,7 @@ impl Render for HistoryPage {
                         };
                         (
                             header,
+                            None,
                             body,
                             DIR_BAR_H,
                             DIR_BAR_H,
@@ -2979,6 +2995,7 @@ impl Render for HistoryPage {
                         };
                         (
                             header,
+                            None,
                             body,
                             SUBJECT_BAR_H,
                             SUBJECT_BAR_H,
@@ -3031,6 +3048,7 @@ impl Render for HistoryPage {
                             };
                             (
                                 header,
+                                None,
                                 body,
                                 pose.total(),
                                 spacer,
@@ -3049,12 +3067,19 @@ impl Render for HistoryPage {
                                 cx,
                             );
                             let body = if self.v20 {
-                                render_month(self, (year, month), &waters, content, gutter, cx)
+                                render_month(
+                                    self,
+                                    (year, month),
+                                    &waters,
+                                    (content, gutter, viewport),
+                                    cx,
+                                )
                             } else {
                                 render_v20_required(self.period, &waters, gutter, cx)
                             };
                             (
                                 header,
+                                None,
                                 body,
                                 header_h,
                                 PERIOD_TITLE_OPEN,
@@ -3079,6 +3104,7 @@ impl Render for HistoryPage {
                             };
                             (
                                 header,
+                                None,
                                 body,
                                 header_h,
                                 PERIOD_TITLE_OPEN,
@@ -3128,6 +3154,7 @@ impl Render for HistoryPage {
                 .w(px(width))
                 .h_full()
                 .child(header)
+                .children(pinned_aside)
                 .children(popover);
 
             if animating {

@@ -10,7 +10,8 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::flow::Waters;
 use super::route::{
-    HistoryPeriod, compute_artist_run, format_clock_from_play, format_full_date, parse_ymd,
+    HistoryPeriod, HistorySubjectRef, compute_artist_run, format_clock_from_play, format_full_date,
+    parse_ymd,
 };
 use super::views::{split_columns, thumb, two_columns};
 use super::{HistoryEvent, HistoryPage};
@@ -61,6 +62,33 @@ impl ContextRead {
         let iso = self.plays.get(idx)?.play.local_date.as_deref()?;
         let (y, m, d) = parse_ymd(iso)?;
         Some(HistoryPeriod::Day(y, m, d))
+    }
+
+    /// Estimates the scroll offset in the timeline that places the focal row near the top third.
+    pub(super) fn focal_scroll_y(&self) -> f32 {
+        let Some(focal_idx) = self.focal_index() else {
+            return 0.;
+        };
+        let mut y = theme::space::XXL + theme::control::REGULAR + theme::space::LG;
+        let mut prev_date: Option<&str> = None;
+        let mut prev_ms: Option<i64> = None;
+        for (idx, hp) in self.plays.iter().enumerate() {
+            let cur_date = hp.play.local_date.as_deref();
+            if cur_date != prev_date && cur_date.is_some() {
+                y += if idx == 0 { 44. } else { 58. };
+            } else if idx > 0
+                && gap_caption(prev_ms, hp.play.played_at_ms, hp.session_start).is_some()
+            {
+                y += 30.;
+            }
+            if idx == focal_idx {
+                break;
+            }
+            y += 50.;
+            prev_date = cur_date;
+            prev_ms = hp.play.played_at_ms;
+        }
+        (y - 120.).max(0.)
     }
 }
 
@@ -169,20 +197,23 @@ pub(super) fn render_context_header(
         )
 }
 
-/// Renders the 2-column Play-in-context body: focal run summary on left, timeline on right.
+/// Renders Listening in context: pinned left focal card on wide windows + scrollable timeline.
 pub(super) fn render_play_context(
     page: &mut HistoryPage,
     waters: &Waters,
     (content, gutter): (f32, f32),
     cx: &mut Context<HistoryPage>,
-) -> Div {
+) -> (Option<AnyElement>, Div) {
     let loading = page.context_read.as_ref().is_none_or(|r| r.loading);
     if loading {
-        return div().px(px(gutter)).pt(px(36.)).child(
-            div()
-                .text_size(px(theme::text::BODY))
-                .text_color(theme::dim())
-                .child("Loading listening context…"),
+        return (
+            None,
+            div().px(px(gutter)).pt(px(36.)).child(
+                div()
+                    .text_size(px(theme::text::BODY))
+                    .text_color(theme::dim())
+                    .child("Loading listening context…"),
+            ),
         );
     }
 
@@ -192,27 +223,51 @@ pub(super) fn render_play_context(
         ..
     } = page
     else {
-        return div();
+        return (None, div());
     };
 
     let Some(focal_idx) = read.focal_index() else {
-        return div().px(px(gutter)).pt(px(36.)).child(
-            div()
-                .text_size(px(theme::text::BODY))
-                .text_color(theme::dim())
-                .child("This play is no longer in the history."),
+        return (
+            None,
+            div().px(px(gutter)).pt(px(36.)).child(
+                div()
+                    .text_size(px(theme::text::BODY))
+                    .text_color(theme::dim())
+                    .child("This play is no longer in the history."),
+            ),
         );
     };
 
-    let (two, left_w, right_w) = split_columns(content, 0.34);
+    let (two, left_w, right_w) = split_columns(content, 0.32);
     let run = compute_artist_run(&read.plays, focal_idx);
     let summary_col = render_summary_col(read, focal_idx, &run, thumbs, waters, left_w, cx);
     let timeline_col = render_timeline_col(read, focal_idx, &run, waters, right_w, cx);
 
-    div()
-        .px(px(gutter))
-        .pt(px(theme::space::XXL))
-        .child(two_columns(two, summary_col, timeline_col))
+    if two {
+        let pinned = div()
+            .id("context-pinned-aside")
+            .absolute()
+            .top(px(CONTEXT_HEADER_H + theme::space::XXL))
+            .left(px(gutter))
+            .w(px(left_w))
+            .block_mouse_except_scroll()
+            .child(summary_col)
+            .into_any_element();
+        let body = div()
+            .pl(px(gutter + left_w + 36.))
+            .pr(px(gutter))
+            .pt(px(theme::space::XXL))
+            .child(timeline_col);
+        (Some(pinned), body)
+    } else {
+        (
+            None,
+            div()
+                .px(px(gutter))
+                .pt(px(theme::space::XXL))
+                .child(two_columns(false, summary_col, timeline_col)),
+        )
+    }
 }
 
 fn render_summary_col(
@@ -376,6 +431,18 @@ fn render_summary_col(
         format!("{focal_clock} · {album}")
     };
 
+    let artist_subj = focal
+        .play
+        .track
+        .artist
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|name| HistorySubjectRef::Artist {
+            key: Some(name.to_owned()),
+            name: name.to_owned(),
+            artist_id: None,
+        });
+
     div()
         .w(px(width))
         .flex()
@@ -389,26 +456,50 @@ fn render_summary_col(
                 .gap(px(theme::space::XXS))
                 .child(
                     div()
+                        .id("context-headline")
                         .font_family(DISPLAY_FONT)
                         .text_size(px(24.))
                         .line_height(px(29.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::ink())
+                        .when(run_len > 1, |el| {
+                            el.when_some(artist_subj.clone(), |el, subj| {
+                                el.cursor_pointer()
+                                    .hover(theme::hovered)
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        page.open_subject(subj.clone(), cx);
+                                    }))
+                            })
+                        })
                         .child(headline),
                 )
                 .child(
                     div()
+                        .id("context-subline")
                         .text_size(px(theme::text::BODY))
                         .font_features(crate::bar::tabular())
                         .text_color(theme::dim())
+                        .when(run_len <= 1, |el| {
+                            el.when_some(artist_subj, |el, subj| {
+                                el.cursor_pointer()
+                                    .hover(theme::hovered)
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        page.open_subject(subj.clone(), cx);
+                                    }))
+                            })
+                        })
                         .child(subline),
                 ),
         )
         .child(
             div()
+                .id("context-focal-card")
                 .pt(px(theme::space::MD))
                 .border_t_1()
                 .border_color(theme::line())
+                .cursor_pointer()
+                .hover(theme::hovered)
+                .on_click(cx.listener(|page, _, _, cx| page.center_context_focal(cx)))
                 .flex()
                 .flex_col()
                 .gap(px(theme::space::XXS))
@@ -456,7 +547,7 @@ fn render_timeline_col(
             } else {
                 "Earlier plays"
             },
-            "chevronUp",
+            "up",
             !read.loading_older,
             cx.listener(|page, _, _, cx| page.load_context_more(true, cx)),
         )

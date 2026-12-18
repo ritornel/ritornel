@@ -444,6 +444,7 @@ fn render_filtered_rows(
     needle: &str,
     cx: &mut Context<HistoryPage>,
 ) -> (Div, usize) {
+    let is_lifetime = page.period.is_lifetime();
     let HistoryPage {
         dir_read: Some(read),
         thumbs,
@@ -466,8 +467,12 @@ fn render_filtered_rows(
                     .artist_id
                     .and_then(|id| read.artist_art.get(&id).copied());
                 let portrait = thumb(thumbs, art, 42., 21., "person");
-                let sub =
-                    heard_subline(artist.heard.days, artist.heard.first_played_date.as_deref());
+                let sub = heard_subline(
+                    artist.heard.days,
+                    is_lifetime
+                        .then_some(artist.heard.first_played_date.as_deref())
+                        .flatten(),
+                );
                 let subj = HistorySubjectRef::from_artist(artist);
                 let inner = row_inner(("dir-artist", idx), 56., theme::space::SM, true)
                     .on_click(cx.listener(move |page, _, _, cx| {

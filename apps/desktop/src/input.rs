@@ -185,6 +185,18 @@ impl Field {
         cx.notify();
     }
 
+    /// Updates the placeholder and accessibility label shown when the field is empty.
+    pub(crate) fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = placeholder.into();
+        self.aria_label = placeholder.clone();
+        self.placeholder = placeholder;
+        cx.notify();
+    }
+
     pub(crate) fn text(&self) -> &SharedString {
         &self.content
     }

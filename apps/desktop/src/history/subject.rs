@@ -340,6 +340,35 @@ fn render_identity(
             .child(read.period.short_label())
     });
 
+    let artist_eyebrow = match &read.subject {
+        HistorySubjectRef::Album {
+            artist_name,
+            artist_key,
+            ..
+        }
+        | HistorySubjectRef::Song {
+            artist_name,
+            artist_key,
+            ..
+        } if !artist_name.is_empty() => {
+            let subj = HistorySubjectRef::Artist {
+                key: Some(if artist_key.is_empty() {
+                    artist_name.clone()
+                } else {
+                    artist_key.clone()
+                }),
+                name: artist_name.clone(),
+                artist_id: None,
+            };
+            let kind_prefix = match &read.subject {
+                HistorySubjectRef::Album { .. } => "Album history ·",
+                _ => "Track history ·",
+            };
+            Some((kind_prefix, artist_name.clone(), subj))
+        }
+        _ => None,
+    };
+
     div()
         .flex()
         .items_center()
@@ -358,13 +387,42 @@ fn render_identity(
                         .flex_wrap()
                         .items_center()
                         .gap(px(theme::space::SM))
-                        .child(
-                            div()
+                        .child(match artist_eyebrow {
+                            Some((prefix, artist_name, artist_subj)) => div()
+                                .flex()
+                                .items_center()
+                                .gap(px(theme::space::XXS))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::text::LABEL))
+                                        .font_weight(theme::text::WEIGHT_MEDIUM)
+                                        .text_color(theme::dim())
+                                        .child(prefix),
+                                )
+                                .child(
+                                    div()
+                                        .id("subject-eyebrow-artist")
+                                        .px(px(theme::space::XXS))
+                                        .rounded(px(theme::radius::SM))
+                                        .cursor_pointer()
+                                        .hover(theme::hovered)
+                                        .active(theme::pressed)
+                                        .text_size(px(theme::text::LABEL))
+                                        .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                                        .text_color(theme::ink())
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            page.open_subject(artist_subj.clone(), cx);
+                                        }))
+                                        .child(artist_name),
+                                )
+                                .into_any_element(),
+                            None => div()
                                 .text_size(px(theme::text::LABEL))
                                 .font_weight(theme::text::WEIGHT_MEDIUM)
                                 .text_color(theme::dim())
-                                .child(read.subject.kind_eyebrow()),
-                        )
+                                .child(read.subject.kind_eyebrow())
+                                .into_any_element(),
+                        })
                         .children(library_link),
                 )
                 .child(
@@ -574,6 +632,7 @@ fn render_subject_chart(
         ..theme::ink()
     };
 
+    let fixed_col = (cols.len() <= 8).then_some(64.0f32);
     let mut bars = div()
         .w_full()
         .h(px(chart_h))
@@ -623,8 +682,8 @@ fn render_subject_chart(
         bars = bars.child(
             div()
                 .id(("subject-bar", idx))
-                .flex_1()
-                .min_w_0()
+                .when_some(fixed_col, |el, w| el.w(px(w)).flex_none())
+                .when(fixed_col.is_none(), |el| el.flex_1().min_w_0())
                 .h_full()
                 .flex()
                 .items_end()
@@ -638,8 +697,8 @@ fn render_subject_chart(
         );
         axis = axis.child(
             div()
-                .flex_1()
-                .min_w_0()
+                .when_some(fixed_col, |el, w| el.w(px(w)).flex_none())
+                .when(fixed_col.is_none(), |el| el.flex_1().min_w_0())
                 .text_center()
                 .text_size(px(11.))
                 .font_features(crate::bar::tabular())
@@ -1178,7 +1237,7 @@ fn render_listening_days(
             .child(section_heading(
                 "Listening days",
                 heading_size,
-                Some(plural(by_day.len() as u64, "day")),
+                Some("Choose a time to see the surrounding songs".to_owned()),
             ))
             .child(rows),
     )

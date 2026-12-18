@@ -362,7 +362,7 @@ pub(super) fn render_year(
                 thumbs,
                 waters,
                 (left_w, two, heading_size, 12),
-                active_hover_month,
+                (active_hover_month, true),
                 cx,
             )
         });
