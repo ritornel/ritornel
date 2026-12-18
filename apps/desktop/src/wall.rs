@@ -7886,8 +7886,8 @@ mod tests {
         assert!(accepts_typed_text("", "e\u{0301}"));
         assert!(accepts_typed_text("e", "\u{0301}"));
         assert!(!accepts_typed_text("", "\u{0301}"));
-        assert!(accepts_typed_text("", "山田"));
-        assert!(accepts_typed_text("", "山田 花子"));
+        assert!(accepts_typed_text("", "க்"));
+        assert!(accepts_typed_text("", "க் க"));
         assert!(!accepts_typed_text("", "/"));
         assert!(!accepts_typed_text("a", "\n"));
     }
@@ -7916,8 +7916,10 @@ mod tests {
             assert_eq!(wall.typed, "Ce\u{0301}");
             assert!(wall.key(&key_down("backspace", None), window, cx));
             assert_eq!(wall.typed, "C");
-            assert!(wall.key(&key_down("k", Some("山田")), window, cx));
-            assert_eq!(wall.typed, "C山田");
+            assert!(wall.key(&key_down("k", Some("க்")), window, cx));
+            assert_eq!(wall.typed, "Cக்");
+            assert!(wall.key(&key_down("backspace", None), window, cx));
+            assert_eq!(wall.typed, "C");
         });
     }
 }

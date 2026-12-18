@@ -136,6 +136,7 @@ pub(crate) struct Field {
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     selecting: bool,
+    blur: Option<gpui::Subscription>,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -160,6 +161,7 @@ impl Field {
             last_line: None,
             last_bounds: None,
             selecting: false,
+            blur: None,
         }
     }
 
@@ -219,6 +221,22 @@ impl Field {
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(FieldEvent::Changed(self.content.clone()));
         cx.notify();
+    }
+
+    /// Finalizes any active IME preedit when focus leaves the field so a lost
+    /// platform commit (for example Windows dropping `ImmNotifyIME` after the
+    /// handler detaches) cannot leave `marked` stuck and block field keys.
+    fn finish_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            window.notify_text_input_changed(&self.focus);
+            self.changed(cx);
+        }
+    }
+
+    fn current_line(&self) -> Option<&ShapedLine> {
+        self.last_line
+            .as_ref()
+            .filter(|line| line.text == self.content)
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -667,23 +685,13 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.last_line.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
+        let line = self.current_line()?;
         let range = self.range_from_utf16(&range_utf16);
-        let rects = selection_rects(line, range.clone(), bounds);
-        if let Some((first, rest)) = rects.split_first() {
-            let mut left = first.left();
-            let mut right = first.right();
-            for rect in rest {
-                left = left.min(rect.left());
-                right = right.max(rect.right());
-            }
-            return Some(Bounds::from_corners(
-                point(left, bounds.top()),
-                point(right, bounds.bottom()),
-            ));
+        if let Some(union) = selection_rects(line, range.clone(), bounds)
+            .into_iter()
+            .reduce(|a, b| a.union(&b))
+        {
+            return Some(union);
         }
         Some(Bounds::from_corners(
             point(bounds.left() + line.x_for_index(range.start), bounds.top()),
@@ -698,12 +706,9 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        let Some(line) = self.last_line.as_ref() else {
+        let Some(line) = self.current_line() else {
             return Vec::new();
         };
-        if line.text != self.content {
-            return Vec::new();
-        }
         let range = self.range_from_utf16(&range_utf16);
         selection_rects(line, range, bounds)
     }
@@ -715,10 +720,7 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
-        let line = self.last_line.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
+        let line = self.current_line()?;
         Some(self.offset_to_utf16(line.closest_index_for_x(local.x)))
     }
 }
@@ -958,7 +960,13 @@ impl gpui::Element for Text {
 }
 
 impl Render for Field {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur.is_none() {
+            self.blur = Some(cx.on_blur(&self.focus, window, Self::finish_composition));
+        }
+        if self.marked.is_some() && !self.focus.is_focused(window) {
+            self.finish_composition(window, cx);
+        }
         div()
             .id("field")
             .role(gpui::Role::TextInput)
@@ -1012,7 +1020,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
+    use gpui::{AppContext as _, FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
 
     use super::*;
 
@@ -1144,6 +1152,7 @@ mod tests {
 
         // Start and update IME preedit: no Changed event, and Up/Down/Enter/Escape are gated.
         field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
             field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
             assert_eq!(field.text().as_ref(), "ni");
             assert_eq!(field.marked_text_range(window, cx), Some(0..2));
@@ -1243,5 +1252,63 @@ mod tests {
             let caret = field.bounds_for_range(2..2, bounds, window, cx);
             assert!(caret.is_some_and(|rect| rect.size.width == px(0.)));
         });
+    }
+
+    #[gpui::test]
+    fn blur_clears_stale_marked_text_and_restores_keys(cx: &mut gpui::TestAppContext) {
+        struct Host {
+            field: gpui::Entity<Field>,
+            other: FocusHandle,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(self.field.clone())
+                    .child(div().track_focus(&self.other))
+            }
+        }
+
+        let events: Rc<RefCell<Vec<FieldEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let field = cx.new(|cx| Field::new("Filter", cx));
+            cx.subscribe(&field, move |_, _, event: &FieldEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+            Host {
+                field,
+                other: cx.focus_handle(),
+            }
+        });
+        assert!(cx.refresh().is_ok());
+
+        let (field, other) = host.read_with(cx, |h, _| (h.field.clone(), h.other.clone()));
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(field.marked.is_some());
+        });
+        assert!(events.borrow().is_empty());
+
+        // Moving focus elsewhere without an OS `unmark_text` clears `marked` and commits.
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        assert_eq!(*events.borrow(), vec![FieldEvent::Changed("ni".into())]);
+        assert!(field.read_with(cx, |field, _| field.marked.is_none()));
+        events.borrow_mut().clear();
+
+        // Focusing back restores Up/Down/Enter/Escape.
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.enter(&Enter, window, cx);
+            field.escape(&Escape, window, cx);
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec![FieldEvent::Entered, FieldEvent::Escaped]
+        );
     }
 }

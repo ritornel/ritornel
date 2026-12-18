@@ -273,19 +273,6 @@ impl Element for Tracked {
     }
 }
 
-fn centred_glyph_origin(
-    left: f32,
-    baseline: f32,
-    position: gpui::Point<Pixels>,
-    tracking: f32,
-    index: usize,
-) -> gpui::Point<Pixels> {
-    point(
-        px(left + f32::from(position.x) + tracking * index as f32),
-        px(baseline) + position.y,
-    )
-}
-
 /// Paints `text` as `tracked` would, its middle at `centre` and its
 /// baseline at `baseline`: a name written on a picture, as SVG's
 /// `text-anchor="middle"` sets it.
@@ -309,7 +296,10 @@ pub fn paint_centred(
     let left = centre - width / 2.;
     let raster = px(line.size);
     for (at, (font, glyph)) in letters(&shaped).enumerate() {
-        let origin = centred_glyph_origin(left, baseline, glyph.position, line.tracking, at);
+        let origin = point(
+            px(left + f32::from(glyph.position.x) + line.tracking * at as f32),
+            px(baseline) + glyph.position.y,
+        );
         if glyph.is_emoji {
             let _ = window.paint_emoji(origin, font, glyph.id, raster);
         } else {
@@ -323,12 +313,6 @@ mod tests {
     use gpui::{Context, IntoElement, ParentElement, Render, Styled, canvas, div, hsla};
 
     use super::*;
-
-    #[test]
-    fn centred_glyph_origin_preserves_vertical_offset_and_tracking() {
-        let origin = centred_glyph_origin(20., 100., point(px(12.5), px(-4.25)), -0.5, 3);
-        assert_eq!(origin, point(px(31.), px(95.75)));
-    }
 
     struct Label(SharedString);
 

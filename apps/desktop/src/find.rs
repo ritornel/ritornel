@@ -65,23 +65,28 @@ struct Word {
 }
 
 /// The words of `text`, folded: anything that is not a letter or a digit is
-/// a space between them.
+/// a space between them. Folding runs per grapheme cluster so base letters and
+/// combining marks stay together, while word splitting still follows each
+/// folded character to match the server's catalog folding.
 fn words(text: &str) -> Vec<Word> {
     let mut found = Vec::new();
     let mut word: Option<Word> = None;
     for (at, grapheme) in text.grapheme_indices(true) {
-        let folded = fold(grapheme);
         let end = at + grapheme.len();
-        if folded.chars().any(char::is_alphanumeric) {
-            let current = word.get_or_insert_with(|| Word {
-                start: at,
-                text: String::new(),
-                ends: Vec::new(),
-            });
-            current.text.push_str(&folded);
-            current.ends.extend(std::iter::repeat_n(end, folded.len()));
-        } else if let Some(done) = word.take() {
-            found.push(done);
+        for each in fold(grapheme).chars() {
+            if each.is_alphanumeric() {
+                let current = word.get_or_insert_with(|| Word {
+                    start: at,
+                    text: String::new(),
+                    ends: Vec::new(),
+                });
+                current.text.push(each);
+                current
+                    .ends
+                    .extend(std::iter::repeat_n(end, each.len_utf8()));
+            } else if let Some(done) = word.take() {
+                found.push(done);
+            }
         }
     }
     found.extend(word);
@@ -211,5 +216,21 @@ mod tests {
             read("がっこう", "か\u{3099}").as_deref(),
             Some("[が]っこう")
         );
+    }
+
+    #[test]
+    fn splits_words_on_joiners_variation_selectors_and_virama_like_the_server() {
+        assert_eq!(
+            read("می\u{200C}خواهم", "می خ").as_deref(),
+            Some("[می\u{200C}خ]واهم")
+        );
+        assert_eq!(read("a\u{200D}b", "a b").as_deref(), Some("[a\u{200D}b]"));
+        assert_eq!(read("a\u{200D}b", "b").as_deref(), Some("a\u{200D}[b]"));
+        assert_eq!(
+            read("1\u{FE0F}\u{20E3} Song", "1 s").as_deref(),
+            Some("[1\u{FE0F}\u{20E3} S]ong")
+        );
+        assert_eq!(read("हिन्दी", "द").as_deref(), Some("हि[न्दी]"));
+        assert_eq!(read("हिन्दी", "दी").as_deref(), Some("हि[न्दी]"));
     }
 }
