@@ -1531,8 +1531,8 @@ impl Player {
 
     /// Like [`Self::leave`], but when `only_span` is `Some`, stamps `reason`
     /// only onto that span so a healthy track joined while unloading keeps its
-    /// own noted end reason rather than inheriting an error. Returns whether
-    /// the track active after unloading had already run out (drained or failed).
+    /// own noted end reason rather than inheriting an error. Returns how the
+    /// track active after unloading had already run out.
     fn leave_with(
         &mut self,
         server: &ServerStore,
@@ -1548,16 +1548,15 @@ impl Player {
             self.renderer.unload();
             self.take_in();
         }
-        let copy = self
-            .phase
-            .track_copy()
-            .map(|copy| (copy.listen.source_item, copy.listen.source_revision));
         let ran_out = match self.phase.active_mut().and_then(|a| a.ran_out.take()) {
             Some((End::Drained, heard)) => LeftRunOut::Drained { heard },
             Some((End::Failed(message), heard)) => LeftRunOut::Failed {
                 message,
                 heard,
-                copy,
+                copy: self
+                    .phase
+                    .track_copy()
+                    .map(|copy| (copy.listen.source_item, copy.listen.source_revision)),
             },
             _ => LeftRunOut::None,
         };
@@ -2933,11 +2932,12 @@ impl Player {
                                 Some(failure.reason),
                             )?;
                         }
+                        self.clear_failed(server)?;
                         self.failures_in_a_row += 1;
                         self.try_prepare_next(server, library);
                         return Ok(());
                     }
-                    Err(error) if error.is_output() => {
+                    Err(error) if error.is_output() || error.is_cancelled() => {
                         self.save(server);
                         if let Some(entry_id) = failed_entry {
                             self.report_failure_for(
@@ -2947,17 +2947,8 @@ impl Player {
                                 Some(failure.reason),
                             )?;
                         }
-                        return self.lose_output(server, &error);
-                    }
-                    Err(error) if error.is_cancelled() => {
-                        self.save(server);
-                        if let Some(entry_id) = failed_entry {
-                            self.report_failure_for(
-                                server,
-                                entry_id,
-                                failure.to_string(),
-                                Some(failure.reason),
-                            )?;
+                        if error.is_output() {
+                            return self.lose_output(server, &error);
                         }
                         return Ok(());
                     }
@@ -2996,12 +2987,16 @@ impl Player {
         }
         if joined_other {
             if let Some(error) = joined_failure {
+                // Count the failed entry here; `advance(false)` counts the joined one.
                 self.failures_in_a_row += 1;
                 self.report_failure(server, error.to_string(), Some(error.reason))?;
                 return self.advance(false, server, library);
             }
             match ran_out {
                 LeftRunOut::Drained { heard } => {
+                    self.clear_failed(server)?;
+                    // A zero-frame drain did not finish a listen, so `advance(false)` counts
+                    // the original entry's failure against `FAILURES_BEFORE_STOP`.
                     return self.advance(heard, server, library);
                 }
                 LeftRunOut::Failed {
@@ -3009,9 +3004,13 @@ impl Player {
                     heard,
                     copy,
                 } => {
+                    if heard {
+                        self.clear_failed(server)?;
+                    }
                     if let (Some((source_item, source_revision)), Some(library)) = (copy, library) {
                         library.could_not_play(source_item, source_revision);
                     }
+                    // Count the failed entry here; `advance(false)` counts the joined one.
                     self.failures_in_a_row += 1;
                     self.report_failure(server, message, (!heard).then_some("unreadable"))?;
                     return self.advance(false, server, library);

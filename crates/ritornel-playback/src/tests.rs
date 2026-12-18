@@ -8422,4 +8422,44 @@ mod failed_call_says {
         assert_eq!(rig.player.status(), Status::Stopped);
         assert_eq!(rig.entry(), entries[3].0);
     }
+
+    #[test]
+    fn failed_seek_clears_prior_failure_marker_on_joined_entry_that_played() {
+        for cut_ms in [Some(3), None] {
+            let mut rig = Rig::new();
+            rig.fake.gapless();
+            rig.fake.broken(file(1), "missing");
+            rig.play_tracks(&[0, 1, 2]);
+            let entries = rig.queue();
+            // Trigger entry 1's initial failure to persist a `missing` marker.
+            let jump_one = rig.request("playback.jump");
+            rig.player
+                .jump(jump_one, entries[1].0, &rig.server, Some(&rig.library))
+                .unwrap();
+            assert_eq!(rig.queue()[1].2.as_deref(), Some("missing"));
+
+            // Restore track 1 (short drain or 3 ms audible decode failure) and
+            // jump back to entry 0 so gapless lookahead prepares entry 1.
+            rig.fake.track(file(1), 3);
+            if let Some(ms) = cut_ms {
+                rig.fake.cut(file(1), ms);
+            }
+            let jump_zero = rig.request("playback.jump");
+            rig.player
+                .jump(jump_zero, entries[0].0, &rig.server, Some(&rig.library))
+                .unwrap();
+
+            let _ = seek_rewritten(&mut rig, entries[0].0, 239_995, 10);
+            let live_queue = rig.queue();
+            assert_eq!(live_queue[0].2.as_deref(), Some("file_changed"));
+            assert_eq!(live_queue[1].2, None, "cut_ms={cut_ms:?}");
+            assert_eq!(live_queue[2].2, None);
+
+            // Verify persisted `queue_entry.failed_reason` in `server.db` too.
+            let persisted = crate::store::queue(&rig.server, rig.player.player_id()).unwrap();
+            assert_eq!(persisted[0].failed_reason.as_deref(), Some("file_changed"));
+            assert_eq!(persisted[1].failed_reason, None, "cut_ms={cut_ms:?}");
+            assert_eq!(persisted[2].failed_reason, None);
+        }
+    }
 }
