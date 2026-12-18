@@ -134,7 +134,7 @@ pub(crate) fn save(remembered: &Remembered) {
 }
 
 fn save_to(path: &Path, remembered: &Remembered) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&written(remembered)).map_err(io::Error::from)?;
+    let bytes = serde_json::to_vec(&written(remembered))?;
     replace(path, |file| file.write_all(&bytes))
 }
 
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn save_to_persists_buffered_remembered_state() -> io::Result<()> {
+    fn save_to_writes_remembered_state_atomically() -> io::Result<()> {
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().join("remembered.json");
         let mut remembered = Remembered {

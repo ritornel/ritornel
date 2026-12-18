@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
@@ -82,9 +82,10 @@ impl Program {
 pub struct Launcher {
     data_dir: PathBuf,
     program: Option<Program>,
-    /// The server started here, from its spawn through teardown, so that
-    /// shutdown never returns while a child is still alive.
-    owned: Mutex<OwnedSlot>,
+    /// The server started here, from its spawn until it has exited, so that
+    /// a stop can reach it before it is ready or while a failed start is
+    /// being torn down.
+    owned: Mutex<Option<Owned>>,
     /// One launch at a time. A second caller waits, and then finds the
     /// server the first one started.
     launching: tokio::sync::Mutex<()>,
@@ -99,7 +100,7 @@ impl Launcher {
         Self {
             data_dir,
             program,
-            owned: Mutex::new(OwnedSlot::Empty),
+            owned: Mutex::new(None),
             launching: tokio::sync::Mutex::new(()),
             closing: watch::Sender::new(false),
         }
@@ -112,18 +113,7 @@ impl Launcher {
 
     /// The pid of the server this launcher started, while it holds one.
     pub fn owned_pid(&self) -> Option<u32> {
-        let mut slot = self.owned();
-        match &mut *slot {
-            OwnedSlot::Running(owned) => {
-                if owned.has_exited() {
-                    *slot = OwnedSlot::Empty;
-                    None
-                } else {
-                    Some(owned.pid())
-                }
-            }
-            OwnedSlot::Empty | OwnedSlot::Stopping(_) => None,
-        }
+        self.live_owned().as_ref().map(Owned::pid)
     }
 
     /// Finds the server running on the data directory, or starts one if
@@ -145,7 +135,9 @@ impl Launcher {
             if *self.closing.borrow() {
                 return Err(Self::closing_error());
             }
-            self.drain_stopping(&mut closing).await?;
+            if self.owned().as_ref().is_some_and(Owned::is_stopping) {
+                self.stop_owned_async(&mut closing).await?;
+            }
             let error = tokio::select! {
                 biased;
                 _ = closing.wait_for(|closed| *closed) => return Err(Self::closing_error()),
@@ -154,9 +146,6 @@ impl Launcher {
                     Err(error) => error,
                 },
             };
-            if *self.closing.borrow() {
-                return Err(Self::closing_error());
-            }
             match (&error, &self.program) {
                 (
                     Error::NotRunning {
@@ -209,7 +198,7 @@ impl Launcher {
             return Err(Self::closing_error());
         }
         let (owned, ready) = Owned::spawn(program, &self.data_dir)?;
-        *self.owned() = OwnedSlot::Running(owned);
+        self.owned().replace(owned);
         self.await_ready(ready, wait).await
     }
 
@@ -225,19 +214,7 @@ impl Launcher {
             Err(_) => return Err(self.still_starting()),
             Ok(Err(_)) => {}
         }
-        let teardown = self.begin_teardown(STOP_WAIT);
-        let stopped = if let Some(teardown) = teardown {
-            tokio::select! {
-                biased;
-                _ = closing.wait_for(|closed| *closed) => return Err(Self::closing_error()),
-                () = teardown.wait_async() => {
-                    self.clear_teardown(&teardown);
-                    teardown.take_result()
-                }
-            }
-        } else {
-            None
-        };
+        let stopped = self.stop_owned_async(&mut closing).await?;
         if matches!(
             stopped,
             Some(Stopped::Exited(status))
@@ -259,47 +236,50 @@ impl Launcher {
         )))
     }
 
-    fn begin_teardown(&self, wait: Duration) -> Option<Teardown> {
-        let mut slot = self.owned();
-        match std::mem::replace(&mut *slot, OwnedSlot::Empty) {
-            OwnedSlot::Running(owned) => {
-                let teardown = Teardown::start(owned, wait);
-                *slot = OwnedSlot::Stopping(teardown.clone());
-                Some(teardown)
+    /// Stops the owned child while keeping it in `self.owned` across every
+    /// `.await` so dropping the future or waking on `closing` leaves ownership
+    /// intact for [`Self::shutdown`].
+    async fn stop_owned_async(
+        &self,
+        closing: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Stopped>, Error> {
+        loop {
+            let done = {
+                let mut slot = self.owned();
+                let Some(owned) = slot.as_mut() else {
+                    return Ok(None);
+                };
+                if owned.stdin.take().is_some() && owned.stopping_deadline.is_none() {
+                    owned.stopping_deadline = Instant::now().checked_add(STOP_WAIT);
+                }
+                match owned.child.try_wait() {
+                    Ok(Some(status)) => {
+                        slot.take();
+                        Some(Stopped::Exited(status))
+                    }
+                    Ok(None)
+                        if owned
+                            .stopping_deadline
+                            .is_none_or(|limit| Instant::now() < limit) =>
+                    {
+                        None
+                    }
+                    _ => {
+                        let _ = owned.child.kill();
+                        let _ = owned.child.wait();
+                        slot.take();
+                        Some(Stopped::Killed)
+                    }
+                }
+            };
+            if let Some(stopped) = done {
+                return Ok(Some(stopped));
             }
-            OwnedSlot::Stopping(teardown) => {
-                *slot = OwnedSlot::Stopping(teardown.clone());
-                Some(teardown)
-            }
-            OwnedSlot::Empty => None,
-        }
-    }
-
-    async fn drain_stopping(&self, closing: &mut watch::Receiver<bool>) -> Result<(), Error> {
-        let teardown = {
-            let slot = self.owned();
-            match &*slot {
-                OwnedSlot::Stopping(teardown) => Some(teardown.clone()),
-                OwnedSlot::Empty | OwnedSlot::Running(_) => None,
-            }
-        };
-        if let Some(teardown) = teardown {
             tokio::select! {
                 biased;
                 _ = closing.wait_for(|closed| *closed) => return Err(Self::closing_error()),
-                () = teardown.wait_async() => self.clear_teardown(&teardown),
+                () = tokio::time::sleep(POLL) => {}
             }
-        }
-        Ok(())
-    }
-
-    fn clear_teardown(&self, teardown: &Teardown) {
-        let mut slot = self.owned();
-        if matches!(
-            &*slot,
-            OwnedSlot::Stopping(current) if Arc::ptr_eq(&current.state, &teardown.state)
-        ) {
-            *slot = OwnedSlot::Empty;
         }
     }
 
@@ -321,120 +301,18 @@ impl Launcher {
     /// has not ended after `wait`. A server that was found is left
     /// running. It blocks.
     fn stop_owned(&self, wait: Duration) -> Option<Stopped> {
-        let taken = {
-            let mut slot = self.owned();
-            match std::mem::replace(&mut *slot, OwnedSlot::Empty) {
-                OwnedSlot::Running(mut owned) => {
-                    if owned.has_exited() {
-                        None
-                    } else {
-                        Some(OwnedSlot::Running(owned))
-                    }
-                }
-                OwnedSlot::Stopping(teardown) => Some(OwnedSlot::Stopping(teardown)),
-                OwnedSlot::Empty => None,
-            }
-        }?;
-        match taken {
-            OwnedSlot::Empty => None,
-            OwnedSlot::Running(owned) => Some(owned.stop(wait)),
-            OwnedSlot::Stopping(teardown) => teardown.finish_blocking(wait),
-        }
+        let owned = self.live_owned().take()?;
+        Some(owned.stop(wait))
     }
 
-    fn owned(&self) -> MutexGuard<'_, OwnedSlot> {
-        lock_unpoisoned(&self.owned)
-    }
-}
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[derive(Debug)]
-enum OwnedSlot {
-    Empty,
-    Running(Owned),
-    Stopping(Teardown),
-}
-
-#[derive(Debug)]
-struct TeardownState {
-    deadline: Option<Instant>,
-    finished: bool,
-    result: Option<Stopped>,
-}
-
-/// An in-flight stop of a failing child process, tracked on the launcher so
-/// cancelling `await_ready` never drops ownership before the child exits.
-#[derive(Debug, Clone)]
-struct Teardown {
-    state: Arc<(Mutex<TeardownState>, Condvar)>,
-    done: watch::Sender<bool>,
-}
-
-impl Teardown {
-    fn start(owned: Owned, wait: Duration) -> Self {
-        let state = Arc::new((
-            Mutex::new(TeardownState {
-                deadline: Instant::now().checked_add(wait),
-                finished: false,
-                result: None,
-            }),
-            Condvar::new(),
-        ));
-        let done = watch::Sender::new(false);
-        struct Complete {
-            state: Arc<(Mutex<TeardownState>, Condvar)>,
-            done: watch::Sender<bool>,
-        }
-        impl Drop for Complete {
-            fn drop(&mut self) {
-                let mut guard = lock_unpoisoned(&self.state.0);
-                guard.finished = true;
-                self.state.1.notify_all();
-                drop(guard);
-                self.done.send_replace(true);
-            }
-        }
-        let complete = Complete {
-            state: Arc::clone(&state),
-            done: done.clone(),
-        };
-        tokio::task::spawn_blocking(move || {
-            let stopped = owned.stop_until(&complete.state);
-            lock_unpoisoned(&complete.state.0).result = Some(stopped);
-        });
-        Self { state, done }
+    fn live_owned(&self) -> MutexGuard<'_, Option<Owned>> {
+        let mut slot = self.owned();
+        slot.take_if(Owned::has_exited);
+        slot
     }
 
-    async fn wait_async(&self) {
-        let mut done = self.done.subscribe();
-        let _ = done.wait_for(|finished| *finished).await;
-    }
-
-    fn take_result(&self) -> Option<Stopped> {
-        lock_unpoisoned(&self.state.0).result.take()
-    }
-
-    fn finish_blocking(&self, wait: Duration) -> Option<Stopped> {
-        let mut guard = lock_unpoisoned(&self.state.0);
-        if !guard.finished {
-            if let Some(tighter) = Instant::now().checked_add(wait)
-                && guard.deadline.is_none_or(|current| tighter < current)
-            {
-                guard.deadline = Some(tighter);
-                self.state.1.notify_all();
-            }
-            while !guard.finished {
-                guard = self
-                    .state
-                    .1
-                    .wait(guard)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-        }
-        guard.result.take()
+    fn owned(&self) -> MutexGuard<'_, Option<Owned>> {
+        self.owned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -453,6 +331,9 @@ pub enum Stopped {
 struct Owned {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// Set once teardown begins so a later caller or `shutdown` honours the
+    /// earlier deadline rather than resetting the full wait.
+    stopping_deadline: Option<Instant>,
 }
 
 /// What a spawned server says before it is ready: the ready line, or the
@@ -481,7 +362,11 @@ impl Owned {
             .map_err(|error| Error::Start(format!("{}: {error}", program.path.display())))?;
         let stdin = child.stdin.take();
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let owned = Self { child, stdin };
+        let owned = Self {
+            child,
+            stdin,
+            stopping_deadline: None,
+        };
         let (said, said_ready) = oneshot::channel();
         let (diagnosis, stderr_text) = oneshot::channel();
         // Each pipe is read to its end, so the server never blocks on a
@@ -530,6 +415,10 @@ impl Owned {
         }
     }
 
+    fn is_stopping(&self) -> bool {
+        self.stdin.is_none()
+    }
+
     fn has_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
@@ -542,7 +431,10 @@ impl Owned {
     /// end, and kills it if it has not.
     fn stop(mut self, wait: Duration) -> Stopped {
         drop(self.stdin.take());
-        let deadline = Instant::now().checked_add(wait);
+        let deadline = match (self.stopping_deadline, Instant::now().checked_add(wait)) {
+            (Some(existing), Some(limit)) => Some(existing.min(limit)),
+            (existing, limit) => existing.or(limit),
+        };
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return Stopped::Exited(status),
@@ -550,35 +442,6 @@ impl Owned {
                     std::thread::sleep(POLL);
                 }
                 _ => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        Stopped::Killed
-    }
-
-    /// Closes the server's standard input and waits until the child exits or
-    /// the shared teardown deadline elapses, waking promptly when tightened.
-    fn stop_until(mut self, state: &(Mutex<TeardownState>, Condvar)) -> Stopped {
-        drop(self.stdin.take());
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Stopped::Exited(status),
-                Ok(None) => {
-                    let guard = lock_unpoisoned(&state.0);
-                    let wait = match guard.deadline {
-                        Some(deadline) => {
-                            let now = Instant::now();
-                            if now >= deadline {
-                                break;
-                            }
-                            POLL.min(deadline - now)
-                        }
-                        None => POLL,
-                    };
-                    let _ = state.1.wait_timeout(guard, wait);
-                }
-                Err(_) => break,
             }
         }
         let _ = self.child.kill();
@@ -775,7 +638,7 @@ mod tests {
         let launcher = Launcher::new(scratch.0.clone(), None);
         let (mut owned, _ready) = Owned::spawn(&program, &scratch.0).unwrap();
         owned.child.wait().unwrap();
-        *launcher.owned() = OwnedSlot::Running(owned);
+        launcher.owned().replace(owned);
         assert_eq!(launcher.owned_pid(), None);
         launcher.find_or_start().await.unwrap_err();
         assert!(launcher.stop_owned(STOP_WAIT).is_none());
@@ -908,7 +771,7 @@ mod tests {
         ready.said_ready.await.unwrap();
 
         let launcher = std::sync::Arc::new(Launcher::new(scratch.0.clone(), None));
-        *launcher.owned() = OwnedSlot::Running(owned);
+        launcher.owned().replace(owned);
 
         let (said_tx, said_ready) = oneshot::channel();
         let (_stderr_tx, stderr) = oneshot::channel();
@@ -925,7 +788,7 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while launcher.owned_pid().is_some() {
+            while !launcher.owned().as_ref().is_some_and(Owned::is_stopping) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1067,7 +930,7 @@ mod tests {
         ready.said_ready.await.unwrap();
 
         let launcher = std::sync::Arc::new(Launcher::new(scratch.0.clone(), None));
-        *launcher.owned() = OwnedSlot::Running(owned);
+        launcher.owned().replace(owned);
 
         let (said_tx, said_ready) = oneshot::channel();
         let (_stderr_tx, stderr) = oneshot::channel();
@@ -1084,7 +947,7 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while launcher.owned_pid().is_some() {
+            while !launcher.owned().as_ref().is_some_and(Owned::is_stopping) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1105,7 +968,7 @@ mod tests {
         assert!(matches!(stopped, Some(Stopped::Killed)), "{stopped:?}");
         assert!(begun.elapsed() < Duration::from_secs(5));
         assert!(matches!(waiting.await.unwrap(), Err(Error::Start(_))));
-        assert!(matches!(*launcher.owned(), OwnedSlot::Empty));
+        assert!(launcher.owned().is_none());
     }
 
     #[tokio::test]
@@ -1119,7 +982,7 @@ mod tests {
         ready.said_ready.await.unwrap();
 
         let launcher = std::sync::Arc::new(Launcher::new(scratch.0.join("data"), None));
-        *launcher.owned() = OwnedSlot::Running(owned);
+        launcher.owned().replace(owned);
 
         let (said_tx, said_ready) = oneshot::channel();
         let (_stderr_tx, stderr) = oneshot::channel();
@@ -1136,7 +999,7 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while launcher.owned_pid().is_some() {
+            while !launcher.owned().as_ref().is_some_and(Owned::is_stopping) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1160,6 +1023,6 @@ mod tests {
             ),
             "{found:?}"
         );
-        assert!(matches!(*launcher.owned(), OwnedSlot::Empty));
+        assert!(launcher.owned().is_none());
     }
 }
