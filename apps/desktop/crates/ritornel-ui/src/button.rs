@@ -386,8 +386,8 @@ pub enum IconShape {
     Circle,
 }
 
-/// Native single-line hover tooltip with pointer clearance above and below so it clears the
-/// cursor downward and floats cleanly above when GPUI flips it near the bottom bar.
+/// Native hover tooltip with pointer clearance above and below so it clears the cursor downward
+/// and floats cleanly above when GPUI flips it near the bottom bar.
 struct IconTooltip {
     label: SharedString,
     shortcut: Option<SharedString>,
@@ -398,12 +398,12 @@ impl Render for IconTooltip {
         div().pt(px(18.)).pb(px(8.)).px(px(8.)).child(
             theme::card(theme::radius::SM)
                 .debug_selector(|| "icon-tooltip".into())
+                .max_w(px(260.))
                 .flex()
                 .items_center()
                 .gap(px(theme::space::MD))
                 .px(px(theme::space::MD))
                 .py(px(4.))
-                .whitespace_nowrap()
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(theme::ink())
@@ -411,6 +411,7 @@ impl Render for IconTooltip {
                 .when_some(self.shortcut.clone(), |tip, key| {
                     tip.child(
                         div()
+                            .flex_none()
                             .text_size(px(11.5))
                             .font_weight(theme::text::WEIGHT_MEDIUM)
                             .text_color(theme::dim())
@@ -419,6 +420,14 @@ impl Render for IconTooltip {
                 }),
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IconHover {
+    Default,
+    Surface(Rgba),
+    Fade,
+    None,
 }
 
 /// A button that is an icon alone, by name (`icons.rs`), with a required accessible label and a
@@ -435,7 +444,8 @@ pub fn icon_button(
         aria_label: label.into(),
         variant: IconVariant::Ghost,
         size: (side, side),
-        icon_size: glyph,
+        default_icon: glyph,
+        icon_size: None,
         shape: IconShape::Rounded,
         radius: None,
         lit: false,
@@ -445,7 +455,7 @@ pub fn icon_button(
         shortcut: None,
         icon_color: None,
         fill: None,
-        hover_bg: None,
+        hover: IconHover::Default,
         on_click: None,
     }
 }
@@ -457,7 +467,8 @@ pub struct IconButton {
     aria_label: SharedString,
     variant: IconVariant,
     size: (f32, f32),
-    icon_size: f32,
+    default_icon: f32,
+    icon_size: Option<f32>,
     shape: IconShape,
     radius: Option<f32>,
     lit: bool,
@@ -467,7 +478,7 @@ pub struct IconButton {
     shortcut: Option<SharedString>,
     icon_color: Option<Rgba>,
     fill: Option<Rgba>,
-    hover_bg: Option<Rgba>,
+    hover: IconHover,
     on_click: Option<OnClick>,
 }
 
@@ -480,44 +491,52 @@ impl std::fmt::Debug for IconButton {
 }
 
 impl IconButton {
+    /// Visual variant (`Ghost`, `Subtle`, `Solid`, or `Toggle`).
     pub fn variant(mut self, variant: IconVariant) -> Self {
         self.variant = variant;
         self
     }
 
+    /// Named square size (`Xs`, `Sm`, `Md`, or `Lg`); preserves any explicit [`Self::icon_size`].
     pub fn size(mut self, size: IconSize) -> Self {
         let (side, glyph) = size.metrics();
         self.size = (side, side);
-        self.icon_size = glyph;
+        self.default_icon = glyph;
         self
     }
 
+    /// Custom square size in points; scales the default icon to half the side.
     pub fn square(mut self, side: f32) -> Self {
         self.size = (side, side);
-        self.icon_size = (side / 2.).round();
+        self.default_icon = (side / 2.).round();
         self
     }
 
+    /// Custom rectangular hit box in points.
     pub fn dimensions(mut self, width: f32, height: f32) -> Self {
         self.size = (width, height);
         self
     }
 
+    /// Explicit icon size in points, independent of builder call order.
     pub fn icon_size(mut self, side: f32) -> Self {
-        self.icon_size = side;
+        self.icon_size = Some(side);
         self
     }
 
+    /// Corner shape (`Rounded` or `Circle`).
     pub fn shape(mut self, shape: IconShape) -> Self {
         self.shape = shape;
         self
     }
 
+    /// Corner radius in points for [`IconShape::Rounded`].
     pub fn radius(mut self, radius: f32) -> Self {
         self.radius = Some(radius);
         self
     }
 
+    /// Whether what it turns on is on.
     pub fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self
@@ -529,21 +548,25 @@ impl IconButton {
         self
     }
 
+    /// Whether the button cannot be used now: dims it and blocks hover, focus, and clicks.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
+    /// Whether its work is under way: replaces the icon with a working arc and blocks input.
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
     }
 
+    /// Keyboard shortcut hint shown quietly beside the tooltip label.
     pub fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
         self.shortcut = Some(shortcut.into());
         self
     }
 
+    /// Resting icon colour override.
     pub fn icon_color(mut self, color: Rgba) -> Self {
         self.icon_color = Some(color);
         self
@@ -555,8 +578,21 @@ impl IconButton {
         self
     }
 
+    /// Hover surface fill override (e.g. `theme::fill2()` on a filled row).
     pub fn hover_bg(mut self, color: Rgba) -> Self {
-        self.hover_bg = Some(color);
+        self.hover = IconHover::Surface(color);
+        self
+    }
+
+    /// Lightens the button with `theme::hovered_solid` under the pointer instead of tinting.
+    pub fn hover_fade(mut self) -> Self {
+        self.hover = IconHover::Fade;
+        self
+    }
+
+    /// Keeps the resting look unchanged under the pointer.
+    pub fn hover_none(mut self) -> Self {
+        self.hover = IconHover::None;
         self
     }
 
@@ -568,14 +604,15 @@ impl IconButton {
         self
     }
 
-    /// Builds the configured element so callers needing extra GPUI hooks (`on_drop`,
-    /// `capture_bounds`, row-hover reveal) can chain them without bypassing invariants.
+    /// Builds the configured `Stateful<Div>` for callers that attach extra GPUI hooks (such as
+    /// `on_drop`, `capture_bounds`, or row-hover visibility).
     pub fn into_div(self) -> Stateful<gpui::Div> {
         const GROUP: &str = "icon-button";
         let selector = self.id.to_string();
         let active = !self.disabled && !self.busy;
         let is_solid = self.variant == IconVariant::Solid;
         let is_subtle = self.variant == IconVariant::Subtle;
+        let glyph_size = self.icon_size.unwrap_or(self.default_icon);
         let color = self.icon_color.unwrap_or_else(|| {
             if is_solid {
                 theme::bg()
@@ -585,8 +622,17 @@ impl IconButton {
                 theme::dim()
             }
         });
-        let solid_hover = is_solid || (self.variant == IconVariant::Ghost && color == theme::ink());
-        let ink_hover = active && !solid_hover && !(is_subtle && self.icon_color.is_some());
+        let fade_hover =
+            self.hover == IconHover::Fade || (self.hover == IconHover::Default && is_solid);
+        let surface_hover = match self.hover {
+            IconHover::Surface(bg) => Some(Some(bg)),
+            IconHover::Default if is_subtle => Some(None),
+            _ => None,
+        };
+        let ink_hover = active
+            && self.hover != IconHover::None
+            && !fade_hover
+            && !(surface_hover.is_some() && self.icon_color.is_some());
         let ground = if is_solid {
             Some(self.fill.unwrap_or_else(theme::ink))
         } else if self.lit {
@@ -595,16 +641,16 @@ impl IconButton {
             None
         };
         let tip_label = self.aria_label.clone();
-        let tip_key = self.shortcut.clone();
+        let tip_key = self.shortcut;
         let arc_color = if is_solid { color } else { theme::working() };
         let glyph = if self.busy {
             let arc = format!("{selector}-arc");
             div()
                 .debug_selector(move || arc.clone())
-                .child(Mark::here(Status::Working).draw_in(self.icon_size, arc_color))
+                .child(Mark::here(Status::Working).draw_in(glyph_size, arc_color))
                 .into_any_element()
         } else {
-            icon(self.name, self.icon_size, color)
+            icon(self.name, glyph_size, color)
                 .when(ink_hover, |icon| {
                     icon.group_hover(GROUP, theme::hovered_ink)
                 })
@@ -631,7 +677,6 @@ impl IconButton {
                 b.aria_toggled(self.lit.into())
             })
             .when_some(self.expanded, StatefulInteractiveElement::aria_expanded)
-            .when_some(self.shortcut, StatefulInteractiveElement::aria_keyshortcuts)
             .when_some(ground, Styled::bg)
             .when(self.disabled, |b| b.opacity(theme::DISABLED));
 
@@ -639,8 +684,8 @@ impl IconButton {
             button = button
                 .keyboard_focus(theme::focus_ring())
                 .active(theme::pressed)
-                .when(solid_hover, |b| b.hover(theme::hovered_solid))
-                .when(!solid_hover && is_subtle, |b| match self.hover_bg {
+                .when(fade_hover, |b| b.hover(theme::hovered_solid))
+                .when_some(surface_hover, |b, custom| match custom {
                     Some(bg) => b.hover(move |style| style.bg(bg)),
                     None => b.hover(theme::hovered),
                 })
@@ -980,14 +1025,22 @@ mod tests {
             assert_eq!(cx.debug_bounds("toggle-btn-arc").is_some(), busy);
             cx.simulate_click(bounds.center(), gpui::Modifiers::none());
             assert_eq!(host.read_with(cx, |h, _| h.clicks), 0);
-            // Disabled/busy toggle is skipped by keyboard focus traversal.
-            cx.update(|window, cx| window.focus_next(cx));
-            assert!(cx.refresh().is_ok());
-            let focused = cx.update(|window, cx| window.focused(cx));
-            cx.update(|window, cx| window.focus_next(cx));
-            assert!(cx.refresh().is_ok());
-            let second = cx.update(|window, cx| window.focused(cx));
-            assert_ne!(focused, second, "other enabled buttons remain focusable");
+            // Disabled/busy toggle is excluded from the tab ring, so cycling focus visits
+            // only the two enabled buttons (disclosure + solid) and wraps on the 3rd step.
+            let step = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| window.focus_next(cx));
+                assert!(cx.refresh().is_ok());
+                cx.update(|window, cx| window.focused(cx))
+            };
+            let first = step(cx);
+            let second = step(cx);
+            let third = step(cx);
+            assert!(first.is_some());
+            assert_ne!(first, second, "both enabled buttons must be focusable");
+            assert_eq!(
+                third, first,
+                "disabled/busy button must not be a third tab stop"
+            );
         }
     }
 
@@ -1005,7 +1058,6 @@ mod tests {
         assert_eq!(shuffle_on.a11y_role(), Some(A11yRole::Button));
         assert_eq!(node.label(), Some("Shuffle"));
         assert_eq!(node.toggled(), Some(gpui::Toggled::True));
-        assert_eq!(node.keyboard_shortcut(), Some("S"));
 
         let shuffle_off = icon_button("shuffle", "shuffle", "Shuffle")
             .variant(IconVariant::Toggle)

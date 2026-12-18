@@ -931,7 +931,6 @@ impl Render for Speaker {
         // button is while its card is; inside the lit widget, whose tint it
         // already wears, it takes the ground a control on a ground takes.
         let mut speaker_button = icon_button("speaker-icon", "speaker", "Playback output")
-            .square(ICON)
             .icon_size(15.)
             .expanded(open)
             .lit(open)
@@ -964,8 +963,7 @@ impl Render for Speaker {
                 .disabled(!answers)
                 .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
                 .into_div()
-                .when(!dimmed && !answers, |button| button.opacity(1.))
-                .when(dimmed && answers, |button| button.opacity(theme::DISABLED))
+                .when(!dimmed, |button| button.opacity(1.))
         };
 
         // Hovering the name shows it whole when it does not fit, and the

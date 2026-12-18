@@ -1804,15 +1804,17 @@ impl Render for LeanBack {
                     player.update(cx, doing);
                 }
             };
-            let skip = |id: &'static str, name: &'static str, label: &'static str| {
-                icon_button(id, name, label)
-                    .variant(IconVariant::Subtle)
-                    .size(IconSize::Lg)
-                    .shape(IconShape::Circle)
-                    .icon_color(ink)
-                    // Over the picture, a ground of the ink's own.
-                    .hover_bg(with(theme::ink(), 0.12))
-            };
+            let skip =
+                |id: &'static str, name: &'static str, label: &'static str, forward: bool| {
+                    icon_button(id, name, label)
+                        .variant(IconVariant::Subtle)
+                        .size(IconSize::Lg)
+                        .shape(IconShape::Circle)
+                        .icon_color(ink)
+                        .shortcut(crate::frame::skip_shortcut(forward))
+                        // Over the picture, a ground of the ink's own.
+                        .hover_bg(with(theme::ink(), 0.12))
+                };
             let foot_width = width - 2. * edge;
             let recording = track.recording_id;
             let said = track.rating;
@@ -1872,7 +1874,7 @@ impl Render for LeanBack {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    skip("lean-previous", "previous", "Previous track")
+                    skip("lean-previous", "previous", "Previous track", false)
                         .on_click(act(|p, cx| p.skip(SkipDirection::Previous, cx))),
                 )
                 .child(
@@ -1891,7 +1893,7 @@ impl Render for LeanBack {
                     .on_click(act(|player, cx| player.toggle(cx))),
                 )
                 .child(
-                    skip("lean-next", "next", "Next track")
+                    skip("lean-next", "next", "Next track", true)
                         .on_click(act(|p, cx| p.skip(SkipDirection::Next, cx))),
                 )
                 .child(

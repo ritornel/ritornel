@@ -640,7 +640,7 @@ impl PlayerBar {
                     .update(cx, |player, cx| player.toggle_card(None, cx));
             }));
         if carrying {
-            button = button.icon_color(theme::ink());
+            button = button.icon_color(theme::ink()).hover_none();
         }
         if let Some(key) = crate::frame::shortcut(&crate::frame::ToggleUpNext, window) {
             button = button.shortcut(key);
@@ -1032,19 +1032,22 @@ impl Render for PlayerBar {
         // (no hover pill), keeping a 28-pt hit target without changing row spacing.
         let step = |id: &'static str,
                     label: &'static str,
+                    forward: bool,
                     doing: fn(&mut Player, &mut Context<Player>)| {
             icon_button(id, id, label)
                 .icon_size(17.)
                 .icon_color(theme::ink())
+                .hover_fade()
                 .disabled(!on)
+                .shortcut(crate::frame::skip_shortcut(forward))
                 .on_click(act(doing))
                 .into_div()
                 .mx(px(-5.5))
         };
-        let previous = step("previous", "Previous track", |p, cx| {
+        let previous = step("previous", "Previous track", false, |p, cx| {
             p.skip(SkipDirection::Previous, cx)
         });
-        let next = step("next", "Next track", |p, cx| {
+        let next = step("next", "Next track", true, |p, cx| {
             p.skip(SkipDirection::Next, cx)
         });
         let play = icon_button(

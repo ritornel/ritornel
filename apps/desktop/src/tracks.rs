@@ -355,7 +355,7 @@ impl Tracks {
         .shape(IconShape::Circle)
         .on_click(cx.listener(move |list, _, _, cx| list.play_next(at, cx)));
         if added {
-            plus = plus.icon_color(theme::acc());
+            plus = plus.icon_color(theme::acc()).hover_none();
         } else {
             plus = plus.hover_bg(theme::fill2());
         }
