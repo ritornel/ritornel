@@ -214,8 +214,10 @@ fn nfc_eq(a: &str, b: &str) -> bool {
 /// Outcome of reading an artist's `manifest.json` and chosen portrait.
 enum LookedUp {
     Found(Read),
-    /// A manifest exists and explicitly chooses no portrait.
-    Unchosen,
+    /// A manifest exists and explicitly chooses no portrait, carrying the
+    /// manifest's `artist.name` when present so colliding folders verify
+    /// ownership before dropping another artist's existing mapping.
+    Unchosen(Option<String>),
     /// No `manifest.json` exists under this directory.
     Absent,
 }
@@ -247,8 +249,6 @@ fn is_mbid(text: &str) -> bool {
         })
 }
 
-/// The portrait an artist's folder chose, read: `Ok(None)` when it has
-/// none, `Err(())` when it chose one that cannot be read.
 /// Why a portrait was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unread {
@@ -287,7 +287,7 @@ fn portrait(folder: &Path, dir: &str) -> Result<LookedUp, Unread> {
     }
     let mut chosen = manifest.chosen;
     let Some(choice) = chosen.remove("portrait") else {
-        return Ok(LookedUp::Unchosen);
+        return Ok(LookedUp::Unchosen(manifest.artist.and_then(|a| a.name)));
     };
     // A plain name beside the manifest, never a path out of the folder.
     let file = &choice.file;
@@ -545,16 +545,16 @@ impl Catalog {
             } else {
                 portrait_by_name(folder, &dir)
             };
+            let owns_manifest = |named: Option<&str>| {
+                shared.is_none_or(|(artist_name, names)| {
+                    named.is_some_and(|named| {
+                        nfc_eq(named, artist_name)
+                            && names.iter().filter(|name| nfc_eq(name, named)).count() == 1
+                    })
+                })
+            };
             match result {
-                Ok(LookedUp::Found(read))
-                    if shared.is_some_and(|(artist_name, names)| {
-                        let Some(named) = read.named.as_deref() else {
-                            return true;
-                        };
-                        !nfc_eq(named, artist_name)
-                            || names.iter().filter(|name| nfc_eq(name, named)).count() != 1
-                    }) =>
-                {
+                Ok(LookedUp::Found(read)) if !owns_manifest(read.named.as_deref()) => {
                     held.insert(artist.id);
                     counts.ambiguous += 1;
                     counts.without += 1;
@@ -583,7 +583,11 @@ impl Catalog {
                         chosen_by: read.chosen_by,
                     });
                 }
-                Ok(LookedUp::Unchosen | LookedUp::Absent) => counts.without += 1,
+                Ok(LookedUp::Unchosen(named)) if !owns_manifest(named.as_deref()) => {
+                    held.insert(artist.id);
+                    counts.without += 1;
+                }
+                Ok(LookedUp::Unchosen(_) | LookedUp::Absent) => counts.without += 1,
                 Err(why) => {
                     if why == Unread::Unreachable {
                         held.insert(artist.id);

@@ -402,7 +402,7 @@ fn read_session(
             }
             let evidence = DeviceLogInventory {
                 changed_objects: seen.changed_objects(&baselines),
-                ambiguous_paths: seen.ambiguous_folded_paths(),
+                ambiguous_paths: seen.ambiguous_folded_paths(&baselines),
                 run,
             };
             let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());

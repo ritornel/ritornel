@@ -139,27 +139,52 @@ impl Seen {
             .collect()
     }
 
-    /// Folded relative paths (`mounted::folded`) shared by more than one
-    /// distinct live path in this inventory. A play log entry matching one of
-    /// these keys cannot safely be credited to a managed file because a
-    /// distinct file (such as an unmanaged `Masse.mp3` beside `Maße.mp3`)
-    /// folds to the same key.
-    pub fn ambiguous_folded_paths(&self) -> BTreeSet<String> {
-        let mut by_folded: HashMap<String, Option<String>> = HashMap::new();
+    /// Folded relative paths (`mounted::folded`) that cannot safely be credited
+    /// to a single managed file from this inventory:
+    /// - Any folded key shared by two distinct raw path spellings in
+    ///   `self.objects` (including NFC/NFD pairs on normalization-sensitive
+    ///   volumes and unmanaged files colliding with managed files, such as
+    ///   `Masse.mp3` beside `Maße.mp3`). `self.asked` is excluded so a
+    ///   case-only rename found via case-insensitive `stat` never makes one
+    ///   physical file look like two.
+    /// - Any open baseline in `baselines` that is genuinely absent (neither in
+    ///   `self.objects` nor confirmed present via `self.asked`) while a live
+    ///   file in `self.objects` shares its folded key (e.g. managed `Maße.mp3`
+    ///   removed and unrelated `Masse.mp3` present).
+    pub fn ambiguous_folded_paths(&self, baselines: &[Baseline]) -> BTreeSet<String> {
+        let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
         let mut ambiguous = BTreeSet::new();
-        for object in self.objects.iter().chain(self.asked.values().flatten()) {
+        for object in &self.objects {
             let ObjectKey::Path(path) = &object.key else {
                 continue;
             };
-            let nfc: String = path.as_str().nfc().collect();
-            let key = ritornel_device::mounted::folded(&nfc);
+            let raw = path.as_str();
+            let key = folded(raw);
             match by_folded.get(&key) {
                 None => {
-                    by_folded.insert(key, Some(nfc));
+                    by_folded.insert(key, Some(raw));
                 }
-                Some(Some(first)) if *first == nfc => {}
+                Some(Some(first)) if *first == raw => {}
                 Some(_) => {
                     by_folded.insert(key.clone(), None);
+                    ambiguous.insert(key);
+                }
+            }
+        }
+        let listed = Listed::of(&self.objects);
+        for baseline in baselines {
+            let ObjectKey::Path(path) = &baseline.object_key else {
+                continue;
+            };
+            let present = listed.at(&baseline.object_key).is_some()
+                || self
+                    .asked
+                    .get(&baseline.object_key)
+                    .and_then(Option::as_ref)
+                    .is_some();
+            if !present {
+                let key = folded(path.as_str());
+                if by_folded.contains_key(&key) {
                     ambiguous.insert(key);
                 }
             }

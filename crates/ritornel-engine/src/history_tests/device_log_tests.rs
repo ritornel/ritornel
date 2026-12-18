@@ -3104,58 +3104,136 @@ fn rockbox_log_folds_case_across_full_relative_path_and_preserves_ambiguity() {
         "multiple overlapping case-folded lifetimes must stay unmatched"
     );
 
-    // When live inventory sees distinct paths sharing a folded key (e.g.,
-    // managed `Music/Maße.mp3` and unmanaged `Music/Masse.mp3`), a logged play
-    // of the unmanaged path must stay unmatched rather than crediting the
-    // managed recording.
+    let obj = |path: &str, bytes: u64| ritornel_device::Object {
+        key: ritornel_device::ObjectKey::Path(ritornel_device::ObjectPath::new(path).unwrap()),
+        path: path.to_owned(),
+        bytes,
+        modified_ms: None,
+    };
+    let baseline = |object: i64, path: &str, bytes: u64| crate::sync::Baseline {
+        object,
+        appearance: 1,
+        id: Id::from_bytes([1; 16]),
+        album: None,
+        object_key: ritornel_device::ObjectKey::Path(
+            ritornel_device::ObjectPath::new(path).unwrap(),
+        ),
+        key: crate::transcode::ProjectionKey::from_bytes([7; 32]),
+        signature: ritornel_device::Signature {
+            bytes,
+            sampled: ritornel_device::Digest([0; 32]),
+        },
+    };
+    let ingest_with = |rig: &Rig, log_line: &str, ambiguous_paths: BTreeSet<String>| {
+        let now = rig.clock.now();
+        rig.library
+            .history()
+            .ingest_device_log(
+                &DeviceLogRead {
+                    target: rig.target,
+                    log: "playback.log",
+                    bytes: log_line.as_bytes(),
+                    host: rig.server,
+                    clock: Some(ClockPair {
+                        device_ms: now + 2_000,
+                        host_ms: now,
+                    }),
+                    host_zone: Some("Etc/UTC"),
+                },
+                &RockboxDriver::default(),
+                &DeviceLogInventory {
+                    ambiguous_paths,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    // 1. Live directory listing with distinct folded-equivalent files (managed
+    // `Music/Maße.mp3` and unmanaged `Music/Masse.mp3`) stays unmatched.
     let at3 = rig();
     at3.write_file(1, 1, "Music/Ma\u{00df}e.mp3", T0 - DAY);
     let seen = crate::sync::Seen {
         objects: vec![
-            ritornel_device::Object {
-                key: ritornel_device::ObjectKey::Path(
-                    ritornel_device::ObjectPath::new("Music/Ma\u{00df}e.mp3").unwrap(),
-                ),
-                path: "Music/Ma\u{00df}e.mp3".to_owned(),
-                bytes: 100,
-                modified_ms: None,
-            },
-            ritornel_device::Object {
-                key: ritornel_device::ObjectKey::Path(
-                    ritornel_device::ObjectPath::new("Music/Masse.mp3").unwrap(),
-                ),
-                path: "Music/Masse.mp3".to_owned(),
-                bytes: 200,
-                modified_ms: None,
-            },
+            obj("Music/Ma\u{00df}e.mp3", 100),
+            obj("Music/Masse.mp3", 200),
         ],
         ..Default::default()
     };
-    let ambiguous_paths = seen.ambiguous_folded_paths();
+    let ambiguous_paths = seen.ambiguous_folded_paths(&[]);
     assert!(ambiguous_paths.contains(&ritornel_device::mounted::folded("Music/Masse.mp3")));
-    let log = line(T0 - HOUR, 240_000, "Music/Masse.mp3");
-    let done3 = at3
-        .library
-        .history()
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: at3.target,
-                log: ".rockbox/playback.log",
-                bytes: log.as_bytes(),
-                host: at3.server,
-                clock: None,
-                host_zone: Some("Etc/UTC"),
-            },
-            &RockboxDriver::default(),
-            &DeviceLogInventory {
-                ambiguous_paths,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        done3.matched, 0,
-        "unmanaged file sharing a folded key with a managed file must stay unmatched"
+    let done3 = ingest_with(
+        &at3,
+        &line(T0 - HOUR, 240_000, "Music/Masse.mp3"),
+        ambiguous_paths,
     );
+    assert_eq!((done3.lines, done3.matched), (1, 0));
     assert!(at3.plays().is_empty());
+
+    // 2. A case-only rename on a case-insensitive volume appears in `objects`
+    // under its on-disk spelling and in `asked` under the recorded baseline
+    // spelling from `stat`: that is one physical file and must still match.
+    let at4 = rig();
+    at4.write_file(1, 1, "Music/Борис/曲.mp3", T0 - DAY);
+    let b4 = baseline(1, "Music/Борис/曲.mp3", 100);
+    let mut asked4 = std::collections::BTreeMap::new();
+    asked4.insert(b4.object_key.clone(), Some(obj("Music/Борис/曲.mp3", 100)));
+    let seen4 = crate::sync::Seen {
+        objects: vec![obj("Music/БОРИС/曲.mp3", 100)],
+        asked: asked4,
+        ..Default::default()
+    };
+    let ambiguous4 = seen4.ambiguous_folded_paths(&[b4]);
+    assert!(
+        ambiguous4.is_empty(),
+        "stat alias for a case-renamed file must not flag ambiguity: {ambiguous4:?}"
+    );
+    let done4 = ingest_with(
+        &at4,
+        &line(T0 - HOUR, 240_000, "Music/БОРИС/曲.mp3"),
+        ambiguous4,
+    );
+    assert_eq!((done4.lines, done4.matched), (1, 1));
+
+    // 3. Distinct NFC and NFD files coexisting on a normalization-sensitive
+    // volume (`Café.mp3` and `Cafe\u{301}.mp3`) must be flagged ambiguous.
+    let at5 = rig();
+    at5.write_file(1, 1, "Music/Caf\u{00e9}.mp3", T0 - DAY);
+    let seen5 = crate::sync::Seen {
+        objects: vec![
+            obj("Music/Caf\u{00e9}.mp3", 100),
+            obj("Music/Cafe\u{0301}.mp3", 200),
+        ],
+        ..Default::default()
+    };
+    let ambiguous5 = seen5.ambiguous_folded_paths(&[]);
+    assert!(ambiguous5.contains(&ritornel_device::mounted::folded("Music/Cafe\u{0301}.mp3")));
+    let done5 = ingest_with(
+        &at5,
+        &line(T0 - HOUR, 240_000, "Music/Cafe\u{0301}.mp3"),
+        ambiguous5,
+    );
+    assert_eq!((done5.lines, done5.matched), (1, 0));
+
+    // 4. Managed `Music/Maße.mp3` deleted (`asked` returns `None`) while an
+    // unrelated live `Music/Masse.mp3` shares its folded key must stay
+    // unmatched rather than crediting the deleted managed lifetime.
+    let at6 = rig();
+    at6.write_file(1, 1, "Music/Ma\u{00df}e.mp3", T0 - DAY);
+    let b6 = baseline(1, "Music/Ma\u{00df}e.mp3", 100);
+    let mut asked6 = std::collections::BTreeMap::new();
+    asked6.insert(b6.object_key.clone(), None);
+    let seen6 = crate::sync::Seen {
+        objects: vec![obj("Music/Masse.mp3", 200)],
+        asked: asked6,
+        ..Default::default()
+    };
+    let ambiguous6 = seen6.ambiguous_folded_paths(&[b6]);
+    assert!(ambiguous6.contains(&ritornel_device::mounted::folded("Music/Masse.mp3")));
+    let done6 = ingest_with(
+        &at6,
+        &line(T0 - HOUR, 240_000, "Music/Masse.mp3"),
+        ambiguous6,
+    );
+    assert_eq!((done6.lines, done6.matched), (1, 0));
 }

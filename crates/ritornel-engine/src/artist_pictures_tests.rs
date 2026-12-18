@@ -711,6 +711,93 @@ fn ambiguous_collision_refresh_preserves_existing_portrait_mapping() {
 }
 
 #[test]
+fn empty_manifest_on_colliding_folder_requires_ownership_before_dropping() {
+    let (rig, folder) = rig();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE artist SET display_name = 'Collision/A' \
+                     WHERE display_name = 'Various Artists'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Both `Collision/A` and `Collision:A` map to `by-name/Collision_A`.
+    // Import a portrait for `Collision/A` before `Collision:A` exists.
+    named_portrait(folder.path(), "by-name/Collision_A", None);
+    let first = import(&rig, folder.path(), 0xa9).unwrap();
+    assert_eq!(first.by_name, 1);
+    assert!(named(&artists(&rig), "Collision/A").portrait);
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute_batch(
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (903, 'artist', X'93009300930093009300930093009300', 1);
+                     INSERT INTO artist (id, public_uuid, display_name, listed, rev)
+                     VALUES (903, X'93009300930093009300930093009300', 'Collision:A', 1, 1);
+                     INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     SELECT display_artist_credit_id, 1, 903, 'Collision:A', 1
+                     FROM release WHERE display_title = 'Night Drives';",
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // An empty manifest naming `Collision:A` must not drop `Collision/A`'s
+    // existing portrait mapping.
+    let shared_dir = folder.path().join("by-name/Collision_A");
+    std::fs::write(
+        shared_dir.join("manifest.json"),
+        serde_json::json!({
+            "format": 1,
+            "artist": { "name": "Collision:A" },
+            "chosen": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let other_empty = import(&rig, folder.path(), 0xaa).unwrap();
+    assert_eq!(other_empty.dropped, 0);
+    let rows = artists(&rig);
+    assert!(named(&rows, "Collision/A").portrait);
+    assert!(!named(&rows, "Collision:A").portrait);
+
+    // An empty manifest naming `Collision/A` owns its mapping and drops it.
+    std::fs::write(
+        shared_dir.join("manifest.json"),
+        serde_json::json!({
+            "format": 1,
+            "artist": { "name": "Collision/A" },
+            "chosen": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let owner_empty = import(&rig, folder.path(), 0xab).unwrap();
+    assert_eq!(owner_empty.dropped, 1);
+    assert!(!named(&artists(&rig), "Collision/A").portrait);
+}
+
+#[test]
 fn a_folder_checked_is_imported_even_if_its_index_goes_meanwhile() {
     let (rig, folder) = rig();
     portrait(
