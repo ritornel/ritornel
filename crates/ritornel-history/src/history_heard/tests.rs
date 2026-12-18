@@ -724,6 +724,7 @@ fn a_list_is_ordered_as_asked_and_paged() {
                     order: Some(order),
                     limit: Some(2),
                     offset: Some(offset),
+                    ..HeardListParams::default()
                 },
                 rig.today(),
             )

@@ -380,36 +380,62 @@ fn device_log_plays_uses_history_delivery_unique_index() {
     }
 }
 
+/// Every new History read query uses its covering or partial index with zero
+/// full table scans and zero temporary B-trees, both before and after `ANALYZE`.
 #[test]
-fn history_foundation_reads_use_indexes_without_temp_trees() {
+fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
     let connection = library();
     connection
         .execute_batch(
-            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT n, 'track', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 10000 + n, 'recording', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO recording (id, public_uuid, rev)
+             SELECT 10000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO track (id, public_uuid, recording_id, filed_title, rev)
+             SELECT n, randomblob(16), 10000 + n, 'song', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
              INSERT INTO heard_artist (id, name_key, name, rev)
-             SELECT n, printf('artist-%d', n), printf('Artist %d', n), 1 FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             SELECT n, 'artist ' || n, 'Artist ' || n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
              INSERT INTO heard_album (id, heard_artist_id, name_key, name, rev)
-             SELECT n, n, printf('album-%d', n), printf('Album %d', n), 1 FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             SELECT n, 1 + (n % 200), 'album ' || n, 'Album ' || n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
              INSERT INTO play_event
-               (id, public_uuid, listener_id, recording_id, event_at_ms, local_date_ymd,
-                local_hour, local_dow, time_anchor, clock_basis, zone_basis, calendar_basis,
-                evidence_class, outcome, counts, count_basis, play_rule_version, grouper_version,
-                excluded, is_ours, heard_album_id, rev)
-             SELECT n, randomblob(16), 1, 10000 + n, 1_700_000_000_000 + n * 60000,
-                    20240101 + (n % 28), n % 24, n % 7, 'start', 'source_utc', 'assumed', 'zone',
-                    'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 0, n, 1
+               (id, public_uuid, listener_id, recording_id, track_id, heard_album_id,
+                event_at_ms, local_date_ymd, local_hour, local_dow, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+             SELECT n, randomblob(16), 1, 10000 + n, n, 1 + (n % 200),
+                    CASE WHEN n <= 1400 THEN 1_700_000_000_000 + n * 60000 ELSE NULL END,
+                    CASE WHEN n <= 1400 THEN 20240101 + (n % 28) ELSE NULL END,
+                    n % 24, n % 7, 'start', 'source_utc', 'assumed', 'zone', 'observed',
+                    'listened', CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END, 'source_verdict',
+                    2, 7, 0, 0, 1
              FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
              INSERT INTO play_event_artist
-               (id, play_event_id, heard_artist_id, listener_id, counted, local_date_ymd,
+               (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
                 event_at_ms, rev)
-             SELECT n, n, n, 1, 1, 20240101 + (n % 28), 1_700_000_000_000 + n * 60000, 1
-             FROM seq;",
+             SELECT 1 + (n % 200), n, 1, CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END,
+                    CASE WHEN n <= 1400 THEN 20240101 + (n % 28) ELSE NULL END,
+                    CASE WHEN n <= 1400 THEN 1_700_000_000_000 + n * 60000 ELSE NULL END,
+                    1
+             FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+             SELECT n, 10000 + n, n, 'new', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+             SELECT n, n, 'primary', 1 FROM seq;",
         )
         .unwrap();
-    let checks: [(&str, &str, &str); 5] = [
+    let queries: &[(&str, &str, &str)] = &[
         (
             "ARTIST_TALLIES_ALL",
             crate::history_heard::ARTIST_TALLIES_ALL,
@@ -419,6 +445,51 @@ fn history_foundation_reads_use_indexes_without_temp_trees() {
             "ALBUM_TALLIES_ALL",
             crate::history_heard::ALBUM_TALLIES_ALL,
             "play_event_album_listed",
+        ),
+        (
+            "DATED_PLAYS_RANGE",
+            crate::history_heard::DATED_PLAYS_RANGE,
+            "counted_date",
+        ),
+        (
+            "DATED_ARTISTS_RANGE",
+            crate::history_heard::DATED_ARTISTS_RANGE,
+            "counted_date",
+        ),
+        (
+            "COUNTED_PLAYS_ALL",
+            crate::history_heard::COUNTED_PLAYS_ALL,
+            "play_event_counted",
+        ),
+        (
+            "ARTIST_SCOPED_PLAYS_ALL",
+            crate::history_heard::ARTIST_SCOPED_PLAYS_ALL,
+            "play_event_artist_listed",
+        ),
+        (
+            "ARTIST_SCOPED_PLAYS_DATED",
+            crate::history_heard::ARTIST_SCOPED_PLAYS_DATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "ALBUM_SCOPED_PLAYS_ALL",
+            crate::history_heard::ALBUM_SCOPED_PLAYS_ALL,
+            "play_event_album_listed",
+        ),
+        (
+            "ALBUM_SCOPED_PLAYS_DATED",
+            crate::history_heard::ALBUM_SCOPED_PLAYS_DATED,
+            "play_event_album_listed",
+        ),
+        (
+            "RECORDING_SCOPED_PLAYS",
+            crate::history_heard::RECORDING_SCOPED_PLAYS,
+            "play_event_counted",
+        ),
+        (
+            "PLAY_ARTISTS_LOOKUP",
+            crate::history_heard::PLAY_ARTISTS_LOOKUP,
+            "sqlite_autoindex_play_event_artist_1",
         ),
         (
             "STREAM_PLAYS_SQL",
@@ -435,12 +506,88 @@ fn history_foundation_reads_use_indexes_without_temp_trees() {
             crate::history_heard::UNBOUND_CAPTURE_PLAYS_SQL,
             "play_event_counted",
         ),
+        (
+            "PLAY_BY_UUID",
+            crate::history_plays::PLAY_BY_UUID,
+            "sqlite_autoindex_play_event_1",
+        ),
+        (
+            "PLAYS_DATED_DESC",
+            crate::history_plays::PLAYS_DATED_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_BEFORE",
+            crate::history_plays::PLAYS_DATED_BEFORE,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_ASC",
+            crate::history_plays::PLAYS_DATED_ASC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_AFTER",
+            crate::history_plays::PLAYS_DATED_AFTER,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_DESC",
+            crate::history_plays::PLAYS_UNDATED_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_BEFORE",
+            crate::history_plays::PLAYS_UNDATED_BEFORE,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_ASC",
+            crate::history_plays::PLAYS_UNDATED_ASC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_AFTER",
+            crate::history_plays::PLAYS_UNDATED_AFTER,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_PREV_SESSION",
+            crate::history_plays::PLAYS_PREV_SESSION,
+            "play_event_recent",
+        ),
+        (
+            "SUBJECT_ARTIST_PLAYS",
+            crate::history_plays::SUBJECT_ARTIST_PLAYS,
+            "play_event_artist_heard",
+        ),
+        (
+            "SUBJECT_ALBUM_PLAYS",
+            crate::history_plays::SUBJECT_ALBUM_PLAYS,
+            "play_event_heard_album",
+        ),
+        (
+            "SUBJECT_RECORDING_COUNTED",
+            crate::history_plays::SUBJECT_RECORDING_COUNTED,
+            "play_event_counted",
+        ),
+        (
+            "SUBJECT_RECORDING_UNCOUNTED_PLACEMENT",
+            crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_PLACEMENT,
+            "placement_recording",
+        ),
+        (
+            "SUBJECT_RECORDING_UNCOUNTED_ARTIST",
+            crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_ARTIST,
+            "play_event_artist_heard",
+        ),
     ];
+
     for analyzed in [false, true] {
         if analyzed {
             connection.execute_batch("ANALYZE").unwrap();
         }
-        for (name, sql, expected_index) in checks {
+        for &(name, sql, expected_index) in queries {
             let steps = plan(&connection, sql);
             for step in &steps {
                 assert!(
@@ -449,11 +596,11 @@ fn history_foundation_reads_use_indexes_without_temp_trees() {
                 );
                 assert!(
                     !step.starts_with("SCAN "),
-                    "{name} did full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
+                    "{name} performed full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
                 );
             }
             assert!(
-                steps.iter().any(|step| step.contains(expected_index)),
+                steps.iter().any(|s| s.contains(expected_index)),
                 "{name} did not use {expected_index} (analyzed={analyzed}): {steps:?}\n{sql}"
             );
         }

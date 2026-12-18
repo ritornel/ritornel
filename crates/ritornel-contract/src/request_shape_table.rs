@@ -12,8 +12,13 @@ fn method_shape(method: &str) -> &'static Shape {
         "devices.resolve" => &RESOLVE_DEVICE_PARAMS,
         "devices.set" => &SET_DEVICE_PARAMS,
         "history.album" => &HISTORY_ALBUM_PARAMS,
+        "history.albums" => &HEARD_LIST_PARAMS,
+        "history.artists" => &HEARD_LIST_PARAMS,
+        "history.plays" => &HISTORY_PLAYS_PARAMS,
         "history.recent" => &HISTORY_RECENT_PARAMS,
         "history.setTimeZones" => &SET_TIME_ZONES_PARAMS,
+        "history.songs" => &HEARD_LIST_PARAMS,
+        "history.span" => &HISTORY_SPAN_PARAMS,
         "imports.stage" => &IMPORTS_STAGE_PARAMS,
         "library.editMetadata" => &EDIT_METADATA_PARAMS,
         "link.event" => &LINK_PLAYER_EVENT,
@@ -97,6 +102,11 @@ static HANDOFF_SNAPSHOT: Shape = Object(&[
     ("entries", &Items(&HANDOFF_ENTRY)),
 ]);
 
+static HEARD_LIST_PARAMS: Shape = Object(&[
+    ("artist", &Nullable(&OBJECT)),
+    ("when", &Nullable(&OBJECT)),
+]);
+
 static HELLO_PARAMS: Shape = Object(&[
     ("presence", &Nullable(&PRESENCE_HELLO)),
 ]);
@@ -105,8 +115,26 @@ static HISTORY_ALBUM_PARAMS: Shape = Object(&[
     ("ref", &Nullable(&ALBUM_REF)),
 ]);
 
+static HISTORY_PLAYS_PARAMS: Shape = Object(&[
+    ("after", &Nullable(&OBJECT)),
+    ("before", &Nullable(&OBJECT)),
+    ("subject", &Nullable(&HISTORY_SUBJECT)),
+    ("when", &Nullable(&OBJECT)),
+]);
+
 static HISTORY_RECENT_PARAMS: Shape = Object(&[
     ("before", &Nullable(&OBJECT)),
+]);
+
+static HISTORY_SPAN_PARAMS: Shape = Object(&[
+    ("subject", &Nullable(&HISTORY_SUBJECT)),
+    ("when", &Nullable(&OBJECT)),
+]);
+
+static HISTORY_SUBJECT: Shape = Tagged("type", &[
+    ("album", &Object(&[
+        ("ref", &Nullable(&ALBUM_REF)),
+    ])),
 ]);
 
 static IMPORTS_STAGE_PARAMS: Shape = Object(&[

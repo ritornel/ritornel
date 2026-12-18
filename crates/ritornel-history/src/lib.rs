@@ -26,9 +26,11 @@ mod export;
 mod history_facts;
 mod history_heard;
 mod history_pages;
+mod history_plays;
 mod history_projector;
 #[cfg(test)]
 mod history_schema_tests;
+mod history_span;
 mod history_store;
 mod history_stream;
 mod history_streams;
@@ -74,6 +76,7 @@ pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, Sendi
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
 pub use history_heard::find_names_again;
 pub use history_pages::Today;
+pub use history_plays::HistoryPlaysPage;
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{

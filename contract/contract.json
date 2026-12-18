@@ -5872,6 +5872,12 @@
               "description": "Its artist's name and its own.",
               "type": "string"
             },
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "firstPlayedDate": {
               "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
@@ -5948,6 +5954,12 @@
               "type": "string",
               "x-ritornel-id-prefix": "artist"
             },
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "firstPlayedDate": {
               "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
@@ -6003,6 +6015,105 @@
           },
           "required": [
             "artists",
+            "total",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "HeardSong": {
+          "description": "One song heard, ranked by recording when bound or by `(artistKey, titleKey)` when unbound.",
+          "properties": {
+            "albums": {
+              "description": "Albums this song was heard from, ordered by plays descending.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SongAlbum"
+              },
+              "type": "array"
+            },
+            "artistId": {
+              "description": "The library's primary artist, when known.",
+              "pattern": "^artist_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "artist"
+            },
+            "artistKey": {
+              "description": "The song's primary artist key, which `HistorySubject::Song` takes.",
+              "type": "string"
+            },
+            "artistName": {
+              "description": "Display artist name.",
+              "type": "string"
+            },
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "firstPlayedDate": {
+              "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
+              "type": "string"
+            },
+            "lastPlayedDate": {
+              "description": "The local date of the last, as `YYYY-MM-DD`, when one has a date.",
+              "type": "string"
+            },
+            "plays": {
+              "description": "The plays.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "recordingId": {
+              "description": "The library's recording, when this song is bound.",
+              "pattern": "^recording_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "recording"
+            },
+            "title": {
+              "description": "Display title (library recording title, or most-played spelling).",
+              "type": "string"
+            },
+            "titleKey": {
+              "description": "Normalized folded title key under `artistKey`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "artistKey",
+            "titleKey",
+            "title",
+            "artistName",
+            "albums",
+            "plays"
+          ],
+          "type": "object"
+        },
+        "HeardSongs": {
+          "description": "The result of `history.songs`.",
+          "properties": {
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "songs": {
+              "description": "This page of songs.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HeardSong"
+              },
+              "type": "array"
+            },
+            "total": {
+              "description": "How many distinct songs matched in all.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "songs",
             "total",
             "libraryRevision"
           ],
@@ -6150,6 +6261,126 @@
           ],
           "type": "object"
         },
+        "HistoryPlay": {
+          "description": "One play in `history.plays`: a [`Play`] with its session boundary flag.",
+          "properties": {
+            "captures": {
+              "description": "The captures behind it, the first first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PlayedCapture"
+              },
+              "type": "array"
+            },
+            "clockBasis": {
+              "description": "Which clock its time rests on: `hub_age` or `server_wall` for a listen, `source_utc` for a play another service reported, `device_wall` or `device_offset` for a player's log, or `none` for an undated play.",
+              "type": "string"
+            },
+            "counts": {
+              "description": "Whether it counts, by the play rule.",
+              "type": "boolean"
+            },
+            "durationMs": {
+              "description": "The track's length.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "excluded": {
+              "description": "Whether it is excluded.",
+              "type": "boolean"
+            },
+            "localDate": {
+              "description": "Its local date, as `YYYY-MM-DD`, in `zoneName`.",
+              "type": "string"
+            },
+            "localHour": {
+              "description": "Its local hour.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outcome": {
+              "$ref": "#/$defs/fromServer/$defs/PlayOutcome",
+              "description": "What became of it."
+            },
+            "playId": {
+              "description": "The play. Its ID is computed, and a client that meets one it does not know reads again.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "playedAtMs": {
+              "description": "When it was: when it began for a listen, or worked out from its end for a stream or a player's log. Left out for a play with no date.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "playedMs": {
+              "description": "Audio rendered, over every listen of it. Left out where played time is not known, such as a scrobble or a player's log.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sessionStart": {
+              "description": "Whether this play begins a new listening session (30 minutes or more after the previous play ended; never split at midnight).",
+              "type": "boolean"
+            },
+            "track": {
+              "$ref": "#/$defs/fromServer/$defs/PlayedTrack",
+              "description": "What it was of."
+            },
+            "utcOffsetMinutes": {
+              "description": "That zone's offset from UTC then, in minutes.",
+              "format": "int32",
+              "type": "integer"
+            },
+            "zoneName": {
+              "description": "The zone its local date is in.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "playId",
+            "clockBasis",
+            "track",
+            "outcome",
+            "counts",
+            "excluded",
+            "captures",
+            "sessionStart"
+          ],
+          "type": "object"
+        },
+        "HistoryPlays": {
+          "description": "The result of `history.plays`.",
+          "properties": {
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "newer": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `after` to load newer plays, when more exist."
+            },
+            "older": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `before` to load older plays, when more exist."
+            },
+            "plays": {
+              "description": "Plays in chronological order (oldest first).",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HistoryPlay"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "plays",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
         "HistoryRebuilt": {
           "description": "The result of `history.rebuild`.",
           "properties": {
@@ -6212,9 +6443,76 @@
           ],
           "type": "object"
         },
-        "HistoryStream": {
-          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays dated in that month. The chart runs through the server's current month or the first month of listening if later. A bound play uses the track credit when available, falling back to the recording. Unbound listens use the queued track credit when available. Unbound imports use the reported artist. Artist names are compared without regard to case.",
+        "HistorySpan": {
+          "description": "The result of `history.span`.",
           "properties": {
+            "buckets": {
+              "description": "Non-empty month or day buckets, oldest first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SpanBucket"
+              },
+              "type": "array"
+            },
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) in the span.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "firstPlayedDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) among dated plays in the span.",
+              "type": "string"
+            },
+            "lastPlayedDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) among dated plays in the span.",
+              "type": "string"
+            },
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "plays": {
+              "description": "Total counted plays in the span (includes `undated` when no date bound or `when` filter is set).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "series": {
+              "description": "Sub-series referenced by [`SpanBucket::layers`], ordered by total plays descending. Empty when there is no subject or a song subject.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SpanSeries"
+              },
+              "type": "array"
+            },
+            "undated": {
+              "description": "Counted plays without an eligible local date (undated, no zone, or stamped after now). Zero when a date bound or `when` filter is set.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "plays",
+            "days",
+            "undated",
+            "buckets",
+            "series",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "HistoryStream": {
+          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays with an eligible local date in that month (instant at or before now). The chart runs through the server's current month or the first month of listening if later. Artists are resolved through `heard_artist` links, and each play contributes once to its first-credited artist's first-heard layer.",
+          "properties": {
+            "artistRefs": {
+              "description": "Addressable reference for each entry in [`Self::artists`], in the same order. Left out by servers before contract 20.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/StreamArtistRef"
+              },
+              "type": "array"
+            },
             "artists": {
               "description": "The artists the layers name.",
               "items": {
@@ -13437,6 +13735,42 @@
           ],
           "type": "object"
         },
+        "SongAlbum": {
+          "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
+          "properties": {
+            "artistKey": {
+              "description": "Artist key under which this album is addressed.",
+              "type": "string"
+            },
+            "key": {
+              "description": "Album key under its artist.",
+              "type": "string"
+            },
+            "name": {
+              "description": "The album's display title.",
+              "type": "string"
+            },
+            "plays": {
+              "description": "Counted plays of this song from this album in the queried period.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "releaseGroupId": {
+              "description": "The library's release group, when heard from a library record.",
+              "pattern": "^releasegroup_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "releasegroup"
+            }
+          },
+          "required": [
+            "name",
+            "artistKey",
+            "key",
+            "plays"
+          ],
+          "type": "object"
+        },
         "Sort": {
           "description": "One key of a query's order.",
           "properties": {
@@ -13623,6 +13957,96 @@
           ],
           "type": "object"
         },
+        "SpanBucket": {
+          "description": "One non-empty month or day bucket in [`HistorySpan`].",
+          "properties": {
+            "layers": {
+              "description": "Breakdown by [`HistorySpan::series`] when the query has an artist or album subject (empty otherwise). For an artist subject, plays with no album contribute to `plays` and are omitted from `layers`.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SpanLayerPlays"
+              },
+              "type": "array"
+            },
+            "period": {
+              "description": "Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when grouped by `day`.",
+              "type": "string"
+            },
+            "plays": {
+              "description": "Total counted plays in this bucket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "period",
+            "plays",
+            "layers"
+          ],
+          "type": "object"
+        },
+        "SpanLayerPlays": {
+          "description": "One series's play count inside a [`SpanBucket`].",
+          "properties": {
+            "plays": {
+              "description": "Plays of that series in this bucket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "series": {
+              "description": "Zero-based index into [`HistorySpan::series`].",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "series",
+            "plays"
+          ],
+          "type": "object"
+        },
+        "SpanSeries": {
+          "description": "One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a song of an album.",
+          "properties": {
+            "artistKey": {
+              "description": "Artist key for an unbound album or song series.",
+              "type": "string"
+            },
+            "key": {
+              "description": "Album key (for an unbound album) or title key (for an unbound song).",
+              "type": "string"
+            },
+            "name": {
+              "description": "Display name of the record or song.",
+              "type": "string"
+            },
+            "plays": {
+              "description": "Total dated plays of this series within the span.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "recordingId": {
+              "description": "Library recording, when this series is a bound song.",
+              "pattern": "^recording_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "recording"
+            },
+            "releaseGroupId": {
+              "description": "Library release group, when this series is a library record.",
+              "pattern": "^releasegroup_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "releasegroup"
+            }
+          },
+          "required": [
+            "name",
+            "plays"
+          ],
+          "type": "object"
+        },
         "StorageStatus": {
           "description": "Bounded disk-room and data-directory storage breakdown on `ops.runtime`. Only inspects the server's own data directory paths, never music roots.",
           "properties": {
@@ -13680,6 +14104,22 @@
             "logsBytes",
             "truncated"
           ],
+          "type": "object"
+        },
+        "StreamArtistRef": {
+          "description": "Identity of one artist named by [`HistoryStream::artists`], so a client can open any river artist in `history.artist` or `history.span`. Both fields are absent for unattributed plays.",
+          "properties": {
+            "artistId": {
+              "description": "The library's artist, when this river artist resolves to one.",
+              "pattern": "^artist_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "artist"
+            },
+            "key": {
+              "description": "The artist's heard key, which `history.artist` and `history.span` take. Opaque and not to be stored long-term when `artistId` is present.",
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "StreamLayer": {
@@ -17271,8 +17711,28 @@
         },
         "HeardListParams": {
           "additionalProperties": false,
-          "description": "The params of `history.artists` and `history.albums`.",
+          "description": "The params of `history.artists`, `history.albums`, and `history.songs`.",
           "properties": {
+            "artist": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryArtistParams"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to plays crediting one artist (by library `artistId` or heard `key`, never both).",
+              "x-ritornel-since": 20
+            },
+            "fromDate": {
+              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-since": 20
+            },
             "limit": {
               "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
               "format": "uint32",
@@ -17301,12 +17761,32 @@
                 }
               ],
               "description": "The order. Played most first when left out."
+            },
+            "toDate": {
+              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-since": 20
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow by local weekday and/or hour of day.",
+              "x-ritornel-since": 20
             }
           },
           "type": "object"
         },
         "HeardOrder": {
-          "description": "How `history.artists` and `history.albums` order what they list.",
+          "description": "How `history.artists`, `history.albums`, and `history.songs` order what they list.",
           "oneOf": [
             {
               "const": "plays",
@@ -17322,6 +17802,12 @@
               "const": "last",
               "description": "Last heard most recently first.",
               "type": "string"
+            },
+            {
+              "const": "days",
+              "description": "Most distinct local listening days first.",
+              "type": "string",
+              "x-ritornel-since": 20
             }
           ]
         },
@@ -17449,6 +17935,89 @@
           ],
           "type": "object"
         },
+        "HistoryPlaysParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.plays`.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
+            },
+            "aroundPlayId": {
+              "description": "Open a chronological window centered on this play. Cannot be combined with `fromDate`, `toDate`, `when`, `before`, or `after`.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "play"
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
+            },
+            "fromDate": {
+              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "description": "How many plays to return, at most 500. Defaults to 50.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "subject": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistorySubject"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to one artist, album, or song."
+            },
+            "toDate": {
+              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow by local weekday and/or hour of day."
+            }
+          },
+          "type": "object"
+        },
         "HistoryRebuildParams": {
           "additionalProperties": false,
           "description": "The params of `history.rebuild`.",
@@ -17491,6 +18060,204 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "HistorySpanParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.span`.",
+          "properties": {
+            "by": {
+              "$ref": "#/$defs/toServer/$defs/SpanGranularity",
+              "description": "Bucket granularity: `month` or `day`."
+            },
+            "fromDate": {
+              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistorySubject"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional artist, album, or song to narrow the span to."
+            },
+            "toDate": {
+              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow by local weekday and/or hour of day."
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "type": "object"
+        },
+        "HistorySubject": {
+          "description": "What a `history.span` or `history.plays` call is narrowed to.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "One artist, by library `artistId` or heard `key` (never both).",
+              "properties": {
+                "artistId": {
+                  "description": "The library's artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "key": {
+                  "description": "An artist heard, by their name's key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "artist",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "One album, by library `ref` or by `(artistKey, key)`.",
+              "properties": {
+                "artistKey": {
+                  "description": "An album heard: its artist's key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "key": {
+                  "description": "An album heard: its own key, under its artist.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ref": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/toServer/$defs/AlbumRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The library's album."
+                },
+                "type": {
+                  "const": "album",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "One song, by library `recordingId` or by `(artistKey, titleKey)`.",
+              "properties": {
+                "artistKey": {
+                  "description": "An unbound song heard: its artist's key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "recordingId": {
+                  "description": "The library's recording.",
+                  "pattern": "^recording_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "recording"
+                },
+                "titleKey": {
+                  "description": "An unbound song heard: its normalized title key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "song",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HistoryWhen": {
+          "additionalProperties": false,
+          "description": "Local weekday and hour-of-day filter evaluated in each play's own zone.",
+          "properties": {
+            "fromHour": {
+              "description": "First local hour (`0..=23`, inclusive). Must be paired with `toHour`. When `fromHour > toHour`, wraps past midnight.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "toHour": {
+              "description": "Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "weekdays": {
+              "description": "Local weekdays to include. Omit for every day of the week; must not be empty when provided.",
+              "items": {
+                "$ref": "#/$defs/toServer/$defs/Weekday"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             }
@@ -21471,6 +22238,21 @@
           ],
           "type": "object"
         },
+        "SpanGranularity": {
+          "description": "Bucket granularity for `history.span`.",
+          "oneOf": [
+            {
+              "const": "month",
+              "description": "One bucket per calendar month (`YYYY-MM`).",
+              "type": "string"
+            },
+            {
+              "const": "day",
+              "description": "One bucket per calendar day (`YYYY-MM-DD`).",
+              "type": "string"
+            }
+          ]
+        },
         "SpotifyStream": {
           "additionalProperties": false,
           "description": "One row of Spotify's extended streaming history, as Ritornel keeps it.\n\nIt is the whole of what is taken from a row. The row's IP address, user agent, account name and country, its platform as text, and any field this type does not name are never read into it, and the type refuses a field it does not name, so nothing else can ride along with it.",
@@ -22260,6 +23042,46 @@
             "on"
           ],
           "type": "object"
+        },
+        "Weekday": {
+          "description": "Day of the week in a play's local calendar, for filtering History reads.",
+          "oneOf": [
+            {
+              "const": "sunday",
+              "description": "Sunday (`local_dow = 0`).",
+              "type": "string"
+            },
+            {
+              "const": "monday",
+              "description": "Monday (`local_dow = 1`).",
+              "type": "string"
+            },
+            {
+              "const": "tuesday",
+              "description": "Tuesday (`local_dow = 2`).",
+              "type": "string"
+            },
+            {
+              "const": "wednesday",
+              "description": "Wednesday (`local_dow = 3`).",
+              "type": "string"
+            },
+            {
+              "const": "thursday",
+              "description": "Thursday (`local_dow = 4`).",
+              "type": "string"
+            },
+            {
+              "const": "friday",
+              "description": "Friday (`local_dow = 5`).",
+              "type": "string"
+            },
+            {
+              "const": "saturday",
+              "description": "Saturday (`local_dow = 6`).",
+              "type": "string"
+            }
+          ]
         }
       }
     }
@@ -22299,7 +23121,7 @@
       "since": 18
     }
   },
-  "contractVersion": 19,
+  "contractVersion": 20,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -23004,6 +23826,25 @@
       },
       "since": 18
     },
+    "history.plays": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistoryPlaysParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HistoryPlays"
+      },
+      "since": 20
+    },
     "history.rebuild": {
       "kind": "command",
       "linkAccess": "satellite_to_hub",
@@ -23079,6 +23920,44 @@
         "$ref": "#/$defs/fromServer/$defs/TimeZonesSet"
       },
       "since": 18
+    },
+    "history.songs": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HeardListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HeardSongs"
+      },
+      "since": 20
+    },
+    "history.span": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistorySpanParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HistorySpan"
+      },
+      "since": 20
     },
     "history.stream": {
       "kind": "query",
