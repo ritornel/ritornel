@@ -674,8 +674,10 @@ impl Devices {
         lock(&self.known).get(&id).cloned()
     }
 
-    /// The device, known from now on if it was not.
-    pub(crate) fn known(&self, id: Id) -> Arc<Device> {
+    /// The device, known from now on if it was not. Callers outside
+    /// [`Devices`] must go through [`Self::known_still`] so a forgotten device
+    /// is never resurrected.
+    fn known(&self, id: Id) -> Arc<Device> {
         let first = self.first_revision;
         let mut known = lock(&self.known);
         Arc::clone(known.entry(id).or_insert_with(|| {
@@ -695,6 +697,11 @@ impl Devices {
         lock(&self.known).values().cloned().collect()
     }
 
+    /// Whether `id` has been marked forgotten.
+    pub(crate) fn is_gone(&self, id: Id) -> bool {
+        lock(&self.gone).contains(&id)
+    }
+
     /// The device, unless it is forgotten.
     pub(crate) fn known_still(&self, id: Id) -> Option<Arc<Device>> {
         let gone = lock(&self.gone);
@@ -712,9 +719,13 @@ impl Devices {
 
     /// Says that a device is about to be forgotten, before the library is
     /// told: no look finds it from then on, and a player that is attached is
-    /// new again only once it has been away.
-    pub(crate) fn forgetting(&self, target: &SyncTarget) -> u64 {
-        lock(&self.gone).insert(target.id);
+    /// new again only once it has been away. Returns `None` if `target` is
+    /// already forgotten or being forgotten.
+    pub(crate) fn forgetting(&self, target: &SyncTarget) -> Option<u64> {
+        let mut gone = lock(&self.gone);
+        if !gone.insert(target.id) {
+            return None;
+        }
         let mut forgotten = lock(&self.forgotten);
         forgotten.count += 1;
         let mark = forgotten.count;
@@ -726,22 +737,23 @@ impl Devices {
                 .map(str::to_owned)
                 .map(|serial| (mark, serial)),
         );
-        mark
+        Some(mark)
     }
 
     /// Takes back what [`Self::forgetting`] said.
     pub(crate) fn not_forgotten(&self, target: &SyncTarget, mark: u64) {
+        let mut gone = lock(&self.gone);
         let mut forgotten = lock(&self.forgotten);
         forgotten.volumes.retain(|(at, _)| *at != mark);
         forgotten.mtp_serials.retain(|(at, _)| *at != mark);
-        drop(forgotten);
-        lock(&self.gone).remove(&target.id);
+        gone.remove(&target.id);
     }
 
     /// Lets go of a device that is forgotten.
     pub(crate) fn forget(&self, device: &Device) {
         device.state().here = None;
         lock(&self.known).remove(&device.id);
+        lock(&self.outbox.pending).0.remove(&device.id);
     }
 
     /// Claims a device for `activity`, unless something is done with it or
@@ -1020,7 +1032,7 @@ fn send(core: &Arc<Core>) {
         }
         let (mut due_next, mut events) = (None::<Instant>, Vec::new());
         pending.0.retain(|id| {
-            let Some(device) = devices.get(*id) else {
+            let Some(device) = devices.held(*id) else {
                 return false;
             };
             let now = Instant::now();
