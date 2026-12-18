@@ -46,11 +46,36 @@ runs:
       env:
         TOOLS: ${{ inputs.disable-tools }}
       run: echo "MISE_DISABLE_TOOLS=$TOOLS" >> "$GITHUB_ENV"
+    # Refresh and install only from the runner's Ubuntu APT sources so
+    # unrelated third-party feeds on hosted runners cannot break setup.
     - if: runner.os == 'Linux' && inputs.packages != ''
       shell: bash
       env:
         PACKAGES: ${{ inputs.packages }}
-      run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $PACKAGES
+      run: |
+        set -euo pipefail
+        read -ra packages <<<"${PACKAGES//$'\n'/ }"
+        (( ${#packages[@]} > 0 )) || exit 0
+        sources_dir=$(mktemp -d /tmp/ritornel-apt-sources.XXXXXX)
+        trap 'rm -rf -- "$sources_dir"' EXIT
+        chmod 0755 "$sources_dir"
+        if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]] && grep -Eiq '^[[:space:]]*URIs:[[:space:]]*[^[:space:]]' /etc/apt/sources.list.d/ubuntu.sources; then
+          install -m 0644 /etc/apt/sources.list.d/ubuntu.sources "$sources_dir/ubuntu.sources"
+          apt_opts=(
+            -o Dir::Etc::sourcelist=/dev/null
+            -o "Dir::Etc::sourceparts=$sources_dir"
+          )
+        elif [[ -f /etc/apt/sources.list ]] && grep -Eq '^[[:space:]]*deb[[:space:]]' /etc/apt/sources.list; then
+          apt_opts=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list
+            -o "Dir::Etc::sourceparts=$sources_dir"
+          )
+        else
+          echo "error: no Ubuntu APT source configuration found under /etc/apt" >&2
+          exit 1
+        fi
+        sudo apt-get "${apt_opts[@]}" update
+        sudo apt-get "${apt_opts[@]}" install --yes --no-install-recommends -- "${packages[@]}"
     # Only `main` saves caches, so that PRs restore from them and do not fill
     # the repository's 10 GB cache quota.
     - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
