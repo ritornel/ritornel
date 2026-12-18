@@ -287,14 +287,16 @@ mod capture {
     use std::ptr::null_mut;
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC,
-        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen,
+        CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
     };
-    use windows_sys::Win32::Storage::Xps::PrintWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+    use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, PW_RENDERFULLCONTENT,
+    };
 
     const HGDI_ERROR: HGDIOBJ = (-1isize) as HGDIOBJ;
 
@@ -307,11 +309,11 @@ mod capture {
     }
 
     impl Capture {
-        fn new(w: i32, h: i32) -> Option<Self> {
+        fn new(w: i32, h: i32) -> Result<Self, String> {
             // SAFETY: null requests the screen DC; non-null check guards `ReleaseDC`.
             let screen = unsafe { GetDC(null_mut()) };
             if screen.is_null() {
-                return None;
+                return Err("GetDC failed".to_owned());
             }
             let mut gdi = Self {
                 screen,
@@ -321,14 +323,21 @@ mod capture {
             };
             // SAFETY: `screen` is live; `Drop` releases `screen` on any early return.
             gdi.memory = unsafe { CreateCompatibleDC(gdi.screen) };
+            if gdi.memory.is_null() {
+                return Err("CreateCompatibleDC failed".to_owned());
+            }
             // SAFETY: `screen` is live and `w > 0 && h > 0`.
-            gdi.bitmap = (!gdi.memory.is_null())
-                .then(|| unsafe { CreateCompatibleBitmap(gdi.screen, w, h) })
-                .filter(|&b| !b.is_null())?;
+            gdi.bitmap = unsafe { CreateCompatibleBitmap(gdi.screen, w, h) };
+            if gdi.bitmap.is_null() {
+                return Err("CreateCompatibleBitmap failed".to_owned());
+            }
             // SAFETY: both handles are live; `deselect` / `Drop` restores `previous`.
             let previous = unsafe { SelectObject(gdi.memory, gdi.bitmap) };
-            gdi.previous = (!previous.is_null() && previous != HGDI_ERROR).then_some(previous)?;
-            Some(gdi)
+            if previous.is_null() || previous == HGDI_ERROR {
+                return Err("SelectObject failed".to_owned());
+            }
+            gdi.previous = previous;
+            Ok(gdi)
         }
 
         /// Deselects `bitmap` from `memory` before `GetDIBits`, as Win32 requires.
@@ -357,16 +366,25 @@ mod capture {
         }
     }
 
-    /// Captures the window through Win32 GDI and writes a PNG to `path`.
+    /// Captures the window client area through Win32 GDI and writes a PNG to `path`.
     pub(crate) fn screenshot(window: gpui::AnyWindowHandle, path: &Path, cx: &mut gpui::AsyncApp) {
-        let _ = capture_png(window, path, cx);
+        if let Err(error) = capture_png(window, path, cx) {
+            crate::logs::event(
+                "warn",
+                "window screenshot failed",
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "error": error,
+                }),
+            );
+        }
     }
 
     fn capture_png(
         window: gpui::AnyWindowHandle,
         path: &Path,
         cx: &mut gpui::AsyncApp,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         // Extract the HWND inside `window.update` and release GPUI's App/Window
         // borrow before calling `PrintWindow`, which can dispatch synchronous
         // messages back to the window procedure on the UI thread.
@@ -377,21 +395,51 @@ mod capture {
                     _ => None,
                 }
             })
-            .ok()?? as HWND;
-        let mut rect = RECT::default();
-        // SAFETY: GPUI's live HWND and a writable RECT.
-        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-            return None;
+            .map_err(|err| format!("window update failed: {err}"))?
+            .ok_or_else(|| "window has no Win32 handle".to_owned())? as HWND;
+        capture_hwnd(hwnd, path)
+    }
+
+    fn capture_hwnd(hwnd: HWND, path: &Path) -> Result<(), String> {
+        // SAFETY: `hwnd` is a non-null Win32 window handle from `NonZeroIsize`.
+        if unsafe { IsIconic(hwnd) } != 0 {
+            return Err("window is minimized".to_owned());
         }
-        let (w, h, width, height, byte_len) = capture_dimensions(rect)?;
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is live and `rect` is writable.
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return Err(format!(
+                "GetClientRect failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let (w, h, width, height, byte_len) = capture_dimensions(rect).ok_or_else(|| {
+            format!(
+                "empty or invalid client rect ({}, {})..({}, {})",
+                rect.left, rect.top, rect.right, rect.bottom
+            )
+        })?;
         let mut gdi = Capture::new(w, h)?;
         // SAFETY: `hwnd` is live and `gdi.memory` has the `w x h` bitmap selected.
-        // Prefer `PrintWindow` for D3D/DirectComposition content; fall back to `BitBlt`.
+        // Prefer `PrintWindow` with `PW_CLIENTONLY | PW_RENDERFULLCONTENT` for
+        // D3D/DirectComposition content without Windows 11's invisible resize
+        // borders; fall back to screen `BitBlt` from the client origin.
         let rop = SRCCOPY | CAPTUREBLT;
-        let captured = unsafe { PrintWindow(hwnd, gdi.memory, PW_RENDERFULLCONTENT) != 0 }
-            || unsafe { BitBlt(gdi.memory, 0, 0, w, h, gdi.screen, rect.left, rect.top, rop) != 0 };
+        let flags = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
+        let captured = unsafe { PrintWindow(hwnd, gdi.memory, flags) != 0 } || {
+            let mut origin = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            // SAFETY: `hwnd` is live, `origin` is writable, and `gdi.memory`
+            // has the `w x h` bitmap selected.
+            unsafe {
+                ClientToScreen(hwnd, &mut origin) != 0
+                    && BitBlt(gdi.memory, 0, 0, w, h, gdi.screen, origin.x, origin.y, rop) != 0
+            }
+        };
         if !captured {
-            return None;
+            return Err("PrintWindow and BitBlt failed".to_owned());
         }
         gdi.deselect();
         let mut info = BITMAPINFO {
@@ -423,12 +471,15 @@ mod capture {
             )
         } == 0
         {
-            return None;
+            return Err("GetDIBits failed".to_owned());
         }
         bgra_to_opaque_rgba(&mut pixels);
-        let image = image::RgbaImage::from_raw(width, height, pixels)?;
-        let _ = image.save_with_format(path, image::ImageFormat::Png);
-        Some(())
+        let image = image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| format!("pixel buffer did not match {width}x{height} RGBA"))?;
+        image
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|err| format!("failed to write PNG: {err}"))?;
+        Ok(())
     }
 
     fn capture_dimensions(rect: RECT) -> Option<(i32, i32, u32, u32, usize)> {
@@ -494,6 +545,91 @@ mod capture {
             let mut pixels = [0x11, 0x22, 0x33, 0x00, 0xaa, 0xbb, 0xcc, 0x40];
             bgra_to_opaque_rgba(&mut pixels);
             assert_eq!(pixels, [0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+        }
+
+        struct TestWindow(HWND);
+
+        impl TestWindow {
+            fn new(client_w: i32, client_h: i32, extra_style: u32) -> Self {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    AdjustWindowRectEx, CreateWindowExW, WS_OVERLAPPEDWINDOW,
+                };
+                let style = WS_OVERLAPPEDWINDOW | extra_style;
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client_w,
+                    bottom: client_h,
+                };
+                // SAFETY: writable RECT for style adjustment; window is never shown.
+                assert_ne!(unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0) }, 0);
+                // SAFETY: NUL-terminated UTF-16 literals; invisible off-screen test window.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        windows_sys::core::w!("STATIC"),
+                        windows_sys::core::w!(""),
+                        style,
+                        0,
+                        0,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                };
+                assert!(!hwnd.is_null(), "CreateWindowExW failed");
+                Self(hwnd)
+            }
+        }
+
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+                // SAFETY: `self.0` was created by `TestWindow::new` on this thread.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        #[test]
+        fn capture_hwnd_sizes_png_to_client_rect() -> Result<(), Box<dyn std::error::Error>> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("client.png");
+            let window = TestWindow::new(200, 120, 0);
+            capture_hwnd(window.0, &path)?;
+            let dims = image::image_dimensions(&path)?;
+            assert_eq!(dims, (200, 120));
+            Ok(())
+        }
+
+        #[test]
+        fn capture_hwnd_rejects_minimized_window() -> Result<(), Box<dyn std::error::Error>> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::WS_MINIMIZE;
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("minimized.png");
+            let window = TestWindow::new(200, 120, WS_MINIMIZE);
+            let result = capture_hwnd(window.0, &path);
+            assert!(
+                matches!(&result, Err(error) if error.contains("minimized")),
+                "expected minimized error, got {result:?}"
+            );
+            assert!(!path.exists(), "minimized capture must not write a PNG");
+            Ok(())
+        }
+
+        #[test]
+        fn capture_hwnd_reports_png_write_failure() -> Result<(), Box<dyn std::error::Error>> {
+            let dir = tempfile::tempdir()?;
+            let missing = dir.path().join("no-such-dir").join("shot.png");
+            let window = TestWindow::new(200, 120, 0);
+            let result = capture_hwnd(window.0, &missing);
+            assert!(
+                matches!(&result, Err(error) if error.contains("PNG")),
+                "expected PNG write error, got {result:?}"
+            );
+            Ok(())
         }
     }
 }
