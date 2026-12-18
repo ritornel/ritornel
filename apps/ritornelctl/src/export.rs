@@ -39,6 +39,10 @@ pub(crate) fn export(
 fn render(exported: &HistoryExported) -> String {
     format!(
         "Exported {} observations, {} ratings, {} scrobbles and {} plays to {}\n",
-        exported.observations, exported.ratings, exported.deliveries, exported.plays, exported.path
+        exported.observations,
+        exported.ratings,
+        exported.deliveries,
+        exported.plays,
+        server::safe_text(&exported.path)
     )
 }

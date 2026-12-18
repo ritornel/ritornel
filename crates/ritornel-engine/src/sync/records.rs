@@ -1231,6 +1231,10 @@ impl LibraryStore {
 
     /// Keeps the files a read found that Ritornel did not write, in place of
     /// those of the read before. One that found the same writes nothing.
+    ///
+    /// The comparison against existing rows runs inside the single write
+    /// transaction so concurrent mutations cannot cause a stale diff to skip a
+    /// needed update or take a redundant revision.
     pub fn record_sync_unmanaged(&self, target: Id, files: &[Object]) -> Result<(), Error> {
         let mut by_key = std::collections::BTreeMap::new();
         for file in files {
@@ -1244,9 +1248,10 @@ impl LibraryStore {
                 (key, display_path, bytes, modified_ms)
             })
             .collect();
-        let held: Vec<(String, String, u64, Option<i64>)> =
-            self.read_snapshot(move |connection| {
-                let row = target_row(connection, target)?;
+        match self.write(request(), move |write| {
+            let connection = write.connection();
+            let row = used_row(connection, target)?;
+            let held: Vec<(String, String, u64, Option<i64>)> = {
                 let mut statement = connection.prepare_cached(
                     "SELECT object_key, display_path, size_bytes, mtime_ms FROM device_unmanaged
                      WHERE device_id = ?1 ORDER BY object_key",
@@ -1259,14 +1264,11 @@ impl LibraryStore {
                         row.get(3)?,
                     ))
                 })?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
-            })?;
-        if held == next {
-            return Ok(());
-        }
-        self.write(request(), move |write| {
-            let connection = write.connection();
-            let row = target_row(connection, target)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if held == next {
+                return Err(Error::Unchanged);
+            }
             connection.execute("DELETE FROM device_unmanaged WHERE device_id = ?1", [row])?;
             let mut insert = connection.prepare_cached(
                 "INSERT OR IGNORE INTO device_unmanaged
@@ -1284,8 +1286,10 @@ impl LibraryStore {
                 ])?;
             }
             Ok(String::new())
-        })?;
-        Ok(())
+        }) {
+            Ok(_) | Err(Error::Unchanged) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The files on a target that Ritornel did not write, as its last read
@@ -2189,20 +2193,23 @@ impl LibraryStore {
         })
     }
 
-    /// Clears any persisted clean-eject timestamp for `target`. Skips writing
-    /// when `ejected_at_ms` is already absent.
+    /// Clears any persisted clean-eject timestamp for `target`. Skips taking a
+    /// revision when `ejected_at_ms` is already absent.
     pub fn clear_sync_ejected_at(&self, target: Id) -> Result<(), Error> {
-        if self.sync_ejected_at(target)?.is_none() {
-            return Ok(());
-        }
-        self.internal_sync_write("devices.attach", move |write| {
-            write.connection().execute(
+        match self.internal_sync_write("devices.attach", move |write| {
+            let updated = write.connection().execute(
                 "UPDATE device SET ejected_at_ms = NULL, rev = ?2
                  WHERE public_uuid = ?1 AND setup <> 'forgotten' AND ejected_at_ms IS NOT NULL",
                 params![target.as_bytes(), write.rev()],
             )?;
+            if updated == 0 {
+                return Err(Error::Unchanged);
+            }
             Ok(())
-        })
+        }) {
+            Ok(()) | Err(Error::Unchanged) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn internal_sync_write(

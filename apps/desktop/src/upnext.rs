@@ -27,8 +27,8 @@ use gpui::{
 use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
 use ritornel_ui::InteractiveExt as _;
 
+use crate::button::{IconShape, IconSize, IconVariant, icon_button};
 use crate::carry::{self, Carried};
-use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
 use crate::player::{Player, stars_of};
 use crate::theme;
@@ -544,7 +544,6 @@ impl UpNextCard {
                 });
             },
         );
-        let rm_group: SharedString = format!("entry-rm-{index}").into();
         let summary = track.clone();
         let carried = Carried::Entries {
             ids: vec![id.into()],
@@ -649,30 +648,22 @@ impl UpNextCard {
                 )
             })
             .child(
-                div()
-                    .id(("entry-rm", index))
-                    .group(rm_group.clone())
-                    .size(px(24.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(0.)
-                    .group_hover(group, |style| style.opacity(1.))
-                    .keyboard_button("Remove from queue", theme::focus_ring())
-                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).opacity(1.))
-                    .hover(theme::hovered_on_fill)
-                    .active(theme::pressed)
-                    // Not a double-click on the row, nor a drag of it.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                icon_button(("entry-rm", index), "close", "Remove from queue")
+                    .variant(IconVariant::Subtle)
+                    .size(IconSize::Xs)
+                    .icon_size(9.)
+                    .shape(IconShape::Circle)
+                    .hover_bg(theme::fill2())
                     .on_click(cx.listener(move |card, _, _, cx| {
                         card.player
                             .update(cx, |player, cx| player.remove(id.into(), cx));
                     }))
-                    .child(
-                        icon("close", 9., theme::dim()).group_hover(rm_group, theme::hovered_ink),
-                    ),
+                    .into_div()
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).opacity(1.))
+                    // Not a double-click on the row, nor a drag of it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
             )
     }
 }
@@ -1050,25 +1041,14 @@ impl UpNextCard {
                     .child(theme::text::PANEL_TITLE.tracked("Up next", theme::ink())),
             )
             .child(
-                div()
-                    .id("up-next-close")
-                    .group("up-next-close")
-                    .keyboard_button("Close Up next", theme::focus_ring())
-                    .size(px(theme::control::COMPACT))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(theme::hovered)
-                    .active(theme::pressed)
+                icon_button("up-next-close", "close", "Close Up next")
+                    .variant(IconVariant::Subtle)
+                    .icon_size(10.)
+                    .shape(IconShape::Circle)
                     .on_click(cx.listener(|card, _, _, cx| {
                         card.player
                             .update(cx, |player, cx| player.toggle_card(Some(false), cx));
-                    }))
-                    .child(
-                        icon("close", 10., theme::dim())
-                            .group_hover("up-next-close", theme::hovered_ink),
-                    ),
+                    })),
             )
     }
 }

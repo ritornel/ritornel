@@ -2,53 +2,179 @@
 //! Buttons live in `button.rs`. The desktop app keeps its Settings controls
 //! in `settings/controls.rs`.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    App, ClickEvent, ElementId, InteractiveElement, ParentElement, Role as A11yRole, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    App, Bounds, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Point, RenderOnce, Role as A11yRole, SharedString, Size, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, point, prelude::FluentBuilder, px, size,
 };
 
 use crate::InteractiveExt as _;
 use crate::button::Button;
 use crate::marks::{Mark, SAID};
+use crate::overlay::{EDGE_MARGIN, capture_bounds};
 use crate::theme::{self, Status};
 use crate::tracked::Tracked;
 
-/// A pop-up button: its choice on `fill`, `width` wide so that it does not
-/// change size with the choice, and the chevron at its right in the accent,
-/// as the system's pop-ups have theirs. The menu it opens is `on_click`'s.
-pub fn pop_up(
-    id: impl Into<ElementId>,
-    label: impl Into<gpui::SharedString>,
+/// Window anchor point for a pop-up menu attached to a control's measured
+/// `bounds`, clamped inside `viewport` with [`EDGE_MARGIN`].
+///
+/// When `under_selected` is `true`, anchors at the control's left-center so
+/// menus that position their checked item (`NSMenu` `positioningItem` and
+/// drawn menus with `under: Some(idx)`) align that item over the control.
+/// Otherwise anchors 4 pt below the control's bottom-left corner.
+pub fn menu_anchor(
+    bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    under_selected: bool,
+) -> Point<Pixels> {
+    let max_x = (f32::from(viewport.width) - EDGE_MARGIN).max(EDGE_MARGIN);
+    let max_y = (f32::from(viewport.height) - EDGE_MARGIN).max(EDGE_MARGIN);
+    let x = f32::from(bounds.origin.x).clamp(EDGE_MARGIN, max_x);
+    let y = if under_selected {
+        f32::from(bounds.center().y)
+    } else {
+        f32::from(bounds.bottom()) + 4.
+    }
+    .clamp(EDGE_MARGIN, max_y);
+    point(px(x), px(y))
+}
+
+type SelectHandler = Box<dyn Fn(&Bounds<Pixels>, &mut Window, &mut App)>;
+
+/// A pop-up select button: its current choice on `fill`, `width` wide so that
+/// it does not change size with the choice, and the chevron at its right in
+/// the accent, as the system's pop-ups have theirs. Captures its measured
+/// window bounds so pointer and keyboard activation both anchor the menu to
+/// the control, exposes live `aria_expanded`, and owns its disabled state.
+#[derive(IntoElement)]
+pub struct Select {
+    id: ElementId,
+    label: SharedString,
     width: f32,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<gpui::Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(width))
-        .h(px(theme::control::POP_UP))
-        .pl(px(theme::space::LG))
-        .rounded(px(theme::radius::MD))
-        .bg(theme::fill())
-        .keyboard_disclosure(label.clone(), false, theme::focus_ring())
-        .hover(theme::hovered_on_fill)
-        .active(theme::pressed)
-        .text_size(px(theme::text::CONTROL))
-        .text_color(theme::ink())
-        .font_weight(theme::text::WEIGHT_SEMIBOLD)
-        .on_click(on_click)
-        .child(label)
-        .child(
-            div()
-                .absolute()
-                .right(px(9.))
-                .top(px(8.))
-                .child(crate::icons::icon("chevron", 14., theme::acc())),
-        )
+    expanded: bool,
+    disabled: bool,
+    bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    on_open: Option<SelectHandler>,
+}
+
+impl std::fmt::Debug for Select {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Select")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("width", &self.width)
+            .field("expanded", &self.expanded)
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Select {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, width: f32) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            width,
+            expanded: false,
+            disabled: false,
+            bounds: None,
+            on_open: None,
+        }
+    }
+
+    /// Shares a bounds cell updated on every paint so callers can read freshly
+    /// painted window bounds after scrolling the control into view.
+    pub fn track_bounds(mut self, cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> Self {
+        self.bounds = Some(cell);
+        self
+    }
+
+    /// Whether this select's menu is currently open (`aria_expanded`).
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    /// Whether the select cannot be used now: dims it and blocks hover, press,
+    /// Tab focus, and menu opening.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Invoked on pointer click or keyboard activation with the control's
+    /// measured window bounds.
+    pub fn on_open(
+        mut self,
+        handler: impl Fn(&Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open = Some(Box::new(handler));
+        self
+    }
+
+    /// Builds the configured `Stateful<Div>` for callers that attach a custom
+    /// focus handle (such as the UI gallery).
+    pub fn into_div(self) -> Stateful<gpui::Div> {
+        let debug_id = self.id.clone();
+        let bounds = self.bounds.unwrap_or_else(|| Rc::new(Cell::new(None)));
+        let mut control = div()
+            .id(self.id)
+            .debug_selector(move || debug_id.to_string())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(self.width))
+            .h(px(theme::control::POP_UP))
+            .pl(px(theme::space::LG))
+            .rounded(px(theme::radius::MD))
+            .bg(theme::fill())
+            .text_size(px(theme::text::CONTROL))
+            .text_color(theme::ink())
+            .font_weight(theme::text::WEIGHT_SEMIBOLD);
+
+        if self.disabled {
+            control = control
+                .role(A11yRole::Button)
+                .aria_label(self.label.clone())
+                .aria_expanded(false)
+                .opacity(theme::DISABLED);
+        } else {
+            let captured = Rc::clone(&bounds);
+            control = control
+                .keyboard_disclosure(self.label.clone(), self.expanded, theme::focus_ring())
+                .hover(theme::hovered_on_fill)
+                .active(theme::pressed)
+                .when_some(self.on_open, move |div, handler| {
+                    div.on_click(move |event: &ClickEvent, window, cx| {
+                        let rect = captured
+                            .get()
+                            .unwrap_or_else(|| Bounds::new(event.position(), size(px(0.), px(0.))));
+                        handler(&rect, window, cx);
+                    })
+                });
+        }
+
+        control
+            .child(self.label)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(9.))
+                    .top(px(8.))
+                    .child(crate::icons::icon("chevron", 14., theme::acc())),
+            )
+            .when(!self.disabled, |div| div.child(capture_bounds(bounds)))
+    }
+}
+
+impl RenderOnce for Select {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        crate::reveal_focus(self.into_div())
+    }
 }
 
 /// A page's title, at its top left: 30 points on a line of 42, bold, drawn
@@ -204,24 +330,22 @@ mod tests {
 
     #[derive(Default)]
     struct Host {
-        opened: bool,
+        opened: Option<Bounds<Pixels>>,
     }
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
+                .p(px(24.))
                 .flex()
                 .flex_col()
                 .child(
-                    pop_up(
-                        "sort",
-                        "Recently added",
-                        141.,
-                        cx.listener(|host, _, _, _| {
-                            host.opened = true;
-                        }),
-                    )
-                    .debug_selector(|| "pop-up".into()),
+                    Select::new("pop-up", "Recently added", 141.)
+                        .expanded(self.opened.is_some())
+                        .on_open(cx.listener(|host, bounds: &Bounds<Pixels>, _, cx| {
+                            host.opened = Some(*bounds);
+                            cx.notify();
+                        })),
                 )
                 .child(
                     div()
@@ -232,7 +356,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn pop_up_keeps_its_width(cx: &mut gpui::TestAppContext) {
+    fn select_keeps_width_and_captures_bounds_on_click(cx: &mut gpui::TestAppContext) {
         let (host, cx) = cx.add_window_view(|_, _| Host::default());
         cx.simulate_window_resize(cx.window_handle(), size(px(600.), px(400.)));
         assert!(cx.refresh().is_ok());
@@ -240,8 +364,11 @@ mod tests {
         let popup = cx
             .debug_bounds("pop-up")
             .unwrap_or_else(|| unreachable!("pop-up"));
-        cx.simulate_click(popup.center(), Modifiers::none());
-        assert!(host.read_with(cx, |host, _| host.opened));
+        // Click near the right edge (chevron): Select reports its full control bounds,
+        // never just the raw click coordinate.
+        let click_at = point(popup.right() - px(6.), popup.bottom() - px(4.));
+        cx.simulate_click(click_at, Modifiers::none());
+        assert_eq!(host.read_with(cx, |host, _| host.opened), Some(popup));
 
         assert_eq!(
             cx.debug_bounds("pop-up").map(|bounds| bounds.size),
@@ -251,6 +378,163 @@ mod tests {
             cx.debug_bounds("title").map(|bounds| bounds.size.height),
             Some(px(42.)),
         );
+    }
+
+    #[test]
+    fn menu_anchor_clamps_within_viewport() {
+        let viewport = size(px(860.), px(560.));
+        let normal = Bounds::new(point(px(40.), px(100.)), size(px(148.), px(30.)));
+        assert_eq!(
+            menu_anchor(normal, viewport, true),
+            point(px(40.), px(115.))
+        );
+        assert_eq!(
+            menu_anchor(normal, viewport, false),
+            point(px(40.), px(134.))
+        );
+        let corner = Bounds::new(point(px(858.), px(555.)), size(px(148.), px(30.)));
+        assert_eq!(
+            menu_anchor(corner, viewport, false),
+            point(px(860. - EDGE_MARGIN), px(560. - EDGE_MARGIN))
+        );
+        let negative = Bounds::new(point(px(-20.), px(-10.)), size(px(148.), px(30.)));
+        assert_eq!(
+            menu_anchor(negative, viewport, true),
+            point(px(EDGE_MARGIN), px(EDGE_MARGIN))
+        );
+    }
+
+    #[test]
+    fn select_exposes_a11y_role_label_and_expanded() {
+        use gpui::Element as _;
+
+        let closed = Select::new("sort", "Title", 120.)
+            .expanded(false)
+            .into_div();
+        let mut node = Default::default();
+        closed.write_a11y_info(&mut node);
+        assert_eq!(closed.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Title"));
+        assert_eq!(node.is_expanded(), Some(false));
+
+        let opened = Select::new("sort", "Title", 120.).expanded(true).into_div();
+        let mut node = Default::default();
+        opened.write_a11y_info(&mut node);
+        assert_eq!(node.is_expanded(), Some(true));
+
+        let locked = Select::new("sort", "Title", 120.)
+            .expanded(true)
+            .disabled(true)
+            .into_div();
+        let mut node = Default::default();
+        locked.write_a11y_info(&mut node);
+        assert_eq!(node.is_expanded(), Some(false));
+    }
+
+    #[gpui::test]
+    fn select_keyboard_activation_uses_bounds_while_disabled_blocks_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        struct SelectHost {
+            focus: FocusHandle,
+            anchored: Vec<Bounds<Pixels>>,
+            disabled_clicks: usize,
+        }
+
+        impl Render for SelectHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("select-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .p(px(32.))
+                    .flex()
+                    .gap(px(12.))
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if crate::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        Select::new("disabled-select", "Locked", 120.)
+                            .disabled(true)
+                            .on_open(cx.listener(|host, _, _, _| host.disabled_clicks += 1)),
+                    )
+                    .child(
+                        Select::new("active-select", "By artist", 140.).on_open(cx.listener(
+                            |host, bounds: &Bounds<Pixels>, _, cx| {
+                                host.anchored.push(*bounds);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        Select::new("second-select", "Artist", 120.)
+                            .on_open(cx.listener(|_, _, _, _| {})),
+                    )
+            }
+        }
+
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            SelectHost {
+                focus,
+                anchored: Vec::new(),
+                disabled_clicks: 0,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(400.)));
+        assert!(cx.refresh().is_ok());
+
+        let disabled = cx
+            .debug_bounds("disabled-select")
+            .unwrap_or_else(|| unreachable!("disabled-select"));
+        cx.simulate_click(disabled.center(), Modifiers::none());
+        assert_eq!(host.read_with(cx, |h, _| h.disabled_clicks), 0);
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        // Tab skips disabled-select and lands on active-select; Enter and Space both
+        // pass the control's measured bounds (never (0, 0)).
+        let active = cx
+            .debug_bounds("active-select")
+            .unwrap_or_else(|| unreachable!("active-select"));
+        press(cx, "tab");
+        press(cx, "enter");
+        press(cx, "space");
+        assert_eq!(
+            host.read_with(cx, |h, _| h.anchored.clone()),
+            vec![active, active]
+        );
+        assert_ne!(active.origin, point(px(0.), px(0.)));
+
+        // Focus wraps across only the two enabled selects (disabled is never a tab stop).
+        let first = cx.update(|w, cx| w.focused(cx));
+        press(cx, "tab");
+        let second = cx.update(|w, cx| w.focused(cx));
+        press(cx, "tab");
+        let third = cx.update(|w, cx| w.focused(cx));
+        assert_ne!(first, second);
+        assert_eq!(third, first, "disabled Select must not take Tab focus");
     }
 
     #[derive(Default)]
@@ -350,7 +634,7 @@ mod tests {
         use gpui::{Element as _, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
         // Direct AccessKit metadata verification via GPUI's Element a11y hooks.
-        let pop = pop_up("sort", "Title", 120., |_, _, _| {});
+        let pop = Select::new("sort", "Title", 120.).into_div();
         assert_eq!(pop.a11y_role(), Some(A11yRole::Button));
 
         let sw = toggle("skip", "Skip retags", true, true, |_, _, _| {});

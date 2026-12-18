@@ -43,9 +43,9 @@ use ritornel_store::ops::unsigned;
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{Job, Progress, step_command};
-use crate::media::{UNAVAILABLE, read_file, read_folder_image};
+use crate::media::{FolderImageRead, UNAVAILABLE, read_file, read_folder_image};
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
-use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
+use crate::walk::{Seen, Walked, file_name, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
 
 /// The most sidecar bytes one step reads and records.
@@ -150,6 +150,7 @@ fn combine(a: ScanSummary, b: ScanSummary, op: fn(u64, u64) -> u64) -> ScanSumma
 enum Phase {
     Walk,
     Read,
+    Covers,
     Moves,
     Missing,
     Replaced,
@@ -319,7 +320,12 @@ pub struct ScanRun {
     queue: Vec<Seen>,
     cursor: usize,
     batch: Vec<Payload>,
-    images: HashMap<String, Vec<FolderImage>>,
+    /// Unchanged audio files whose folder images differed from the walk and
+    /// need a cover-only check (and revision update if any image changed).
+    cover_queue: Vec<Seen>,
+    cover_cursor: usize,
+    cover_batch: Vec<(i64, Option<Vec<FolderImage>>)>,
+    images: HashMap<String, Vec<FolderImageRead>>,
     /// Files whose audio changed at a known path, held until every file is
     /// read: each is then a move, or is judged by the resolver.
     replaced: Vec<(i64, Payload)>,
@@ -349,12 +355,77 @@ pub struct ScanRun {
     cancel: Option<crate::JobCancel>,
 }
 
+/// Whether `walked` matches `prior` by image file name, size, and modification
+/// time.
+fn matches_folder_images(prior: &[FolderImage], walked: &[Seen]) -> bool {
+    prior.len() == walked.len()
+        && prior.iter().zip(walked).all(|(known, seen)| {
+            known.name == file_name(&seen.path)
+                && known.picture.size == seen.size
+                && known.mtime_ms == seen.mtime_ms
+        })
+}
+
+/// Resolves the folder images to record for one item: newly read images win,
+/// absent or oversized images are omitted, and unreadable images retain any
+/// prior recorded image of the same file name.
+fn resolve_folder_images(reads: &[FolderImageRead], prior: &[FolderImage]) -> Vec<FolderImage> {
+    reads
+        .iter()
+        .filter_map(|read| match read {
+            FolderImageRead::Read(image) => Some(image.clone()),
+            FolderImageRead::Absent => None,
+            FolderImageRead::Unavailable { name, .. } => {
+                prior.iter().find(|prev| prev.name == *name).cloned()
+            }
+        })
+        .collect()
+}
+
+/// Reads and caches a folder's walked images once for the scan. Returns
+/// `false` if the scan was asked to stop before finishing the folder.
+fn ensure_folder_images(
+    root: &Path,
+    walked: Option<&Walked>,
+    folder: &str,
+    images: &mut HashMap<String, Vec<FolderImageRead>>,
+    failed: &mut Vec<(String, &'static str, String)>,
+    stop: &AtomicBool,
+) -> bool {
+    if images.contains_key(folder) {
+        return true;
+    }
+    let found = walked
+        .and_then(|walked| walked.images.get(folder))
+        .map_or(&[][..], Vec::as_slice);
+    let mut reads = Vec::with_capacity(found.len());
+    for image in found {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let outcome = read_folder_image(root, &image.path, image.mtime_ms);
+        if let FolderImageRead::Unavailable { message, .. } = &outcome {
+            let error = ritornel_domain::payload::ReadError {
+                kind: UNAVAILABLE.to_owned(),
+                message: message.clone(),
+            };
+            if let Ok(detail) = serde_json::to_string(&error) {
+                failed.push((image.path.clone(), "skipped", detail));
+            }
+        }
+        reads.push(outcome);
+    }
+    images.insert(folder.to_owned(), reads);
+    true
+}
+
 /// Reads files on several threads, and tells `read` of each as it is done.
 /// `None` if it was asked to stop.
 fn read_batch(
     root: &Path,
     files: &[Seen],
-    images: &HashMap<String, Vec<FolderImage>>,
+    images: &HashMap<String, Vec<FolderImageRead>>,
+    known: &HashMap<String, Known>,
     threads: usize,
     stop: &AtomicBool,
     read: &mut dyn FnMut(&Payload),
@@ -373,9 +444,12 @@ fn read_batch(
                     else {
                         break;
                     };
+                    let prior = known
+                        .get(&file.path)
+                        .map_or(&[][..], |item| item.folder_images.as_slice());
                     let folder = images
                         .get(folder_of(&file.path))
-                        .cloned()
+                        .map(|reads| resolve_folder_images(reads, prior))
                         .unwrap_or_default();
                     let payload = read_file(root, &file.path, file.size, file.mtime_ms, folder);
                     if send.send((index, payload)).is_err() {
@@ -407,7 +481,8 @@ fn read_batch(
 fn fill(
     root: &Path,
     groups: &mut VecDeque<Group>,
-    images: &HashMap<String, Vec<FolderImage>>,
+    images: &HashMap<String, Vec<FolderImageRead>>,
+    known: &HashMap<String, Known>,
     settings: ScanSettings,
     stop: &AtomicBool,
     failed: &mut Vec<(String, &'static str, String)>,
@@ -428,7 +503,15 @@ fn fill(
     if files.is_empty() {
         return Some(batch);
     }
-    let read = read_batch(root, &files, images, settings.threads, stop, &mut |_| {})?;
+    let read = read_batch(
+        root,
+        &files,
+        images,
+        known,
+        settings.threads,
+        stop,
+        &mut |_| {},
+    )?;
     let mut read = read.into_iter();
     for group in groups.iter_mut().take(batch) {
         for (arrival, _) in &mut group.arrived {
@@ -538,6 +621,9 @@ impl ScanRun {
             queue: Vec::new(),
             cursor: 0,
             batch: Vec::new(),
+            cover_queue: Vec::new(),
+            cover_cursor: 0,
+            cover_batch: Vec::new(),
             images: HashMap::new(),
             replaced: Vec::new(),
             arrived: Vec::new(),
@@ -595,21 +681,17 @@ impl ScanRun {
                 let files = self.queue.get(self.cursor..end).unwrap_or(&[]);
                 self.label = files.first().map(|file| file.path.clone());
                 // A folder's own images are read once for all its files.
-                let walked = self.walked.as_ref();
                 for file in files {
-                    let folder = folder_of(&file.path);
-                    if self.images.contains_key(folder) {
-                        continue;
+                    if !ensure_folder_images(
+                        &self.root,
+                        self.walked.as_ref(),
+                        folder_of(&file.path),
+                        &mut self.images,
+                        &mut self.failed,
+                        stop,
+                    ) {
+                        return Ok(false);
                     }
-                    let found = walked.and_then(|walked| walked.images.get(folder));
-                    let images = found
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|image| {
-                            read_folder_image(&self.root, &image.path, image.mtime_ms)
-                        })
-                        .collect();
-                    self.images.insert(folder.to_owned(), images);
                 }
                 let mut progress = self.progress();
                 let mut read = |payload: &Payload| {
@@ -622,6 +704,7 @@ impl ScanRun {
                     &self.root,
                     files,
                     &self.images,
+                    &self.known,
                     self.settings.threads,
                     stop,
                     &mut read,
@@ -631,6 +714,46 @@ impl ScanRun {
                 };
                 self.batch = batch;
             }
+            Phase::Covers => {
+                let end = (self.cover_cursor + self.settings.batch_files.max(1))
+                    .min(self.cover_queue.len());
+                let files = self.cover_queue.get(self.cover_cursor..end).unwrap_or(&[]);
+                self.label = files.first().map(|file| file.path.clone());
+                for file in files {
+                    if !ensure_folder_images(
+                        &self.root,
+                        self.walked.as_ref(),
+                        folder_of(&file.path),
+                        &mut self.images,
+                        &mut self.failed,
+                        stop,
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                let mut progress = self.progress();
+                let mut batch = Vec::with_capacity(files.len());
+                for file in files {
+                    let Some(known) = self.known.get(&file.path) else {
+                        continue;
+                    };
+                    let resolved = self
+                        .images
+                        .get(folder_of(&file.path))
+                        .map(|reads| resolve_folder_images(reads, &known.folder_images))
+                        .unwrap_or_default();
+                    let updated = (resolved != known.folder_images).then_some(resolved);
+                    if updated.is_some() {
+                        progress.done += 1;
+                    } else {
+                        progress.skipped += 1;
+                    }
+                    progress.label = Some(file.path.clone());
+                    tick(progress.clone());
+                    batch.push((known.id, updated));
+                }
+                self.cover_batch = batch;
+            }
             Phase::Moves | Phase::Replaced => {
                 if !std::mem::replace(&mut self.settled, true) {
                     self.settle();
@@ -639,8 +762,10 @@ impl ScanRun {
                     Phase::Moves => &mut self.moves,
                     _ => &mut self.judged,
                 };
-                let (root, images, failed) = (&self.root, &self.images, &mut self.failed);
-                let Some(batch) = fill(root, groups, images, self.settings, stop, failed) else {
+                let (root, images, known, failed) =
+                    (&self.root, &self.images, &self.known, &mut self.failed);
+                let Some(batch) = fill(root, groups, images, known, self.settings, stop, failed)
+                else {
                     return Ok(false);
                 };
                 self.recording = batch;
@@ -657,12 +782,46 @@ impl ScanRun {
         // immediately before every write derived from the root.
         let judged = matches!(
             self.phase,
-            Phase::Read | Phase::Moves | Phase::Missing | Phase::Replaced | Phase::Sidecars
+            Phase::Read
+                | Phase::Covers
+                | Phase::Moves
+                | Phase::Missing
+                | Phase::Replaced
+                | Phase::Sidecars
         );
         if judged {
             self.verify_root()?;
         }
         Ok(!stop.load(Ordering::Relaxed))
+    }
+
+    /// For a confirmed move within the same folder, re-resolves `folder_images`
+    /// against the moving item's prior artwork so a file rename during an
+    /// unreadable cover keeps its folder's cover without leaking artwork across
+    /// different folders.
+    fn preserve_moved_folder_images(&self, ops: &mut [RecordOp]) {
+        if !ops.iter().any(|op| matches!(op, RecordOp::Move { .. })) {
+            return;
+        }
+        let by_id: HashMap<i64, (&str, &[FolderImage])> = self
+            .known
+            .iter()
+            .map(|(path, known)| (known.id, (path.as_str(), known.folder_images.as_slice())))
+            .collect();
+        for op in ops {
+            let RecordOp::Move { item, payload } = op else {
+                continue;
+            };
+            let Some(&(old_path, prior)) = by_id.get(item) else {
+                continue;
+            };
+            let folder = folder_of(&payload.path);
+            if folder_of(old_path) == folder
+                && let Some(reads) = self.images.get(folder)
+            {
+                payload.folder_images = resolve_folder_images(reads, prior);
+            }
+        }
     }
 
     /// Checks that the root is still the folder the walk saw. Every walk has
@@ -718,6 +877,7 @@ impl ScanRun {
         match self.phase {
             Phase::Walk => self.sort_walk(library)?,
             Phase::Read => self.record(library)?,
+            Phase::Covers => self.record_covers(library)?,
             Phase::Moves => {
                 let mut ops = Vec::new();
                 for group in self.moves.drain(..self.recording) {
@@ -729,6 +889,7 @@ impl ScanRun {
                     self.phase = Phase::Missing;
                 }
                 if !ops.is_empty() {
+                    self.preserve_moved_folder_images(&mut ops);
                     self.verify_root()?;
                     let request = self.next_step();
                     let receipt = stored(before, self.summary, true)?;
@@ -843,29 +1004,27 @@ impl ScanRun {
         let mut unchanged = 0;
         for file in &walked.files {
             present.insert(file.path.as_str());
-            let images: Vec<(String, u64, i64)> = walked
+            let walked_images = walked
                 .images
                 .get(folder_of(&file.path))
-                .into_iter()
-                .flatten()
-                .map(|image| {
-                    let name = image.path.rsplit('/').next().unwrap_or(&image.path);
-                    (name.to_owned(), image.size, image.mtime_ms)
-                })
-                .collect();
-            // A known path with the same size and time is skipped, unless
-            // its folder's image changed.
-            let same = self.known.get(&file.path).is_some_and(|known| {
-                !known.missing
-                    && !known.io_failed
-                    && unsigned(known.size) == file.size
-                    && known.mtime_ms == file.mtime_ms
-                    && known.images == images
-            });
-            if same {
-                unchanged += 1;
-            } else {
-                self.queue.push(file.clone());
+                .map_or(&[][..], Vec::as_slice);
+            // A known path with the same size and time is skipped when its
+            // folder's images match; when only the folder's images differ,
+            // check and update the cover without re-reading the audio.
+            match self.known.get(&file.path) {
+                Some(known)
+                    if !known.missing
+                        && !known.io_failed
+                        && unsigned(known.size) == file.size
+                        && known.mtime_ms == file.mtime_ms =>
+                {
+                    if matches_folder_images(&known.folder_images, walked_images) {
+                        unchanged += 1;
+                    } else {
+                        self.cover_queue.push(file.clone());
+                    }
+                }
+                _ => self.queue.push(file.clone()),
             }
         }
         // A file in a folder the walk could not read is neither there nor
@@ -906,10 +1065,12 @@ impl ScanRun {
         };
         self.summary.files = walked.files.len() as u64;
         self.summary.unchanged = unchanged;
-        self.phase = if self.queue.is_empty() {
-            Phase::Moves
-        } else {
+        self.phase = if !self.queue.is_empty() {
             Phase::Read
+        } else if !self.cover_queue.is_empty() {
+            Phase::Covers
+        } else {
+            Phase::Moves
         };
         Ok(())
     }
@@ -998,10 +1159,52 @@ impl ScanRun {
         }
         self.cursor = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
         if self.cursor >= self.queue.len() {
-            self.phase = Phase::Moves;
+            self.phase = if !self.cover_queue.is_empty() {
+                Phase::Covers
+            } else {
+                Phase::Moves
+            };
         }
         // A batch with nothing to write still counts the files it found
         // unchanged.
+        if ops.is_empty() {
+            self.summary = counted;
+            return Ok(());
+        }
+        self.verify_root()?;
+        let request = self.next_step();
+        let receipt = stored(self.summary, counted, true)?;
+        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
+        self.summary = counted;
+        self.committed()
+    }
+
+    /// Records folder-image updates for unchanged audio files without rehashing
+    /// their audio. When the resolved folder images match what is already
+    /// stored (for example an unreadable replacement keeping prior artwork, or
+    /// an unreadable new cover with none), nothing is written and no revision
+    /// is taken.
+    fn record_covers(&mut self, library: &Catalog) -> Result<(), Error> {
+        let batch = std::mem::take(&mut self.cover_batch);
+        let mut ops = Vec::new();
+        let mut counted = self.summary;
+        for (item, updated) in batch {
+            match updated {
+                Some(folder_images) => {
+                    counted.changed += 1;
+                    ops.push(RecordOp::UpdateFolderImages {
+                        item,
+                        folder_images,
+                    });
+                }
+                None => counted.unchanged += 1,
+            }
+        }
+        self.cover_cursor =
+            (self.cover_cursor + self.settings.batch_files.max(1)).min(self.cover_queue.len());
+        if self.cover_cursor >= self.cover_queue.len() {
+            self.phase = Phase::Moves;
+        }
         if ops.is_empty() {
             self.summary = counted;
             return Ok(());
@@ -1167,6 +1370,7 @@ impl ScanRun {
         if ops.is_empty() {
             return Ok(());
         }
+        self.preserve_moved_folder_images(&mut ops);
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(before, self.summary, true)?;

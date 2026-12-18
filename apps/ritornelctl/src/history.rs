@@ -6,7 +6,11 @@
 //! resolves artist or album arguments via `{artists,albums}.list`.
 
 use std::fmt;
+use std::future::Future;
 use std::io::Write;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
@@ -42,10 +46,10 @@ fn when(play: &Play) -> String {
 /// One play as a line, and a line for each listen behind it when there is
 /// more than one.
 fn render_play(play: &Play) -> String {
-    let title = play.track.title.as_deref().unwrap_or("(untitled)");
+    let title = server::safe_text(play.track.title.as_deref().unwrap_or("(untitled)"));
     let what = match &play.track.artist {
-        Some(artist) => format!("{title} — {artist}"),
-        None => title.to_owned(),
+        Some(artist) => format!("{title} — {}", server::safe_text(artist)),
+        None => title,
     };
     let outcome = server::safe_text(play.outcome.as_str());
     let length = play.duration_ms.map_or_else(|| "?".to_owned(), clock);
@@ -70,20 +74,20 @@ fn render_play(play: &Play) -> String {
         }
     };
     let mut text = format!(
-        "{}  {:<8} {:<8} {heard}  {what}\n",
+        "{}  {} {:<8} {heard}  {what}\n",
         when(play),
-        outcome,
+        server::pad_right(&outcome, 8),
         counts,
     );
     if play.captures.len() > 1 {
         for listen in &play.captures {
             text.push_str(&format!(
                 "    {} from {} to {}, {}, ended by {}\n",
-                listen.start_reason,
+                server::safe_text(&listen.start_reason),
                 clock(listen.start_position_ms),
                 clock(listen.end_position_ms),
                 clock(listen.played_ms),
-                listen.end_reason
+                server::safe_text(&listen.end_reason)
             ));
         }
     }
@@ -123,6 +127,59 @@ fn render_day(day: &OnThisDay) -> String {
     text
 }
 
+/// How often `history rebuild` writes an elapsed-time line while the hub works.
+const REBUILD_PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// Formats an elapsed wait as `5s` or `2m 05s`.
+fn format_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let minutes = total / 60;
+    let seconds = total % 60;
+    if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Awaits a `history.rebuild` RPC, printing elapsed-time progress lines every
+/// `every` when not emitting JSON.
+async fn await_rebuild<F, T>(
+    call: F,
+    dry_run: bool,
+    out: &mut dyn Write,
+    json: bool,
+    every: Duration,
+) -> Result<T, ritornel_client::Error>
+where
+    F: Future<Output = Result<T, ritornel_client::Error>>,
+{
+    let mut call = pin!(call);
+    if json || every.is_zero() {
+        return call.await;
+    }
+    let started = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval_at(started + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let verb = if dry_run {
+        "Checking history rebuild"
+    } else {
+        "Rebuilding history"
+    };
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = call.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        while let Poll::Ready(at) = tick.poll_tick(cx) {
+            let elapsed = format_elapsed(at.saturating_duration_since(started));
+            let line = format!("{verb}... ({elapsed})\n");
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 fn render_rebuilt(rebuilt: &HistoryRebuilt) -> String {
     let lead = if rebuilt.dry_run {
         "A rebuild would change"
@@ -147,7 +204,7 @@ fn render_zones(zones: &TimeZonePeriods) -> String {
                 "{:<12} {:<12} {}\n",
                 period.from_date.as_deref().unwrap_or("always"),
                 period.until_date.as_deref().unwrap_or("on"),
-                period.zone_name
+                server::safe_text(&period.zone_name)
             )
         })
         .collect()
@@ -167,7 +224,7 @@ fn render_of(of: &HistoryOf) -> String {
     let mut text: String = of
         .sentence
         .iter()
-        .map(|phrase| phrase.text.as_str())
+        .map(|phrase| server::safe_text(&phrase.text))
         .collect();
     text.push_str("\n\n");
     let mut lines = vec![("Plays", of.plays.to_string())];
@@ -212,9 +269,10 @@ fn render_of(of: &HistoryOf) -> String {
                 .peak_year
                 .map(|year| format!("  most in {year}"))
                 .unwrap_or_default();
+            let title = server::safe_text(record.tile.title.as_deref().unwrap_or("(untitled)"));
             text.push_str(&format!(
-                "  {:<40} {:>6}{peak}\n",
-                record.tile.title.as_deref().unwrap_or("(untitled)"),
+                "  {} {:>6}{peak}\n",
+                server::pad_right(&title, 40),
                 record.plays,
             ));
         }
@@ -357,9 +415,13 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
     if rows.is_empty() {
         return "Nothing heard yet.\n".to_owned();
     }
-    let width = rows
+    let names: Vec<String> = rows
         .iter()
-        .map(|(name, _)| name.chars().count())
+        .map(|(name, _)| server::safe_text(name))
+        .collect();
+    let width = names
+        .iter()
+        .map(|name| server::display_width(name))
         .max()
         .unwrap_or(0);
     let plays = rows
@@ -368,11 +430,10 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    for (name, heard) in rows {
-        let pad = width - name.chars().count();
+    for (name, (_, heard)) in names.iter().zip(rows) {
         let line = format!(
-            "{name}{:pad$}  {:>plays$}  {}",
-            "",
+            "{}  {:>plays$}  {}",
+            server::pad_right(name, width),
             heard.plays,
             years(heard)
         );
@@ -451,7 +512,7 @@ fn history_of(
                 .collect();
             let text: String = choices
                 .iter()
-                .map(|(id, label)| format!("{id}  {label}\n"))
+                .map(|(id, label)| format!("{id}  {}\n", server::safe_text(label)))
                 .collect();
             server::print(
                 &args.server,
@@ -563,13 +624,22 @@ pub(crate) fn history(
         Some(HistoryCommand::TimeZones(zones)) => time_zones(zones, env, out),
         Some(HistoryCommand::Rebuild(rebuild)) => {
             let dry_run = rebuild.dry_run;
-            let rebuilt = server::ask(&rebuild.server, env, async |client| {
-                client
-                    .call::<HistoryRebuild>(&HistoryRebuildParams {
-                        command_id: (ritornel_client::idempotency_key()?).into(),
-                        dry_run,
-                    })
-                    .await
+            let json = rebuild.server.json;
+            // Rebuilding a large history takes as long as the history takes;
+            // the WebSocket heartbeat detects a dead server.
+            let rebuilt = server::ask_for(&rebuild.server, env, None, async |client| {
+                let params = HistoryRebuildParams {
+                    command_id: (ritornel_client::idempotency_key()?).into(),
+                    dry_run,
+                };
+                await_rebuild(
+                    client.call::<HistoryRebuild>(&params),
+                    dry_run,
+                    out,
+                    json,
+                    REBUILD_PROGRESS_EVERY,
+                )
+                .await
             })?;
             server::print(&rebuild.server, out, &rebuilt, render_rebuilt)
         }
@@ -686,5 +756,209 @@ mod tests {
         let (found, ()) = tokio::join!(named(&client, ListKind::Artists, "Match"), serve);
         let found = found.unwrap();
         assert!(matches!(found, Named::One(Target::Artist(id)) if Id::from(id) == wanted));
+    }
+
+    #[test]
+    fn elapsed_formats_seconds_and_minutes() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0s");
+        assert_eq!(format_elapsed(Duration::from_secs(5)), "5s");
+        assert_eq!(format_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1m 00s");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 05s");
+    }
+
+    /// Captures written bytes and fires `ready` once `need_lines` lines have been written.
+    struct LineGate {
+        buf: Vec<u8>,
+        need_lines: usize,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Write for LineGate {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            let lines = self.buf.iter().filter(|&&b| b == b'\n').count();
+            if lines >= self.need_lines
+                && let Some(tx) = self.ready.take()
+            {
+                let _ = tx.send(());
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_prints_elapsed_progress_and_suppresses_it_for_json() {
+        for (dry_run, expected_prefix) in [
+            (false, "Rebuilding history... ("),
+            (true, "Checking history rebuild... ("),
+        ] {
+            let (outgoing, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+            let (replies, incoming) = tokio::sync::mpsc::channel(2);
+            let client = Client::over_memory(outgoing, incoming).with_call_timeout(None);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let mut out = LineGate {
+                buf: Vec::new(),
+                need_lines: 2,
+                ready: Some(ready_tx),
+            };
+            let params = HistoryRebuildParams {
+                command_id: Id::from_bytes([7; 16]).into(),
+                dry_run,
+            };
+            let serve = async {
+                let text = requests.recv().await.unwrap();
+                let call: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(call["method"].as_str(), Some("history.rebuild"));
+                ready_rx.await.unwrap();
+                let result = json!({
+                    "commandId": params.command_id,
+                    "status": "done",
+                    "dryRun": dry_run,
+                    "before": 100,
+                    "after": 100,
+                    "changed": 3,
+                });
+                replies
+                    .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": result}).to_string())
+                    .await
+                    .unwrap();
+            };
+            let (rebuilt, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    await_rebuild(
+                        client.call::<HistoryRebuild>(&params),
+                        dry_run,
+                        &mut out,
+                        false,
+                        Duration::from_millis(10),
+                    ),
+                    serve
+                )
+            })
+            .await
+            .expect("rebuild progress test timed out");
+            let rebuilt = rebuilt.unwrap();
+            assert_eq!(
+                (rebuilt.before, rebuilt.after, rebuilt.changed),
+                (100, 100, 3)
+            );
+            let printed = String::from_utf8(out.buf).unwrap();
+            let lines: Vec<&str> = printed.lines().collect();
+            assert!(lines.len() >= 2, "{printed}");
+            for line in lines {
+                assert!(line.starts_with(expected_prefix), "{line}");
+                assert!(line.ends_with("s)"), "{line}");
+            }
+        }
+
+        // JSON mode writes no progress lines even across multiple progress intervals.
+        let mut json_out = Vec::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u64>();
+        let call = async move { Ok::<u64, ritornel_client::Error>(done_rx.await.unwrap()) };
+        let release = async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(10));
+            ticks.tick().await;
+            ticks.tick().await;
+            ticks.tick().await;
+            let _ = done_tx.send(42);
+        };
+        let (value, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                await_rebuild(call, false, &mut json_out, true, Duration::from_millis(5)),
+                release
+            )
+        })
+        .await
+        .expect("json suppression test timed out");
+        assert_eq!(value.unwrap(), 42);
+        assert!(json_out.is_empty());
+    }
+
+    #[test]
+    fn heard_rows_align_cjk_and_combining_marks_and_escape_controls() {
+        let heard = Heard {
+            plays: 12,
+            first_played_date: Some("2024-01-01".to_owned()),
+            last_played_date: Some("2026-05-01".to_owned()),
+        };
+        let rows = vec![
+            ("山田花子".to_owned(), &heard),
+            ("Cafe\u{0301}".to_owned(), &heard),
+            ("Desk\x1b[31m\n".to_owned(), &heard),
+        ];
+        let rendered = heard_rows(&rows, 3, "artists");
+        // Width of "Desk\u{1b}[31m\n" is 16; "山田花子" is 8 cols (+8 spaces);
+        // "Cafe\u{0301}" is 4 cols (+12 spaces), plus the 2-space column gap.
+        assert_eq!(
+            rendered,
+            "山田花子          12  2024\u{2013}2026\n\
+             Cafe\u{0301}              12  2024\u{2013}2026\n\
+             Desk\\u{1b}[31m\\n  12  2024\u{2013}2026\n"
+        );
+    }
+
+    #[test]
+    fn render_of_escapes_and_aligns_record_titles_by_display_width() {
+        let tile_ref = |b: u8| AlbumRef::Release {
+            id: Id::from_bytes([b; 16]).into(),
+        };
+        let of: HistoryOf = serde_json::from_value(json!({
+            "libraryRevision": 1,
+            "plays": 5,
+            "lastYear": 5,
+            "sentence": [{"text": "Five plays\x1b[2J", "strong": false}],
+            "years": [],
+            "records": [
+                {
+                    "ref": tile_ref(1),
+                    "title": "東京",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 3
+                },
+                {
+                    "ref": tile_ref(2),
+                    "title": "ABCD",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 2
+                },
+                {
+                    "ref": tile_ref(3),
+                    "title": "Bad\u{202e}\nTitle",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 1
+                }
+            ]
+        }))
+        .unwrap();
+        let rendered = render_of(&of);
+        assert!(rendered.starts_with("Five plays\\u{1b}[2J\n"), "{rendered}");
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        let record_lines: Vec<&str> = rendered
+            .lines()
+            .skip_while(|line| *line != "Played most")
+            .skip(1)
+            .collect();
+        // Both "東京" and "ABCD" occupy 4 columns and get 36 spaces inside the 40-col slot,
+        // plus 1 separator space and 5 spaces from `{:>6}` before the single digit (42 total).
+        assert_eq!(
+            record_lines,
+            vec![
+                format!("  東京{}3", " ".repeat(42)),
+                format!("  ABCD{}2", " ".repeat(42)),
+                format!("  Bad\\u{{202e}}\\nTitle{}1", " ".repeat(28)),
+            ]
+        );
     }
 }

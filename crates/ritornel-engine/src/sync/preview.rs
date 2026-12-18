@@ -875,6 +875,10 @@ impl ServerStore {
         arrival: u64,
         devices: Vec<Id>,
     ) -> Result<Eject, Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.transact(move |tx, now, _| {
             let begun = Eject::Begun {
                 boot,
@@ -907,7 +911,12 @@ impl ServerStore {
     ///
     /// When transitioning from [`Eject::Begun`] to [`Eject::Done`] with
     /// `stamp_at = Some(at_ms)`, persists `ejected_at_ms` in `library.db`
-    /// (`device`) for every device still listed in `Begun.devices`.
+    /// (`device`) for every device still listed in `Begun.devices` before
+    /// flipping the receipt in `server.db` to `Eject::Done`. Every eject
+    /// transition (`begin_eject`, `end_eject`, `clear_eject_on_attach`,
+    /// `delete_sync_plan`) holds `eject_transition` so the receipt cannot
+    /// change between the two writes; if `library.db` fails, `server.db` stays
+    /// `Begun` and remains retryable.
     pub fn end_eject(
         &self,
         library: &LibraryStore,

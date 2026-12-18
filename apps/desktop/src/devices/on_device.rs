@@ -47,14 +47,14 @@ impl DevicesPage {
                 .as_ref()
                 .is_some_and(|music| music.total > 0);
         let groups = grouped
-            .then(|| self.group_pop_up("music-group", open.music.by, Devices::group_music, cx));
-        let view = div().flex().flex_col().child(
+            .then(|| self.group_select("music-group", open.music.by, Devices::group_music, cx));
+        let view = div().flex().flex_col().child(ritornel_ui::reveal_focus(
             rows::bar()
                 .child(rows::chip("Music", Some(detail.facts.tracks), !other).on_click(show(false)))
                 .child(rows::chip("Other files", files, other).on_click(show(true)))
                 .child(div().flex_1())
                 .children(groups),
-        );
+        ));
         if other {
             self.other_files(view, open, clock, cx)
         } else {
@@ -152,17 +152,19 @@ impl DevicesPage {
             .sub(Some(sub))
             .about(about.unwrap_or_default())
             .size(words::size(group.bytes));
-        group_button(
-            pending(row, group.pending.as_ref()),
-            format!("music-{id}"),
-            label,
-            expanded,
-            cx.listener(move |page, _, _, cx| {
-                page.devices
-                    .update(cx, |devices, cx| devices.toggle_music_group(&id, cx));
-            }),
+        ritornel_ui::reveal_focus(
+            group_button(
+                pending(row, group.pending.as_ref()),
+                format!("music-{id}"),
+                label,
+                expanded,
+                cx.listener(move |page, _, _, cx| {
+                    page.devices
+                        .update(cx, |devices, cx| devices.toggle_music_group(&id, cx));
+                }),
+            )
+            .debug_selector(|| "music-group".into()),
         )
-        .debug_selector(|| "music-group".into())
         .into_any_element()
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{MutexGuard, RwLockReadGuard};
+use std::sync::MutexGuard;
 
 use ritornel_contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
@@ -21,10 +21,10 @@ use ritornel_contract::{
     DeviceParams, DevicePendingChange, DevicePlays, DeviceProbe, DeviceProbeNote, DeviceProblem,
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow, DeviceSetup,
     DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged,
-    DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason,
-    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError,
-    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
-    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
+    DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, ErrorCode, ErrorReason, Id, ListKind,
+    MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
+    SyncActionError, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncPlan,
+    SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -41,7 +41,6 @@ use tracing::warn;
 
 use super::{Core, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
-use crate::backup::Backups;
 use crate::devices::{
     Device, DiskHeld, Here, Logs, RunParams, SettledLive, Summary, description, steps,
 };
@@ -1194,9 +1193,10 @@ impl Core {
                 // source, and what it is checked against stays so until it
                 // is recorded.
                 let registering = lock(&stores.registering);
-                let _both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
-                    self.devices_add_folder(at, &registering, session, &p)
+                self.writing_both_stores(|| {
+                    self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
+                        self.devices_add_folder(at, &registering, session, &p)
+                    })
                 })
             }
             DeviceMethod::Resolve => self.on_the_hub::<DevicesResolve>(stores, params, |at, p| {
@@ -1206,16 +1206,16 @@ impl Core {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
             DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(stores, p)),
-            DeviceMethod::Forget => {
-                let both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
-                    self.devices_forget(at, both, session, p)
-                })
-            }
+            DeviceMethod::Forget => self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
+                self.devices_forget(at, session, p)
+            }),
         }
     }
 
     fn target(&self, at: &Shown<'_>, id: Id) -> Result<SyncTarget, RpcError> {
+        if self.synced().is_gone(id) {
+            return Err(no_device());
+        }
         at.library
             .sync_target(id)
             .map_err(in_library)?
@@ -1255,7 +1255,7 @@ impl Core {
         params: DeviceParams,
     ) -> Result<DeviceFormats, RpcError> {
         let target = self.target(at, params.device_id.into())?;
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         Ok(DeviceFormats {
             formats: crate::devices::format_offers(self, at.server, at.library, &device)
                 .map_err(no_plan)?,
@@ -1288,7 +1288,8 @@ impl Core {
                     .sync_run(target.id, run.into())
                     .map_err(in_library)?
                     .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "there is no such run"))?;
-                if let Some(live) = &self.synced().known(target.id).state().run
+                if let Some(device) = self.synced().held(target.id)
+                    && let Some(live) = &device.state().run
                     && live.run == run.into()
                 {
                     overlay = Some(LiveOverlay::of(live));
@@ -1360,7 +1361,7 @@ impl Core {
         }
         let target = self.target(at, params.device_id.into())?;
         let (device_revision, overlay) = {
-            let device = self.synced().known(target.id);
+            let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
             let state = device.state();
             (state.revision(), state.run.as_ref().map(LiveOverlay::of))
         };
@@ -1499,7 +1500,10 @@ impl Core {
         } else {
             // Nothing is kept of a device that is not set up: what is on it
             // is as it was just read.
-            let read = self.synced().known(target.id).state().read.clone();
+            let read = self
+                .synced()
+                .held(target.id)
+                .and_then(|device| device.state().read.clone());
             let files = read
                 .iter()
                 .flat_map(|read| &read.seen.objects)
@@ -1586,7 +1590,7 @@ impl Core {
             );
         }
         let target = self.target(at, params.device_id.into())?;
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         let changes = self.changes(at, &target, params)?;
         if changes == TargetChanges::default() && params.ignored.is_none() {
             return Err(RpcError::new(
@@ -1880,7 +1884,9 @@ impl Core {
         if let Some(known) = known {
             self.target(at, known.id)?;
         }
-        let held = known.map(|known| self.synced().known(known.id));
+        let held = known
+            .map(|known| self.synced().known_still(known.id).ok_or_else(no_device))
+            .transpose()?;
         if let Some(held) = &held
             && !self.synced().claim(held, DeviceActivity::Reading)
         {
@@ -1912,7 +1918,7 @@ impl Core {
         }
         let written = written?;
         let id = given(&written.result_json)?;
-        let device = self.synced().known(id);
+        let device = self.synced().known_still(id).ok_or_else(no_device)?;
         self.synced()
             .changed(&device, &[DeviceChange::State, DeviceChange::Settings]);
         self.look_at_devices();
@@ -2014,7 +2020,7 @@ impl Core {
             return self.changed_device(at, command.id, None, params.device_id.into());
         }
         let target = self.target(at, params.device_id.into())?;
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         if device.state().run.is_some() {
             return Err(busy());
         }
@@ -2098,7 +2104,7 @@ impl Core {
             )
             .with_reason(ErrorReason::Ignored));
         }
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         let boot = self.synced().boot().ok_or_else(not_attached)?;
         // Held from here on: whatever is checked stays so until it begins.
         if !self.synced().claim(&device, DeviceActivity::Syncing) {
@@ -2198,22 +2204,23 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        // Hold `Backups::writing_both` (and the cloned library handle) only
+        // Hold the paired-write guard (and the cloned library handle) only
         // around the paired `Done` + `ejected_at_ms` write, never across the
         // slow OS eject call (`eject_claimed`), preserving
         // `writing_both` -> topology lock ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
-                let _both = if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
-                    self.backups().map(Backups::writing_both)
-                } else {
-                    None
-                };
-                self.library(stores, |library| {
+                let paired = matches!(came_to, Some(Eject::Done)) && stamp_at.is_some();
+                let run_end = |library: &LibraryStore| {
                     server
                         .end_eject(library, command, came_to, stamp_at)
                         .map_err(stored)
-                })
+                };
+                if paired {
+                    self.writing_both_in(stores, |_, library| run_end(library))
+                } else {
+                    self.library(stores, |library| run_end(library))
+                }
             };
         let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {
             let held = end_eject_guarded(Some(Eject::Refused), None)?;
@@ -2235,7 +2242,7 @@ impl Core {
                 .map_err(in_library)?
                 .ok_or_else(no_device)
         })?;
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         if !target.removable {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -2376,7 +2383,6 @@ impl Core {
     fn devices_forget(
         &self,
         at: &Shown<'_>,
-        both: Option<RwLockReadGuard<'_, ()>>,
         session: &Session,
         params: DeviceCommandParams,
     ) -> Result<Receipt, RpcError> {
@@ -2389,56 +2395,62 @@ impl Core {
             return Ok(done(written.revision));
         }
         let target = self.target(at, params.device_id.into())?;
-        let device = self.synced().known(target.id);
+        let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         if !self.synced().claim(&device, DeviceActivity::Reading) {
             return Err(busy());
         }
         // Said before it is so: a look in between finds no new player.
-        let forgotten = self.synced().forgetting(&target);
-        let written = at.library.forget_sync_target(
-            WriteRequest {
-                method: DevicesForget::NAME,
-                command: Some(command),
-                client: session.client(),
-            },
-            target.id,
-        );
-        let written = match written {
-            Ok(written) => written,
-            Err(error) => {
-                self.synced().not_forgotten(&target, forgotten);
-                self.device_idle(&device);
-                return Err(in_library(error));
-            }
+        let Some(forgotten) = self.synced().forgetting(&target) else {
+            self.device_idle(&device);
+            return Err(no_device());
         };
-        // Forgotten already: what is left of it here says nothing.
-        let roots = target
-            .identities
-            .iter()
-            .filter_map(|identity| identity.root);
-        let left = roots
-            .map(|root| at.server.unbind_sync_root(root))
-            .chain([at.server.delete_sync_plan(target.id)])
-            .find_map(Result::err);
-        if let Some(failed) = left {
-            warn!(device = %target.id, error = %failed, "some of a forgotten device is left");
-        }
-        // Both are written: a backup need not wait for the device.
-        drop(both);
+        // Both databases are written under the paired-write guard so no backup
+        // holds one half of the forget; the guard drops before touching the
+        // attached device marker.
+        let written = self.writing_both_stores(|| {
+            let written = at.library.forget_sync_target(
+                WriteRequest {
+                    method: DevicesForget::NAME,
+                    command: Some(command),
+                    client: session.client(),
+                },
+                target.id,
+            );
+            let written = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    // Defensive guard: if the row is already absent from the
+                    // library, keep the tombstone rather than clearing `gone`.
+                    if matches!(error, ritornel_engine::Error::NotFound(_)) {
+                        self.synced().forget(&device);
+                    } else {
+                        self.synced().not_forgotten(&target, forgotten);
+                        self.device_idle(&device);
+                    }
+                    return Err(in_library(error));
+                }
+            };
+            // Forgotten already: what is left of it here says nothing.
+            let roots = target
+                .identities
+                .iter()
+                .filter_map(|identity| identity.root);
+            let left = roots
+                .map(|root| at.server.unbind_sync_root(root))
+                .chain([at.server.delete_sync_plan(target.id)])
+                .find_map(Result::err);
+            if let Some(failed) = left {
+                warn!(device = %target.id, error = %failed, "some of a forgotten device is left");
+            }
+            Ok(written)
+        })?;
         if let Err(failed) = self.remove_marker(&target, &device) {
             // The device is another time's to clear: its marker names a
             // target that is forgotten.
             warn!(device = %target.id, error = %failed, "a forgotten device keeps its marker");
         }
         // It is sent now: no event is of a device that is not known.
-        let device_revision = device.state().revision() + 1;
-        self.synced().forget(&device);
-        self.publish(&Event::Devices(Box::new(DevicesEvent {
-            device_id: target.id.into(),
-            device_revision,
-            changed: vec![DeviceChange::State, DeviceChange::Music],
-            run: None,
-        })));
+        self.synced().forget_and_publish(self, &device);
         self.look_at_devices();
         Ok(done(written.revision))
     }
@@ -2849,7 +2861,7 @@ mod tests {
                 .with_library(|_, library| library.sync_target(id));
             let target = read.unwrap().unwrap().unwrap();
             let synced = folder.core.synced();
-            synced.forgetting(&target);
+            assert!(synced.forgetting(&target).is_some());
             synced.forget(&synced.get(id).unwrap());
             id
         }
@@ -2865,6 +2877,171 @@ mod tests {
             let got = folder.outcome("devices.get", json!({ "deviceId": folder.device }));
             assert!(not_found(got));
             assert!(folder.core.synced().get(id).is_none());
+        }
+
+        #[test]
+        fn rpcs_on_tombstoned_device_do_not_resurrect_or_clear_tombstone() {
+            let folder = Folder::new();
+            let id = forgetting(&folder, folder.device);
+            let cmd = |b: u8| ritornel_contract::CommandId::from(Id::from_bytes([b; 16]));
+
+            assert!(not_found(folder.outcome(
+                "devices.formats",
+                json!({ "deviceId": folder.device })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.music",
+                json!({ "deviceId": folder.device, "offset": 0, "limit": 10 })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.unmanaged",
+                json!({ "deviceId": folder.device, "offset": 0, "limit": 10 })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.actions",
+                json!({ "deviceId": folder.device, "planRevision": 1, "offset": 0, "limit": 10 })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.plays",
+                json!({ "deviceId": folder.device, "offset": 0, "limit": 10 })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.set",
+                json!({ "commandId": cmd(0x91), "deviceId": folder.device, "name": "zombie" })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.resolve",
+                json!({
+                    "commandId": cmd(0x92),
+                    "deviceId": folder.device,
+                    "planRevision": 1,
+                    "all": "keep_library",
+                })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.sync",
+                json!({ "commandId": cmd(0x93), "deviceId": folder.device, "planRevision": 1 })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.eject",
+                json!({ "commandId": cmd(0x94), "deviceId": folder.device })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+
+            assert!(not_found(folder.outcome(
+                "devices.forget",
+                json!({ "commandId": cmd(0x95), "deviceId": folder.device })
+            )));
+            assert!(folder.core.synced().get(id).is_none());
+            assert!(folder.core.synced().known_still(id).is_none());
+            assert!(folder.core.synced().is_gone(id));
+        }
+
+        #[test]
+        fn forgetting_rejects_duplicate_tombstone_and_rollback_restores_access() {
+            let folder = Folder::new();
+            let id = Id::from(folder.device);
+            let target = folder
+                .core
+                .with_library(|_, library| library.sync_target(id))
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let synced = folder.core.synced();
+            let device = synced.known_still(id).expect("device is known");
+            assert!(synced.claim(&device, ritornel_contract::DeviceActivity::Reading));
+            let mark = synced
+                .forgetting(&target)
+                .expect("first forget owns tombstone");
+            assert!(
+                synced.forgetting(&target).is_none(),
+                "second forget must not acquire or overwrite an active tombstone"
+            );
+            assert!(synced.is_gone(id));
+            assert!(synced.known_still(id).is_none());
+
+            synced.not_forgotten(&target, mark);
+            folder.core.device_idle(&device);
+            assert!(!synced.is_gone(id));
+            assert!(synced.known_still(id).is_some());
+            folder.call(
+                "devices.forget",
+                json!({
+                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0x97; 16])),
+                    "deviceId": folder.device,
+                }),
+            );
+            assert!(synced.is_gone(id));
+            assert!(synced.get(id).is_none());
+        }
+
+        #[test]
+        fn extracted_outbox_event_cannot_overtake_completed_forget() {
+            let folder = Folder::new();
+            let id = Id::from(folder.device);
+            let stale_rev = folder
+                .core
+                .synced()
+                .held(id)
+                .expect("device is known")
+                .state()
+                .revision();
+            let stale_event = ritornel_contract::DevicesEvent {
+                device_id: folder.device,
+                device_revision: stale_rev,
+                changed: vec![ritornel_contract::DeviceChange::State],
+                run: None,
+            };
+
+            let observer = folder
+                .core
+                .open_session(crate::session::SessionGrant::OWNER)
+                .unwrap();
+            observer.subscribe(&[ritornel_contract::Topic::Devices]);
+
+            folder.call(
+                "devices.forget",
+                json!({
+                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0x96; 16])),
+                    "deviceId": folder.device,
+                }),
+            );
+
+            // Drain the terminal forget event so queue coalescing cannot hide a
+            // late outbox event.
+            let drained = observer.drain();
+            assert_eq!(drained.len(), 1, "expected terminal forget event");
+            let ritornel_contract::Frame::Notification(note) = &drained[0] else {
+                panic!("expected notification frame");
+            };
+            let terminal_rev = note.params.as_ref().unwrap()["deviceRevision"]
+                .as_u64()
+                .unwrap();
+            assert!(terminal_rev > stale_rev);
+
+            // Simulate the outbox sender resuming with an event extracted before
+            // `devices.forget` ran.
+            crate::devices::publish_outbox_event(&folder.core, stale_event);
+            assert!(
+                observer.drain().is_empty(),
+                "stale outbox event must not be published after terminal forget"
+            );
         }
 
         #[test]

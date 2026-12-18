@@ -42,6 +42,15 @@ impl Core {
         }
     }
 
+    /// Stops and joins the media-key worker while leaving the platform session
+    /// thread alone (used on macOS, where the session thread waits on the main
+    /// run loop).
+    pub(crate) fn stop_media_keys(&self) {
+        if let Some(session) = self.media_session() {
+            session.stop_keys();
+        }
+    }
+
     /// Shows or clears the local player's state, if the server has a media session.
     pub(super) fn show_in_media_session(&self, state: Option<&ritornel_playback::PlayerState>) {
         if let Some(session) = self.media_session() {

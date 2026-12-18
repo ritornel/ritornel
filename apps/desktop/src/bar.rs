@@ -20,7 +20,7 @@ use gpui::{
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
 use ritornel_ui::InteractiveExt as _;
 
-use crate::icons::icon;
+use crate::button::{IconShape, IconSize, IconVariant, icon_button};
 use crate::link::{Link, LinkEvent};
 use crate::notices::Notice;
 use crate::places::Places;
@@ -613,7 +613,7 @@ impl PlayerBar {
     /// Up next's button: lit while the card is open. With the card closed
     /// it shows that it takes what is being carried, and a drop on it puts
     /// that at the end of Up next.
-    fn up_next_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn up_next_button(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let open = self.player.read(cx).open;
         let carried = crate::carry::carried(cx);
         let carrying = carried.is_some() && !open;
@@ -630,41 +630,35 @@ impl PlayerBar {
                 .inset(),
             ]
         };
-        let color = if open {
-            acc
-        } else if carrying {
-            theme::ink()
-        } else {
-            theme::dim()
-        };
         let player = self.player.clone();
-        div()
-            .id("up-next")
-            .group("up-next")
-            .keyboard_disclosure("Up next", open, theme::focus_ring())
-            .size(px(32.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(open, |button| button.bg(theme::lit()))
+        let mut button = icon_button("up-next", "upNext", "Up next")
+            .size(IconSize::Md)
+            .tooltip_above()
+            .expanded(open)
+            .lit(open)
+            .on_click(cx.listener(|bar, _, _, cx| {
+                bar.player
+                    .update(cx, |player, cx| player.toggle_card(None, cx));
+            }));
+        if carrying {
+            button = button.icon_color(theme::ink()).hover_none();
+        }
+        if let Some(key) = crate::frame::shortcut(&crate::frame::ToggleUpNext, window) {
+            button = button.shortcut(key);
+        }
+        button
+            .into_div()
             .when(carrying, |button| button.shadow(ring(0.6)))
             .when(takes, |button| {
                 button.drag_over::<crate::carry::Carried>(move |style, _, _, _| {
                     style.bg(gpui::Rgba { a: 0.3, ..acc }).shadow(ring(1.))
                 })
             })
-            .active(theme::pressed)
-            .on_click(cx.listener(|bar, _, _, cx| {
-                bar.player
-                    .update(cx, |player, cx| player.toggle_card(None, cx));
-            }))
             .on_drop(move |carried: &crate::carry::Carried, _, cx| {
                 if !carried.entries() {
                     crate::carry::drop(carried, ritornel_contract::QueuePlace::End, &player, cx);
                 }
             })
-            .child(icon("upNext", 15., color).group_hover("up-next", theme::hovered_ink))
     }
 }
 
@@ -990,26 +984,6 @@ impl Render for PlayerBar {
         };
 
         // Pointed at, a control that works turns to the ink.
-        let ring = theme::focus_ring();
-        let toggle = |id: &'static str, label: &'static str, lit: bool| {
-            div()
-                .id(id)
-                .group(id)
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .relative()
-                .size(px(28.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(lit, |button| button.bg(theme::lit()))
-                .when(on, |b| b.keyboard_focus(ring).active(theme::pressed))
-                .child(
-                    icon(id, 16., if lit { theme::acc() } else { theme::faint() })
-                        .when(on, |icon| icon.group_hover(id, theme::hovered_ink)),
-                )
-        };
         let player = self.player.clone();
         let act = move |doing: fn(&mut Player, &mut Context<Player>)| {
             let player = player.clone();
@@ -1017,15 +991,33 @@ impl Render for PlayerBar {
                 player.update(cx, doing);
             }
         };
-        let mut shuffle_button = toggle("shuffle", "Shuffle", shuffle).aria_toggled(shuffle.into());
+        let transport_toggle = |id: &'static str, label: &'static str, lit: bool| {
+            let mut button = icon_button(id, id, label)
+                .icon_size(16.)
+                .tooltip_above()
+                .lit(lit)
+                .disabled(!on);
+            if !lit {
+                button = button.icon_color(theme::faint());
+            }
+            button
+        };
+        let shuffle_button = transport_toggle("shuffle", "Shuffle", shuffle)
+            .variant(IconVariant::Toggle)
+            .on_click(act(|player, cx| {
+                let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
+                player.set_shuffle(!shuffle, cx);
+            }));
         let repeat_label = match repeat {
             Repeat::Off => "Repeat off",
             Repeat::All => "Repeat all",
             Repeat::One => "Repeat one",
         };
-        let mut repeat_button = toggle("repeat", repeat_label, repeat != Repeat::Off).when(
-            repeat == Repeat::One,
-            |button| {
+        let repeat_button = transport_toggle("repeat", repeat_label, repeat != Repeat::Off)
+            .on_click(act(|player, cx| player.cycle_repeat(cx)))
+            .into_div()
+            .relative()
+            .when(repeat == Repeat::One, |button| {
                 button.child(
                     div()
                         .absolute()
@@ -1037,56 +1029,43 @@ impl Render for PlayerBar {
                         .text_color(theme::acc())
                         .child("1"),
                 )
-            },
-        );
+            });
         // Already in the ink, a step lightens under the pointer like Play
         // (no hover pill), keeping a 28-pt hit target without changing row spacing.
-        let step = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .rounded(px(8.))
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .size(px(28.))
+        let step = |id: &'static str,
+                    label: &'static str,
+                    forward: bool,
+                    doing: fn(&mut Player, &mut Context<Player>)| {
+            icon_button(id, id, label)
+                .icon_size(17.)
+                .icon_color(theme::ink())
+                .hover_fade()
+                .tooltip_above()
+                .disabled(!on)
+                .shortcut(crate::frame::skip_shortcut(forward))
+                .on_click(act(doing))
+                .into_div()
                 .mx(px(-5.5))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(id, 17., theme::ink()))
         };
-        let mut previous = step("previous", "Previous track");
-        let mut next = step("next", "Next track");
-        let mut play = div()
-            .id("play")
-            .role(gpui::Role::Button)
-            .aria_label(if playing { "Pause" } else { "Play" })
-            .size(px(34.))
-            .rounded_full()
-            .bg(theme::ink())
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(
-                if playing { "pause" } else { "play" },
-                13.,
-                theme::bg(),
-            ));
-        if on {
-            let live = |b: gpui::Stateful<gpui::Div>, f: fn(&mut Player, &mut Context<Player>)| {
-                b.keyboard_focus(ring)
-                    .hover(theme::hovered_solid)
-                    .active(theme::pressed)
-                    .on_click(act(f))
-            };
-            shuffle_button = shuffle_button.on_click(act(|player, cx| {
-                let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
-                player.set_shuffle(!shuffle, cx);
-            }));
-            repeat_button = repeat_button.on_click(act(|player, cx| player.cycle_repeat(cx)));
-            previous = live(previous, |p, cx| p.skip(SkipDirection::Previous, cx));
-            next = live(next, |p, cx| p.skip(SkipDirection::Next, cx));
-            play = live(play, Player::toggle);
-        }
+        let previous = step("previous", "Previous track", false, |p, cx| {
+            p.skip(SkipDirection::Previous, cx)
+        });
+        let next = step("next", "Next track", true, |p, cx| {
+            p.skip(SkipDirection::Next, cx)
+        });
+        let play = icon_button(
+            "play",
+            if playing { "pause" } else { "play" },
+            if playing { "Pause" } else { "Play" },
+        )
+        .variant(IconVariant::Solid)
+        .square(34.)
+        .icon_size(13.)
+        .shape(IconShape::Circle)
+        .tooltip_above()
+        .disabled(!on)
+        .shortcut("Space")
+        .on_click(act(Player::toggle));
 
         let scrub_row = match &self.scrub_slot {
             Some(slot) if !self.inline_scrub => {
@@ -1116,26 +1095,14 @@ impl Render for PlayerBar {
             }
         };
 
-        let lean_back = div()
-            .id("lean-back")
-            .group("lean-back")
-            .role(gpui::Role::Button)
-            .aria_label("Lean back")
-            .size(px(32.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!on, |button| button.opacity(theme::DISABLED))
-            .when(on, |b| {
-                b.keyboard_focus(ring)
-                    .active(theme::pressed)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)))
-            })
-            .child(
-                icon("leanBack", 15., theme::dim())
-                    .when(on, |icon| icon.group_hover("lean-back", theme::hovered_ink)),
-            );
+        let mut lean_back = icon_button("lean-back", "leanBack", "Lean back")
+            .size(IconSize::Md)
+            .tooltip_above()
+            .disabled(!on)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)));
+        if let Some(key) = crate::frame::shortcut(&crate::frame::LeanBack, window) {
+            lean_back = lean_back.shortcut(key);
+        }
         if animating {
             window.request_animation_frame();
         }
@@ -1183,7 +1150,6 @@ impl Render for PlayerBar {
                                 .flex()
                                 .items_center()
                                 .gap(px(22.))
-                                .when(!on, |controls| controls.opacity(theme::DISABLED))
                                 .child(shuffle_button)
                                 .child(previous)
                                 .child(play)
@@ -1203,7 +1169,7 @@ impl Render for PlayerBar {
                         .justify_end()
                         .gap(px(6.))
                         .child(self.speaker.clone())
-                        .child(self.up_next_button(cx))
+                        .child(self.up_next_button(window, cx))
                         .child(lean_back),
                 )),
         )

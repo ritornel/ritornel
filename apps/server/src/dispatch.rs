@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use ritornel_contract::methods::{
-    self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport, ImportsStage,
-    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
+    self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
+    HistoryRebuild, ImportsStage, LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime,
+    PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
     CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
@@ -164,9 +165,13 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
+            | methods::LastfmSignInFinish::NAME
+            | methods::LinkManage::NAME
             | PlaybackMove::NAME
+            | methods::PlayersListCall::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
+            | HistoryRebuild::NAME
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
@@ -722,6 +727,11 @@ impl Core {
         self.in_flight.receiver_count() > 0
     }
 
+    #[cfg(all(test, feature = "media-session"))]
+    pub(crate) fn in_flight_rx(&self) -> tokio_watch::Receiver<usize> {
+        self.in_flight.subscribe()
+    }
+
     pub(super) fn cache_bytes(&self) -> u64 {
         self.services.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES)
     }
@@ -947,6 +957,31 @@ impl Core {
         self.changed(&mut state);
         drop(state);
         self.publish(&Event::Players);
+    }
+
+    /// Notifies downstream sessions whose upstream hub subscriptions were
+    /// re-established after a drop, so clients subscribed to `servers`
+    /// (such as a CLI waiting on a hub job) reconcile missed hub events.
+    pub(crate) fn reconcile_sessions(
+        &self,
+        uplink: &Arc<crate::uplink::Uplink>,
+        sessions: &[Arc<Session>],
+    ) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.topology);
+        if !state
+            .topology
+            .uplink()
+            .is_some_and(|held| Arc::ptr_eq(held, uplink))
+        {
+            return;
+        }
+        let event = self.servers_change(&mut state);
+        for session in sessions {
+            session.publish(event.clone());
+        }
     }
 
     /// Reschedules backed-off (non-quarantined) outbox deliveries after the
@@ -1328,6 +1363,14 @@ impl Core {
         lock(&self.sessions).open.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_transport_for_test(
+        &self,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        lock(&self.sessions).transports.spawn(task);
+    }
+
     /// Ends every transport and player actor at once, without waiting for any.
     /// It is what is left to do for a server that is dropped and was never stopped.
     pub(crate) fn abandon(&self) {
@@ -1415,14 +1458,20 @@ impl Core {
         registry.map_err(Error::Library)
     }
 
+    /// Counts a change to this server's status and builds the `servers` event
+    /// carrying it.
+    fn servers_change(&self, state: &mut TopologyState) -> Event {
+        if !state.sync_hub() {
+            state.revision += 1;
+        }
+        Event::Servers(self.servers_event_for(state))
+    }
+
     /// Counts a change to this server's status and sends the new status to
     /// every session that subscribed to the `servers` topic. The event is a
     /// hint sent after the commit.
     fn changed(&self, state: &mut TopologyState) {
-        if !state.sync_hub() {
-            state.revision += 1;
-        }
-        let event = Event::Servers(self.servers_event_for(state));
+        let event = self.servers_change(state);
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }
@@ -2263,13 +2312,13 @@ impl Core {
                 })
             }
             MethodId::LinkManage => {
-                self.run_stored::<methods::LinkManage>(external, params, |stores, params| {
-                    self.link_manage(stores, session, &params)
+                self.run_with_handles::<methods::LinkManage>(external, params, |handles, params| {
+                    self.link_manage(handles, session, &params)
                 })
             }
             MethodId::LinkStatusCall => {
                 self.run_stored::<methods::LinkStatusCall>(external, params, |stores, _| {
-                    self.link_status(stores)
+                    self.link_status(stores.server())
                 })
             }
             MethodId::LinkTracksCall => {
@@ -2449,6 +2498,26 @@ impl Core {
             let (handles, slot) = self.player_target(external)?;
             work(self, &handles, &slot, &params)
         })
+    }
+
+    /// Clones active store handles under a brief read lock, releasing
+    /// `Core.stores` and `Core.topology` before running slow network or disk
+    /// work for one typed method.
+    fn run_with_handles<M: Method>(
+        &self,
+        external: Option<Id>,
+        params: Option<Value>,
+        work: impl FnOnce(&StoreHandles, M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
+        let handles = self
+            .store_handles()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        if let Some(id) = external
+            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
+        {
+            return answer;
+        }
+        run::<M>(params, |params| work(&handles, params))
     }
 
     /// Acquires the stores lock (which shutdown waits on) and runs `work` for
@@ -2799,44 +2868,45 @@ impl Core {
         // A new library is written to `library.db` and then claimed in
         // `server.db`: a backup waits for both. Acquire `writing_both` before
         // `role_transition` so every paired writer keeps one lock order.
-        let _both = self.backups().map(crate::backup::Backups::writing_both);
-        let _transition = self.lock_role_transition();
-        match self.topology_in(stores) {
-            // Another concurrent `library.create` won while waiting on locks.
-            Topology::Hub(existing) => {
-                drop(_transition);
-                drop(_both);
-                let written = existing
-                    .created_by(request)
-                    .map_err(|error| creation_refused(error, existing.library_id()))?;
-                decode_library_created(&written.result_json)
-            }
-            // A join committed after routing: refuse before touching `library.db`.
-            Topology::Satellite(_) => Err(RpcError::new(
-                ErrorCode::Conflict,
-                "this server joined a hub before it could create a library",
-            )
-            .with_reason(ErrorReason::LinkChanged)),
-            Topology::Unassigned => {
-                let (created_store, created) =
-                    self.new_library(stores, request, params.command_id.into())?;
-                info!(
-                    library_id = %created_store.library_id(),
-                    "created a library: this server is its hub"
-                );
-                lists::hook(&created_store, &self.fanout);
-                {
-                    let mut state = lock(&self.topology);
-                    state.topology = Topology::Hub(Arc::new(created_store));
-                    state.generation += 1;
-                    self.changed(&mut state);
+        let (created, started_new) = self.writing_both_stores(|| {
+            let _transition = self.lock_role_transition();
+            match self.topology_in(stores) {
+                // Another concurrent `library.create` won while waiting on locks.
+                Topology::Hub(existing) => {
+                    drop(_transition);
+                    let written = existing
+                        .created_by(request)
+                        .map_err(|error| creation_refused(error, existing.library_id()))?;
+                    Ok((decode_library_created(&written.result_json)?, false))
                 }
-                drop(_transition);
-                drop(_both);
-                self.start_discovery();
-                Ok(created)
+                // A join committed after routing: refuse before touching `library.db`.
+                Topology::Satellite(_) => Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "this server joined a hub before it could create a library",
+                )
+                .with_reason(ErrorReason::LinkChanged)),
+                Topology::Unassigned => {
+                    let (created_store, created) =
+                        self.new_library(stores, request, params.command_id.into())?;
+                    info!(
+                        library_id = %created_store.library_id(),
+                        "created a library: this server is its hub"
+                    );
+                    lists::hook(&created_store, &self.fanout);
+                    {
+                        let mut state = lock(&self.topology);
+                        state.topology = Topology::Hub(Arc::new(created_store));
+                        state.generation += 1;
+                        self.changed(&mut state);
+                    }
+                    Ok((created, true))
+                }
             }
+        })?;
+        if started_new {
+            self.start_discovery();
         }
+        Ok(created)
     }
 
     /// Creates the library in `library.db`, or takes up the one an earlier
@@ -3164,6 +3234,90 @@ mod tests {
     }
 
     #[test]
+    fn history_rebuild_is_a_slow_call() {
+        assert!(is_slow_call(HistoryRebuild::NAME));
+    }
+
+    #[test]
+    fn slow_calls_include_lastfm_finish_link_manage_and_players_list() {
+        assert!(is_slow_call(methods::LastfmSignInFinish::NAME));
+        assert!(is_slow_call(methods::LinkManage::NAME));
+        assert!(is_slow_call(methods::PlayersListCall::NAME));
+    }
+
+    #[test]
+    fn link_manage_does_not_hold_stores_read_lock_across_network() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().to_path_buf()).unwrap();
+        let store = Arc::new(
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap(),
+        );
+        let (identity, issued) = store.ensure_identity("Test").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let invite = ritornel_contract::InviteLink {
+            hub: Id::from_bytes([0x5a; 16]).into(),
+            key: [0x22; 32],
+            secret: [0x33; 32],
+            routes: vec![addr.to_string()],
+        }
+        .to_string();
+        let join_core = Arc::clone(&core);
+        let join_session = Arc::clone(&session);
+        let join_worker = std::thread::spawn(move || {
+            let params = serde_json::to_value(ritornel_contract::LinkManageParams::Join {
+                command_id: CommandId::from(Id::from_bytes([0x5b; 16])),
+                link: ritornel_contract::SecretUrl::new(invite),
+            })
+            .unwrap();
+            call(
+                &join_core,
+                &join_session,
+                methods::LinkManage::NAME,
+                Some(params),
+            )
+        });
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("link.manage did not dial the hub route");
+        let write_guard = core.stores.try_write();
+        assert!(
+            write_guard.is_ok(),
+            "Core.stores read lock must not be held while link.manage waits on network I/O"
+        );
+        drop(write_guard);
+        let _ = release_tx.send(());
+        let _ = join_worker.join();
+        let _ = peer.join();
+    }
+
+    #[test]
     fn players_list_answers_while_the_stores_are_write_locked() {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
@@ -3393,6 +3547,134 @@ mod tests {
         });
         let named = core.with_library(|_, library| library.server_name(peer).unwrap());
         assert_eq!(named.flatten().as_deref(), Some("den"));
+    }
+
+    #[test]
+    fn failed_source_and_image_root_registration_rolls_back_server_root() {
+        let (core, scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+
+        let music = scratch.path().join("jazz");
+        let pictures = scratch.path().join("portraits");
+        let existing_pictures = scratch.path().join("existing-portraits");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(pictures.join("by-name")).unwrap();
+        std::fs::write(pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+        std::fs::create_dir_all(existing_pictures.join("by-name")).unwrap();
+        std::fs::write(existing_pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+
+        // Register one picture root cleanly first to prove rollback never drops
+        // a pre-existing root when a later import fails.
+        let keep_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x60; 16])),
+            "name": "kept",
+            "path": existing_pictures.to_str().unwrap(),
+        });
+        call(&core, &session, "images.import", Some(keep_params)).unwrap();
+
+        // Fail `library.db` source inserts after `server.db` records the root.
+        let lib_db = rusqlite::Connection::open(core.dir.library_db()).unwrap();
+        lib_db
+            .execute_batch(
+                "CREATE TRIGGER fail_source_insert BEFORE INSERT ON source \
+                 BEGIN SELECT RAISE(ABORT, 'injected source failure'); END;",
+            )
+            .unwrap();
+
+        let add_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x61; 16])),
+            "name": "jazz",
+            "path": music.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "sources.add", Some(add_params)).is_err());
+
+        let import_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x62; 16])),
+            "name": "portraits",
+            "path": pictures.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "images.import", Some(import_params)).is_err());
+
+        let roots = core
+            .with_stores(|stores| stores.server().roots().unwrap())
+            .unwrap();
+        assert_eq!(
+            roots,
+            vec![(
+                "kept".to_owned(),
+                existing_pictures.to_str().unwrap().to_owned()
+            )],
+            "failed sources.add/images.import must roll back only newly inserted server roots"
+        );
+
+        // Failing a refresh on a pre-existing root must leave that root intact.
+        lib_db
+            .execute_batch(
+                "DROP TRIGGER fail_source_insert;
+                 CREATE TRIGGER fail_revision_insert BEFORE INSERT ON library_revision \
+                 BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;",
+            )
+            .unwrap();
+        let refresh_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x64; 16])),
+            "name": "kept",
+            "path": existing_pictures.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "images.import", Some(refresh_params)).is_err());
+        let roots_after = core
+            .with_stores(|stores| stores.server().roots().unwrap())
+            .unwrap();
+        assert_eq!(roots_after, roots);
+        lib_db
+            .execute_batch("DROP TRIGGER fail_revision_insert;")
+            .unwrap();
+    }
+
+    #[test]
+    fn images_import_waits_for_stores_registering_lock() {
+        let (core, scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        let pictures = scratch.path().join("portraits");
+        std::fs::create_dir_all(pictures.join("by-name")).unwrap();
+        std::fs::write(pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let holder_core = Arc::clone(&core);
+        let holder = std::thread::spawn(move || {
+            holder_core.with_stores(|stores| {
+                let _registering = lock(&stores.registering);
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+        });
+        entered_rx.recv().unwrap();
+
+        let caller_core = Arc::clone(&core);
+        let caller_session = Arc::clone(&session);
+        let params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x63; 16])),
+            "name": "portraits",
+            "path": pictures.to_str().unwrap(),
+        });
+        let caller = std::thread::spawn(move || {
+            let res = call(&caller_core, &caller_session, "images.import", Some(params));
+            done_tx.send(res).unwrap();
+        });
+
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(120));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        caller.join().unwrap();
+        assert!(
+            early.is_err(),
+            "images.import must wait for stores.registering lock: {early:?}"
+        );
+        done_rx.recv().unwrap().unwrap();
     }
 
     #[test]
@@ -5056,7 +5338,8 @@ mod tests {
         let topics = json!({ "topics": ["playback"] });
         call(&core, &session, "events.subscribe", Some(topics)).unwrap();
 
-        let left = core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())));
+        let left = core
+            .with_stores(|s| core.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(())));
         assert!(left.unwrap().is_err());
 
         let said = playback_said(&session);
@@ -5635,6 +5918,59 @@ mod tests {
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
         lock(&core.topology).topology = Topology::Satellite(Arc::clone(&uplink));
         uplink
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_sessions_notifies_only_restored_server_subscribers() {
+        let (core, _scratch) = crate::testing::core();
+        let uplink = commit_join(&core);
+        let waiting = core.open_session(SessionGrant::OWNER).unwrap();
+        waiting.subscribe(&[Topic::Jobs, Topic::Servers]);
+        let jobs_only = core.open_session(SessionGrant::OWNER).unwrap();
+        jobs_only.subscribe(&[Topic::Jobs]);
+        let untouched = core.open_session(SessionGrant::OWNER).unwrap();
+        untouched.subscribe(&[Topic::Jobs, Topic::Servers]);
+
+        core.reconcile_sessions(&uplink, &[Arc::clone(&waiting), Arc::clone(&jobs_only)]);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), waiting.next())
+            .await
+            .expect("restored session should receive reconcile event")
+            .expect("session should stay open");
+        let Frame::Notification(note) = frame else {
+            panic!("expected notification frame, got {frame:?}");
+        };
+        let event: Event = serde_json::from_value(note.params.unwrap()).unwrap();
+        match event {
+            Event::Servers(ev) => {
+                assert!(ev.server.is_this_server);
+                assert_eq!(ev.server.role, ServerRole::Satellite);
+            }
+            other => panic!("expected Servers event, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), jobs_only.next())
+                .await
+                .is_err(),
+            "session not subscribed to servers should not receive a servers event"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), untouched.next())
+                .await
+                .is_err(),
+            "untouched session should not receive a reconcile nudge"
+        );
+
+        // Once unlinked, a stale uplink must not emit a satellite reconcile event.
+        unlink(&core, &greeted(&core, SessionGrant::OWNER));
+        let _ = waiting.next().await;
+        core.reconcile_sessions(&uplink, &[Arc::clone(&waiting)]);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), waiting.next())
+                .await
+                .is_err(),
+            "stale uplink must not emit reconcile events after unlink"
+        );
     }
 
     fn unlink(core: &Core, session: &Session) {

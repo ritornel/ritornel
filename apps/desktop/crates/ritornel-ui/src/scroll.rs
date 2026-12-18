@@ -614,23 +614,13 @@ impl RenderOnce for ScrollView {
 
         let reveal_state = self.state.clone();
         let top_inset = self.top_inset;
-        autoscroll_on_focus(
+        // Wrap only the scrolling content viewport (kept out of flow via
+        // `absolute().inset_0()` so callers' un-inset `absolute().size_full()`
+        // overlays still anchor at (0, 0)) so pinned overlay chrome inside
+        // `top_inset` never triggers autoscroll when focused.
+        let viewport = autoscroll_on_focus(
             revealed,
-            div()
-                .id(self.id)
-                .when_some(self.aria_label, |root, label| {
-                    root.role(Role::Region).aria_label(label)
-                })
-                .relative()
-                .size_full()
-                .overflow_hidden()
-                .on_scroll(move |event, _, cx| {
-                    let wheel = wheel_reader(event);
-                    wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
-                })
-                .child(page_area)
-                .children(self.overlay)
-                .child(scrollbar),
+            div().absolute().inset_0().child(page_area),
             move |viewport, target, window, cx| {
                 let delta = reveal_delta(viewport, target, top_inset, 8.);
                 if delta != 0. {
@@ -640,7 +630,22 @@ impl RenderOnce for ScrollView {
                     window.request_animation_frame();
                 }
             },
-        )
+        );
+        div()
+            .id(self.id)
+            .when_some(self.aria_label, |root, label| {
+                root.role(Role::Region).aria_label(label)
+            })
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .on_scroll(move |event, _, cx| {
+                let wheel = wheel_reader(event);
+                wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
+            })
+            .child(viewport)
+            .children(self.overlay)
+            .child(scrollbar)
     }
 }
 
@@ -1106,6 +1111,120 @@ mod tests {
             scroll.read_with(cx, |s, _| s.top()),
             0.,
             "Shift+Tab back to first row scrolls back to top"
+        );
+    }
+
+    #[gpui::test]
+    fn focusing_overlay_button_inside_top_inset_does_not_scroll_page(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use crate::button::{Button, Role as ButtonRole};
+
+        struct OverlayHost {
+            focus: FocusHandle,
+            scroll: Entity<ScrollState>,
+            clicks: Rc<Cell<usize>>,
+        }
+        impl Render for OverlayHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let vp = f32::from(window.viewport_size().height);
+                let _ = self.scroll.update(cx, |s, cx| s.frame(vp, window, cx));
+                let clicks = Rc::clone(&self.clicks);
+                // Match Album/Artist overlays: `absolute().size_full()` with no explicit
+                // `top`/`left` insets, relying on the scroll content staying out of flow.
+                let overlay = div().absolute().size_full().child(
+                    div().mt(px(10.)).ml(px(10.)).child(
+                        Button::new("overlay-play", "Play", ButtonRole::Primary)
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    ),
+                );
+                div()
+                    .id("overlay-scroll-root")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .child(
+                        ScrollView::new(
+                            "overlay-list",
+                            self.scroll.clone(),
+                            300.,
+                            test_style(),
+                            div().h(px(1200.)),
+                        )
+                        .top_inset(56.)
+                        .overlay(overlay),
+                    )
+            }
+        }
+
+        let scroll = cx.new(|_| ScrollState::new());
+        let scroll_ref = scroll.clone();
+        let clicks = Rc::new(Cell::new(0));
+        let clicks_ref = Rc::clone(&clicks);
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            OverlayHost {
+                focus,
+                scroll: scroll_ref,
+                clicks: clicks_ref,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(300.), px(240.)));
+        assert!(cx.refresh().is_ok());
+
+        let btn = cx
+            .debug_bounds("overlay-play")
+            .unwrap_or_else(|| unreachable!("overlay-play rendered"));
+        assert!(
+            f32::from(btn.top()) >= 0. && f32::from(btn.bottom()) <= 56.,
+            "overlay button must sit inside the top_inset band at the top of the viewport \
+             (got {btn:?})"
+        );
+
+        scroll.update(cx, |s, cx| s.jump(400., 240., cx));
+        assert!(cx.refresh().is_ok());
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 400.);
+
+        // Move focus onto the pinned overlay Button sitting inside `top_inset`.
+        let root_focus = host.read_with(cx, |h, _| h.focus.clone());
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.refresh();
+        });
+        assert!(cx.refresh().is_ok());
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(cx.refresh().is_ok());
+
+        // Confirm focus actually landed on `overlay-play` (activating via Return fires it).
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root_focus),
+            "focus_next must move focus off the root onto overlay-play"
+        );
+        let enter = Keystroke::parse("enter").unwrap_or_else(|e| unreachable!("{e}"));
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: enter.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: enter }),
+                cx,
+            );
+        });
+        assert_eq!(
+            clicks.get(),
+            1,
+            "pressing Return must activate overlay-play, proving it held focus"
+        );
+        assert_eq!(
+            scroll.read_with(cx, |s, _| s.top()),
+            400.,
+            "focusing a pinned overlay button inside top_inset must not scroll the page"
         );
     }
 }

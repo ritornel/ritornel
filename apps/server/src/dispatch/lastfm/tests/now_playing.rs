@@ -282,7 +282,20 @@ async fn a_satellite_start_requires_an_enabled_session_and_a_restored_library_mu
     h.began(&desk, 0);
     h.settle().await;
     h.core
-        .with_library(|_, library| assert!(library.history().release_hold(account).unwrap()))
+        .with_library(|_, library| {
+            assert!(
+                library
+                    .history()
+                    .release_hold(
+                        account,
+                        ritornel_source::Span {
+                            from_ms: 0,
+                            to_ms: i64::MAX,
+                        },
+                    )
+                    .unwrap()
+            )
+        })
         .unwrap();
     h.settle().await;
     assert!(h.titles().is_empty());

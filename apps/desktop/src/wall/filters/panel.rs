@@ -383,19 +383,14 @@ impl Wall {
                             })),
                     )
                     .child(
-                        div()
-                            .id("remove")
-                            .keyboard_button(format!("Remove {text}"), theme::focus_ring())
-                            .w(px(22.))
-                            .h(px(24.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .hover(theme::hovered_on_fill)
-                            .active(theme::pressed)
-                            .child(icon("close", 11., tinted_text()))
+                        crate::button::icon_button("remove", "close", format!("Remove {text}"))
+                            .tooltip("Remove filter")
+                            .variant(crate::button::IconVariant::Subtle)
+                            .dimensions(22., 24.)
+                            .icon_size(11.)
+                            .radius(theme::radius::SM)
+                            .icon_color(tinted_text())
+                            .hover_bg(theme::fill2())
                             .on_click(
                                 cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
                             ),
@@ -601,14 +596,14 @@ impl Wall {
                         p.offset + 9 < p.total,
                     ),
                 };
-                let arrow = |forward, enabled| {
+                let arrow = |forward, enabled: bool| {
                     crate::button::icon_button(
                         if forward { "later" } else { "earlier" },
                         if forward { "forward" } else { "back" },
                         if forward { "Next" } else { "Previous" },
                     )
-                    .size(26.)
-                    .enabled(enabled)
+                    .square(26.)
+                    .disabled(!enabled)
                     .on_click(cx.listener(move |wall, _, _, cx| {
                         if group == Performer {
                             let offset = if forward {
@@ -692,7 +687,7 @@ impl Wall {
             .child(div().flex_1().h_full().child(field.clone()))
             .child(
                 crate::button::icon_button("clear-filter-search", "close", "Clear search")
-                    .size(23.)
+                    .square(23.)
                     .on_click(cx.listener(|wall, _, window, cx| {
                         if let Some((field, _)) = &wall.filter_search {
                             field.update(cx, |f, cx| {

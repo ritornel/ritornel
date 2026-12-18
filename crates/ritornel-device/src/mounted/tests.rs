@@ -1225,6 +1225,57 @@ fn a_name_no_host_can_be_trusted_with_is_listed_and_never_opened() {
     assert_eq!(inventory(&mut session, INVENTORY).len(), 3);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_entry_in_inventory_is_rejected_and_omitted_from_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = scratch();
+    let music = dir.path().join("Music");
+    fs::create_dir(&music).unwrap();
+    fs::write(music.join(OsStr::from_bytes(b"bad\x80.mp3")), b"one").unwrap();
+    fs::write(music.join(OsStr::from_bytes(b"bad\xff.mp3")), b"two").unwrap();
+    fs::write(music.join("ok.mp3"), b"ok").unwrap();
+
+    let mut session = session(dir.path());
+    let names = session.files.names("Music").unwrap();
+    assert_eq!(names, ["ok.mp3"]);
+    let scope = InventoryScope {
+        inventory: INVENTORY,
+        music_root: ObjectPath::new("Music"),
+    };
+    let err = session
+        .inventory(&scope, None, &|| false)
+        .expect_err("non-UTF-8 entry in music root must fail inventory");
+    assert!(
+        matches!(err, DeviceError::Io(ref io) if io.kind() == io::ErrorKind::InvalidData),
+        "expected InvalidData IO error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("bad"),
+        "error should name the escaped entry: {err}"
+    );
+
+    // Non-UTF-8 subfolders must also fail rather than getting lossy names.
+    let sub_dir = scratch();
+    let sub_music = sub_dir.path().join("Music");
+    fs::create_dir(&sub_music).unwrap();
+    fs::create_dir(sub_music.join(OsStr::from_bytes(b"album\x80"))).unwrap();
+    let mut sub_session = self::session(sub_dir.path());
+    let sub_err = sub_session
+        .inventory(&scope, None, &|| false)
+        .expect_err("non-UTF-8 subfolder must fail inventory");
+    assert!(
+        matches!(sub_err, DeviceError::Io(ref io) if io.kind() == io::ErrorKind::InvalidData),
+        "expected InvalidData IO error for subfolder, got {sub_err:?}"
+    );
+    assert!(
+        sub_err.to_string().contains("album"),
+        "error should name the escaped subfolder: {sub_err}"
+    );
+}
+
 #[test]
 fn names_fold_as_a_filesystem_that_ignores_case_does() {
     for (a, b) in [

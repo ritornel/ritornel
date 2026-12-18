@@ -42,6 +42,11 @@ struct Rig {
     target: Id,
 }
 
+const FULL_READ: ritornel_source::Span = ritornel_source::Span {
+    from_ms: 0,
+    to_ms: i64::MAX,
+};
+
 fn rig() -> Rig {
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
@@ -465,22 +470,25 @@ fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
 }
 
 #[test]
-fn only_the_music_folder_is_matched_in_another_case() {
+fn case_folded_relative_paths_match_while_unrelated_folders_do_not() {
     let at = rig();
     let lower = KITES.to_lowercase();
     let log = [
-        // Below the music folder a path is as it was recorded.
+        // Case differences below the music folder resolve against the folded key.
         line(T0 - HOUR, 240_000, &lower),
         // A folder whose name only begins alike, one inside another, and a
-        // file of that name.
+        // file of that name still do not match.
         line(T0 - HOUR, 240_000, &KITES.replacen("Music", "music2", 1)),
         line(T0 - HOUR, 240_000, &format!("music/{KITES}")),
         line(T0 - HOUR, 240_000, "music"),
     ]
     .concat();
     let read = at.read(&log);
-    assert_eq!((read.lines, read.matched), (4, 0));
-    assert_eq!(at.plays(), [""; 0]);
+    assert_eq!((read.lines, read.matched), (4, 1));
+    assert_eq!(
+        at.plays(),
+        [format!("{} 1 device_wall listened", T0 - HOUR - 240_000)]
+    );
 }
 
 #[test]
@@ -570,6 +578,7 @@ fn a_rotated_log_drops_a_dated_copy_even_if_the_file_has_changed() {
             &RockboxDriver::default(),
             &DeviceLogInventory {
                 changed_objects: BTreeSet::from([changed]),
+                ambiguous_paths: BTreeSet::new(),
                 run: None,
             },
         )
@@ -1012,7 +1021,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     assert!(at.due().is_empty(), "held until an import");
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
     super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
-        assert!(at.library.history().release_hold(at.account).unwrap());
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, FULL_READ)
+                .unwrap()
+        );
     });
     let sent: Vec<String> = at.due().into_iter().map(|due| due.title).collect();
     assert_eq!(sent, ["Lanternfish"]);
@@ -1024,7 +1038,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     let at = rig();
     restore(&at);
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(at.account, FULL_READ)
+            .unwrap()
+    );
     at.clock.set(T0 + HOUR);
     at.read_by(
         at.target,
@@ -1045,7 +1064,12 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     let at = rig();
     restore(&at);
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert!(
+        at.library
+            .history()
+            .release_hold(at.account, FULL_READ)
+            .unwrap()
+    );
     at.clock.set(T0 + HOUR);
     at.read_by(at.target, &log, None);
     assert_eq!(
@@ -1084,11 +1108,120 @@ fn restored_delivery_matches_at_its_own_second_or_its_moved_plays() {
             .unwrap();
         // Corrected, so only the second can say it is the play's.
         at.scrobbled(ended - 240_000 + moved_by, "Paper Kites (Live)");
-        assert!(at.library.history().release_hold(at.account).unwrap());
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, FULL_READ)
+                .unwrap()
+        );
         assert_eq!(
             at.library.history().delivery_counts(at.account).unwrap(),
             [("accepted".to_owned(), 1)],
             "{moved_by}"
+        );
+    }
+}
+
+#[test]
+fn restored_device_log_ingested_after_forward_clock_jump_keeps_hold_until_covered() {
+    // Sequence: backup at B; restored hub opens with a lagging clock at B + 1h
+    // and starts an import bounded by that clock; while the import runs, the
+    // hub clock corrects forward to B + 3h and a Rockbox player reconnects with
+    // a play dated B + 2h (already scrobbled by the original hub). Both when
+    // unplanned and when queued as pending, the portable log play must NOT be
+    // exempted as a post-restore capture; the hold stays until a covering
+    // import reconciles it without resending.
+    for plan_before_release in [false, true] {
+        let at = rig();
+        let backup_ms = T0;
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        at.library
+            .write(scoped, move |write| {
+                hold_sending(write.connection(), backup_ms)?;
+                Ok(String::new())
+            })
+            .unwrap();
+
+        let lagging_open_ms = backup_ms + HOUR;
+        at.clock.set(lagging_open_ms);
+        assert!(
+            at.library
+                .history()
+                .opened_restored(Some(at.account))
+                .unwrap()
+                .is_some()
+        );
+
+        // Hub clock corrects forward while the lagging import is in flight, and
+        // the portable player reconnects with a play ended at B + 2h + 4m
+        // (start at B + 2h).
+        let corrected_now_ms = backup_ms + 3 * HOUR;
+        at.clock.set(corrected_now_ms);
+        let played_at_ms = backup_ms + 2 * HOUR;
+        let ended_at_ms = played_at_ms + 240_000;
+        at.read_by(at.target, &line(ended_at_ms, 240_000, KITES), None);
+        if plan_before_release {
+            assert_eq!(
+                at.library
+                    .history()
+                    .plan_deliveries(at.account, lagging_open_ms)
+                    .unwrap(),
+                1
+            );
+        }
+
+        // The lagging import [0, B + 1h + 30m) covers the backup and `since_ms`
+        // but stops before the portable play at B + 2h: the hold must stay.
+        let lagging_read = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: backup_ms + HOUR + 30 * 60_000,
+        };
+        assert!(
+            !at.library
+                .history()
+                .release_hold(at.account, lagging_read)
+                .unwrap(),
+            "plan_before_release={plan_before_release}"
+        );
+        assert!(
+            at.library
+                .history()
+                .held_for_import(at.account)
+                .unwrap()
+                .is_some()
+        );
+
+        // A covering import brings back the echo from Last.fm and releases the
+        // hold, reconciling the portable play as accepted without resending.
+        at.scrobbled(played_at_ms, "Paper Kites");
+        let covering_read = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: corrected_now_ms,
+        };
+        assert!(
+            at.library
+                .history()
+                .release_hold(at.account, covering_read)
+                .unwrap()
+        );
+        assert!(
+            at.library
+                .history()
+                .held_for_import(at.account)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            at.library.history().delivery_counts(at.account).unwrap(),
+            [("accepted".to_owned(), 1)],
+            "plan_before_release={plan_before_release}"
+        );
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(at.account, lagging_open_ms)
+                .unwrap(),
+            0
         );
     }
 }
@@ -2734,7 +2867,7 @@ fn delivery_store_fails_closed_while_history_rebuild_pending() {
         Err(Error::HistoryRebuilding)
     ));
     assert!(matches!(
-        at.library.history().release_hold(at.account),
+        at.library.history().release_hold(at.account, FULL_READ),
         Err(Error::HistoryRebuilding)
     ));
 }
@@ -3079,4 +3212,157 @@ fn log_clock_invalidates_stats_only_when_plays_are_rederived() {
     super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
         set_clock(DeviceLogClock::Local);
     });
+}
+
+#[test]
+fn rockbox_log_folds_case_across_full_relative_path_and_preserves_ambiguity() {
+    let at = rig();
+    let stored = "Music/Борис/曲.mp3";
+    at.write_file(1, 1, stored, T0 - DAY);
+    let done = at.read(&line(T0 - HOUR, 240_000, "music/БОРИС/曲.mp3"));
+    assert_eq!(done.matched, 1, "case-differing relative path must match");
+
+    // Adding a second overlapping lifetime differing only by case makes a
+    // folded log lookup ambiguous rather than picking one arbitrarily.
+    let at2 = rig();
+    at2.write_file(1, 1, "Music/Борис/曲.mp3", T0 - DAY);
+    at2.write_file(1, 2, "Music/БОРИС/曲.mp3", T0 - DAY);
+    let done2 = at2.read(&line(T0 - HOUR, 240_000, "music/борис/曲.mp3"));
+    assert_eq!(
+        done2.matched, 0,
+        "multiple overlapping case-folded lifetimes must stay unmatched"
+    );
+
+    let obj = |path: &str, bytes: u64| ritornel_device::Object {
+        key: ritornel_device::ObjectKey::Path(ritornel_device::ObjectPath::new(path).unwrap()),
+        path: path.to_owned(),
+        bytes,
+        modified_ms: None,
+    };
+    let baseline = |object: i64, path: &str, bytes: u64| crate::sync::Baseline {
+        object,
+        appearance: 1,
+        id: Id::from_bytes([1; 16]),
+        album: None,
+        object_key: ritornel_device::ObjectKey::Path(
+            ritornel_device::ObjectPath::new(path).unwrap(),
+        ),
+        key: crate::transcode::ProjectionKey::from_bytes([7; 32]),
+        signature: ritornel_device::Signature {
+            bytes,
+            sampled: ritornel_device::Digest([0; 32]),
+        },
+    };
+    let ingest_with = |rig: &Rig, log_line: &str, ambiguous_paths: BTreeSet<String>| {
+        let now = rig.clock.now();
+        rig.library
+            .history()
+            .ingest_device_log(
+                &DeviceLogRead {
+                    target: rig.target,
+                    log: "playback.log",
+                    bytes: log_line.as_bytes(),
+                    host: rig.server,
+                    clock: Some(ClockPair {
+                        device_ms: now + 2_000,
+                        host_ms: now,
+                    }),
+                    host_zone: Some("Etc/UTC"),
+                },
+                &RockboxDriver::default(),
+                &DeviceLogInventory {
+                    ambiguous_paths,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    // 1. Live directory listing with distinct folded-equivalent files (managed
+    // `Music/Maße.mp3` and unmanaged `Music/Masse.mp3`) stays unmatched.
+    let at3 = rig();
+    at3.write_file(1, 1, "Music/Ma\u{00df}e.mp3", T0 - DAY);
+    let seen = crate::sync::Seen {
+        objects: vec![
+            obj("Music/Ma\u{00df}e.mp3", 100),
+            obj("Music/Masse.mp3", 200),
+        ],
+        ..Default::default()
+    };
+    let ambiguous_paths = seen.ambiguous_folded_paths(&[]);
+    assert!(ambiguous_paths.contains(&ritornel_device::mounted::folded("Music/Masse.mp3")));
+    let done3 = ingest_with(
+        &at3,
+        &line(T0 - HOUR, 240_000, "Music/Masse.mp3"),
+        ambiguous_paths,
+    );
+    assert_eq!((done3.lines, done3.matched), (1, 0));
+    assert!(at3.plays().is_empty());
+
+    // 2. A case-only rename on a case-insensitive volume appears in `objects`
+    // under its on-disk spelling and in `asked` under the recorded baseline
+    // spelling from `stat`: that is one physical file and must still match.
+    let at4 = rig();
+    at4.write_file(1, 1, "Music/Борис/曲.mp3", T0 - DAY);
+    let b4 = baseline(1, "Music/Борис/曲.mp3", 100);
+    let mut asked4 = std::collections::BTreeMap::new();
+    asked4.insert(b4.object_key.clone(), Some(obj("Music/Борис/曲.mp3", 100)));
+    let seen4 = crate::sync::Seen {
+        objects: vec![obj("Music/БОРИС/曲.mp3", 100)],
+        asked: asked4,
+        ..Default::default()
+    };
+    let ambiguous4 = seen4.ambiguous_folded_paths(&[b4]);
+    assert!(
+        ambiguous4.is_empty(),
+        "stat alias for a case-renamed file must not flag ambiguity: {ambiguous4:?}"
+    );
+    let done4 = ingest_with(
+        &at4,
+        &line(T0 - HOUR, 240_000, "Music/БОРИС/曲.mp3"),
+        ambiguous4,
+    );
+    assert_eq!((done4.lines, done4.matched), (1, 1));
+
+    // 3. Distinct NFC and NFD files coexisting on a normalization-sensitive
+    // volume (`Café.mp3` and `Cafe\u{301}.mp3`) must be flagged ambiguous.
+    let at5 = rig();
+    at5.write_file(1, 1, "Music/Caf\u{00e9}.mp3", T0 - DAY);
+    let seen5 = crate::sync::Seen {
+        objects: vec![
+            obj("Music/Caf\u{00e9}.mp3", 100),
+            obj("Music/Cafe\u{0301}.mp3", 200),
+        ],
+        ..Default::default()
+    };
+    let ambiguous5 = seen5.ambiguous_folded_paths(&[]);
+    assert!(ambiguous5.contains(&ritornel_device::mounted::folded("Music/Cafe\u{0301}.mp3")));
+    let done5 = ingest_with(
+        &at5,
+        &line(T0 - HOUR, 240_000, "Music/Cafe\u{0301}.mp3"),
+        ambiguous5,
+    );
+    assert_eq!((done5.lines, done5.matched), (1, 0));
+
+    // 4. Managed `Music/Maße.mp3` deleted (`asked` returns `None`) while an
+    // unrelated live `Music/Masse.mp3` shares its folded key must stay
+    // unmatched rather than crediting the deleted managed lifetime.
+    let at6 = rig();
+    at6.write_file(1, 1, "Music/Ma\u{00df}e.mp3", T0 - DAY);
+    let b6 = baseline(1, "Music/Ma\u{00df}e.mp3", 100);
+    let mut asked6 = std::collections::BTreeMap::new();
+    asked6.insert(b6.object_key.clone(), None);
+    let seen6 = crate::sync::Seen {
+        objects: vec![obj("Music/Masse.mp3", 200)],
+        asked: asked6,
+        ..Default::default()
+    };
+    let ambiguous6 = seen6.ambiguous_folded_paths(&[b6]);
+    assert!(ambiguous6.contains(&ritornel_device::mounted::folded("Music/Masse.mp3")));
+    let done6 = ingest_with(
+        &at6,
+        &line(T0 - HOUR, 240_000, "Music/Masse.mp3"),
+        ambiguous6,
+    );
+    assert_eq!((done6.lines, done6.matched), (1, 0));
 }

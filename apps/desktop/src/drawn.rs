@@ -18,8 +18,8 @@ use gpui::{
     Action, Anchor, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity,
     FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     OwnedMenuItem, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas, deferred, div,
-    point, prelude::FluentBuilder, px, size,
+    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
 
 use crate::icons::icon;
@@ -134,6 +134,7 @@ pub(crate) struct Popup {
     window: AnyWindowHandle,
     items: Vec<Item>,
     at: Point<Pixels>,
+    min_width: f32,
     /// The row lit at each level open, the menu's own first: a level after
     /// it is a submenu open from the row lit before it.
     trail: Vec<Option<usize>>,
@@ -158,13 +159,14 @@ pub(crate) async fn pop_up(
     items: Vec<MenuItem>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     cx: &mut gpui::AsyncApp,
 ) -> Option<usize> {
     let (answer, chosen) = oneshot::channel();
     let items = items.into_iter().map(Item::from).collect();
     window
         .update(cx, |_, window, cx| {
-            open(items, under, at, answer, window, cx)
+            open(items, under, at, min_width, answer, window, cx)
         })
         .ok()?;
     chosen.await.ok().flatten()
@@ -175,6 +177,7 @@ fn open(
     items: Vec<Item>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     answer: oneshot::Sender<Option<usize>>,
     window: &mut Window,
     cx: &mut App,
@@ -213,6 +216,7 @@ fn open(
             window: handle,
             items,
             at,
+            min_width,
             trail: vec![lit],
             focus,
             restore,
@@ -265,7 +269,7 @@ pub(crate) fn app_menus(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
         })
         .collect();
     let (answer, chosen) = oneshot::channel();
-    open(items, None, at, answer, window, cx);
+    open(items, None, at, 0., answer, window, cx);
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
         let Ok(Some(number)) = chosen.await else {
@@ -486,14 +490,20 @@ impl Popup {
             .map(|(row, item)| Self::row(depth, row, item, lit == Some(row), ticks, cx));
         let drawn = Rc::clone(&self.drawn);
         let tall = f32::from(window.viewport_size().height) - 16.;
+        let min_w = if depth == 0 {
+            180_f32.max(self.min_width)
+        } else {
+            180.
+        };
         theme::card(10.)
             .relative()
             .occlude()
-            .min_w(px(180.))
-            .max_w(px(420.))
+            .min_w(px(min_w))
+            .max_w(px(420_f32.max(min_w)))
             .child(
                 div()
                     .id(("menu-level", depth))
+                    .debug_selector(move || format!("drawn-menu-{depth}"))
                     .role(gpui::Role::Menu)
                     .max_h(px(tall))
                     .when(depth == 0, |rows| {
@@ -606,6 +616,7 @@ impl Render for Popup {
         let mut levels = vec![
             anchored()
                 .position(self.at)
+                .snap_to_window_with_margin(px(ritornel_ui::EDGE_MARGIN))
                 .child(self.panel(0, window, cx))
                 .into_any_element(),
         ];
@@ -633,6 +644,7 @@ impl Render for Popup {
                     .attach(beside, Anchor::TopRight)
                     .anchor(Anchor::TopLeft)
                     .offset(point(px(-2.), px(-PAD)))
+                    .snap_to_window_with_margin(px(ritornel_ui::EDGE_MARGIN))
                     .child(self.panel(depth, window, cx))
                     .into_any_element(),
             );
@@ -643,7 +655,8 @@ impl Render for Popup {
                      cx: &mut Context<Self>| {
             popup.close(None, window, cx);
         };
-        deferred(
+        ritornel_ui::layer(
+            ritornel_ui::OverlayTier::Menu,
             div()
                 .id("menu")
                 .key_context("Menu")
@@ -665,7 +678,6 @@ impl Render for Popup {
                 .text_color(theme::ink())
                 .children(levels),
         )
-        .with_priority(1)
     }
 }
 
@@ -709,5 +721,333 @@ mod tests {
         assert_eq!(row_of(&items, 2), Some(3));
         assert_eq!(row_of(&items, 3), None);
         assert!((top_of(&items, 2) - (ROW + RULE)).abs() < f32::EPSILON);
+    }
+
+    #[gpui::test]
+    fn select_opens_drawn_menu_at_bounds_supports_keyboard_and_clamps(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, VisualContext as _};
+
+        use crate::controls::{Select, menu_anchor};
+
+        struct SelectDrawnHost {
+            focus: FocusHandle,
+            open: bool,
+            chosen: usize,
+            right_edge: bool,
+        }
+
+        const LABELS: [&str; 3] = ["By artist", "By title", "By year"];
+
+        impl Render for SelectDrawnHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let chosen = self.chosen;
+                let label = LABELS.get(chosen).copied().unwrap_or("");
+                let select = Select::new("order-select", label, 240.)
+                    .expanded(self.open)
+                    .on_open(
+                        cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
+                            host.open = true;
+                            cx.notify();
+                            let items: Vec<MenuItem> = LABELS
+                                .iter()
+                                .enumerate()
+                                .map(|(i, title)| MenuItem::Action {
+                                    title: (*title).to_owned(),
+                                    enabled: true,
+                                    checked: i == host.chosen,
+                                })
+                                .collect();
+                            let checked = crate::menu::checked_action(&items);
+                            let at =
+                                menu_anchor(*bounds, window.viewport_size(), checked.is_some());
+                            let min_width = f32::from(bounds.size.width);
+                            let handle = window.window_handle();
+                            cx.spawn(async move |host, cx| {
+                                let picked =
+                                    pop_up(handle, items, checked, at, min_width, cx).await;
+                                let _ = host.update(cx, |host, cx| {
+                                    host.open = false;
+                                    if let Some(index) = picked {
+                                        host.chosen = index;
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }),
+                    );
+
+                let mut box_div = div().absolute().child(select);
+                box_div = if self.right_edge {
+                    box_div.left(px(700.)).top(px(510.))
+                } else {
+                    box_div.left(px(120.)).top(px(90.))
+                };
+
+                div()
+                    .id("drawn-select-root")
+                    .track_focus(&self.focus)
+                    .relative()
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(box_div)
+                    .children(layer(window, cx))
+            }
+        }
+
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            SelectDrawnHost {
+                focus,
+                open: false,
+                chosen: 0,
+                right_edge: false,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(860.), px(560.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+        };
+
+        let trigger = cx
+            .debug_bounds("order-select")
+            .unwrap_or_else(|| unreachable!("order-select"));
+        // Tab onto Select and press Enter to open the drawn menu anchored to the control.
+        press(cx, "tab");
+        let trigger_focus = cx.update(|w, cx| w.focused(cx));
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        let menu = cx
+            .debug_bounds("drawn-menu-0")
+            .unwrap_or_else(|| unreachable!("drawn-menu-0"));
+        assert!(
+            (f32::from(menu.left()) - (f32::from(trigger.left()) - PAD)).abs() <= 2.,
+            "drawn menu must anchor to trigger left edge: menu={menu:?} trigger={trigger:?}"
+        );
+        assert!(
+            menu.size.width >= trigger.size.width,
+            "drawn menu must be at least as wide as its trigger: menu={menu:?} trigger={trigger:?}"
+        );
+        assert!(
+            f32::from(menu.top()) >= ritornel_ui::EDGE_MARGIN,
+            "drawn menu must stay inside top margin: {menu:?}"
+        );
+
+        // Down moves to "By title" and Enter picks it, closing the menu and restoring focus.
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(host.read_with(cx, |h, _| h.chosen), 1);
+        assert_eq!(cx.update(|w, cx| w.focused(cx)), trigger_focus);
+
+        // Re-open with Space and cancel with Escape: choice stays unchanged.
+        press(cx, "space");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "down");
+        press(cx, "escape");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(host.read_with(cx, |h, _| h.chosen), 1);
+
+        // Near the bottom-right corner of 860x560, the drawn menu clamps inside EDGE_MARGIN.
+        host.update(cx, |h, cx| {
+            h.right_edge = true;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        press(cx, "enter");
+        let clamped = cx
+            .debug_bounds("drawn-menu-0")
+            .unwrap_or_else(|| unreachable!("clamped drawn-menu-0"));
+        assert!(
+            f32::from(clamped.right()) <= 860. - ritornel_ui::EDGE_MARGIN + 1.,
+            "drawn menu must clamp inside right margin: {clamped:?}"
+        );
+        assert!(
+            f32::from(clamped.bottom()) <= 560. - ritornel_ui::EDGE_MARGIN + 1.,
+            "drawn menu must clamp inside bottom margin: {clamped:?}"
+        );
+        press(cx, "escape");
+    }
+
+    #[gpui::test]
+    fn select_return_on_open_closes_without_running_already_checked_callback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, VisualContext as _};
+
+        use crate::controls::{Select, menu_anchor};
+        use crate::menu::{Entry, prepare_select};
+
+        struct CheckedHost {
+            focus: FocusHandle,
+            open: bool,
+            checked_calls: Rc<Cell<usize>>,
+            other_calls: Rc<Cell<usize>>,
+        }
+
+        impl Render for CheckedHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let checked_calls = Rc::clone(&self.checked_calls);
+                let other_calls = Rc::clone(&self.other_calls);
+                let select = Select::new("when-full", "Ask first", 146.)
+                    .expanded(self.open)
+                    .on_open(
+                        cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
+                            let c0 = Rc::clone(&checked_calls);
+                            let c1 = Rc::clone(&other_calls);
+                            let entries = vec![
+                                Some(Entry::Action {
+                                    text: "Ask first".to_owned(),
+                                    enabled: true,
+                                    checked: true,
+                                    run: Box::new(move |_, _| c0.set(c0.get() + 1)),
+                                }),
+                                Some(Entry::Action {
+                                    text: "Fill".to_owned(),
+                                    enabled: true,
+                                    checked: false,
+                                    run: Box::new(move |_, _| c1.set(c1.get() + 1)),
+                                }),
+                            ];
+                            let Some(mut prepared) = prepare_select(entries) else {
+                                return;
+                            };
+                            host.open = true;
+                            cx.notify();
+                            let at = menu_anchor(
+                                *bounds,
+                                window.viewport_size(),
+                                prepared.checked.is_some(),
+                            );
+                            let min_width = f32::from(bounds.size.width);
+                            let handle = window.window_handle();
+                            cx.spawn(async move |host, cx| {
+                                let picked = pop_up(
+                                    handle,
+                                    prepared.items,
+                                    prepared.checked,
+                                    at,
+                                    min_width,
+                                    cx,
+                                )
+                                .await;
+                                let run = picked
+                                    .and_then(|index| prepared.runs.get_mut(index))
+                                    .and_then(Option::take);
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = host.update(cx, |host, cx| {
+                                        host.open = false;
+                                        cx.notify();
+                                    });
+                                    if let Some(run) = run {
+                                        run(window, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }),
+                    );
+
+                div()
+                    .id("drawn-checked-root")
+                    .track_focus(&self.focus)
+                    .relative()
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(div().absolute().left(px(100.)).top(px(80.)).child(select))
+                    .children(layer(window, cx))
+            }
+        }
+
+        let checked_calls = Rc::new(Cell::new(0));
+        let other_calls = Rc::new(Cell::new(0));
+        let (c0, c1) = (Rc::clone(&checked_calls), Rc::clone(&other_calls));
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            CheckedHost {
+                focus,
+                open: false,
+                checked_calls: c0,
+                other_calls: c1,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(420.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+        };
+
+        // Tab to Select, press Enter to open, then press Enter again without navigating.
+        press(cx, "tab");
+        let trigger_focus = cx.update(|w, cx| w.focused(cx));
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(cx.update(|w, cx| w.focused(cx)), trigger_focus);
+        assert_eq!(
+            checked_calls.get(),
+            0,
+            "pressing Enter on the already-checked Select item must not run its callback"
+        );
+        assert_eq!(other_calls.get(), 0);
+
+        // Re-open, navigate to the unchecked option, and press Enter: callback runs once.
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(checked_calls.get(), 0);
+        assert_eq!(other_calls.get(), 1);
     }
 }

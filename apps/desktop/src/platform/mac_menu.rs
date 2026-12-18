@@ -37,6 +37,8 @@ struct Request {
     /// The action the menu opens with under the pointer, as a pop-up button's does.
     under: Option<usize>,
     at: NSPoint,
+    /// Minimum menu width in points so narrow pop-ups still cover their trigger button.
+    min_width: f32,
     answer: oneshot::Sender<Option<usize>>,
 }
 
@@ -70,6 +72,9 @@ define_class!(
             let mtm = self.mtm();
             let mut numbered = 0;
             let menu = self.menu(&request.items, &mut numbered, mtm);
+            if request.min_width > 0. {
+                menu.setMinimumWidth(f64::from(request.min_width));
+            }
             OPEN.with(|open| open.set(Some(menu.clone())));
             let opened = std::time::Instant::now();
             let positioned = request.under.and_then(|index| menu.itemWithTag(index as isize));
@@ -140,28 +145,41 @@ impl Target {
     }
 }
 
+/// Half the height of a standard AppKit `NSMenuItem` row in points.
+/// `popUpMenuPositioningItem:atLocation:inView:` places the positioned item's
+/// top edge at `location`, while callers pass the trigger button's vertical
+/// midpoint so drawn and native menus share one anchor contract.
+const POSITIONED_ITEM_HALF_HEIGHT: f32 = 11.;
+
 /// Shows the menu at `x`, `y` (points from the view's top left). The
 /// index of the item chosen, if any, once it has closed.
 pub(super) async fn pop_up(
     view: Retained<NSView>,
     items: Vec<MenuItem>,
     under: Option<usize>,
-    x: f32,
-    y: f32,
+    at_x: f32,
+    at_y: f32,
+    min_width: f32,
 ) -> Option<usize> {
     let mtm = MainThreadMarker::new()?;
     let height = view.frame().size.height;
-    let y = if view.isFlipped() {
-        f64::from(y)
+    let gpui_y = if under.is_some() {
+        (at_y - POSITIONED_ITEM_HALF_HEIGHT).max(0.)
     } else {
-        height - f64::from(y)
+        at_y
+    };
+    let y = if view.isFlipped() {
+        f64::from(gpui_y)
+    } else {
+        height - f64::from(gpui_y)
     };
     let (answer, answered) = oneshot::channel();
     let request = Request {
         view,
         items,
         under,
-        at: NSPoint::new(f64::from(x), y),
+        at: NSPoint::new(f64::from(at_x), y),
+        min_width,
         answer,
     };
     let target = Target::alloc(mtm).set_ivars(Ivars {

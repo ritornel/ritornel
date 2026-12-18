@@ -197,7 +197,7 @@ impl Wall {
             )
             .child(
                 icon_button(("song-play", index), "play", format!("Play {title}"))
-                    .enabled(self.open)
+                    .disabled(!self.open)
                     .on_click(move |_, _, cx| play(track, cx)),
             )
             .child(
@@ -260,7 +260,7 @@ impl Wall {
             )
             .child(
                 icon_button(("song-more", index), "dots", "Song actions")
-                    .enabled(self.open)
+                    .disabled(!self.open)
                     .on_click(move |event, window, cx| {
                         actions(&more, event.position(), window, cx)
                     }),

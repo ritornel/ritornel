@@ -63,7 +63,7 @@ use ritornel_contract::{
 use ritornel_ui::InteractiveExt as _;
 
 use crate::bar::tabular;
-use crate::icons::icon;
+use crate::button::{IconShape, IconSize, IconVariant, icon_button};
 use crate::link::{Link, LinkEvent};
 use crate::moves::{arrive_curve, ease, ease_in, ease_out, fly_curve, progress, since};
 use crate::net::Net;
@@ -1804,21 +1804,18 @@ impl Render for LeanBack {
                     player.update(cx, doing);
                 }
             };
-            let skip = |id: &'static str, name: &'static str, label: &'static str| {
-                div()
-                    .id(id)
-                    .keyboard_button(label, theme::focus_ring())
-                    .size(px(36.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // Over the picture, a ground of the ink's own.
-                    .hover(|style| style.bg(with(theme::ink(), 0.12)))
-                    .active(theme::pressed)
-                    .child(icon(name, 16., ink))
-            };
+            let skip =
+                |id: &'static str, name: &'static str, label: &'static str, forward: bool| {
+                    icon_button(id, name, label)
+                        .variant(IconVariant::Subtle)
+                        .size(IconSize::Lg)
+                        .shape(IconShape::Circle)
+                        .tooltip_above()
+                        .icon_color(ink)
+                        .shortcut(crate::frame::skip_shortcut(forward))
+                        // Over the picture, a ground of the ink's own.
+                        .hover_bg(with(theme::ink(), 0.12))
+                };
             let foot_width = width - 2. * edge;
             let recording = track.recording_id;
             let said = track.rating;
@@ -1878,30 +1875,27 @@ impl Render for LeanBack {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    skip("lean-previous", "previous", "Previous track")
+                    skip("lean-previous", "previous", "Previous track", false)
                         .on_click(act(|p, cx| p.skip(SkipDirection::Previous, cx))),
                 )
                 .child(
-                    div()
-                        .id("lean-play")
-                        .keyboard_button(
-                            if playing { "Pause" } else { "Play" },
-                            theme::focus_ring(),
-                        )
-                        .size(px(46.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(ink)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(if playing { "pause" } else { "play" }, 16., bg))
-                        .hover(theme::hovered_solid)
-                        .active(theme::pressed)
-                        .on_click(act(|player, cx| player.toggle(cx))),
+                    icon_button(
+                        "lean-play",
+                        if playing { "pause" } else { "play" },
+                        if playing { "Pause" } else { "Play" },
+                    )
+                    .variant(IconVariant::Solid)
+                    .square(46.)
+                    .icon_size(16.)
+                    .shape(IconShape::Circle)
+                    .tooltip_above()
+                    .fill(ink)
+                    .icon_color(bg)
+                    .shortcut("Space")
+                    .on_click(act(|player, cx| player.toggle(cx))),
                 )
                 .child(
-                    skip("lean-next", "next", "Next track")
+                    skip("lean-next", "next", "Next track", true)
                         .on_click(act(|p, cx| p.skip(SkipDirection::Next, cx))),
                 )
                 .child(
@@ -1980,8 +1974,9 @@ impl Render for LeanBack {
             self.drift_tick = None;
         }
 
-        // Deferred above priority-1 popovers (Search, picker, Devices cards, menus).
-        gpui::deferred(
+        // Rendered at OverlayTier::Modal above popovers and drawn menus.
+        ritornel_ui::layer(
+            ritornel_ui::OverlayTier::Modal,
             div()
                 .absolute()
                 .size_full()
@@ -2002,7 +1997,6 @@ impl Render for LeanBack {
                 ))
                 .children(flying),
         )
-        .with_priority(2)
     }
 }
 

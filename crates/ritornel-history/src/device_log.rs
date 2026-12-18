@@ -12,7 +12,8 @@
 //! observations so pre-existing lines (including an unterminated trailing
 //! line) can never leak in as plays of files written afterward.
 
-use std::collections::{BTreeSet, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DevicePlayCounts};
 use ritornel_device::mounted::folded;
@@ -20,7 +21,6 @@ use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::delivery_store::SEND_WITHIN_MS;
 use crate::history_store::{INGEST_METHOD, record_of};
@@ -53,6 +53,11 @@ pub struct DeviceLogRead<'a> {
 pub struct DeviceLogInventory {
     /// Open device_object rows whose file has changed on the player.
     pub changed_objects: BTreeSet<i64>,
+    /// Case- and normalization-folded relative paths (`mounted::folded`) shared
+    /// by more than one distinct live path on the player (such as a managed
+    /// file and a separately copied unmanaged file whose folded keys collide).
+    /// Log lines whose folded path is in this set stay unmatched.
+    pub ambiguous_paths: BTreeSet<String>,
     /// The sync run that read this log, when its preflight triggered the read.
     pub run: Option<Id>,
 }
@@ -104,9 +109,6 @@ struct Target {
     name: String,
     endpoint: Option<i64>,
     listener: i64,
-    /// The folder every file is under, as it is set. Empty for the storage
-    /// root itself.
-    music_root: String,
     /// Whether it is set up and its plays are read.
     read: bool,
     /// Whether it has been forgotten.
@@ -131,7 +133,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
-                    log_clock, probe_json, music_root
+                    log_clock, probe_json
              FROM device WHERE public_uuid = ?1",
             [target.as_bytes()],
             |row| {
@@ -155,7 +157,6 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     name: row.get(1)?,
                     endpoint: row.get(2)?,
                     listener: row.get(3)?,
-                    music_root: row.get(8)?,
                     read: row.get(4)?,
                     forgotten: row.get(5)?,
                     log_clock: log_clock.as_deref().and_then(derive::LogClock::parse),
@@ -276,26 +277,42 @@ struct Lifetime {
     ended_at_ms: i64,
 }
 
-/// `path` with the music root it is under spelled as it is set, which is how
-/// a `device_object` spells it. A folder that was on the player before keeps
-/// its own spelling, and its log says that one: FAT takes `music` for
-/// `Music`. Below the root, files are recorded under the spelling found.
-///
-/// The logs read are Rockbox's, of storage that ignores case, as the planner
-/// takes every target's to.
-fn under_music_root(path: &str, music_root: &str) -> String {
-    if music_root.is_empty() {
-        return path.to_owned();
+/// Loads every valid `device_object` lifetime in `epoch_id`, indexed by the
+/// case- and normalization-folded relative path (`mounted::folded`). Rockbox
+/// logs come from FAT/exFAT storage that ignores case across every segment,
+/// and live folded-key collisions (including unmanaged files) are excluded via
+/// `DeviceLogInventory::ambiguous_paths`.
+fn load_lifetimes(
+    connection: &Connection,
+    epoch_id: i64,
+) -> Result<HashMap<String, Vec<Lifetime>>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT so.id, so.source_item_id, so.object_key, so.written_at_ms, so.ended_at_ms
+         FROM device_object so
+         WHERE so.epoch_id = ?1
+           AND (so.ended_at_ms IS NULL OR so.ended_at_ms > so.written_at_ms)
+         ORDER BY so.written_at_ms, so.id",
+    )?;
+    let mut by_path: HashMap<String, Vec<Lifetime>> = HashMap::new();
+    let rows = statement.query_map([epoch_id], |row| {
+        Ok((
+            row.get::<_, String>(2)?,
+            Lifetime {
+                object: row.get(0)?,
+                item: row.get(1)?,
+                written_at_ms: row.get(3)?,
+                ended_at_ms: row.get::<_, Option<i64>>(4)?.unwrap_or(i64::MAX),
+            },
+        ))
+    })?;
+    for row in rows {
+        let (object_key, lifetime) = row?;
+        by_path
+            .entry(folded(&object_key))
+            .or_default()
+            .push(lifetime);
     }
-    let below = path
-        .match_indices('/')
-        .nth(music_root.matches('/').count())
-        .and_then(|(at, _)| path.split_at_checked(at))
-        .filter(|(root, _)| folded(root) == folded(music_root));
-    match below {
-        Some((_, below)) => format!("{music_root}{below}"),
-        None => path.to_owned(),
-    }
+    Ok(by_path)
 }
 
 /// What a line resolved to.
@@ -341,8 +358,9 @@ struct Reading<'a> {
     /// The target's open storage epoch whose `device_object` lifetimes this read
     /// may attribute against. `None` matches no lifetime.
     epoch_id: Option<i64>,
-    music_root: &'a str,
+    lifetimes_by_path: OnceCell<HashMap<String, Vec<Lifetime>>>,
     changed_objects: &'a BTreeSet<i64>,
+    ambiguous_paths: &'a BTreeSet<String>,
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
@@ -357,30 +375,25 @@ struct Reading<'a> {
 
 impl Reading<'_> {
     /// Every lifetime a file had at a logged path within this read's open
-    /// storage epoch, excluding any that ended as it began (as a clock set
-    /// back leaves: no play is of it).
-    fn lifetimes(&self, path: &str) -> Result<Vec<Lifetime>, Error> {
+    /// storage epoch, matched by case- and normalization-folded relative path,
+    /// excluding any that ended as it began (as a clock set back leaves: no
+    /// play is of it).
+    fn lifetimes(&self, path: &str) -> Result<&[Lifetime], Error> {
         let Some(epoch_id) = self.epoch_id else {
-            return Ok(Vec::new());
+            return Ok(&[]);
         };
-        let path: String = path.nfc().collect();
-        let path = under_music_root(&path, self.music_root);
-        let mut statement = self.connection.prepare_cached(
-            "SELECT so.id, so.source_item_id, so.written_at_ms, so.ended_at_ms
-             FROM device_object so
-             WHERE so.epoch_id = ?1 AND so.object_key = ?2
-               AND (so.ended_at_ms IS NULL OR so.ended_at_ms > so.written_at_ms)
-             ORDER BY so.written_at_ms, so.id",
-        )?;
-        let rows = statement.query_map((epoch_id, path), |row| {
-            Ok(Lifetime {
-                object: row.get(0)?,
-                item: row.get(1)?,
-                written_at_ms: row.get(2)?,
-                ended_at_ms: row.get::<_, Option<i64>>(3)?.unwrap_or(i64::MAX),
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let key = folded(path);
+        if self.ambiguous_paths.contains(&key) {
+            return Ok(&[]);
+        }
+        let by_path = match self.lifetimes_by_path.get() {
+            Some(by_path) => by_path,
+            None => {
+                let loaded = load_lifetimes(self.connection, epoch_id)?;
+                self.lifetimes_by_path.get_or_init(|| loaded)
+            }
+        };
+        Ok(by_path.get(&key).map_or(&[], Vec::as_slice))
     }
 
     /// Resolves one log line to a `device_object` lifetime in the open epoch.
@@ -769,8 +782,9 @@ impl ToIngest {
         let reading = Reading {
             connection,
             epoch_id,
-            music_root: &target.music_root,
+            lifetimes_by_path: OnceCell::new(),
             changed_objects: &self.inventory.changed_objects,
+            ambiguous_paths: &self.inventory.ambiguous_paths,
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
@@ -1306,20 +1320,21 @@ fn account_endpoint(connection: &Connection, sending: Option<SendingTo>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::under_music_root;
+    use ritornel_device::mounted::folded;
 
     #[test]
-    fn a_path_is_put_under_the_music_root_as_it_is_set() {
-        for (path, root, under) in [
-            ("music/A/b.mp3", "Music", "Music/A/b.mp3"),
-            ("Music/A/b.mp3", "Music", "Music/A/b.mp3"),
-            ("sd/MUSIC/A/b.mp3", "SD/Music", "SD/Music/A/b.mp3"),
-            ("MUSIC/A/b.mp3", "SD/Music", "MUSIC/A/b.mp3"),
-            ("m\u{fc}sik/a.mp3", "M\u{dc}SIK", "M\u{dc}SIK/a.mp3"),
-            ("a/B.mp3", "", "a/B.mp3"),
-            ("music", "Music", "music"),
+    fn full_relative_paths_fold_case_and_normalization_across_every_segment() {
+        for (a, b) in [
+            ("music/A/b.mp3", "Music/a/B.MP3"),
+            ("sd/MUSIC/Artist/Track.mp3", "SD/Music/artist/track.mp3"),
+            (
+                "m\u{fc}sik/\u{411}\u{43e}\u{440}\u{438}\u{441}/a.mp3",
+                "M\u{dc}SIK/\u{411}\u{41e}\u{420}\u{418}\u{421}/A.MP3",
+            ),
+            ("Music/Caf\u{e9}/01.mp3", "music/CAFE\u{301}/01.mp3"),
         ] {
-            assert_eq!(under_music_root(path, root), under, "{path}");
+            assert_eq!(folded(a), folded(b), "{a} vs {b}");
         }
+        assert_ne!(folded("Music/A/b.mp3"), folded("Music/A/c.mp3"));
     }
 }

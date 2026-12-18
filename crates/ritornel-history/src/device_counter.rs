@@ -4,6 +4,7 @@
 //! to `listener_rating` loves. See "Device counters" in
 //! docs/internals/history.md.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
@@ -311,6 +312,51 @@ fn previous_snapshot(
         .map_err(Error::from)
 }
 
+/// Live replacement objects in `epoch_id` whose replacement family already has
+/// a lower-`id` member that is still live or has a `'read'` snapshot at
+/// `endpoint_id`. Called at most once per read, only when an unseeded live
+/// object has `replaces_object_id IS NOT NULL`.
+fn covered_replacements(
+    connection: &Connection,
+    endpoint_id: i64,
+    epoch_id: i64,
+) -> Result<BTreeSet<i64>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT o.id, o.replaces_object_id, o.ended_at_ms IS NULL,
+                EXISTS (
+                  SELECT 1 FROM device_counter_snapshot s
+                  WHERE s.device_object_id = o.id
+                    AND s.endpoint_id = ?1
+                    AND s.kind = 'read'
+                )
+         FROM device_object o
+         WHERE o.epoch_id = ?2
+         ORDER BY o.id ASC",
+    )?;
+    let rows = statement.query_map((endpoint_id, epoch_id), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, bool>(3)?,
+        ))
+    })?;
+    let mut root_of = BTreeMap::<i64, i64>::new();
+    let mut primary_of = BTreeMap::<i64, i64>::new();
+    let mut covered = BTreeSet::new();
+    for row in rows {
+        let (id, replaces, live, read) = row?;
+        let root = replaces
+            .and_then(|parent| root_of.get(&parent).copied())
+            .unwrap_or(id);
+        root_of.insert(id, root);
+        if (live || read) && id > *primary_of.entry(root).or_insert(id) {
+            covered.insert(id);
+        }
+    }
+    Ok(covered)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LiveObject {
     id: i64,
@@ -319,6 +365,7 @@ struct LiveObject {
     source_item_id: i64,
     written_at_ms: i64,
     last_observed_at_ms: Option<i64>,
+    replaces_object_id: Option<i64>,
 }
 
 fn live_object(
@@ -328,7 +375,8 @@ fn live_object(
 ) -> Result<Option<LiveObject>, Error> {
     connection
         .prepare_cached(
-            "SELECT id, epoch_id, track_id, source_item_id, written_at_ms, last_observed_at_ms
+            "SELECT id, epoch_id, track_id, source_item_id, written_at_ms,
+                    last_observed_at_ms, replaces_object_id
              FROM device_object
              WHERE device_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
              ORDER BY id DESC LIMIT 1",
@@ -341,6 +389,7 @@ fn live_object(
                 source_item_id: row.get(3)?,
                 written_at_ms: row.get(4)?,
                 last_observed_at_ms: row.get(5)?,
+                replaces_object_id: row.get(6)?,
             })
         })
         .optional()
@@ -531,20 +580,37 @@ impl ToIngest {
             });
         };
         let mut changed = Vec::new();
+        let mut covered = BTreeMap::<i64, BTreeSet<i64>>::new();
         for (object_key, play_count, rating, live) in live_entries {
-            let previous =
+            let stored =
                 previous_snapshot(connection, endpoint, live.epoch_id, object_key, live.id)?;
-            let unchanged =
-                previous.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
-            if !unchanged {
-                changed.push(ChangedEntry {
-                    object_key,
-                    play_count,
-                    rating,
-                    previous,
-                    live,
-                });
+            if stored.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating) {
+                continue;
             }
+            let previous = match stored {
+                Some(prev) => Some(prev),
+                None if live.replaces_object_id.is_some() => {
+                    let set = match covered.entry(live.epoch_id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(covered_replacements(connection, endpoint, live.epoch_id)?)
+                        }
+                    };
+                    set.contains(&live.id).then_some(PreviousSnapshot {
+                        play_count,
+                        rating,
+                        at_ms: self.read_at_ms,
+                    })
+                }
+                None => None,
+            };
+            changed.push(ChangedEntry {
+                object_key,
+                play_count,
+                rating,
+                previous,
+                live,
+            });
         }
         Ok(Observed {
             endpoint: Some(endpoint),

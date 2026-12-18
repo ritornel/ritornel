@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, px, size,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use ritornel_ui::{
     ScrollState, ScrollView, accent,
-    button::{Button, Role, icon_button},
-    controls::{notice, page_title, pop_up, toggle},
+    button::{Button, IconShape, IconSize, IconVariant, Role, icon_button},
+    controls::{Select, notice, page_title, toggle},
     handle_tab_navigation,
     icons::Icons,
     marks::{self, Equalizer, Mark, StarAction, stars},
@@ -248,22 +248,18 @@ impl Gallery {
     }
 
     fn selection(&self, cx: &Context<Self>) -> Div {
-        let sort = pop_up(
-            "sort",
-            self.order,
-            148.,
-            cx.listener(|view, _, window, cx| {
+        let sort = Select::new("sort", self.order, 148.)
+            .expanded(self.menu)
+            .on_open(cx.listener(|view, _, window, cx| {
                 if view.menu {
                     view.close_sort(window, cx);
                 } else {
                     view.menu = true;
                     cx.notify();
                 }
-            }),
-        )
-        .track_focus(&self.sort)
-        .aria_expanded(self.menu)
-        .debug_selector(|| "sort".into());
+            }))
+            .into_div()
+            .track_focus(&self.sort);
         let mut choices = group().h(px(36.)).child(sort);
         if self.menu {
             let mut menu = theme::card(10.).flex().items_center().p(px(4.));
@@ -343,6 +339,7 @@ impl Gallery {
         let icons = group()
             .child(
                 icon_button("shuffle", "shuffle", "Shuffle")
+                    .variant(IconVariant::Toggle)
                     .lit(self.shuffle)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.shuffle = !view.shuffle;
@@ -356,12 +353,26 @@ impl Gallery {
                     })),
             )
             .child(
-                icon_button("next", "next", "Next").on_click(cx.listener(|view, _, _, cx| {
-                    view.last = "Next".into();
-                    cx.notify();
-                })),
+                icon_button("play", "play", "Play")
+                    .variant(IconVariant::Solid)
+                    .shape(IconShape::Circle)
+                    .size(IconSize::Md)
+                    .shortcut("Space")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.last = "Play".into();
+                        cx.notify();
+                    })),
             )
-            .child(icon_button("repeat", "repeat", "Repeat").enabled(false));
+            .child(
+                icon_button("next", "next", "Next track")
+                    .variant(IconVariant::Subtle)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.last = "Next".into();
+                        cx.notify();
+                    })),
+            )
+            .child(icon_button("repeat", "repeat", "Repeat").disabled(true))
+            .child(icon_button("sync-icon", "dots", "Working").busy(true));
         section("Playback")
             .child(row("Icon buttons", icons))
             .child(row(

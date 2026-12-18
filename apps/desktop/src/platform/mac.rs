@@ -58,9 +58,41 @@ pub(crate) const KEYS: Keys = Keys {
     character_palette: &["ctrl-cmd-space"],
 };
 
-/// A key as a Mac's menus show it: `⌘F`.
+/// A key as a Mac's menus show it, in Apple's modifier order (`⌃⌥⇧⌘`): `⇧⌘F`, `⌥⌘U`, `⌘F`.
 pub(crate) fn key_text(keystroke: &gpui::KeybindingKeystroke) -> String {
-    keystroke.display(gpui::OperatingSystem::Mac).to_string()
+    let mods = keystroke.modifiers();
+    let mut out = String::new();
+    if mods.control {
+        out.push('⌃');
+    }
+    if mods.alt {
+        out.push('⌥');
+    }
+    if mods.shift {
+        out.push('⇧');
+    }
+    if mods.platform {
+        out.push('⌘');
+    }
+    match keystroke.key() {
+        "backspace" => out.push('⌫'),
+        "delete" => out.push('⌦'),
+        "enter" | "return" => out.push('↩'),
+        "up" => out.push('↑'),
+        "down" => out.push('↓'),
+        "left" => out.push('←'),
+        "right" => out.push('→'),
+        "tab" => out.push('⇥'),
+        "escape" => out.push('⎋'),
+        "space" => out.push_str("Space"),
+        key if key.len() == 1 => {
+            if let Some(ch) = key.chars().next() {
+                out.push(ch.to_ascii_uppercase());
+            }
+        }
+        key => out.push_str(key),
+    }
+    out
 }
 
 /// A Mac's pages stretch at their ends under a touchpad.
@@ -253,13 +285,22 @@ pub(crate) async fn pop_up_menu(
     items: Vec<super::MenuItem>,
     under: Option<usize>,
     at: Point<Pixels>,
+    min_width: f32,
     cx: &mut AsyncApp,
 ) -> Option<usize> {
     let view = window
         .update(cx, |_, window, _| view(window))
         .ok()
         .flatten()?;
-    super::mac_menu::pop_up(view, items, under, f32::from(at.x), f32::from(at.y)).await
+    super::mac_menu::pop_up(
+        view,
+        items,
+        under,
+        f32::from(at.x),
+        f32::from(at.y),
+        min_width,
+    )
+    .await
 }
 
 #[cfg(feature = "dev-tools")]
@@ -536,4 +577,26 @@ pub(crate) fn memory_line() -> String {
         })
         .unwrap_or_default();
     format!("phys_footprint {kernel:.0} MB, footprint tool {tool}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_text;
+
+    #[test]
+    fn key_text_formats_modifiers_in_apple_order() {
+        let format = |spec: &'static str| {
+            let stroke = gpui::Keystroke::parse(spec)
+                .unwrap_or_else(|e| unreachable!("valid keystroke {spec}: {e}"));
+            key_text(&gpui::KeybindingKeystroke::from_keystroke(stroke))
+        };
+        assert_eq!(format("cmd-shift-f"), "⇧⌘F");
+        assert_eq!(format("shift-cmd-f"), "⇧⌘F");
+        assert_eq!(format("alt-cmd-u"), "⌥⌘U");
+        assert_eq!(format("alt-left"), "⌥←");
+        assert_eq!(format("alt-right"), "⌥→");
+        assert_eq!(format("cmd-["), "⌘[");
+        assert_eq!(format("cmd-f"), "⌘F");
+        assert_eq!(format("ctrl-alt-shift-cmd-k"), "⌃⌥⇧⌘K");
+    }
 }

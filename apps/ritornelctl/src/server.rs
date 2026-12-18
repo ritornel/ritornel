@@ -19,11 +19,13 @@ use crate::cli::{Error, ServerArgs};
 const FIND_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a whole command may take. Most calls are answered in
-/// milliseconds, but one that writes, such as creating the library or
-/// rebuilding history, does real work, and a slow machine such as a
-/// Raspberry Pi, or a busy one, can take many seconds over it. The bound is
-/// there so that a server that never answers cannot hold the command for
-/// ever, not to give up on one that is working.
+/// milliseconds, but one that writes, such as creating the library, does real
+/// work, and a slow machine such as a Raspberry Pi, or a busy one, can take
+/// many seconds over it. The bound is there so that a server that never
+/// answers cannot hold the command for ever, not to give up on one that is
+/// working. Commands whose work scales with library size (such as `backup`,
+/// `export`, and `history rebuild`) pass `None` to [`ask_for`] instead and
+/// rely on the WebSocket heartbeat.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
 /// `ritornelctl server stop`: asks the server on the data directory to
@@ -143,6 +145,26 @@ pub(crate) fn safe_text(text: &str) -> String {
             out.push(c);
         }
     }
+    out
+}
+
+/// Escapes `text` with [`safe_text`], or returns `fallback` when `None`.
+pub(crate) fn safe_or(text: Option<&str>, fallback: &str) -> String {
+    text.map_or_else(|| fallback.to_owned(), safe_text)
+}
+
+/// Terminal column width of `text`, as computed by `unicode-width`.
+pub(crate) fn display_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// Pads `text` on the right with ASCII spaces to at least `width` terminal
+/// columns, measured by [`display_width`].
+pub(crate) fn pad_right(text: &str, width: usize) -> String {
+    let pad = width.saturating_sub(display_width(text));
+    let mut out = String::with_capacity(text.len().saturating_add(pad));
+    out.push_str(text);
+    out.extend(std::iter::repeat_n(' ', pad));
     out
 }
 
@@ -380,5 +402,47 @@ mod tests {
             match_name(&compat, "room \u{2460}", |item| item.1),
             NameMatch::One(&compat[0])
         );
+    }
+
+    #[test]
+    fn display_width_counts_wide_and_combining_scalars_for_terminal_columns() {
+        assert_eq!(display_width("Desk"), 4);
+        // CJK ideographs, Hangul, fullwidth forms, and archaic kana are 2 columns each.
+        assert_eq!(display_width("東京"), 4);
+        assert_eq!(display_width("山田花子"), 8);
+        assert_eq!(display_width("한국어"), 6);
+        assert_eq!(display_width("ＡＢ"), 4);
+        assert_eq!(display_width("𛀁"), 2);
+        // Combining marks take 0 columns across Latin, Japanese, Bengali, and CJK tone marks.
+        assert_eq!(display_width("Cafe\u{0301}"), 4);
+        assert_eq!(display_width("Café"), 4);
+        assert_eq!(display_width("か\u{3099}"), 2);
+        assert_eq!(display_width("কু"), 1);
+        assert_eq!(display_width("一\u{302A}"), 2);
+        // Emoji presentation vs text presentation.
+        assert_eq!(display_width("🎵"), 2);
+        assert_eq!(display_width("🟢"), 2);
+        assert_eq!(display_width("❤️"), 2);
+        assert_eq!(display_width("🎙"), 1);
+        // `pad_right` pads to terminal column width, including widths above `u16::MAX`.
+        assert_eq!(pad_right("東京", 6), "東京  ");
+        assert_eq!(pad_right("Cafe\u{0301}", 6), "Cafe\u{0301}  ");
+        assert_eq!(pad_right("山田花子", 6), "山田花子");
+        let wide = pad_right("AB", 65_538);
+        assert_eq!(wide.len(), 65_538);
+        assert!(wide.starts_with("AB   "));
+    }
+
+    #[test]
+    fn safe_text_escapes_controls_newlines_and_bidi_overrides() {
+        let dirty = "Hi\x1b[31m\n\r\u{202e}evil\u{2066}";
+        let clean = safe_text(dirty);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert!(clean.contains("\\u{1b}"));
+        assert!(clean.contains("\\u{202e}"));
     }
 }

@@ -268,14 +268,19 @@ fn render_tally(tally: &Tally) -> String {
         }
     }
     if !tally.unknown.is_empty() {
-        let names: Vec<String> = tally.unknown.iter().map(|name| shown(name)).collect();
+        let names: Vec<String> = tally
+            .unknown
+            .iter()
+            .map(|name| crate::server::safe_text(&shown(name)))
+            .collect();
         lines.push(("Fields not kept", names.join(", ")));
     }
     let mut text = crate::server::facts(&lines);
     for (file, row, field) in &tally.wrong_named {
         text.push_str(&format!(
-            "  {}, row {row}: {field} would not read\n",
-            shown(file)
+            "  {}, row {row}: {} would not read\n",
+            crate::server::safe_text(&shown(file)),
+            crate::server::safe_text(field)
         ));
     }
     if tally.wrong > tally.wrong_named.len() as u64 {
@@ -643,5 +648,21 @@ mod tests {
         assert_eq!(json["platforms"]["ios"], 5);
         assert_eq!(json["deviceKinds"]["tv"], 1);
         assert_eq!(json["playedVia"]["cast"], 1);
+    }
+
+    #[test]
+    fn tally_escapes_bidi_overrides_in_unknown_fields_and_file_names() {
+        let mut tally = Tally::default();
+        tally.unknown.insert("extra\u{202e}FIELD".to_owned());
+        tally.wrong = 1;
+        tally
+            .wrong_named
+            .push(("file\u{202e}.json".to_owned(), 1, "bad\u{2066}field"));
+        let rendered = render_tally(&tally);
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\u{2066}'), "{rendered}");
+        assert!(rendered.contains("extra\\u{202e}FIELD"), "{rendered}");
+        assert!(rendered.contains("file\\u{202e}.json"), "{rendered}");
+        assert!(rendered.contains("bad\\u{2066}field"), "{rendered}");
     }
 }

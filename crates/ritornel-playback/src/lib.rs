@@ -46,7 +46,7 @@ pub use move_store::{
 };
 pub use outbox::{
     Delivered, DeliveryOutcome, Destination, Ingest, MAX_BACKOFF_MS, deliver_listens_to,
-    forget_superseded_resumes,
+    deliver_listens_with, forget_superseded_resumes, forget_unresumable_resumes,
 };
 pub use platform::current_platform;
 pub use player::{

@@ -251,6 +251,14 @@ impl Recorder {
         }
     }
 
+    /// Notes why `span`'s listen ends if it is replaced, leaving any other
+    /// span's noted reason untouched.
+    pub(crate) fn note_span(&mut self, span: u64, reason: EndReason) {
+        if let Some(spec) = self.spans.get_mut(&span) {
+            spec.end = Some(reason);
+        }
+    }
+
     /// The player leaves the library `library`: every listen not saved yet,
     /// and any a span handed down may still open, is marked as that
     /// library's as it is saved.
@@ -262,6 +270,18 @@ impl Recorder {
         }
         // Saved again, if it is open, so that the mark is.
         self.changed |= self.open.is_some();
+    }
+
+    /// Clears `continues` on any queued, open, or unsaved listen naming
+    /// `listen_id`.
+    pub(crate) fn forget_continuation(&mut self, listen_id: Id) {
+        let spans = self.spans.values_mut().map(|span| &mut span.listen);
+        let listens = self.closed.iter_mut().chain(&mut self.open);
+        for started in spans.chain(listens.map(|listen| &mut listen.started)) {
+            if started.continues == Some(listen_id) {
+                started.continues = None;
+            }
+        }
     }
 
     /// The listen open, if one is.

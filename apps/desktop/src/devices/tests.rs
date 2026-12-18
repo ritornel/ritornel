@@ -24,15 +24,17 @@ use gpui::{
 };
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
-    Device, DeviceActivity, DeviceAmount, DeviceAttentionCode, DeviceAttentionLevel,
-    DeviceAttentionReason, DeviceChange, DeviceChoice, DeviceClock, DeviceDelivery, DeviceDetail,
-    DeviceFormat, DeviceFormatOffer, DeviceGroupBy, DeviceHiRes, DeviceKind, DeviceLogClock,
-    DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent, DeviceProbeNote, DeviceProblem,
-    DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow, DeviceSetup, DeviceTrackRow,
-    DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason, Event, Filter, Frame, Id,
-    ListKind, OpenValue, Patch, Predicate, Query, RecordType, Request, Response, RpcError,
-    ServerRole, Sort, SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason,
-    SyncActionState, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
+    CONTRACT_VERSION, ClientKind, Descriptor, Device, DeviceActivity, DeviceAmount,
+    DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason, DeviceChange, DeviceChoice,
+    DeviceClock, DeviceDelivery, DeviceDetail, DeviceFormat, DeviceFormatOffer, DeviceGroupBy,
+    DeviceHiRes, DeviceKind, DeviceLogClock, DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent,
+    DeviceProbeNote, DeviceProblem, DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow,
+    DeviceSetup, DeviceTrackRow, DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason,
+    Event, Filter, Frame, HelloParams, Id, Limits, ListKind, ListSupport, MIN_CONTRACT_VERSION,
+    OpenValue, Patch, Permission, Predicate, PublicDescriptor, Query, RecordType, Request,
+    Response, RpcError, ServerId, ServerRole, Sort, SortKey, SyncActionErrorCode, SyncActionKind,
+    SyncActionReason, SyncActionState, SyncRule, SyncRuleSpec, SyncRun, SyncRunError,
+    SyncRunErrorCode, SyncRunState,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -325,6 +327,11 @@ struct There {
     unmanaged: Vec<Value>,
     formats: Vec<DeviceFormatOffer>,
     calls: Vec<(String, Value)>,
+    /// The descriptor `server.hello` answers with, when a test exercises
+    /// contract-version negotiation.
+    descriptor: Option<Descriptor>,
+    /// Sender for pushing server events into the latest in-memory client.
+    events: Option<mpsc::Sender<String>>,
     /// What each method is refused with, until it is taken away.
     refused: HashMap<String, RpcError>,
     /// The methods whose calls are held before they are answered.
@@ -411,6 +418,7 @@ impl Fake {
     fn client(&self) -> Arc<ritornel_client::Client> {
         let (send, mut calls) = mpsc::channel::<String>(64);
         let (answers, receive) = mpsc::channel(64);
+        self.there().events = Some(answers.clone());
         let _runtime = crate::net::rt().enter();
         let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
         let fake = self.clone();
@@ -478,6 +486,7 @@ impl Fake {
             json!({ "total": total, "offset": offset, name: rows })
         };
         Ok(match request.method.as_str() {
+            "server.hello" => json!(there.descriptor.as_ref().ok_or_else(none)?),
             "devices.list" => {
                 let devices: Vec<&Device> = there.devices.iter().map(|one| &one.device).collect();
                 json!({ "devices": devices })
@@ -2058,6 +2067,228 @@ fn spec(n: u8, role: DeviceRole, is: Option<Predicate>) -> SyncRuleSpec {
     }
 }
 
+fn descriptor(role: ServerRole, server_version: u32, hub_version: Option<u32>) -> Descriptor {
+    Descriptor {
+        server: PublicDescriptor {
+            server_id: ServerId::from(id(90)),
+            name: "Studio Mac".to_owned(),
+            role,
+            revision: 1,
+            contract_version: server_version,
+            min_contract_version: MIN_CONTRACT_VERSION,
+            capabilities: vec!["devices".to_owned()],
+            lists: ListSupport::for_server(role, server_version, hub_version),
+            image_sizes: vec![300],
+            limits: Limits {
+                max_message_bytes: 1 << 20,
+                max_page_rows: 200,
+            },
+            public_key: None,
+            proof: None,
+        },
+        permissions: vec![Permission::LibraryRead, Permission::LibraryWrite],
+        token_role: None,
+        hub_permissions: (role == ServerRole::Satellite)
+            .then(|| vec![Permission::LibraryRead, Permission::LibraryWrite]),
+        hub_contract_version: hub_version,
+        hub_min_contract_version: hub_version.map(|_| MIN_CONTRACT_VERSION),
+        hub_capabilities: (role == ServerRole::Satellite).then(|| vec!["devices".to_owned()]),
+    }
+}
+
+fn hello_net(fake: &Fake, desc: Descriptor) -> Net {
+    let role = desc.server.role;
+    fake.there().descriptor = Some(desc);
+    let client = fake.client();
+    let hello = crate::net::rt().block_on(client.hello(&HelloParams {
+        presence: None,
+        name: "ritornel-desktop-gpui".to_owned(),
+        kind: ClientKind::Desktop,
+        version: "0.2.0".to_owned(),
+        contract_version: CONTRACT_VERSION,
+        min_contract_version: MIN_CONTRACT_VERSION,
+    }));
+    assert!(hello.is_ok(), "fake hello failed: {hello:?}");
+    match role {
+        ServerRole::Satellite => Net::satellite(client, true).with_devices(),
+        _ => Net::test_session(client, role).with_devices(),
+    }
+}
+
+#[gpui::test]
+fn newer_hub_locks_whole_list_rule_replacement_while_keeping_other_settings(
+    cx: &mut TestAppContext,
+) {
+    // A newer hub adds an optional field inside a rule's query. Older clients
+    // deserialize it as `OpenValue::Known` and silently drop the unknown field.
+    let Ok(rule_with_future_field) = serde_json::from_value::<OpenValue<SyncRule>>(json!({
+        "syncRuleId": SyncRuleId::from(id(12)),
+        "role": "in_order",
+        "list": "albums",
+        "query": { "futureFlag": true },
+        "unit": "albums",
+        "albums": 1,
+        "tracks": 9,
+        "bytes": 90,
+        "cut": { "albums": 0, "tracks": 0, "bytes": 0 },
+    })) else {
+        unreachable!("valid rule JSON with an unknown query field");
+    };
+    assert!(
+        rule_with_future_field.known().is_some(),
+        "unknown query fields silently deserialize into Known"
+    );
+    let first_rule: OpenValue<SyncRule> = SyncRule {
+        spec: spec(11, DeviceRole::InOrder, None),
+        amount: DeviceAmount::default(),
+        cut: DeviceAmount::default(),
+    }
+    .into();
+    let mut device = player(1, "Player");
+    device.rules = vec![first_rule, rule_with_future_field];
+    let fake = Fake::with(vec![device]);
+    let net = hello_net(
+        &fake,
+        descriptor(ServerRole::Hub, CONTRACT_VERSION + 1, None),
+    );
+    let mut open = open(fake, net, cx);
+    open.click("tile-Rules");
+
+    assert!(open.drawn("rules-locked"), "rules should be locked");
+    assert_eq!(open.look(Devices::rule_specs), None);
+    assert!(!open.look(Devices::rules_readable));
+    let down: &'static str = Box::leak(format!("down-{}", SyncRuleId::from(id(11))).into());
+    open.click(down);
+    open.act(|devices, cx| devices.set_rules(cx, |rules| rules.swap(0, 1)));
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "must not send whole-list rule replacement to a newer hub"
+    );
+
+    // Non-rule settings still work against the newer hub.
+    open.act(|devices, cx| devices.rename("Pocket", cx));
+    open.settle();
+    let renamed = open.fake.last("devices.set");
+    assert_eq!(renamed["name"], json!("Pocket"));
+    assert!(renamed.get("rules").is_none());
+}
+
+#[gpui::test]
+fn satellite_guards_rules_by_hub_contract_version_including_after_restate(cx: &mut TestAppContext) {
+    let two_rules = || {
+        let mut device = player(1, "Player");
+        device.rules = vec![
+            SyncRule {
+                spec: spec(11, DeviceRole::InOrder, None),
+                amount: DeviceAmount::default(),
+                cut: DeviceAmount::default(),
+            }
+            .into(),
+            SyncRule {
+                spec: spec(12, DeviceRole::InOrder, None),
+                amount: DeviceAmount::default(),
+                cut: DeviceAmount::default(),
+            }
+            .into(),
+        ];
+        device
+    };
+
+    // 1. Current satellite linked to a newer hub: rules are locked.
+    let fake = Fake::with(vec![two_rules()]);
+    let net = hello_net(
+        &fake,
+        descriptor(
+            ServerRole::Satellite,
+            CONTRACT_VERSION,
+            Some(CONTRACT_VERSION + 1),
+        ),
+    );
+    let mut sat_newer_hub = open(fake, net, cx);
+    sat_newer_hub.click("tile-Rules");
+    assert!(sat_newer_hub.drawn("rules-locked"));
+    assert_eq!(sat_newer_hub.look(Devices::rule_specs), None);
+    assert!(!sat_newer_hub.look(Devices::rules_readable));
+    sat_newer_hub.act(|devices, cx| devices.set_rules(cx, |rules| rules.swap(0, 1)));
+    sat_newer_hub.settle();
+    assert!(sat_newer_hub.fake.asked("devices.set").is_empty());
+
+    // 2. Newer satellite linked to a current-version hub: rules remain editable,
+    //    then lock and drop unsent queued rule edits once a `servers` event reports
+    //    the hub upgraded to a newer contract version.
+    let fake = Fake::with(vec![two_rules()]);
+    let net = hello_net(
+        &fake,
+        descriptor(
+            ServerRole::Satellite,
+            CONTRACT_VERSION + 1,
+            Some(CONTRACT_VERSION),
+        ),
+    );
+    let mut sat = open(fake, net, cx);
+    let Some(client) = sat.look(Devices::client) else {
+        unreachable!("session holds client");
+    };
+    sat.click("tile-Rules");
+    assert!(!sat.drawn("rules-locked"));
+    assert!(sat.look(Devices::rules_readable));
+    assert!(sat.look(Devices::rule_specs).is_some());
+
+    // Hold the first `devices.set` (a rename) while queueing a rule reorder behind it.
+    sat.fake.hold("devices.set", true);
+    sat.act(|devices, cx| {
+        devices.rename("Pocket", cx);
+        devices.set_rules(cx, |rules| rules.swap(0, 1));
+    });
+    sat.until(|fake| fake.asked("devices.set").len() == 1);
+
+    // Push a `servers` event upgrading the hub contract version on the live client,
+    // then restate the session.
+    let upgraded = ritornel_contract::ServersEvent {
+        server: ritornel_contract::ServerInfo {
+            server_id: ServerId::from(id(90)),
+            name: "Studio Mac".to_owned(),
+            role: ServerRole::Satellite,
+            is_this_server: true,
+            reachable: true,
+            revision: 2,
+        },
+        capabilities: vec!["devices".to_owned()],
+        hub_permissions: Some(vec![Permission::LibraryRead, Permission::LibraryWrite]),
+        hub_contract_version: Some(CONTRACT_VERSION + 1),
+        hub_min_contract_version: Some(MIN_CONTRACT_VERSION),
+        hub_capabilities: Some(vec!["devices".to_owned()]),
+    };
+    let Some(sender) = sat.fake.there().events.clone() else {
+        unreachable!("fake client holds event sender");
+    };
+    let Ok(params) = serde_json::to_value(Event::Servers(upgraded)) else {
+        unreachable!("servers event serializes");
+    };
+    let frame = Frame::Notification(ritornel_contract::Notification {
+        method: ritornel_contract::EVENT_METHOD.to_owned(),
+        params: Some(params),
+    });
+    let sent = crate::net::rt().block_on(sender.send(frame.encode()));
+    assert!(sent.is_ok(), "failed to push servers event: {sent:?}");
+    sat.until(|_| client.descriptor().is_some_and(|desc| desc.hub_is_newer()));
+    let restated = Arc::new(Net::satellite(Arc::clone(&client), true).with_devices());
+    sat.link.update(sat.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Restated(restated))
+    });
+    sat.fake.hold("devices.set", false);
+    sat.settle();
+
+    assert!(sat.drawn("rules-locked"));
+    assert!(!sat.look(Devices::rules_readable));
+    assert_eq!(sat.look(Devices::rule_specs), None);
+    let sent = sat.fake.asked("devices.set");
+    assert_eq!(sent.len(), 1, "queued rule edit must be dropped: {sent:?}");
+    assert_eq!(sent[0]["name"], json!("Pocket"));
+    assert!(sent[0].get("rules").is_none());
+}
+
 #[gpui::test]
 fn unreadable_rule_shown_in_place_locks_only_the_rules(cx: &mut TestAppContext) {
     let object = |value: Value| value.as_object().cloned().unwrap_or_default();
@@ -2140,7 +2371,7 @@ fn unreadable_rule_shown_in_place_locks_only_the_rules(cx: &mut TestAppContext) 
     let offers = open.look(|devices| Some(devices.open.as_ref()?.formats()?.to_vec()));
     let offers = offers.unwrap_or_default();
     assert_eq!(offers.len(), 2);
-    let entries = super::rules::format_entries(&open.devices, &offers, now.as_ref());
+    let entries = super::rules::format_entries(id(1), &open.devices, &offers, now.as_ref());
     assert_eq!(entries.len(), 1);
     assert!(
         choose(&mut open, entries, "MP3 V0 · 40 GB"),
@@ -3791,19 +4022,20 @@ fn what_a_state_asks_for_is_in_a_card_opened_from_its_pill_and_forgetting_is_ask
     // What is known of the device is behind the mark beside when it synced.
     open.click("device-about");
     assert!(open.drawn("about-card") && open.drawn("about-Firmware"));
-    // Esc closes the About card, and also closes the State card.
-    let Ok(esc) = gpui::Keystroke::parse("escape") else {
-        unreachable!("not a key: escape");
-    };
-    assert!(open.page.update(open.cx, |page, cx| page.key(&esc, cx)));
+    // Esc closes the About card, and also closes the State card, via the
+    // card's own OverlayHost focus scope.
+    open.cx.simulate_keystrokes("escape");
     open.settle();
     assert!(!open.drawn("about-card"));
-    // One card at a time.
+    // Clicking outside an open card dismisses it without clicking through to
+    // controls underneath; opening the next card works on the following click.
     open.click("device-about");
     assert!(open.drawn("about-card"));
     open.click("device-state");
+    assert!(!open.drawn("about-card") && !open.drawn("state-card"));
+    open.click("device-state");
     assert!(open.drawn("state-card") && !open.drawn("about-card"));
-    assert!(open.page.update(open.cx, |page, cx| page.key(&esc, cx)));
+    open.cx.simulate_keystrokes("escape");
     open.settle();
     assert!(!open.drawn("state-card"));
     open.click("device-state");
@@ -5437,33 +5669,41 @@ fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext)
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     let page = open.page.clone();
-    let press = |open: &mut Open, source: &'static str| {
-        let Ok(key) = gpui::Keystroke::parse(source) else {
-            unreachable!("not a key: {source}");
-        };
-        let took = page.update(open.cx, |page, cx| page.key(&key, cx));
+    let press_key = |open: &mut Open, source: &'static str| {
+        open.cx.simulate_keystrokes(source);
         open.settle();
-        took
     };
     let show = |open: &mut Open| {
         let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
         assert!(choose(open, entries, "Icon…"), "Icon… is offered");
         assert!(open.drawn("icon-card") && !open.drawn("icon-marked"));
     };
-    // With no card open every key is the window's.
-    for key in ["space", "escape", "enter", "right"] {
-        assert!(!press(&mut open, key), "{key}");
+    // With no card open page.key consumes nothing.
+    for source in ["space", "escape", "enter", "right"] {
+        let Ok(key) = gpui::Keystroke::parse(source) else {
+            unreachable!("not a key: {source}");
+        };
+        assert!(
+            !page.update(open.cx, |page, cx| page.key(&key, cx)),
+            "{source}"
+        );
     }
 
     // The arrows go from the drawing it has, and the one they are on is
-    // ringed. A key held with another, and any other key, is the window's.
+    // ringed. A key held with another, and any other key, is left alone.
     show(&mut open);
-    assert!(press(&mut open, "right") && open.drawn("icon-marked"));
-    assert!(press(&mut open, "down"));
-    assert!(!press(&mut open, "cmd-right") && !press(&mut open, "a"));
+    press_key(&mut open, "right");
+    assert!(open.drawn("icon-marked"));
+    let marked_after_right = page.read_with(open.cx, |p, _| p.marked);
+    press_key(&mut open, "down");
+    let marked_after_down = page.read_with(open.cx, |p, _| p.marked);
+    assert_ne!(marked_after_right, marked_after_down);
+    press_key(&mut open, "cmd-right");
+    press_key(&mut open, "a");
+    assert_eq!(page.read_with(open.cx, |p, _| p.marked), marked_after_down);
     assert!(open.fake.asked("devices.set").is_empty());
     // Space chooses it rather than playing, and puts the card away.
-    assert!(press(&mut open, "space"));
+    press_key(&mut open, "space");
     assert_eq!(
         open.fake.last("devices.set")["iconKey"],
         json!("player.other")
@@ -5475,13 +5715,14 @@ fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext)
     let sent = open.fake.asked("devices.set").len();
     for key in ["escape", "enter"] {
         show(&mut open);
-        assert!(press(&mut open, key), "{key}");
+        press_key(&mut open, key);
         assert!(!open.drawn("icon-card"), "{key}");
     }
     // Moved and then put away, nothing is chosen either.
     show(&mut open);
-    assert!(press(&mut open, "right"));
-    assert!(press(&mut open, "escape"));
+    press_key(&mut open, "right");
+    press_key(&mut open, "escape");
+    assert!(!open.drawn("icon-card"));
     assert_eq!(open.fake.asked("devices.set").len(), sent);
 }
 
@@ -6352,4 +6593,566 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
     assert!(cx.refresh().is_ok());
     press(cx, "escape");
     assert_eq!(page.read_with(cx, |p, _| p.forgetting), None);
+}
+
+#[gpui::test]
+fn keyboard_icon_card_selects_on_return_without_reopening_and_closes_on_competing_overlay(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let page = open.page.clone();
+    let press = |open: &mut Open, spec: &'static str| {
+        let keystroke =
+            Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+        open.cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+        open.settle();
+    };
+
+    // Focus the About button (a keyboard opener) before opening Icon… so a
+    // Return-reopen bug on KeyUp would reopen About or Icon card.
+    open.cx.update(|window, cx| {
+        window.focus_next(cx);
+        window.refresh();
+    });
+    open.settle();
+    let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
+    assert!(choose(&mut open, entries, "Icon…"), "Icon… is offered");
+    assert!(open.drawn("icon-card"));
+
+    // Move selection and confirm with full KeyDown + KeyUp of Return.
+    press(&mut open, "right");
+    press(&mut open, "enter");
+    assert!(!open.drawn("icon-card"), "Return must not reopen icon-card");
+    assert!(
+        !open.drawn("about-card"),
+        "Return KeyUp must not activate restored opener"
+    );
+    assert!(
+        !open.fake.asked("devices.set").is_empty(),
+        "Return must apply the selected icon"
+    );
+
+    // Mutual exclusion: opening another transient overlay (such as Search via
+    // Cmd+F) closes an open Devices card immediately.
+    open.click("device-about");
+    assert!(open.drawn("about-card"));
+    open.cx.update(|window, cx| {
+        ritornel_ui::OverlayHost::open("search-results", None, |_| {}, window, cx);
+    });
+    open.settle();
+    assert!(
+        !open.drawn("about-card"),
+        "opening Search via OverlayHost must close open Devices card"
+    );
+}
+
+#[gpui::test]
+fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
+    cx: &mut TestAppContext,
+) {
+    // Two devices show the left device column, and 860x440 matches the shell's
+    // content viewport inside an 860x560 window (minus title bar and player bar).
+    let fake = Fake::with(vec![folder(1, "Pocket DAP"), folder(2, "Other Folder")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(440.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let initial_full = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert!(
+        initial_full.bottom() > body.bottom(),
+        "precondition: lower select starts off-screen at 860x560: \
+         body={body:?} select={initial_full:?}"
+    );
+    assert_eq!(open.page.read_with(open.cx, |p, _| p.top), 0.);
+
+    // Step Tab through the page until focus reaches the lower Format and storage row;
+    // autoscroll_on_focus schedules the scroll on the next frame and brings the select
+    // and its label cleanly inside device-body.
+    for _ in 0..24 {
+        open.cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.refresh();
+        });
+        assert!(open.cx.refresh().is_ok());
+        if open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            assert!(open.cx.refresh().is_ok());
+        }
+        if open.page.read_with(open.cx, |p, _| p.top) > 0. {
+            break;
+        }
+    }
+    let scrolled_top = open.page.read_with(open.cx, |p, _| p.top);
+    assert!(
+        scrolled_top > 0.,
+        "tabbing to off-screen rules fields must scroll device-body"
+    );
+
+    // Even if scrolled manually back to top, reveal_and_open scrolls the select and its
+    // label back into device-body and delivers the freshly painted post-scroll bounds.
+    open.page.update(open.cx, |page, cx| {
+        page.top = 0.;
+        cx.notify();
+    });
+    open.settle();
+    let offscreen = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert!(offscreen.bottom() > body.bottom());
+    let opened_at = std::rc::Rc::new(std::cell::Cell::new(None));
+    let capture = std::rc::Rc::clone(&opened_at);
+    let page_entity = open.page.clone();
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.reveal_and_open(
+                "device-full",
+                offscreen,
+                window,
+                cx,
+                move |_, fresh, _, _| capture.set(Some(fresh)),
+            );
+        });
+    });
+    // Frame N+1 paints the scrolled body and updates the tracked bounds cell;
+    // Frame N+2 delivers those freshly painted post-scroll bounds to the menu opener.
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    assert!(open.cx.refresh().is_ok());
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    let adjusted = opened_at
+        .get()
+        .unwrap_or_else(|| unreachable!("reveal_and_open must deliver post-scroll bounds"));
+    let painted = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert_eq!(
+        adjusted, painted,
+        "menu anchor must use the real post-scroll painted bounds"
+    );
+    assert!(
+        adjusted.bottom() <= body.bottom(),
+        "adjusted menu anchor must sit inside device-body: body={body:?} adjusted={adjusted:?}"
+    );
+    assert!(
+        adjusted.top() - gpui::px(24.) >= body.top(),
+        "field label above select must stay inside device-body: \
+         body={body:?} adjusted={adjusted:?}"
+    );
+}
+
+#[gpui::test]
+fn idle_tab_to_offscreen_rules_select_requests_redraw_and_scrolls_into_view(
+    cx: &mut TestAppContext,
+) {
+    let fake = Fake::with(vec![folder(1, "Pocket DAP"), folder(2, "Other Folder")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(380.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let initial = open
+        .cx
+        .debug_bounds("device-purpose")
+        .unwrap_or_else(|| unreachable!("device-purpose"));
+    assert!(
+        initial.bottom() > body.bottom(),
+        "precondition: Made for starts off-screen at 860x380: body={body:?} select={initial:?}"
+    );
+
+    // Step Tab with the app completely idle until autoscroll triggers on the first
+    // off-screen Rules select ("Made for"). Do NOT press another Tab or fake a playback
+    // frame afterwards: the single Tab that focuses Made for must itself schedule a
+    // redraw so Made for and its label actually appear inside device-body.
+    let mut triggered_step = None;
+    for step in 1..=24 {
+        open.cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.refresh();
+        });
+        assert!(open.cx.refresh().is_ok());
+        let scheduled = open.cx.update(|window, cx| window.simulate_next_frame(cx));
+        let top_before_next = open.page.read_with(open.cx, |p, _| p.top);
+        if scheduled > 0 {
+            assert!(open.cx.refresh().is_ok());
+        }
+        let top_after = open.page.read_with(open.cx, |p, _| p.top);
+        if top_before_next > 0. || top_after > 0. {
+            triggered_step = Some((step, scheduled));
+            break;
+        }
+    }
+    let (step, scheduled) =
+        triggered_step.unwrap_or_else(|| unreachable!("Tab never reached off-screen Rules select"));
+    assert!(
+        scheduled > 0,
+        "step {step}: autoscroll during prepaint must request a follow-up frame when idle"
+    );
+    let now = open
+        .cx
+        .debug_bounds("device-purpose")
+        .unwrap_or_else(|| unreachable!("device-purpose"));
+    assert!(
+        now.bottom() <= body.bottom() && now.top() - gpui::px(24.) >= body.top(),
+        "step {step}: Made for and its label must be painted inside device-body right after \
+         the Tab that focuses it: body={body:?} select={now:?}"
+    );
+}
+
+#[gpui::test]
+fn idle_tab_forward_and_shift_tab_backward_keep_every_rules_control_in_view(
+    cx: &mut TestAppContext,
+) {
+    let mut dap = folder(1, "Pocket DAP");
+    dap.rules = vec![
+        SyncRule {
+            spec: spec(10, DeviceRole::InOrder, None),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
+    let fake = Fake::with(vec![dap]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // 860x432 matches the shell's content area inside an 860x560 window (560 - 52 - 76).
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(432.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let stops: [(&'static str, f32); 12] = [
+        ("add-rule", 0.),
+        ("rule-row", 0.),
+        ("add-always", 0.),
+        ("add-exclude", 0.),
+        ("review-changes", 0.),
+        ("device-purpose", 24.),
+        ("device-format", 24.),
+        ("device-covers", 24.),
+        ("device-reserve", 24.),
+        ("device-limit", 24.),
+        ("device-full", 24.),
+        ("device-on-change", 24.),
+    ];
+    let initial_last = open
+        .cx
+        .debug_bounds("device-on-change")
+        .unwrap_or_else(|| unreachable!("device-on-change"));
+    assert!(
+        initial_last.bottom() > body.bottom(),
+        "precondition: lower rules controls start off-screen: body={body:?} last={initial_last:?}"
+    );
+
+    let step_idle = |cx: &mut gpui::VisualTestContext, forward: bool| {
+        cx.update(|window, cx| {
+            if forward {
+                window.focus_next(cx);
+            } else {
+                window.focus_prev(cx);
+            }
+            window.refresh();
+        });
+        assert!(cx.refresh().is_ok());
+        if cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            assert!(cx.refresh().is_ok());
+        }
+    };
+
+    // Advance Tab past the fixed device header until focus enters device-body (first stop),
+    // recording header handles so wrap-around past the last body stop is verified directly.
+    let mut header_handles = Vec::new();
+    let mut entered = false;
+    for _ in 0..20 {
+        step_idle(open.cx, true);
+        if open
+            .page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_some())
+        {
+            entered = true;
+            break;
+        }
+        if let Some(handle) = open.cx.update(|window, cx| window.focused(cx)) {
+            header_handles.push(handle);
+        }
+    }
+    assert!(
+        entered,
+        "Tab must enter device-body and reveal its first stop"
+    );
+    assert!(
+        !header_handles.is_empty(),
+        "precondition: device header has tab stops"
+    );
+
+    // Walk forward across every focusable control in Rules with the window idle.
+    let mut visited: Vec<gpui::FocusHandle> = Vec::with_capacity(stops.len());
+    for (idx, &(selector, label_above)) in stops.iter().enumerate() {
+        if idx > 0 {
+            step_idle(open.cx, true);
+        }
+        let focused = open
+            .cx
+            .update(|window, cx| window.focused(cx))
+            .unwrap_or_else(|| unreachable!("forward stop {idx} ({selector}) must have focus"));
+        assert!(
+            !visited.contains(&focused),
+            "forward stop {idx} ({selector}) repeated an earlier FocusHandle"
+        );
+        visited.push(focused);
+        let bounds = open
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| unreachable!("forward stop {idx} ({selector}) missing bounds"));
+        assert!(
+            bounds.top() - gpui::px(label_above) >= body.top() && bounds.bottom() <= body.bottom(),
+            "forward stop {idx} ({selector}) must be inside device-body: \
+             body={body:?} bounds={bounds:?} label_above={label_above}"
+        );
+    }
+    let scrolled_bottom = open.page.read_with(open.cx, |p, _| p.top);
+    assert!(
+        scrolled_bottom > 0.,
+        "tabbing to the bottom of Rules must scroll device-body"
+    );
+    let top_control_scrolled_out = open
+        .cx
+        .debug_bounds("add-rule")
+        .unwrap_or_else(|| unreachable!("add-rule"));
+    assert!(
+        top_control_scrolled_out.top() < body.top(),
+        "precondition: add-rule scrolled above device-body before Shift-Tab pass: \
+         body={body:?} add_rule={top_control_scrolled_out:?}"
+    );
+
+    // One more Tab must wrap back to the first header stop outside device-body,
+    // proving `stops` covered every focusable control on the Rules page.
+    step_idle(open.cx, true);
+    assert!(
+        open.page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_none()),
+        "Tab past last Rules control must leave device-body"
+    );
+    assert_eq!(
+        open.cx.update(|window, cx| window.focused(cx)),
+        header_handles.first().cloned(),
+        "Tab past last Rules control must wrap back to the first header stop"
+    );
+    step_idle(open.cx, false);
+    assert_eq!(
+        open.cx.update(|window, cx| window.focused(cx)),
+        visited.last().cloned(),
+        "Shift-Tab back into device-body must land on the last Rules control"
+    );
+
+    // Now Shift-Tab backwards through every single stop in reverse order with the window idle.
+    for idx in (0..stops.len() - 1).rev() {
+        let (selector, label_above) = stops[idx];
+        step_idle(open.cx, false);
+        let focused = open
+            .cx
+            .update(|window, cx| window.focused(cx))
+            .unwrap_or_else(|| unreachable!("reverse stop {idx} ({selector}) must have focus"));
+        assert_eq!(
+            focused, visited[idx],
+            "reverse stop {idx} ({selector}) must visit exact same FocusHandle"
+        );
+        let bounds = open
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| unreachable!("reverse stop {idx} ({selector}) missing bounds"));
+        assert!(
+            bounds.top() - gpui::px(label_above) >= body.top() && bounds.bottom() <= body.bottom(),
+            "reverse stop {idx} ({selector}) must be inside device-body: \
+             body={body:?} bounds={bounds:?} label_above={label_above}"
+        );
+    }
+    assert!(
+        open.page.read_with(open.cx, |p, _| p.top) < 1.,
+        "Shift-Tab back to add-rule must return device-body to the top"
+    );
+    step_idle(open.cx, false);
+    assert!(
+        open.page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_none()),
+        "Shift-Tab past first Rules control must leave device-body"
+    );
+}
+
+#[gpui::test]
+fn rules_setting_menu_from_dropped_device_does_not_write_to_newly_selected_device(
+    cx: &mut TestAppContext,
+) {
+    let mut a = folder(1, "Device A");
+    let mut b = folder(2, "Device B");
+    a.settings.when_full = DeviceWhenFull::Ask;
+    b.settings.when_full = DeviceWhenFull::Ask;
+    let fake = Fake::with(vec![a, b.clone()]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.choose(1);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert_eq!(open.look(Devices::open_id), Some(id(1)));
+
+    // Open "When space runs out" on Device A before the list refreshes.
+    let stale_entries = super::rules::when_full_entries(&open.devices, id(1), DeviceWhenFull::Ask);
+
+    // A device-list refresh drops Device A and automatically opens Device B.
+    open.fake.there().devices = vec![b];
+    open.act(Devices::read_list);
+    assert_eq!(open.look(Devices::open_id), Some(id(2)));
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    // Choosing "Sync what fits" from Device A's stale menu must do nothing to Device B.
+    assert!(
+        choose(&mut open, stale_entries, "Sync what fits"),
+        "Sync what fits is offered"
+    );
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "stale menu from dropped Device A must not write to Device B"
+    );
+    assert_eq!(
+        open.look(|devices| Some(devices.settings()?.when_full)),
+        Some(DeviceWhenFull::Ask)
+    );
+
+    // Choosing the same option from a menu opened on Device B writes to Device B.
+    let current_entries =
+        super::rules::when_full_entries(&open.devices, id(2), DeviceWhenFull::Ask);
+    assert!(choose(&mut open, current_entries, "Sync what fits"));
+    open.settle();
+    let set = open.fake.last("devices.set");
+    assert_eq!(set["deviceId"], json!(DeviceId::from(id(2))));
+    assert_eq!(set["whenFull"], json!("fill"));
+}
+
+#[gpui::test]
+fn deferred_format_menu_from_dropped_device_does_not_open_for_newly_selected_device(
+    cx: &mut TestAppContext,
+) {
+    let a = folder(1, "Device A");
+    let b = folder(2, "Device B");
+    let fake = Fake::with(vec![a, b.clone()]);
+    fake.there().formats = vec![offer(LOSSLESS_CD, true), offer(V0, true)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(440.)),
+    );
+    open.choose(1);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+    assert_eq!(open.look(Devices::open_id), Some(id(1)));
+
+    // Scroll so the Format button itself is clickable inside device-body while its
+    // label above sits above the viewport, causing reveal_and_open to defer across frames.
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let format_bounds = open
+        .cx
+        .debug_bounds("device-format")
+        .unwrap_or_else(|| unreachable!("device-format"));
+    let scroll_to: f32 = (format_bounds.origin.y - body.origin.y - px(4.)).into();
+    assert!(scroll_to > 0., "Format button starts below body top");
+    open.page.update(open.cx, |page, cx| {
+        page.scroll_by_delta(scroll_to, cx);
+    });
+    open.settle();
+    assert!(
+        open.page.read_with(open.cx, |p, _| p.top) > 0.,
+        "device-body must actually scroll before clicking Format"
+    );
+
+    // Click Format on Device A; reveal_and_open scrolls and defers the menu open.
+    open.click("device-format");
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "Format menu must still be deferred across frames"
+    );
+
+    // Before the deferred frames run, a refresh drops Device A and opens Device B on Rules.
+    open.fake.there().devices = vec![b];
+    open.act(Devices::read_list);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert_eq!(open.look(Devices::open_id), Some(id(2)));
+
+    // Run both deferred frames: the stale deferred open from Device A must abort.
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    assert!(open.cx.refresh().is_ok());
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    open.settle();
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "deferred Format open from dropped Device A must not open a menu on Device B"
+    );
+
+    // Calling open_formats directly with Device A's ID while Device B is open also aborts.
+    let page_entity = open.page.clone();
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.open_formats(id(1), format_bounds, window, cx);
+        });
+    });
+    open.settle();
+    assert!(
+        !open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "open_formats bound to Device A must not open while Device B is selected"
+    );
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    // Positive control: calling open_formats for the currently open Device B opens it.
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.open_formats(id(2), format_bounds, window, cx);
+        });
+    });
+    open.settle();
+    assert!(
+        open.cx.read(|cx| crate::menu::is_open("device-format", cx)),
+        "open_formats bound to Device B opens normally"
+    );
 }

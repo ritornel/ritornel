@@ -119,7 +119,10 @@ fn render(settings: &ServerSettings) -> String {
     server::facts(&[
         (
             "Name",
-            given(settings.name.value.clone(), &settings.name.set_by),
+            given(
+                server::safe_text(&settings.name.value),
+                &settings.name.set_by,
+            ),
         ),
         (
             "Awake",
@@ -146,7 +149,7 @@ fn render(settings: &ServerSettings) -> String {
         (
             "Backups",
             given(
-                backup_dir(&settings.backup_dir).to_owned(),
+                server::safe_text(backup_dir(&settings.backup_dir)),
                 &settings.backup_dir.set_by,
             ),
         ),

@@ -66,6 +66,8 @@ pub(crate) enum Error {
     UnreadableRule,
     /// A sync ended with some of it not done.
     SyncInPart,
+    /// A sync ended, but its outcome could not be determined.
+    SyncOutcomeUnknown,
     /// There was nothing to do it to.
     Nothing(&'static str),
     /// The target player could not be used.
@@ -111,6 +113,9 @@ impl fmt::Display for Error {
                 "set its rules with a newer version",
             )),
             Self::SyncInPart => f.write_str("some of it was not done"),
+            Self::SyncOutcomeUnknown => {
+                f.write_str("the sync ended, but its outcome could not be determined")
+            }
             Self::Nothing(what) => f.write_str(what),
             Self::Target(why) => write!(f, "target player: {why}"),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
@@ -943,7 +948,8 @@ pub(crate) fn run(
         Ok(()) => 0,
         Err(error) => {
             // Nothing useful can be done if the terminal is gone.
-            let _ = writeln!(err, "ritornelctl: {error}");
+            let message = crate::server::safe_text(&error.to_string());
+            let _ = writeln!(err, "ritornelctl: {message}");
             error.exit_code()
         }
     }
@@ -1917,5 +1923,13 @@ mod tests {
                 assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{line:?}");
             }
         }
+    }
+
+    #[test]
+    fn errors_escape_bidi_and_control_characters_on_stderr() {
+        let (code, out, err) = program(&["status", "--data-dir", "unavailable\u{202e}INVENTED"]);
+        assert_eq!((code, out.as_str()), (EXIT_NO_SERVER, ""));
+        assert!(!err.contains('\u{202e}'), "{err}");
+        assert!(err.contains("unavailable\\u{202e}INVENTED"), "{err}");
     }
 }

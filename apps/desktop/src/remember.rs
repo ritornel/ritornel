@@ -10,7 +10,7 @@
 //! so that a change made in Settings is followed at once in the main window.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gpui::{App, Global};
@@ -130,9 +130,12 @@ fn read_from(read: &Value) -> Remembered {
 
 pub(crate) fn save(remembered: &Remembered) {
     let Some(path) = path() else { return };
-    let _ = replace(&path, |file| {
-        serde_json::to_writer(file, &written(remembered)).map_err(io::Error::from)
-    });
+    let _ = save_to(&path, remembered);
+}
+
+fn save_to(path: &Path, remembered: &Remembered) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&written(remembered))?;
+    replace(path, |file| file.write_all(&bytes))
 }
 
 fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -227,8 +230,6 @@ pub(crate) fn set_play_on(place: Option<String>) {
 mod tests {
     use super::*;
 
-    use std::io::Write;
-
     #[test]
     fn overwrite_publishes_only_the_complete_state() -> io::Result<()> {
         let scratch = tempfile::tempdir()?;
@@ -309,5 +310,28 @@ mod tests {
         let odd = json!({ "volumeControl": "loud" });
         assert_eq!(read_from(&odd).volume_control, "remote");
         assert_eq!(read_from(&json!({})), Remembered::default());
+    }
+
+    #[test]
+    fn save_to_writes_remembered_state_atomically() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("remembered.json");
+        let mut remembered = Remembered {
+            wall: "albums".to_owned(),
+            albums_sort: "year".to_owned(),
+            songs_sort: "plays".to_owned(),
+            letters: false,
+            settings_section: "appearance".to_owned(),
+            play_on: Some("0193f2c4-0000-7000-8000-000000000001".to_owned()),
+            volume_control: VolumeControl::Always.name().to_owned(),
+            ..Remembered::default()
+        };
+        remembered.layouts.insert("albums".into(), "list".into());
+        save_to(&path, &remembered)?;
+        let raw = std::fs::read(&path)?;
+        let parsed: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(read_from(&parsed), remembered);
+        assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
+        Ok(())
     }
 }

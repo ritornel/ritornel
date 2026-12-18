@@ -1015,13 +1015,17 @@ pub(crate) fn close_crashed_listens_of(server: &ServerStore, player: Id) -> Resu
     close_crashed(server, Some(player))
 }
 
-/// The closed listens still staged here that a resume would continue.
+/// The closed listens still staged here that a resume or queued follow-up
+/// listen would continue.
 pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     server.read(|connection| {
         let mut statement = connection.prepare(
             "SELECT observation_uuid FROM observation_outbox
              WHERE ended_at_ms IS NOT NULL
-               AND observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+               AND (
+                 observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+                 OR observation_uuid IN (SELECT continues_observation_uuid FROM observation_outbox)
+               )
              ORDER BY id",
         )?;
         Ok(statement
@@ -1030,14 +1034,54 @@ pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     })
 }
 
+fn forget_resume_in(
+    transaction: &rusqlite::Transaction<'_>,
+    listen_id: Id,
+    now_ms: i64,
+) -> Result<(), Error> {
+    transaction.execute(
+        "UPDATE playback_session SET resume_observation_uuid = NULL, updated_at_ms = ?2
+         WHERE resume_observation_uuid = ?1",
+        (listen_id.as_bytes(), now_ms),
+    )?;
+    transaction.execute(
+        "UPDATE observation_outbox SET continues_observation_uuid = NULL
+         WHERE continues_observation_uuid = ?1",
+        [listen_id.as_bytes()],
+    )?;
+    Ok(())
+}
+
+/// Clears any staged resume pointer and any staged continuation naming
+/// `listen_id` in `server.db`.
 pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
-    server.transact(move |transaction, now_ms, _| {
-        transaction.execute(
-            "UPDATE playback_session SET resume_observation_uuid = NULL, updated_at_ms = ?2
-             WHERE resume_observation_uuid = ?1",
-            (listen_id.as_bytes(), now_ms),
+    server.transact(move |transaction, now_ms, _| forget_resume_in(transaction, listen_id, now_ms))
+}
+
+/// Clears any staged resume pointer or staged continuation naming a listen
+/// already quarantined in `observation_outbox`, and returns those IDs.
+pub(crate) fn forget_quarantined_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
+    server.transact(|transaction, now_ms, _| {
+        let mut statement = transaction.prepare(
+            "SELECT observation_uuid FROM observation_outbox
+             WHERE quarantined_at_ms IS NOT NULL
+               AND (
+                 observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+                 OR observation_uuid IN (SELECT continues_observation_uuid FROM observation_outbox)
+               )
+             ORDER BY id",
         )?;
-        Ok(())
+        let ids: Vec<Id> = statement
+            .query_map([], |row| decode_id_lossy(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        drop(statement);
+        for &listen_id in &ids {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
+        Ok(ids)
     })
 }
 
@@ -1079,13 +1123,25 @@ pub(crate) fn due_deliveries(
     // out than that was put off while the clock ran ahead, and is due.
     let latest_due_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
     server.read(|connection| {
+        // Hold back a successor while the listen it continues is still staged
+        // in `observation_outbox`, so a backed-off or unresolved predecessor
+        // cannot be overtaken by a follow-up that would attach to a colliding
+        // capture on the hub before the predecessor is rejected.
         let mut statement = connection.prepare(
-            "SELECT id, observation_uuid, attempts FROM observation_outbox
-             WHERE next_attempt_at_ms IS NOT NULL
-               AND quarantined_at_ms IS NULL
-               AND (next_attempt_at_ms <= ?1 OR next_attempt_at_ms > ?4)
-               AND (target_library_uuid IS NULL OR target_library_uuid = ?2)
-             ORDER BY id LIMIT ?3",
+            "SELECT id, observation_uuid, attempts FROM observation_outbox o
+             WHERE o.next_attempt_at_ms IS NOT NULL
+               AND o.quarantined_at_ms IS NULL
+               AND (o.next_attempt_at_ms <= ?1 OR o.next_attempt_at_ms > ?4)
+               AND (o.target_library_uuid IS NULL OR o.target_library_uuid = ?2)
+               AND (
+                 o.continues_observation_uuid IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM observation_outbox p
+                   WHERE p.observation_uuid = o.continues_observation_uuid
+                     AND p.id != o.id
+                 )
+               )
+             ORDER BY o.id LIMIT ?3",
         )?;
         let due = statement
             .query_map((now_ms, library.as_bytes(), limit, latest_due_ms), |row| {
@@ -1097,11 +1153,19 @@ pub(crate) fn due_deliveries(
             })?
             .collect::<Result<_, _>>()?;
         let next: Option<i64> = connection.query_row(
-            "SELECT min(next_attempt_at_ms) FROM observation_outbox
-             WHERE next_attempt_at_ms IS NOT NULL
-               AND quarantined_at_ms IS NULL
-               AND next_attempt_at_ms > ?1 AND next_attempt_at_ms <= ?3
-               AND (target_library_uuid IS NULL OR target_library_uuid = ?2)",
+            "SELECT min(o.next_attempt_at_ms) FROM observation_outbox o
+             WHERE o.next_attempt_at_ms IS NOT NULL
+               AND o.quarantined_at_ms IS NULL
+               AND o.next_attempt_at_ms > ?1 AND o.next_attempt_at_ms <= ?3
+               AND (o.target_library_uuid IS NULL OR o.target_library_uuid = ?2)
+               AND (
+                 o.continues_observation_uuid IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM observation_outbox p
+                   WHERE p.observation_uuid = o.continues_observation_uuid
+                     AND p.id != o.id
+                 )
+               )",
             (now_ms, library.as_bytes(), latest_due_ms),
             sql_row::scalar,
         )?;
@@ -1110,13 +1174,19 @@ pub(crate) fn due_deliveries(
 }
 
 /// The hub has the listen: its closed outbox row goes, in one transaction.
-pub(crate) fn delivered(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
-    server.transact(move |transaction, _, _| {
+/// When `conflict` is set (the hub already held a different record under this
+/// ID), any staged resume pointer or queued continuation naming `listen_id` is
+/// cleared in the same transaction.
+pub(crate) fn delivered(server: &ServerStore, listen_id: Id, conflict: bool) -> Result<(), Error> {
+    server.transact(move |transaction, now_ms, _| {
         transaction.execute(
             "DELETE FROM observation_outbox
              WHERE observation_uuid = ?1 AND ended_at_ms IS NOT NULL",
             [listen_id.as_bytes()],
         )?;
+        if conflict {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
         Ok(())
     })
 }
@@ -1139,10 +1209,13 @@ pub(crate) fn delivery_failed(
     })
 }
 
-/// A delivery was permanently rejected by the hub.
+/// A delivery was permanently rejected by the hub or could not be read here.
+/// Any staged resume pointer or queued continuation naming `listen_id` is
+/// cleared in the same transaction so a later listen cannot continue it.
 pub(crate) fn delivery_quarantined(
     server: &ServerStore,
     row: i64,
+    listen_id: Option<Id>,
     error: String,
     now_ms: i64,
 ) -> Result<(), Error> {
@@ -1153,6 +1226,9 @@ pub(crate) fn delivery_quarantined(
              WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
             (row, &error, now_ms),
         )?;
+        if let Some(listen_id) = listen_id {
+            forget_resume_in(transaction, listen_id, now_ms)?;
+        }
         Ok(())
     })
 }
@@ -1310,21 +1386,25 @@ pub fn outbox_listens(
     })
 }
 
-/// Removes the selected closed listens from `observation_outbox`.
+/// Removes the selected closed listens from `observation_outbox` and clears
+/// any staged resume pointer or queued continuation naming them.
 pub fn discard_outbox_listens(
     server: &ServerStore,
     selection: OutboxSelection,
 ) -> Result<Vec<Option<Id>>, Error> {
-    server.transact(move |transaction, _, _| {
+    server.transact(move |transaction, now_ms, _| {
         let targets = select_outbox_rows(transaction, &selection)?;
         let mut discarded = Vec::with_capacity(targets.len());
-        for (row_id, listen_id) in targets {
+        for (row_id, listen_id, _) in targets {
             let deleted = transaction.execute(
                 "DELETE FROM observation_outbox
                  WHERE id = ?1 AND ended_at_ms IS NOT NULL",
                 [row_id],
             )?;
             if deleted > 0 {
+                if let Some(listen_id) = listen_id {
+                    forget_resume_in(transaction, listen_id, now_ms)?;
+                }
                 discarded.push(listen_id);
             }
         }
@@ -1333,6 +1413,8 @@ pub fn discard_outbox_listens(
 }
 
 /// Resets selected listens in `observation_outbox` for immediate retry.
+/// Retrying a previously quarantined row also clears any legacy resume pointer
+/// or queued continuation naming it.
 pub fn retry_outbox_listens(
     server: &ServerStore,
     selection: OutboxSelection,
@@ -1340,13 +1422,16 @@ pub fn retry_outbox_listens(
     server.transact(move |transaction, now_ms, _| {
         let targets = select_outbox_rows(transaction, &selection)?;
         let mut retried = Vec::with_capacity(targets.len());
-        for (row_id, listen_id) in targets {
+        for (row_id, listen_id, was_quarantined) in targets {
             transaction.execute(
                 "UPDATE observation_outbox
                  SET attempts = 0, next_attempt_at_ms = ?2, quarantined_at_ms = NULL
                  WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
                 (row_id, now_ms),
             )?;
+            if was_quarantined && let Some(listen_id) = listen_id {
+                forget_resume_in(transaction, listen_id, now_ms)?;
+            }
             retried.push(listen_id);
         }
         Ok(retried)
@@ -1356,34 +1441,41 @@ pub fn retry_outbox_listens(
 fn select_outbox_rows(
     transaction: &Transaction<'_>,
     selection: &OutboxSelection,
-) -> Result<Vec<(i64, Option<Id>)>, Error> {
+) -> Result<Vec<(i64, Option<Id>, bool)>, Error> {
     match selection {
         OutboxSelection::Ids(ids) => {
             let mut found = Vec::new();
             let mut check = transaction.prepare(
-                "SELECT id FROM observation_outbox
+                "SELECT id, quarantined_at_ms IS NOT NULL AS quarantined FROM observation_outbox
                  WHERE observation_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
             )?;
             for listen_id in ids {
-                if let Some(row_id) = check
-                    .query_row([listen_id.as_bytes()], sql_row::scalar::<i64>)
+                if let Some((row_id, quarantined)) = check
+                    .query_row([listen_id.as_bytes()], |row| {
+                        Ok((row.get::<_, i64>("id")?, row.get::<_, bool>("quarantined")?))
+                    })
                     .optional()?
-                    && !found.iter().any(|(existing, _)| *existing == row_id)
+                    && !found.iter().any(|(existing, _, _)| *existing == row_id)
                 {
-                    found.push((row_id, Some(*listen_id)));
+                    found.push((row_id, Some(*listen_id), quarantined));
                 }
             }
             Ok(found)
         }
         OutboxSelection::Quarantined | OutboxSelection::All => Ok(transaction
             .prepare(
-                "SELECT id, observation_uuid FROM observation_outbox
+                "SELECT id, observation_uuid, quarantined_at_ms IS NOT NULL AS quarantined
+                 FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL
                    AND (?1 = 0 OR quarantined_at_ms IS NOT NULL)
                  ORDER BY id",
             )?
             .query_map([matches!(selection, OutboxSelection::Quarantined)], |row| {
-                Ok((row.get("id")?, decode_id_lossy(row, 1)?))
+                Ok((
+                    row.get("id")?,
+                    decode_id_lossy(row, 1)?,
+                    row.get("quarantined")?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?),
     }
@@ -2012,7 +2104,7 @@ mod tests {
             (Some(listener_a), 0, None)
         );
 
-        delivered(&store, cleared_open).unwrap();
+        delivered(&store, cleared_open, false).unwrap();
         let cleared_row_left: i64 = store
             .read(|db| {
                 Ok(db.query_row(

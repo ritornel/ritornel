@@ -102,7 +102,7 @@ impl DevicesPage {
                 .gap_x(px(24.))
                 .gap_y(px(10.))
                 .text_size(px(13.))
-                .child(self.setting_toggle(
+                .child(ritornel_ui::reveal_focus(self.setting_toggle(
                     "read-plays",
                     "Import plays",
                     import,
@@ -115,9 +115,9 @@ impl DevicesPage {
                         )
                     },
                     cx,
-                ))
+                )))
                 .children(detail.capabilities.scrobble.then(|| {
-                    self.setting_toggle(
+                    ritornel_ui::reveal_focus(self.setting_toggle(
                         "scrobble-plays",
                         "Scrobble to Last.fm",
                         scrobble,
@@ -131,15 +131,15 @@ impl DevicesPage {
                             );
                         },
                         cx,
-                    )
+                    ))
                 }))
-                .child(
+                .child(ritornel_ui::reveal_focus(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.))
                         .child(label("Remind to connect"))
-                        .child(self.menu_pop_up(
+                        .child(self.select_button(
                             "device-remind",
                             remind(remind_after),
                             138.,
@@ -163,7 +163,7 @@ impl DevicesPage {
                             },
                             cx,
                         )),
-                ),
+                )),
         );
         let scrobble_capable = detail.capabilities.scrobble;
         if !scrobble_capable && import {

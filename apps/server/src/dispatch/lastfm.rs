@@ -133,7 +133,6 @@ mod enabled {
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 
     use super::*;
-    use crate::backup::Backups;
     use crate::dispatch::calls::job_for;
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
@@ -530,9 +529,8 @@ mod enabled {
                     self.blocking_stores(move |core, stores| {
                         // The account in `library.db` and the session in
                         // `server.db`: a backup waits for both.
-                        let _both = core.backups().map(Backups::writing_both);
-                        core.library(stores, |library| {
-                            keep_session(stores.server(), library, &account, client, command)
+                        core.writing_both_in(stores, |server, library| {
+                            keep_session(server, library, &account, client, command)
                                 .map_err(refused)
                         })
                     })
@@ -1670,8 +1668,15 @@ mod tests {
             status_a_held["waitingForImportSinceAtMs"],
             json!(restored_at)
         );
+        let full_span = ritornel_source::Span {
+            from_ms: 0,
+            to_ms: i64::MAX,
+        };
         assert!(
-            core.with_library(|_, library| library.history().release_hold(first).unwrap())
+            core.with_library(|_, library| library
+                .history()
+                .release_hold(first, full_span)
+                .unwrap())
                 .unwrap()
         );
         let status_a_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
@@ -1697,8 +1702,10 @@ mod tests {
 
         // Once B reconciles and releases its hold, B is no longer waiting.
         assert!(
-            core.with_library(|_, library| library.history().release_hold(second).unwrap())
-                .unwrap()
+            core.with_library(|_, library| {
+                library.history().release_hold(second, full_span).unwrap()
+            })
+            .unwrap()
         );
         let status_b_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_b_free["waitingForImportSinceAtMs"], Value::Null);

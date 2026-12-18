@@ -25,7 +25,10 @@ fn progress(job: &Job) -> String {
     let total = job
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
-    let label = job.label.as_deref().unwrap_or("");
+    let label = job
+        .label
+        .as_deref()
+        .map_or_else(String::new, server::safe_text);
     format!(
         "{}: {} of {total} files read, {}, {} unreadable  {label}\n",
         job.state.as_str(),
