@@ -51,7 +51,6 @@ mod settings;
 mod shell;
 mod speaker;
 mod stage;
-mod stream;
 mod swipe;
 mod theme;
 mod thisday;
