@@ -1316,7 +1316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lastfm_sync_preserves_nul_tracks_and_deduplicates_nfc_nfd_on_isolated_hub() {
+    async fn lastfm_sync_preserves_nul_tracks_and_deduplicates_nfc_nfd() {
         use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1334,7 +1334,12 @@ mod tests {
                     "R\u{00e9}sum\u{00e9}",
                     "Na\u{00ef}ve",
                 ),
-                FakeScrobble::new(at + 120, "Bjo\u{0308}rk", "Homogenic", "Jo\u{0301}ga"),
+                FakeScrobble::new(
+                    at + 120,
+                    "So\u{0308}ren Lind",
+                    "Se\u{0301}pia",
+                    "Ma\u{030a}ne",
+                ),
             ],
         );
         let clock = Arc::new(SetClock::at(T0));
@@ -1344,8 +1349,8 @@ mod tests {
         sign_in(&core);
         set_zone(&core, &cli);
 
-        // Seed one pre-upgrade lfm1 observation in NFC for the at + 120 Björk
-        // scrobble that FakeLastfm will return in NFD.
+        // Seed one pre-upgrade lfm1 observation in NFC for the at + 120 scrobble
+        // that FakeLastfm will return in NFD.
         let mut legacy_key = Vec::with_capacity(32);
         legacy_key.extend_from_slice(b"lfm1");
         legacy_key.extend_from_slice(&(at + 120).to_be_bytes());
@@ -1359,9 +1364,9 @@ mod tests {
                     source_key: legacy_key,
                     played_at_ms: at_ms,
                     track: ritornel_source::TrackText {
-                        artist: "Bj\u{00f6}rk".to_owned(),
-                        album: Some("Homogenic".to_owned()),
-                        title: "J\u{00f3}ga".to_owned(),
+                        artist: "S\u{00f6}ren Lind".to_owned(),
+                        album: Some("S\u{00e9}pia".to_owned()),
+                        title: "M\u{00e5}ne".to_owned(),
                     },
                     ids: ritornel_source::Identifiers::default(),
                     payload_json: "{}".to_owned(),
@@ -1402,7 +1407,7 @@ mod tests {
         };
 
         // First sync imports the two distinct NUL-bearing tracks and the NFC
-        // Café scrobble while matching the existing lfm1 Björk row (1 -> 4).
+        // Café scrobble while matching the existing lfm1 row (1 -> 4).
         let first = run_sync_once(0xd1, false);
         let first_id = first.public_id;
         crate::lastfm::run_sync(&core, first, &Arc::default()).await;

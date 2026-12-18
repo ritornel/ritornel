@@ -125,16 +125,15 @@ fn nfc_track(track: &TrackText) -> TrackText {
     }
 }
 
-/// What a record is of, as the `lfm2` key hashes it: each field is
+/// What a record is of, as the `lfm2` key hashes it: each field is already
 /// NFC-normalized and prefixed by its UTF-8 byte length, and an absent album
 /// (`0`) is told apart from an empty one (`1`, length `0`).
-fn subject_bytes(track: &TrackText) -> Vec<u8> {
+fn subject_bytes(normalized: &TrackText) -> Vec<u8> {
     let mut bytes = Vec::new();
     let push = |out: &mut Vec<u8>, text: &str| {
         out.extend_from_slice(&(text.len() as u64).to_be_bytes());
         out.extend_from_slice(text.as_bytes());
     };
-    let normalized = nfc_track(track);
     push(&mut bytes, &normalized.artist);
     match &normalized.album {
         Some(album) => {
@@ -147,17 +146,22 @@ fn subject_bytes(track: &TrackText) -> Vec<u8> {
     bytes
 }
 
-/// A scrobble's source key: `lfm2`, its time in seconds, the first 16
-/// bytes of the SHA-256 of what it names (length-prefixed NFC UTF-8), and its
-/// place among identical NFC-normalized scrobbles of that second, from 0.
-pub(crate) fn source_key(timestamp: u64, track: &TrackText, ordinal: u32) -> Vec<u8> {
-    let digest = Sha256::digest(subject_bytes(track));
+fn source_key_normalized(timestamp: u64, normalized: &TrackText, ordinal: u32) -> Vec<u8> {
+    let digest = Sha256::digest(subject_bytes(normalized));
     let mut key = Vec::with_capacity(32);
     key.extend_from_slice(b"lfm2");
     key.extend_from_slice(&timestamp.to_be_bytes());
     key.extend_from_slice(digest.get(..16).unwrap_or_default());
     key.extend_from_slice(&ordinal.to_be_bytes());
     key
+}
+
+/// A scrobble's source key: `lfm2`, its time in seconds, the first 16
+/// bytes of the SHA-256 of what it names (length-prefixed NFC UTF-8), and its
+/// place among identical NFC-normalized scrobbles of that second, from 0.
+#[cfg(test)]
+pub(crate) fn source_key(timestamp: u64, track: &TrackText, ordinal: u32) -> Vec<u8> {
+    source_key_normalized(timestamp, &nfc_track(track), ordinal)
 }
 
 /// Text that is empty is none.
@@ -177,13 +181,14 @@ fn records(scrobbles: &[Scrobble]) -> Vec<ImportRecord> {
                 album: track.album().map(|album| album.name().to_owned()),
                 title: track.name().to_owned(),
             };
+            let normalized = nfc_track(&text);
             let place = seen
-                .entry((scrobble.timestamp(), nfc_track(&text)))
+                .entry((scrobble.timestamp(), normalized.clone()))
                 .or_insert(0);
             let ordinal = *place;
             *place += 1;
             ImportRecord {
-                source_key: source_key(scrobble.timestamp(), &text, ordinal),
+                source_key: source_key_normalized(scrobble.timestamp(), &normalized, ordinal),
                 played_at_ms: seconds_to_ms(scrobble.timestamp()),
                 ids: Identifiers {
                     artist_mbid: some(track.artist().mbid()),

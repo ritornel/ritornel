@@ -381,7 +381,7 @@ async fn sync_preserves_nul_tracks_and_deduplicates_nfc_and_nfd_spellings() {
                 "Re\u{0301}sume\u{0301}",
                 "Nai\u{0308}ve",
             ),
-            FakeScrobble::new(at + 120, "Bj\u{00f6}rk", "Homogenic", "J\u{00f3}ga"),
+            FakeScrobble::new(at + 120, "S\u{00f6}ren Lind", "S\u{00e9}pia", "M\u{00e5}ne"),
         ],
     );
     let client = lastfm(&fake, 50);
@@ -395,14 +395,14 @@ async fn sync_preserves_nul_tracks_and_deduplicates_nfc_and_nfd_spellings() {
     assert_eq!((first.read, first.new), (5, 5));
     assert_eq!(sink.records.len(), 5);
 
-    // Re-sync when Last.fm returns the single Björk scrobble in NFD instead of
-    // NFC: its source key matches, so nothing new is stored.
+    // Re-sync when Last.fm returns the invented accented scrobble in NFD
+    // instead of NFC: its source key matches, so nothing new is stored.
     fake.remove_at(at + 120);
     fake.add([FakeScrobble::new(
         at + 120,
-        "Bjo\u{0308}rk",
-        "Homogenic",
-        "Jo\u{0301}ga",
+        "So\u{0308}ren Lind",
+        "Se\u{0301}pia",
+        "Ma\u{030a}ne",
     )]);
     let second = client
         .source("someone")
