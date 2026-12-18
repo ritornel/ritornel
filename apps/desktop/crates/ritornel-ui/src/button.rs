@@ -407,7 +407,7 @@ impl Render for IconTooltip {
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(theme::ink())
-                .child(self.label.clone())
+                .child(div().min_w_0().child(self.label.clone()))
                 .when_some(self.shortcut.clone(), |tip, key| {
                     tip.child(
                         div()
@@ -427,7 +427,7 @@ enum IconHover {
     Default,
     Surface(Rgba),
     Fade,
-    None,
+    Still,
 }
 
 /// A button that is an icon alone, by name (`icons.rs`), with a required accessible label and a
@@ -592,7 +592,7 @@ impl IconButton {
 
     /// Keeps the resting look unchanged under the pointer.
     pub fn hover_none(mut self) -> Self {
-        self.hover = IconHover::None;
+        self.hover = IconHover::Still;
         self
     }
 
@@ -630,7 +630,7 @@ impl IconButton {
             _ => None,
         };
         let ink_hover = active
-            && self.hover != IconHover::None
+            && self.hover != IconHover::Still
             && !fade_hover
             && !(surface_hover.is_some() && self.icon_color.is_some());
         let ground = if is_solid {
@@ -1141,6 +1141,71 @@ mod tests {
         assert!(
             cx.debug_bounds("icon-tooltip").is_none(),
             "expanded disclosure button must suppress its tooltip"
+        );
+    }
+
+    #[gpui::test]
+    fn icon_tooltip_wraps_long_labels_within_max_width(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+
+        struct LongTooltipHost;
+
+        impl gpui::Render for LongTooltipHost {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(icon_button("short-btn", "play", "Play").shortcut("Space"))
+                    .child(
+                        icon_button(
+                            "long-btn",
+                            "close",
+                            "Remove Album artist contains The Very Long Band Name With Many Words",
+                        )
+                        .shortcut("⌘K"),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| LongTooltipHost);
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(600.), px(400.)));
+        assert!(cx.refresh().is_ok());
+
+        let short = cx
+            .debug_bounds("short-btn")
+            .unwrap_or_else(|| unreachable!("short-btn"));
+        cx.simulate_mouse_move(short.center(), None, gpui::Modifiers::none());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let short_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("short tooltip"));
+        assert!(
+            f32::from(short_tip.size.height) <= 28.,
+            "short label should remain single-line, got {:?}",
+            short_tip.size
+        );
+
+        let long = cx
+            .debug_bounds("long-btn")
+            .unwrap_or_else(|| unreachable!("long-btn"));
+        cx.simulate_mouse_move(long.center(), None, gpui::Modifiers::none());
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let long_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("long tooltip"));
+        assert!(
+            f32::from(long_tip.size.width) <= 261.,
+            "long tooltip must stay within 260 pt max width, got {:?}",
+            long_tip.size
+        );
+        assert!(
+            f32::from(long_tip.size.height) > 32.,
+            "long tooltip must wrap onto multiple lines, got {:?}",
+            long_tip.size
         );
     }
 }

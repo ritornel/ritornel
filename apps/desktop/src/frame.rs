@@ -200,7 +200,7 @@ pub(crate) fn shortcut(action: &dyn Action, window: &Window) -> Option<SharedStr
         .map(SharedString::from)
 }
 
-/// Formats the skip-track shortcut (`⌥←`/`⌥→` on macOS, `Ctrl+←`/`Ctrl+→` elsewhere).
+/// Formats the skip-track shortcut (`⌥←`/`⌥→` on macOS, `Ctrl+Left`/`Ctrl+Right` elsewhere).
 pub(crate) fn skip_shortcut(forward: bool) -> SharedString {
     let key = gpui::Keystroke {
         modifiers: platform::KEYS.skip,
