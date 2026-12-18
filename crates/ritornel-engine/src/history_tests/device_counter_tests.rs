@@ -2865,20 +2865,23 @@ fn cut_off_replace_with_old_copy_retagged_before_first_enable_does_not_double_co
     at.sync_retag(3, obj_a, 0x3100_0031, [0xcc; 32]);
     assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
 
-    // Observe B before A' in the read input to verify order independence.
+    // First read observes only the higher-id retagged A' while lower-id B is
+    // still live: A' baselines without counting, then reading B counts once.
     at.set_read_plays(true);
     at.clock.set(T0 + 3 * HOUR);
-    let first = at.ingest(&[
-        counters(0x3100_0032, 3, TEST_HEART_RATING),
-        counters(0x3100_0031, 3, TEST_HEART_RATING),
-    ]);
-    assert_eq!(first.plays, 3);
-    assert_eq!(first.loves, 1);
+    let read_a_prime = at.ingest(&[counters(0x3100_0031, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_a_prime.plays, 0);
+    assert_eq!(read_a_prime.loves, 0);
 
     at.clock.set(T0 + 4 * HOUR);
+    let read_b = at.ingest(&[counters(0x3100_0032, 3, TEST_HEART_RATING)]);
+    assert_eq!(read_b.plays, 3);
+    assert_eq!(read_b.loves, 1);
+
+    at.clock.set(T0 + 5 * HOUR);
     let next = at.ingest(&[
-        counters(0x3100_0031, 3, TEST_HEART_RATING),
-        counters(0x3100_0032, 4, TEST_HEART_RATING),
+        counters(0x3100_0031, 4, TEST_HEART_RATING),
+        counters(0x3100_0032, 3, TEST_HEART_RATING),
     ]);
     assert_eq!(next.plays, 1);
     assert_eq!(next.loves, 0);
