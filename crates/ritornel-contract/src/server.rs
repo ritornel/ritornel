@@ -418,7 +418,7 @@ impl Descriptor {
     }
 
     /// Whether the authoritative hub for this session is known to speak a
-    /// contract version newer than this build's [`CONTRACT_VERSION`].
+    /// contract version newer than this build's [`crate::CONTRACT_VERSION`].
     ///
     /// On a hub (or unassigned server) this compares `server.contract_version`;
     /// on a satellite it compares `hub_contract_version` when present.
