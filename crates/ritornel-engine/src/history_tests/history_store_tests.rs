@@ -8745,3 +8745,84 @@ fn release_hold_does_not_wedge_incremental_retry_after_interrupted_restore_sync(
     assert!(h.release_hold(account, retry_incremental).unwrap());
     assert!(h.held_for_import(account).unwrap().is_none());
 }
+
+#[test]
+fn release_hold_requires_coverage_for_satellite_retry_after_forward_clock_jump() {
+    use ritornel_source::Span;
+
+    // Sequence: backup at B with a linked satellite; satellite plays at B+2h
+    // and the original hub scrobbles it, but the satellite loses the ack and
+    // retains its outbox entry. Restored hub opens with a lagging clock at
+    // B+1h and starts an import ending at B+1h30m. Mid-import, the hub clock
+    // corrects forward to B+3h and the satellite retries the listen (monotonic
+    // age dates it at B+2h). Both unplanned and planned, the satellite capture
+    // must require import coverage rather than taking the hub-only exemption.
+    for plan_before_release in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let sat_server = Id::from_bytes([0xab; 16]);
+        at.library
+            .register_server(sat_server, "Satellite", None)
+            .unwrap();
+
+        let backup_ms = T0 + HOUR;
+        hold(&at, backup_ms);
+        let lagging_open_ms = backup_ms + HOUR;
+        at.clock.set(lagging_open_ms);
+        assert!(h.opened_restored(Some(account)).unwrap().is_some());
+
+        let corrected_now_ms = backup_ms + 3 * HOUR;
+        let sat_play_ms = backup_ms + 2 * HOUR;
+        at.clock.set(corrected_now_ms);
+        let mut sat_rec = at.listen(0x9a, 0, sat_play_ms, 120_000);
+        sat_rec.played_on_server_id = sat_server.into();
+        h.ingest(Observations::Listen {
+            record: &sat_rec,
+            stamps: SendStamps {
+                sent_at_ms: corrected_now_ms,
+                sent_mono_ms: sat_rec.started_mono_ms + (corrected_now_ms - sat_play_ms),
+                sent_boot: BOOT,
+            },
+        })
+        .unwrap();
+        if plan_before_release {
+            assert_eq!(h.plan_deliveries(account, lagging_open_ms).unwrap(), 1);
+        }
+
+        // Lagging import [0, B + 1h30m) covers the backup and `since_ms` but
+        // stops before the retried satellite play at B + 2h: hold must stay.
+        let lagging_read = Span {
+            from_ms: 0,
+            to_ms: backup_ms + HOUR + 30 * MINUTE,
+        };
+        assert!(
+            !h.release_hold(account, lagging_read).unwrap(),
+            "plan_before_release={plan_before_release}"
+        );
+        assert!(h.held_for_import(account).unwrap().is_some());
+
+        // Covering import brings back the echo and releases the hold without
+        // planning a second send.
+        scrobble_keyed(
+            &at,
+            account,
+            b"sat-retry-echo",
+            sat_play_ms / 1000,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+        let covering_read = Span {
+            from_ms: 0,
+            to_ms: corrected_now_ms,
+        };
+        assert!(h.release_hold(account, covering_read).unwrap());
+        assert!(h.held_for_import(account).unwrap().is_none());
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("accepted".to_owned(), 1)],
+            "plan_before_release={plan_before_release}"
+        );
+        assert_eq!(h.plan_deliveries(account, lagging_open_ms).unwrap(), 0);
+    }
+}
