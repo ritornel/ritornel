@@ -786,10 +786,10 @@ pub(crate) struct CalendarStream {
 
 impl CalendarStream {
     /// Aligns `stream` onto whole calendar years so each river column is one year
-    /// (`Jan..Dec`). Returns `None` when `stream` has no months.
+    /// (`Jan..Dec`). Returns `None` when `stream` has no months, no plays, or no layers.
     pub(crate) fn from_stream(stream: HistoryStream) -> Option<Self> {
         let months = stream.months as usize;
-        if months == 0 {
+        if months == 0 || stream.layers.is_empty() {
             return None;
         }
         let start = parse_month(stream.from_month.as_deref().unwrap_or("1970-01"));
@@ -807,6 +807,9 @@ impl CalendarStream {
             }
         }
         let total_plays: u64 = month_totals.iter().sum();
+        if total_plays == 0 {
+            return None;
+        }
         let year_totals: Vec<u64> = (0..years)
             .map(|y| {
                 month_totals
@@ -1160,6 +1163,20 @@ mod tests {
         still.aim(5., true, now);
         assert!(still.arrived());
         assert_eq!(still.value(), 5.);
+    }
+
+    #[test]
+    fn empty_or_zero_play_stream_returns_none() {
+        let empty = HistoryStream {
+            from_month: Some("2026-01".to_owned()),
+            months: 3,
+            total: vec![0, 0, 0],
+            layers: vec![],
+            artists: vec![],
+            days_left_out: 0,
+            library_revision: 1,
+        };
+        assert!(CalendarStream::from_stream(empty).is_none());
     }
 
     #[test]

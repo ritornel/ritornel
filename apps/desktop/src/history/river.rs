@@ -297,7 +297,7 @@ impl River {
                 };
                 let century = make(year.div_euclid(100));
                 let short = make(year.rem_euclid(100));
-                let whole = ramp(w, 34., 41.);
+                let whole = ramp(w, 42., 50.);
                 let (before, short_w) = (century.width(window), short.width(window));
                 let start = (w - before * whole - short_w) / 2. + before * (whole - 1.);
                 let on_pick = self.on_pick.clone();
@@ -495,10 +495,10 @@ impl River {
 
 fn contrast_on(color: Rgba) -> Rgba {
     let light = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
-    if light > 0.5 {
+    if light > 0.62 {
         rgba(0x0000_00b8)
     } else {
-        rgba(0xffff_ffd4)
+        rgba(0xffff_ffd8)
     }
 }
 
@@ -529,7 +529,8 @@ pub(crate) struct Laid {
     painted: Painted,
     spread: Spread,
     lines: Vec<(Bounds<Pixels>, Rgba)>,
-    words: Vec<Placed>,
+    column_words: Vec<Placed>,
+    axis_words: Vec<Placed>,
     hitbox: Hitbox,
     axis_hitbox: Hitbox,
 }
@@ -598,18 +599,19 @@ impl Element for River {
                 1.,
             );
         }
-        let mut words = self.names(&poured, &spread, window);
-        words.extend(self.months(&spread, window));
-        words.extend(self.years(&spread, window));
+        let mut column_words = self.names(&poured, &spread, window);
+        column_words.extend(self.months(&spread, window));
+        let mut axis_words = self.years(&spread, window);
         let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-        for Placed { at, what } in &mut words {
+        for Placed { at, what } in column_words.iter_mut().chain(axis_words.iter_mut()) {
             what.prepaint_as_root(bounds.origin + *at, any, window, cx);
         }
         Laid {
             painted,
             lines: self.month_lines(&spread, &poured),
             spread,
-            words,
+            column_words,
+            axis_words,
             hitbox,
             axis_hitbox,
         }
@@ -709,8 +711,13 @@ impl Element for River {
                     },
                 ));
             }
+            window.with_content_mask(Some(ContentMask { bounds: column }), |window| {
+                for Placed { what, .. } in &mut laid.column_words {
+                    what.paint(window, cx);
+                }
+            });
         });
-        for Placed { what, .. } in &mut laid.words {
+        for Placed { what, .. } in &mut laid.axis_words {
             what.paint(window, cx);
         }
 

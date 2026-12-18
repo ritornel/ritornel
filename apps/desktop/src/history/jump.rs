@@ -57,10 +57,15 @@ pub(super) fn hover_readout(
         view.gutter,
         (view.width - view.gutter - card_w).max(view.gutter),
     );
+    let top = if view.pose.closed > 0.5 {
+        view.pose.river + view.pose.axis + theme::space::SM
+    } else {
+        theme::space::SM
+    };
     Some(
         div()
             .absolute()
-            .top(px(theme::space::SM))
+            .top(px(top))
             .left(px(left))
             .max_w(px(card_w))
             .px(px(theme::space::LG))
@@ -105,7 +110,11 @@ pub(super) fn year_jump_popover(
     cx: &mut Context<HistoryPage>,
 ) -> AnyElement {
     let card_w = 328f32.min((view.width - 2. * view.gutter).max(220.));
-    let top_y = view.pose.title.min(82.) + 4.;
+    let top_y = if selected_year.is_some() {
+        (view.pose.title - 6.).max(50.)
+    } else {
+        (view.pose.title - 10.).max(50.)
+    };
     let years: Vec<i32> = (cal.first_year..=cal.last_year).rev().collect();
     let cols = if card_w >= 300. { 4 } else { 3 };
     let lit_bg = Rgba {

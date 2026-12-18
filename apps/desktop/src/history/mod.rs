@@ -351,7 +351,7 @@ impl HistoryPage {
         self.selected_year = valid;
         if let Some(y) = valid {
             if let Some(idx) = self.calendar().and_then(|cal| cal.year_index(y)) {
-                if self.lit.value() <= 0.05 {
+                if self.open.value() <= 0.05 {
                     self.column.snap(idx as f32);
                 } else {
                     self.column.aim(idx as f32, still, now);
@@ -373,6 +373,7 @@ impl HistoryPage {
     pub(super) fn choose_year(&mut self, year: Option<i32>, cx: &mut Context<Self>) {
         self.jump_open = false;
         self.jump_query.clear();
+        self.hover = None;
         if self.selected_year == year {
             cx.notify();
             return;
@@ -744,8 +745,9 @@ impl HistoryPage {
                 page.set_hover(*hover, cx);
             }));
 
-        let readout = self
-            .hover
+        let readout = (!self.jump_open)
+            .then_some(self.hover)
+            .flatten()
             .and_then(|h| hover_readout(cal, h, self.selected_year, waters, view));
 
         let rule_alpha = ramp(pose.closed, 0.85, 1.);
