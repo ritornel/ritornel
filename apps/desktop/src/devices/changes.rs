@@ -193,13 +193,17 @@ impl DevicesPage {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(filters.into_iter().map(|(shown, label, count)| {
-                    rows::chip(label, Some(count), open.shown == shown).on_click(cx.listener(
-                        move |page, _, _, cx| {
+                    rows::chip(
+                        label,
+                        Some(count),
+                        open.shown == shown,
+                        false,
+                        cx.listener(move |page, _, _, cx| {
                             page.top = 0.;
                             page.devices
                                 .update(cx, |devices, cx| devices.filter(shown, cx));
-                        },
-                    ))
+                        }),
+                    )
                 }))
         });
         // There is nothing to group where no plan or run is listed.
@@ -211,17 +215,19 @@ impl DevicesPage {
         // Leaving retags for another day is a choice about this list: it is
         // made here, as the filters are, and kept no longer than the plan.
         let skip = (retags > 0 && !running).then(|| {
-            rows::chip("Skip retags", None, open.skips_retags())
-                .debug_selector(|| "skip-retags".into())
-                .when(!may_change, |chip| chip.opacity(theme::DISABLED))
-                .when(may_change, |chip| {
-                    chip.on_click(cx.listener(|page, _, _, cx| {
-                        page.devices.update(cx, |devices, cx| {
-                            devices.toggle_skip_retags(cx);
-                        });
-                    }))
-                })
-                .child(div().text_color(theme::dim()).child(words::size(bytes)))
+            rows::chip(
+                "Skip retags",
+                None,
+                open.skips_retags(),
+                !may_change,
+                cx.listener(|page, _, _, cx| {
+                    page.devices.update(cx, |devices, cx| {
+                        devices.toggle_skip_retags(cx);
+                    });
+                }),
+            )
+            .debug_selector(|| "skip-retags".into())
+            .child(div().text_color(theme::dim()).child(words::size(bytes)))
         });
         let rows = open.rows.data.as_ref();
         let none = rows.is_none_or(|rows| rows.rows.is_empty());

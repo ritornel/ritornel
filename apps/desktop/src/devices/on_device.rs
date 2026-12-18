@@ -4,8 +4,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled,
+    div, px,
 };
 use ritornel_contract::{
     DeviceDetail, DeviceMusicGroupRow, DeviceMusicRow, DeviceMusicTrackRow, DevicePendingChange,
@@ -50,8 +50,14 @@ impl DevicesPage {
             .then(|| self.group_select("music-group", open.music.by, Devices::group_music, cx));
         let view = div().flex().flex_col().child(ritornel_ui::reveal_focus(
             rows::bar()
-                .child(rows::chip("Music", Some(detail.facts.tracks), !other).on_click(show(false)))
-                .child(rows::chip("Other files", files, other).on_click(show(true)))
+                .child(rows::chip(
+                    "Music",
+                    Some(detail.facts.tracks),
+                    !other,
+                    false,
+                    show(false),
+                ))
+                .child(rows::chip("Other files", files, other, false, show(true)))
                 .child(div().flex_1())
                 .children(groups),
         ));
