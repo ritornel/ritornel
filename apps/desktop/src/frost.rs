@@ -54,8 +54,8 @@ pub(crate) enum Fill {
     },
     /// A picture, covering the piece.
     Picture(Arc<RenderImage>),
-    /// History's picture, and each layer's colour.
-    Stream(Rc<crate::stream::Drawn>, Rc<Vec<Rgba>>),
+    /// History's river, and each stacked band's colour (newest first).
+    River(Rc<crate::history::flow::Poured>, Rc<Vec<Rgba>>),
 }
 
 /// Which way a gradient runs, as `linear_gradient`'s angles: 180, 0 and 90.
@@ -93,7 +93,7 @@ impl PartialEq for Fill {
                     && end == end_b
             }
             (Self::Picture(a), Self::Picture(b)) => a.id == b.id,
-            (Self::Stream(a, colors), Self::Stream(b, colors_b)) => {
+            (Self::River(a, colors), Self::River(b, colors_b)) => {
                 Rc::ptr_eq(a, b) && colors == colors_b
             }
             _ => false,
@@ -534,21 +534,11 @@ fn lay(
                     }
                     _ => continue,
                 },
-                Fill::Stream(drawn, colors) => {
+                Fill::River(poured, colors) => {
                     let mut seen = [0f32; 4];
-                    let at = (cx - rx) / drawn.step.max(0.01);
-                    for (layer, color) in drawn.layers.iter().zip(colors.iter()) {
-                        // The edges between months straight, as drawn, and
-                        // level past the first and the last.
-                        let edge = |values: &[f32]| {
-                            let last = values.len().checked_sub(1)?;
-                            let i = (at.floor().max(0.) as usize).min(last);
-                            let f = (at - i as f32).clamp(0., 1.);
-                            let a = values.get(i).copied()?;
-                            let b = values.get(i + 1).copied().unwrap_or(a);
-                            Some(a + (b - a) * f)
-                        };
-                        let (Some(t), Some(b)) = (edge(&layer.top), edge(&layer.bottom)) else {
+                    let x = cx - rx;
+                    for (at, color) in colors.iter().enumerate() {
+                        let Some((t, b)) = poured.sample_band_y(at, x) else {
                             continue;
                         };
                         let share =
