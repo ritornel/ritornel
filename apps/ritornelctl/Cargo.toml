@@ -26,6 +26,8 @@ zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2
 # The runtime the client's connection runs on. One thread is enough for a
 # command that makes a call and exits.
 tokio = { version = "1.54.1", features = ["rt", "time"] }
+# Terminal column widths for Unicode CLI tables.
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 # A folder of its own for each test, named at random and created only if

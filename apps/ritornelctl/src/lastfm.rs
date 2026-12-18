@@ -76,10 +76,7 @@ fn render_status(status: &LastfmStatus) -> String {
         ),
         (
             "Account",
-            status
-                .account
-                .clone()
-                .unwrap_or_else(|| "not signed in".to_owned()),
+            server::safe_or(status.account.as_deref(), "not signed in"),
         ),
     ];
     if status.sign_in_again {
@@ -127,7 +124,11 @@ fn render_status(status: &LastfmStatus) -> String {
         import.last.as_ref().map_or_else(
             || "never".to_owned(),
             |last| match &last.failure {
-                Some(failure) => format!("{}, failed: {failure}", utc(last.ended_at_ms)),
+                Some(failure) => format!(
+                    "{}, failed: {}",
+                    utc(last.ended_at_ms),
+                    server::safe_text(failure)
+                ),
                 None => format!("{}, {}", utc(last.ended_at_ms), last.state.as_str()),
             },
         ),
@@ -180,7 +181,7 @@ pub(crate) fn render_summary(summary: &SyncSummary) -> String {
 fn render_job(job: &Job) -> String {
     let mut text = format!("Sync {}: {}\n", job.job_id, job.state.as_str());
     if let Some(error) = &job.error {
-        text.push_str(&format!("{error}\n"));
+        text.push_str(&format!("{}\n", server::safe_text(error)));
     }
     if let Some(summary) = &job.sync {
         text.push_str(&render_summary(summary));
@@ -190,7 +191,7 @@ fn render_job(job: &Job) -> String {
 
 fn render_report(report: &LastfmReport) -> String {
     let mut text = server::facts(&[
-        ("Account", report.account.clone()),
+        ("Account", server::safe_text(&report.account)),
         (
             "Imported",
             format!(
@@ -239,19 +240,21 @@ fn render_report(report: &LastfmReport) -> String {
     if !report.doubtful.is_empty() {
         text.push_str("\nDoubtful, most played first:\n");
         for track in &report.doubtful {
-            let album = track
-                .album
-                .as_deref()
-                .map_or_else(String::new, |album| format!(" [{album}]"));
+            let album = track.album.as_deref().map_or_else(String::new, |album| {
+                format!(" [{}]", server::safe_text(album))
+            });
             text.push_str(&format!(
                 "{:>6}  {} — {}{album}  ({})\n",
-                track.plays, track.artist, track.title, track.doubt
+                track.plays,
+                server::safe_text(&track.artist),
+                server::safe_text(&track.title),
+                server::safe_text(&track.doubt)
             ));
             for candidate in &track.candidates {
                 text.push_str(&format!(
                     "          near: {} — {}\n",
-                    candidate.artist.as_deref().unwrap_or("?"),
-                    candidate.title.as_deref().unwrap_or("?")
+                    server::safe_or(candidate.artist.as_deref(), "?"),
+                    server::safe_or(candidate.title.as_deref(), "?")
                 ));
             }
         }
@@ -261,17 +264,11 @@ fn render_report(report: &LastfmReport) -> String {
 
 fn render_track(track: &TrackDetail) -> String {
     let mut lines = vec![
-        (
-            "Title",
-            track.title.clone().unwrap_or_else(|| "?".to_owned()),
-        ),
-        (
-            "Artist",
-            track.artist.clone().unwrap_or_else(|| "?".to_owned()),
-        ),
+        ("Title", server::safe_or(track.title.as_deref(), "?")),
+        ("Artist", server::safe_or(track.artist.as_deref(), "?")),
     ];
     if let Some(album) = &track.album {
-        lines.push(("Album", album.clone()));
+        lines.push(("Album", server::safe_text(album)));
     }
     lines.push(("Track ID", track.track_id.to_string()));
     lines.push(("Plays", track.plays.to_string()));
@@ -284,7 +281,11 @@ fn render_track(track: &TrackDetail) -> String {
     for love in &track.loves {
         lines.push((
             "Loved",
-            format!("by {}, {}", love.by, utc(love.loved_at_ms)),
+            format!(
+                "by {}, {}",
+                server::safe_text(&love.by),
+                utc(love.loved_at_ms)
+            ),
         ));
     }
     server::facts(&lines)
@@ -347,7 +348,7 @@ pub(crate) fn lastfm(
             server::print(args, out, &account, |done| {
                 format!(
                     "Signed in to Last.fm as {}.\n",
-                    done.account.as_deref().unwrap_or("?")
+                    server::safe_or(done.account.as_deref(), "?")
                 )
             })
         }
@@ -488,5 +489,45 @@ mod tests {
             text.contains("     2  Moss Arcade — Salt Road (Live)  (near)\n          near: Moss Arcade — Salt Road\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn report_escapes_control_and_bidi_characters_in_tags() {
+        let report = LastfmReport {
+            account: "acc\x1b[31m".to_owned(),
+            imported: 1,
+            plays: 1,
+            matched_plays: 0,
+            echoes: 0,
+            joined_to_streams: 0,
+            tracks: 1,
+            matched_tracks: 0,
+            doubtful_tracks: 1,
+            doubtful_plays: 1,
+            absent_tracks: 0,
+            absent_plays: 0,
+            doubtful: vec![ritornel_client::contract::DoubtfulTrack {
+                artist: "Art\x1b[2J".to_owned(),
+                album: Some("Alb\nLine".to_owned()),
+                title: "Song\u{202e}".to_owned(),
+                plays: 1,
+                doubt: "why\r\n".to_owned(),
+                candidates: vec![ritornel_client::contract::NearlyMatched {
+                    title: Some("Near\x1b[0m".to_owned()),
+                    artist: Some("Cand\u{2066}".to_owned()),
+                }],
+            }],
+            loved: 0,
+            loved_matched: 0,
+            first_play_at_ms: None,
+            last_play_at_ms: None,
+        };
+        let rendered = render_report(&report);
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\u{2066}'), "{rendered}");
+        assert!(rendered.contains("Art\\u{1b}[2J"), "{rendered}");
+        assert!(rendered.contains("[Alb\\nLine]"), "{rendered}");
+        assert!(rendered.contains("Song\\u{202e}"), "{rendered}");
     }
 }

@@ -948,7 +948,8 @@ pub(crate) fn run(
         Ok(()) => 0,
         Err(error) => {
             // Nothing useful can be done if the terminal is gone.
-            let _ = writeln!(err, "ritornelctl: {error}");
+            let message = crate::server::safe_text(&error.to_string());
+            let _ = writeln!(err, "ritornelctl: {message}");
             error.exit_code()
         }
     }
@@ -1922,5 +1923,13 @@ mod tests {
                 assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{line:?}");
             }
         }
+    }
+
+    #[test]
+    fn errors_escape_bidi_and_control_characters_on_stderr() {
+        let (code, out, err) = program(&["status", "--data-dir", "unavailable\u{202e}INVENTED"]);
+        assert_eq!((code, out.as_str()), (EXIT_NO_SERVER, ""));
+        assert!(!err.contains('\u{202e}'), "{err}");
+        assert!(err.contains("unavailable\\u{202e}INVENTED"), "{err}");
     }
 }

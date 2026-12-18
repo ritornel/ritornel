@@ -165,10 +165,11 @@ fn render_list(list: &JobsList) -> String {
     list.jobs
         .iter()
         .map(|job| {
+            let kind = server::safe_text(&job.kind);
             format!(
-                "{}  {:<6}{:<11}{} read, {} unreadable\n",
+                "{}  {}{:<11}{} read, {} unreadable\n",
                 job.job_id,
-                job.kind,
+                server::pad_right(&kind, 6),
                 job.state.as_str(),
                 counted(job),
                 job.failed
@@ -183,11 +184,11 @@ pub(crate) fn render(detail: &JobDetail) -> String {
     let job = &detail.job;
     let mut lines = vec![
         ("Job", job.job_id.to_string()),
-        ("Kind", job.kind.clone()),
+        ("Kind", server::safe_text(&job.kind)),
         ("State", job.state.as_str().to_owned()),
     ];
     if let Some(error) = &job.error {
-        lines.push(("Error", error.clone()));
+        lines.push(("Error", server::safe_text(error)));
     }
     if let (Some(started), Some(finished)) = (job.started_at_ms, job.finished_at_ms) {
         let tenths = (finished - started).max(0) / 100;
@@ -224,7 +225,11 @@ pub(crate) fn render(detail: &JobDetail) -> String {
     if !detail.failed_items.is_empty() {
         text.push_str("\nCould not be read:\n");
         for item in &detail.failed_items {
-            text.push_str(&format!("  {}  {}\n", item.item, item.detail));
+            text.push_str(&format!(
+                "  {}  {}\n",
+                server::safe_text(&item.item),
+                server::safe_text(&item.detail)
+            ));
         }
     }
     text

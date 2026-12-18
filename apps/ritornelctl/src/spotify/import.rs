@@ -181,7 +181,7 @@ pub(crate) fn apply(
                     let _ = writeln!(
                         text,
                         "The run was not applied: {}.",
-                        job.error.as_deref().unwrap_or("it did not finish")
+                        server::safe_or(job.error.as_deref(), "it did not finish")
                     );
                 }
             }
@@ -222,7 +222,7 @@ pub(crate) fn undo(
             ),
             _ => format!(
                 "The run was not undone: {}.\n",
-                job.error.as_deref().unwrap_or("it did not finish")
+                server::safe_or(job.error.as_deref(), "it did not finish")
             ),
         },
     )?;
@@ -243,7 +243,7 @@ fn run_line(run: &AppliedRun) -> String {
         day(run.applied_at_ms),
         run.streams,
         run.new_streams,
-        run.reader
+        server::safe_text(&run.reader)
     )
 }
 
@@ -291,7 +291,7 @@ fn rendered(tally: &Tally, run: &ImportRun, job: &Job, samples: bool) -> String 
         let _ = writeln!(
             text,
             "The dry run made no report: {}.",
-            job.error.as_deref().unwrap_or("it did not finish")
+            server::safe_or(job.error.as_deref(), "it did not finish")
         );
         return text;
     };
@@ -406,10 +406,10 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
                 if sample.second { ", second" } else { "" },
                 sample.from_start_ms / 1000,
                 minutes(sample.played_ms),
-                sample.stream_artist,
-                sample.stream_title,
-                sample.scrobble_artist,
-                sample.scrobble_title
+                server::safe_text(&sample.stream_artist),
+                server::safe_text(&sample.stream_title),
+                server::safe_text(&sample.scrobble_artist),
+                server::safe_text(&sample.scrobble_title)
             );
         }
     }

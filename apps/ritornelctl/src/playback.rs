@@ -33,13 +33,13 @@ pub(crate) fn clock(ms: u64) -> String {
 
 /// A track as one line: title, artist, album.
 pub(crate) fn line(track: &TrackSummary) -> String {
-    let title = track.title.as_deref().unwrap_or("(untitled)");
+    let title = server::safe_text(track.title.as_deref().unwrap_or("(untitled)"));
     let mut text = match &track.artist {
-        Some(artist) => format!("{title} — {artist}"),
-        None => title.to_owned(),
+        Some(artist) => format!("{title} — {}", server::safe_text(artist)),
+        None => title,
     };
     if let Some(album) = &track.album {
-        text.push_str(&format!("  ({album})"));
+        text.push_str(&format!("  ({})", server::safe_text(album)));
     }
     text
 }
@@ -201,7 +201,9 @@ fn render_queue(window: &QueueWindow) -> String {
             let failed = entry
                 .failed_reason
                 .as_deref()
-                .map_or_else(String::new, |reason| format!("  [{reason}]"));
+                .map_or_else(String::new, |reason| {
+                    format!("  [{}]", server::safe_text(reason))
+                });
             format!(
                 "{mark} {:>3}  {:>6}  {}{failed}\n",
                 at + 1,

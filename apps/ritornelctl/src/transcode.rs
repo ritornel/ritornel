@@ -101,7 +101,7 @@ pub(crate) fn run(
     server::print(&args, out, &detail, |d| {
         let mut text = format!("{} {}\n", d.job.kind, d.job.state.as_str());
         if let Some(e) = &d.job.error {
-            text.push_str(e);
+            text.push_str(&server::safe_text(e));
             text.push('\n')
         }
         for item in &d.transcodes {

@@ -69,7 +69,8 @@ max_poison_into_inner = 117
 # when those converge or `mtp-rs` gates its WPD backend behind a feature.
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 # 2026-12-16: +1 for `cpubits`, which `aes` 0.9 adds.
-max_workspace_deps = 378
+# 2026-12-18: +1 for `unicode-width` 0.2.3 in `ritornelctl` (#767); zero transitive deps.
+max_workspace_deps = 379
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 # 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
 # `rustls-platform-verifier`), which adds `android_system_properties` and

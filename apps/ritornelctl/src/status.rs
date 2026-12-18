@@ -40,7 +40,7 @@ fn render(status: &ServerStatus) -> String {
         .map_or_else(|| "unknown".to_owned(), server::size);
     let mut lines = vec![
         ("Server ID", status.server_id.to_string()),
-        ("Name", status.name.clone()),
+        ("Name", server::safe_text(&status.name)),
         ("Role", status.role.as_str().to_owned()),
         ("Server version", status.versions.server.clone()),
         ("Contract version", status.versions.contract.to_string()),
@@ -72,7 +72,7 @@ fn render(status: &ServerStatus) -> String {
         lines.push(("Audio problem", server::safe_text(problem)));
     }
     if let Some(log_path) = &status.log_path {
-        lines.push(("Log path", log_path.clone()));
+        lines.push(("Log path", server::safe_text(log_path)));
     }
     if let Some(watch) = &status.watch {
         watching(watch, &mut lines);
@@ -118,7 +118,7 @@ fn stopped(problem: &HealthProblem) -> String {
         crate::lastfm::utc(problem.began_at_ms)
     );
     if let Some(detail) = &problem.detail {
-        line.push_str(&format!(": {detail}"));
+        line.push_str(&format!(": {}", server::safe_text(detail)));
     }
     line
 }
@@ -137,13 +137,18 @@ fn backups(backup: &BackupStatus, lines: &mut Vec<(&str, String)>) {
         "Backup",
         match &backup.last {
             Some(last) if last.present => match &last.path {
-                Some(path) => format!("{}, {path}", crate::lastfm::utc(last.made_at_ms)),
+                Some(path) => format!(
+                    "{}, {}",
+                    crate::lastfm::utc(last.made_at_ms),
+                    server::safe_text(path)
+                ),
                 None => crate::lastfm::utc(last.made_at_ms),
             },
             Some(last) => match &last.path {
                 Some(path) => format!(
-                    "none: the last, {}, is no longer at {path}",
+                    "none: the last, {}, is no longer at {}",
                     crate::lastfm::utc(last.made_at_ms),
+                    server::safe_text(path),
                 ),
                 None => format!(
                     "none: the last, {}, is no longer present",
@@ -153,10 +158,14 @@ fn backups(backup: &BackupStatus, lines: &mut Vec<(&str, String)>) {
             None => "none yet: run `ritornelctl backup`".to_owned(),
         },
     ));
-    lines.push(("Backup folder", place.clone()));
+    lines.push(("Backup folder", server::safe_text(place)));
     if let Some(failed) = &backup.failed {
         let detail = match &failed.message {
-            Some(message) => format!("{}: {message}", crate::lastfm::utc(failed.failed_at_ms)),
+            Some(message) => format!(
+                "{}: {}",
+                crate::lastfm::utc(failed.failed_at_ms),
+                server::safe_text(message)
+            ),
             None => crate::lastfm::utc(failed.failed_at_ms),
         };
         lines.push(("Backup failed", detail));
@@ -183,12 +192,12 @@ fn watching(watch: &WatchStatus, lines: &mut Vec<(&str, String)>) {
 fn watched(folder: &WatchedFolder) -> String {
     let mut line = format!(
         "{} ({}): {}",
-        folder.name,
+        server::safe_text(&folder.name),
         server::safe_text(folder.kind.as_str()),
         server::safe_text(folder.state.as_str())
     );
     if let Some(detail) = &folder.detail {
-        line.push_str(&format!(" ({detail})"));
+        line.push_str(&format!(" ({})", server::safe_text(detail)));
     }
     if let Some(since) = folder.pending_since_at_ms {
         line.push_str(&format!(

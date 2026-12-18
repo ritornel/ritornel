@@ -37,7 +37,7 @@ fn render(list: &PlayersList) -> String {
         .collect();
     let width = names
         .iter()
-        .map(|name| name.chars().count())
+        .map(|name| server::display_width(name))
         .max()
         .unwrap_or(0);
     names
@@ -50,7 +50,12 @@ fn render(list: &PlayersList) -> String {
                 PlayerKind::External => "external",
                 PlayerKind::Unrecognized(word) => word,
             });
-            format!("{name:<width$}  {kind:<11}  {}\n", doing(player))
+            format!(
+                "{}  {}  {}\n",
+                server::pad_right(name, width),
+                server::pad_right(&kind, 11),
+                doing(player)
+            )
         })
         .collect()
 }
@@ -279,5 +284,32 @@ mod tests {
         assert_eq!(says(Some(Unreachable), None, None), "Unreachable");
         assert_eq!(says(Some(Lost), None, None), "Not working");
         assert_eq!(says(None, None, None), "Not working");
+    }
+
+    #[test]
+    fn player_columns_align_cjk_and_combining_names_by_display_width() {
+        let list = PlayersList {
+            players: vec![
+                PlayerInfo {
+                    name: "東京".to_owned(),
+                    ..external()
+                },
+                PlayerInfo {
+                    name: "Desk".to_owned(),
+                    ..external()
+                },
+                PlayerInfo {
+                    name: "Cafe\u{0301}".to_owned(),
+                    ..external()
+                },
+            ],
+        };
+        let rendered = render(&list);
+        assert_eq!(
+            rendered,
+            "東京  external     Stopped\n\
+             Desk  external     Stopped\n\
+             Cafe\u{0301}  external     Stopped\n"
+        );
     }
 }

@@ -46,10 +46,10 @@ fn when(play: &Play) -> String {
 /// One play as a line, and a line for each listen behind it when there is
 /// more than one.
 fn render_play(play: &Play) -> String {
-    let title = play.track.title.as_deref().unwrap_or("(untitled)");
+    let title = server::safe_text(play.track.title.as_deref().unwrap_or("(untitled)"));
     let what = match &play.track.artist {
-        Some(artist) => format!("{title} — {artist}"),
-        None => title.to_owned(),
+        Some(artist) => format!("{title} — {}", server::safe_text(artist)),
+        None => title,
     };
     let outcome = server::safe_text(play.outcome.as_str());
     let length = play.duration_ms.map_or_else(|| "?".to_owned(), clock);
@@ -74,20 +74,20 @@ fn render_play(play: &Play) -> String {
         }
     };
     let mut text = format!(
-        "{}  {:<8} {:<8} {heard}  {what}\n",
+        "{}  {} {:<8} {heard}  {what}\n",
         when(play),
-        outcome,
+        server::pad_right(&outcome, 8),
         counts,
     );
     if play.captures.len() > 1 {
         for listen in &play.captures {
             text.push_str(&format!(
                 "    {} from {} to {}, {}, ended by {}\n",
-                listen.start_reason,
+                server::safe_text(&listen.start_reason),
                 clock(listen.start_position_ms),
                 clock(listen.end_position_ms),
                 clock(listen.played_ms),
-                listen.end_reason
+                server::safe_text(&listen.end_reason)
             ));
         }
     }
@@ -204,7 +204,7 @@ fn render_zones(zones: &TimeZonePeriods) -> String {
                 "{:<12} {:<12} {}\n",
                 period.from_date.as_deref().unwrap_or("always"),
                 period.until_date.as_deref().unwrap_or("on"),
-                period.zone_name
+                server::safe_text(&period.zone_name)
             )
         })
         .collect()
@@ -224,7 +224,7 @@ fn render_of(of: &HistoryOf) -> String {
     let mut text: String = of
         .sentence
         .iter()
-        .map(|phrase| phrase.text.as_str())
+        .map(|phrase| server::safe_text(&phrase.text))
         .collect();
     text.push_str("\n\n");
     let mut lines = vec![("Plays", of.plays.to_string())];
@@ -269,9 +269,10 @@ fn render_of(of: &HistoryOf) -> String {
                 .peak_year
                 .map(|year| format!("  most in {year}"))
                 .unwrap_or_default();
+            let title = server::safe_text(record.tile.title.as_deref().unwrap_or("(untitled)"));
             text.push_str(&format!(
-                "  {:<40} {:>6}{peak}\n",
-                record.tile.title.as_deref().unwrap_or("(untitled)"),
+                "  {} {:>6}{peak}\n",
+                server::pad_right(&title, 40),
                 record.plays,
             ));
         }
@@ -414,9 +415,13 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
     if rows.is_empty() {
         return "Nothing heard yet.\n".to_owned();
     }
-    let width = rows
+    let names: Vec<String> = rows
         .iter()
-        .map(|(name, _)| name.chars().count())
+        .map(|(name, _)| server::safe_text(name))
+        .collect();
+    let width = names
+        .iter()
+        .map(|name| server::display_width(name))
         .max()
         .unwrap_or(0);
     let plays = rows
@@ -425,11 +430,10 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    for (name, heard) in rows {
-        let pad = width - name.chars().count();
+    for (name, (_, heard)) in names.iter().zip(rows) {
         let line = format!(
-            "{name}{:pad$}  {:>plays$}  {}",
-            "",
+            "{}  {:>plays$}  {}",
+            server::pad_right(name, width),
             heard.plays,
             years(heard)
         );
@@ -508,7 +512,7 @@ fn history_of(
                 .collect();
             let text: String = choices
                 .iter()
-                .map(|(id, label)| format!("{id}  {label}\n"))
+                .map(|(id, label)| format!("{id}  {}\n", server::safe_text(label)))
                 .collect();
             server::print(
                 &args.server,
@@ -873,5 +877,88 @@ mod tests {
         .expect("json suppression test timed out");
         assert_eq!(value.unwrap(), 42);
         assert!(json_out.is_empty());
+    }
+
+    #[test]
+    fn heard_rows_align_cjk_and_combining_marks_and_escape_controls() {
+        let heard = Heard {
+            plays: 12,
+            first_played_date: Some("2024-01-01".to_owned()),
+            last_played_date: Some("2026-05-01".to_owned()),
+        };
+        let rows = vec![
+            ("山田花子".to_owned(), &heard),
+            ("Cafe\u{0301}".to_owned(), &heard),
+            ("Desk\x1b[31m\n".to_owned(), &heard),
+        ];
+        let rendered = heard_rows(&rows, 3, "artists");
+        // Width of "Desk\u{1b}[31m\n" is 16; "山田花子" is 8 cols (+8 spaces);
+        // "Cafe\u{0301}" is 4 cols (+12 spaces), plus the 2-space column gap.
+        assert_eq!(
+            rendered,
+            "山田花子          12  2024\u{2013}2026\n\
+             Cafe\u{0301}              12  2024\u{2013}2026\n\
+             Desk\\u{1b}[31m\\n  12  2024\u{2013}2026\n"
+        );
+    }
+
+    #[test]
+    fn render_of_escapes_and_aligns_record_titles_by_display_width() {
+        let tile_ref = |b: u8| AlbumRef::Release {
+            id: Id::from_bytes([b; 16]).into(),
+        };
+        let of: HistoryOf = serde_json::from_value(json!({
+            "libraryRevision": 1,
+            "plays": 5,
+            "lastYear": 5,
+            "sentence": [{"text": "Five plays\x1b[2J", "strong": false}],
+            "years": [],
+            "records": [
+                {
+                    "ref": tile_ref(1),
+                    "title": "東京",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 3
+                },
+                {
+                    "ref": tile_ref(2),
+                    "title": "ABCD",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 2
+                },
+                {
+                    "ref": tile_ref(3),
+                    "title": "Bad\u{202e}\nTitle",
+                    "trackCount": 1,
+                    "durationMs": 1000,
+                    "versionCount": 1,
+                    "plays": 1
+                }
+            ]
+        }))
+        .unwrap();
+        let rendered = render_of(&of);
+        assert!(rendered.starts_with("Five plays\\u{1b}[2J\n"), "{rendered}");
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        let record_lines: Vec<&str> = rendered
+            .lines()
+            .skip_while(|line| *line != "Played most")
+            .skip(1)
+            .collect();
+        // Both "東京" and "ABCD" occupy 4 columns and get 36 spaces inside the 40-col slot,
+        // plus 1 separator space and 5 spaces from `{:>6}` before the single digit (42 total).
+        assert_eq!(
+            record_lines,
+            vec![
+                format!("  東京{}3", " ".repeat(42)),
+                format!("  ABCD{}2", " ".repeat(42)),
+                format!("  Bad\\u{{202e}}\\nTitle{}1", " ".repeat(28)),
+            ]
+        );
     }
 }
