@@ -1810,6 +1810,7 @@ impl Render for LeanBack {
                         .variant(IconVariant::Subtle)
                         .size(IconSize::Lg)
                         .shape(IconShape::Circle)
+                        .tooltip_above()
                         .icon_color(ink)
                         .shortcut(crate::frame::skip_shortcut(forward))
                         // Over the picture, a ground of the ink's own.
@@ -1887,6 +1888,7 @@ impl Render for LeanBack {
                     .square(46.)
                     .icon_size(16.)
                     .shape(IconShape::Circle)
+                    .tooltip_above()
                     .fill(ink)
                     .icon_color(bg)
                     .shortcut("Space")

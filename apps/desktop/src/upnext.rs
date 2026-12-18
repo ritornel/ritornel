@@ -658,7 +658,7 @@ impl UpNextCard {
                         card.player
                             .update(cx, |player, cx| player.remove(id.into(), cx));
                     }))
-                    .into_div()
+                    .into_div(cx)
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
                     .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).opacity(1.))

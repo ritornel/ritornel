@@ -383,7 +383,7 @@ impl Wall {
                             })),
                     )
                     .child(
-                        crate::button::icon_button("remove", "close", format!("Remove {text}"))
+                        crate::button::icon_button("remove", "close", "Remove filter")
                             .variant(crate::button::IconVariant::Subtle)
                             .dimensions(22., 24.)
                             .icon_size(11.)
