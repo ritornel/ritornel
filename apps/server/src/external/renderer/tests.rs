@@ -2864,3 +2864,125 @@ async fn pause_without_polls_then_resume_and_immediate_stopped_is_takeover() {
         entry1_id
     );
 }
+
+#[tokio::test]
+async fn startup_pause_recognizes_confirmed_takeover_and_idle_close_sends_no_stop() {
+    for (state, medium, uri, expected_source) in [
+        ("PLAYING", "THIRD-DLNA", "http://127.0.0.1/other.flac", None),
+        (
+            "PAUSED_PLAYBACK",
+            "THIRD-DLNA",
+            "http://127.0.0.1/other.flac",
+            None,
+        ),
+        ("PLAYING", "AIRPLAY", "wiimu_airplay", Some("AirPlay")),
+        (
+            "PAUSED_PLAYBACK",
+            "SPOTIFY",
+            "spotify:track:123",
+            Some("Spotify"),
+        ),
+    ] {
+        let mut r = Rig::new(false).await;
+        r.output.load(&r.audio, r.facts, &r.meta, 0, 1).unwrap();
+        r.output.play();
+        r.output.pause();
+        r.flush().await;
+        let ours = r.uri();
+        assert!(
+            r.output
+                .queue_next(&r.audio, r.facts, &r.meta, 2)
+                .unwrap()
+                .is_some()
+        );
+        r.flush().await;
+
+        // Stale stopped / transitioning samples during startup pause must be tolerated.
+        for (stale_state, stale_medium, stale_uri) in [
+            ("STOPPED", "THIRD-DLNA", ours.as_str()),
+            ("STOPPED", "THIRD-DLNA", "http://127.0.0.1/previous.flac"),
+            ("NO_MEDIA_PRESENT", "THIRD-DLNA", ""),
+            ("TRANSITIONING", "THIRD-DLNA", ""),
+            ("STOPPED", "SPOTIFY", "spotify:track:stale"),
+        ] {
+            r.mock.set("CurrentTransportState", stale_state);
+            r.mock.set("PlayMedium", stale_medium);
+            r.mock.set("TrackURI", stale_uri);
+            r.poll(5000).await;
+            assert!(
+                r.output.lost().is_none(),
+                "stale sample ({stale_state}, {stale_medium}, {stale_uri}) faulted unexpectedly"
+            );
+            assert!(r.live(&ours));
+        }
+
+        // A confirmed takeover on another source must release control and revoke the grant.
+        r.mock.set("CurrentTransportState", state);
+        r.mock.set("PlayMedium", medium);
+        r.mock.set("TrackURI", uri);
+        r.poll(5000).await;
+
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| panic!("takeover ({state}, {medium}, {uri}) was ignored"))
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), expected_source);
+        assert!(!r.live(&ours));
+
+        // Idle close preserves the unreported fault; unload after takeover sends no Stop.
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent after takeover ({state}, {medium}, {uri})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_pause_after_play_and_remote_pause_detect_takeover_without_stop() {
+    for remote_pause in [false, true] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        let ours = r.uri();
+        if remote_pause {
+            r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+            r.poll(1000).await;
+            assert!(r.output.lost().is_none());
+        } else {
+            r.output.pause();
+            r.flush().await;
+        }
+
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+        r.poll(5000).await;
+
+        let fault = r.output.lost().unwrap().fault.unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert!(!r.live(&ours));
+
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+
+        // Taking control back later stops the competing source before loading.
+        r.mock.firmware.lock().unwrap().calls.clear();
+        r.load(0).await;
+        let calls: Vec<_> = r
+            .mock
+            .firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
+    }
+}

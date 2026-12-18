@@ -544,17 +544,25 @@ impl State {
         let s = self.loaded()?;
         let owned = s.current.uri == info.uri;
         let joining = s.next.as_ref().is_some_and(|n| n.track.uri == info.uri);
+        let source = info.external_source();
         if let LoadedStage::Starting {
             activated,
+            deadline,
             restart_at,
-            ..
         } = s.stage
-            && !(activated && owned && (playing || (restart_at.is_none() && paused)))
         {
-            self.startup_failed(now);
-            return None;
+            let ready = activated && owned && (playing || (restart_at.is_none() && paused));
+            // While startup is paused (deadline suspended), keep tolerating
+            // stale STOPPED/NO_MEDIA_PRESENT/TRANSITIONING samples, but still
+            // recognize another source actively playing or paused on the device.
+            let confirmed_takeover = deadline.is_none()
+                && (playing || paused)
+                && (source.is_some() || (!owned && !joining && !info.uri.is_empty()));
+            if !ready && !confirmed_takeover {
+                self.startup_failed(now);
+                return None;
+            }
         }
-        let source = info.external_source();
         if source.is_some() || (!joining && !owned) {
             self.fail(RenderError::output(
                 OutputProblemReason::TakenOver,
