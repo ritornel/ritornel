@@ -128,9 +128,9 @@ pub(crate) enum FolderImageRead {
     /// The image is gone, is no longer a regular file under the root, or grew
     /// past [`MAX_PICTURE_BYTES`].
     Absent,
-    /// The image could not be opened or read (permission denied, a lock, or
-    /// another transient I/O error).
-    Unavailable(String),
+    /// The image could not be opened or read now (for example permission
+    /// denied, a file lock, or another I/O error).
+    Unavailable { name: String, message: String },
 }
 
 /// A folder's own image, the file at `rel` under `root`, read whole to hash
@@ -143,7 +143,7 @@ pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> Folder
 
 /// [`read_folder_image`], with `cap` as the largest image kept.
 fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImageRead {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let name = crate::walk::file_name(rel);
     match crate::walk::read_under(root, rel, cap as u64) {
         Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
         Ok(bytes) => FolderImageRead::Read(FolderImage {
@@ -158,7 +158,10 @@ fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImag
         {
             FolderImageRead::Absent
         }
-        Err(error) => FolderImageRead::Unavailable(error.to_string()),
+        Err(error) => FolderImageRead::Unavailable {
+            name: name.to_owned(),
+            message: error.to_string(),
+        },
     }
 }
 

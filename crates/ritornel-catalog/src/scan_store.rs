@@ -80,20 +80,6 @@ pub(crate) struct Known {
     pub(crate) folder_images: Vec<FolderImage>,
 }
 
-impl Known {
-    /// Whether `walked` matches the folder images recorded on this item's
-    /// current revision by name, size, and modification time.
-    pub(crate) fn matches_folder_images(&self, walked: &[crate::walk::Seen]) -> bool {
-        self.folder_images.len() == walked.len()
-            && self.folder_images.iter().zip(walked).all(|(known, seen)| {
-                let name = seen.path.rsplit('/').next().unwrap_or(&seen.path);
-                known.name == name
-                    && known.picture.size == seen.size
-                    && known.mtime_ms == seen.mtime_ms
-            })
-    }
-}
-
 /// One thing to record about one file.
 #[derive(Debug, Clone)]
 pub enum RecordOp {

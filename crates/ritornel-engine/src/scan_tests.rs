@@ -2911,6 +2911,13 @@ fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
     }
 }
 
+/// Minimal PNG header of the given dimensions, sufficient for cover probing.
+fn test_png(width: u8, height: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
+    png
+}
+
 /// Holds a file unreadable while leaving its directory entry listable and
 /// stat-able, restoring access on drop.
 struct UnreadableFile {
@@ -2929,6 +2936,9 @@ impl UnreadableFile {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
             if std::fs::File::open(path).is_ok() {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                eprintln!(
+                    "skipping unreadable-file assertions: current user can still open mode 0000"
+                );
                 return None;
             }
             Some(Self {
@@ -2959,17 +2969,11 @@ impl Drop for UnreadableFile {
 
 #[test]
 fn unreadable_cover_retains_artwork_and_retries_without_rehashing_audio() {
-    fn png(width: u8, height: u8) -> Vec<u8> {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
-        png
-    }
-
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "b.flac");
     rig.put("Tin Weather/02.mp3", "a.retagged.mp3");
     let cover = rig.root().join("Tin Weather/cover.png");
-    std::fs::write(&cover, png(30, 20)).unwrap();
+    std::fs::write(&cover, test_png(30, 20)).unwrap();
     rig.stamp(&cover);
     rig.scan();
 
@@ -2980,7 +2984,7 @@ fn unreadable_cover_retains_artwork_and_retries_without_rehashing_audio() {
     let rev_before = rig.revision();
 
     // Replace the cover with a new image and block reading it for two scans.
-    std::fs::write(&cover, png(40, 40)).unwrap();
+    std::fs::write(&cover, test_png(40, 40)).unwrap();
     rig.stamp(&cover);
     let Some(blocked) = UnreadableFile::block(&cover) else {
         return;
@@ -3007,6 +3011,20 @@ fn unreadable_cover_retains_artwork_and_retries_without_rehashing_audio() {
             "30",
             "prior cover must remain intact during transient read failure"
         );
+        let job_id = rig.server.jobs(1).unwrap().remove(0).id;
+        let skipped: i64 = rig
+            .server
+            .read(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM job_item
+                     WHERE job_id = ?1 AND item_ref = 'Tin Weather/cover.png'
+                       AND state = 'skipped'",
+                    [job_id],
+                    ritornel_store::sql_row::scalar,
+                )?)
+            })
+            .unwrap();
+        assert_eq!(skipped, 1, "unreadable cover should be recorded as skipped");
     }
 
     // Recovery: the cover becomes readable again and updates without rehashing
@@ -3042,12 +3060,6 @@ fn unreadable_cover_retains_artwork_and_retries_without_rehashing_audio() {
 
 #[test]
 fn unreadable_new_cover_does_not_rehash_unchanged_audio_and_loads_on_recovery() {
-    fn png(width: u8, height: u8) -> Vec<u8> {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
-        png
-    }
-
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "b.flac");
     rig.scan();
@@ -3058,7 +3070,7 @@ fn unreadable_new_cover_does_not_rehash_unchanged_audio_and_loads_on_recovery() 
 
     // Place a brand-new unreadable cover beside the already-scanned album.
     let cover = rig.root().join("Tin Weather/cover.png");
-    std::fs::write(&cover, png(32, 32)).unwrap();
+    std::fs::write(&cover, test_png(32, 32)).unwrap();
     rig.stamp(&cover);
     let Some(blocked) = UnreadableFile::block(&cover) else {
         return;
@@ -3088,16 +3100,10 @@ fn unreadable_new_cover_does_not_rehash_unchanged_audio_and_loads_on_recovery() 
 
 #[test]
 fn audio_update_during_unreadable_cover_retains_prior_artwork() {
-    fn png(width: u8, height: u8) -> Vec<u8> {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
-        png
-    }
-
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "a.flac");
     let cover = rig.root().join("Tin Weather/cover.png");
-    std::fs::write(&cover, png(24, 24)).unwrap();
+    std::fs::write(&cover, test_png(24, 24)).unwrap();
     rig.stamp(&cover);
     rig.scan();
     let cover_width = "SELECT coalesce(p.width, 0) FROM release r
@@ -3115,7 +3121,106 @@ fn audio_update_during_unreadable_cover_retains_prior_artwork() {
     assert_eq!(
         rig.one(cover_width),
         "24",
-        "audio retag must keep prior cover when cover read transiently fails"
+        "audio retag must keep prior cover when cover read fails"
     );
     drop(blocked);
+}
+
+#[test]
+fn same_folder_rename_during_unreadable_cover_retains_prior_artwork() {
+    for staged_bytes in [64 << 20, 0] {
+        let mut rig = Rig::new();
+        rig.put("Tin Weather/01.flac", "b.flac");
+        let cover = rig.root().join("Tin Weather/cover.png");
+        std::fs::write(&cover, test_png(28, 28)).unwrap();
+        rig.stamp(&cover);
+        rig.scan();
+        let cover_width = "SELECT coalesce(p.width, 0) FROM release r
+                           LEFT JOIN image p ON p.id = r.display_image_id";
+        assert_eq!(rig.one(cover_width), "28");
+
+        std::fs::rename(
+            rig.root().join("Tin Weather/01.flac"),
+            rig.root().join("Tin Weather/Song.flac"),
+        )
+        .unwrap();
+        let Some(blocked) = UnreadableFile::block(&cover) else {
+            return;
+        };
+        let settings = ScanSettings {
+            staged_bytes,
+            ..ScanSettings::default()
+        };
+        let source = rig.main.clone();
+        let summary = rig.try_scan(&source, settings).unwrap();
+        assert_eq!(summary.moved, 1, "staged_bytes={staged_bytes}: {summary:?}");
+        assert_eq!(
+            rig.one(cover_width),
+            "28",
+            "same-folder rename must retain prior cover (staged_bytes={staged_bytes})"
+        );
+        drop(blocked);
+
+        // Moving into a different folder with an unreadable cover must not carry
+        // the old folder's cover across folders.
+        let other = rig.root().join("Elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(
+            rig.root().join("Tin Weather/Song.flac"),
+            other.join("Song.flac"),
+        )
+        .unwrap();
+        let other_cover = other.join("cover.png");
+        std::fs::write(&other_cover, test_png(48, 48)).unwrap();
+        rig.stamp(&other_cover);
+        let Some(blocked_other) = UnreadableFile::block(&other_cover) else {
+            return;
+        };
+        let cross = rig.try_scan(&source, settings).unwrap();
+        assert_eq!(cross.moved, 1, "staged_bytes={staged_bytes}: {cross:?}");
+        assert_eq!(
+            rig.one(cover_width),
+            "0",
+            "cross-folder move must not carry another folder's cover"
+        );
+        drop(blocked_other);
+    }
+}
+
+#[test]
+fn cover_only_step_resumes_cleanly_after_crash_between_commit_and_checkpoint() {
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "b.flac");
+    rig.put("Tin Weather/02.mp3", "a.retagged.mp3");
+    let cover = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&cover, test_png(30, 20)).unwrap();
+    rig.stamp(&cover);
+    rig.scan();
+
+    std::fs::write(&cover, test_png(44, 44)).unwrap();
+    rig.stamp(&cover);
+    let settings = ScanSettings {
+        batch_files: 1,
+        fail_after_step: Some(1),
+        ..ScanSettings::default()
+    };
+    let source = rig.main.clone();
+    let err = rig.try_scan(&source, settings).unwrap_err();
+    assert!(matches!(err, crate::Error::FailPoint), "{err:?}");
+
+    let resumed = rig
+        .resume(ScanSettings {
+            batch_files: 1,
+            ..ScanSettings::default()
+        })
+        .unwrap();
+    assert_eq!(resumed.changed, 2, "{resumed:?}");
+    assert_eq!(resumed.bytes_read, 0, "{resumed:?}");
+    assert_eq!(
+        rig.one(
+            "SELECT coalesce(p.width, 0) FROM release r
+             LEFT JOIN image p ON p.id = r.display_image_id"
+        ),
+        "44"
+    );
 }

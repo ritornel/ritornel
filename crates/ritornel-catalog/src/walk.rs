@@ -84,6 +84,11 @@ test_helper! {
     }
 }
 
+/// The final path component of a root-relative `/`-separated path.
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 pub use ritornel_audio::facts::mtime_ms;
 
 /// Whether a scan skips this path component. Three leading dots can be
