@@ -190,12 +190,18 @@ pub(super) fn settled<T>(
     call: impl FnOnce(&mut Player) -> Result<T, ritornel_engine::Error>,
 ) -> Result<T, (ritornel_engine::Error, Vec<PlayerEvent>)> {
     // What a call may change before it fails: whether the player plays, what
-    // it is on, the state's revision, what is wrong with the output, and the
-    // queue.
+    // it is on, the state's revision, its seeks, what is wrong with the
+    // output, and the queue.
     let seen = |player: &Player| {
         let state = player.state();
         let now = state.current.map(|now| now.entry_id);
-        let state_seen = (state.status, now, state.revision, state.output_failing);
+        let state_seen = (
+            state.status,
+            now,
+            state.revision,
+            state.seeks,
+            state.output_failing,
+        );
         (state_seen, state.queue_revision)
     };
     let (before, queue_before) = seen(player);
@@ -495,12 +501,14 @@ impl Core {
         self.refresh_live(on, player);
         let wake_actor = (player.needs_tick() && !on.ticking.load(Ordering::Acquire))
             || on.rating_dirty.load(Ordering::Acquire);
-        // On a satellite, a master it may have left is let go of too.
-        let wants = worked.is_ok() && (player.wanted().is_some() || hub.is_some());
         let (done, mut events) = match worked {
             Ok((done, events)) => (Ok(done), events),
             Err((error, events)) => (Err(refused(error)), events),
         };
+        // On a satellite, a master it wants or may have left wakes the puller
+        // even when saving or recording the command failed.
+        let wants = player.wanted().is_some()
+            || (hub.is_some() && (done.is_ok() || events.contains(&PlayerEvent::State)));
         if rating_changed && !events.contains(&PlayerEvent::State) {
             events.push(PlayerEvent::State);
         }
@@ -581,24 +589,22 @@ impl Core {
             Some(why) => self.listen_unsaved(on.id, why.to_owned()),
             None => self.listen_saved(on.id),
         }
-        let events = match ticked {
-            Ok(events) => events,
-            Err((error, events)) => {
-                if !events.is_empty() {
-                    self.publish_player(on, events, Some(player.state()));
-                }
-                return Err(error);
-            }
+        let (result, events) = match ticked {
+            Ok(events) => (Ok(()), events),
+            Err((error, events)) => (Err(error), events),
         };
         let state = (!events.is_empty()).then(|| player.state());
-        // On a satellite, a master it may have left is let go of too.
+        // On a satellite, a master it wants or may have left wakes the puller
+        // even when saving or moving on failed.
         let wants =
             player.wanted().is_some() || (hub.is_some() && events.contains(&PlayerEvent::State));
-        self.publish_player(on, events, state);
+        if !events.is_empty() {
+            self.publish_player(on, events, state);
+        }
         if wants {
             self.pulls.wake();
         }
-        Ok(())
+        result
     }
 
     /// One tick of the player: what the renderer played, checkpoints, and
@@ -2454,5 +2460,394 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, (None, 0, None));
+    }
+
+    fn fail_playback_session_updates(server: &ServerStore) {
+        server
+            .transact(|tx, _, _| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_playback_session_update
+                     BEFORE UPDATE ON playback_session
+                     BEGIN
+                         SELECT RAISE(ABORT, 'place save failed');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn satellite_core_with_player(listener: Id) -> (Arc<Core>, crate::testing::Scratch) {
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, Output, PlayerSetup,
+            SystemTimekeeper,
+        };
+        let (core, scratch) = crate::testing::core();
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        super::super::lock(&core.topology).topology = super::super::Topology::Satellite(uplink);
+        core.with_stores(|s| {
+            ritornel_playback::set_listener(&s.server, core.server_id(), listener).unwrap();
+            let setup = PlayerSetup {
+                server_id: core.server_id(),
+                player_id: core.server_id(),
+                device: None,
+                platform: None,
+                run: Id::from_bytes([0x61; 16]),
+                clock: Arc::clone(&core.clock),
+                timekeeper: Arc::new(SystemTimekeeper),
+                entropy: Arc::clone(&core.entropy),
+                checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+                close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+            };
+            let player = Player::restore(
+                setup,
+                Box::new(LocalAudioBackend::new(Output::Null { speed: 1 })),
+                s.server(),
+                None,
+            )
+            .unwrap()
+            .0;
+            core.set_player(player);
+        })
+        .unwrap();
+        (core, scratch)
+    }
+
+    fn request(byte: u8) -> Request {
+        Request {
+            command: Command {
+                id: Id::from_bytes([byte; 16]),
+                fingerprint: Fingerprint::of("test", &[byte]),
+            },
+            method: "test",
+            answer: Box::new(|_| "{}".to_owned()),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct NotArrivedSeekRenderer {
+        span: u64,
+    }
+
+    impl ritornel_playback::Renderer for NotArrivedSeekRenderer {
+        fn rate(&self) -> u32 {
+            48_000
+        }
+        fn name(&self) -> String {
+            "test".to_owned()
+        }
+        fn channels(&self) -> u32 {
+            2
+        }
+        fn load(
+            &mut self,
+            _path: &Path,
+            _facts: ritornel_playback::FileFacts,
+            _meta: &ritornel_playback::TrackMeta,
+            _start_ms: u64,
+            span: u64,
+        ) -> Result<ritornel_playback::Format, ritornel_playback::RenderError> {
+            self.span = span;
+            Ok(ritornel_playback::Format {
+                codec: "flac".to_owned(),
+                sample_rate_hz: 48_000,
+                channels: 2,
+                bits: Some(16),
+                duration_ms: Some(180_000),
+            })
+        }
+        fn play(&mut self) {}
+        fn pause(&mut self) {}
+        fn seek(
+            &mut self,
+            _of: u64,
+            _position_ms: u64,
+            _span: u64,
+        ) -> Result<(), ritornel_playback::RenderError> {
+            Err(ritornel_playback::RenderError {
+                reason: "not_arrived",
+                message: "still arriving".to_owned(),
+                fault: None,
+            })
+        }
+        fn unload(&mut self) {
+            self.span = 0;
+        }
+        fn drain(&mut self) -> Vec<ritornel_playback::Event> {
+            Vec::new()
+        }
+        fn progress(&self) -> ritornel_playback::Progress {
+            ritornel_playback::Progress {
+                span: self.span,
+                ..ritornel_playback::Progress::default()
+            }
+        }
+        fn now(&self) -> u64 {
+            0
+        }
+    }
+
+    struct OneCopyCatalog {
+        listener: Id,
+        appearance: Id,
+        path: PathBuf,
+    }
+
+    impl Catalog for OneCopyCatalog {
+        fn track(
+            &self,
+            appearance: Id,
+        ) -> Result<Option<ritornel_playback::TrackDisplay>, ritornel_engine::Error> {
+            Ok((appearance == self.appearance)
+                .then(|| ritornel_playback::TrackDisplay::new(appearance)))
+        }
+        fn tracks(
+            &self,
+            appearances: &[Id],
+        ) -> Result<Vec<Option<ritornel_playback::TrackDisplay>>, ritornel_engine::Error> {
+            appearances.iter().map(|&id| self.track(id)).collect()
+        }
+        fn unknown_appearance(
+            &self,
+            appearances: &[Id],
+        ) -> Result<Option<Id>, ritornel_engine::Error> {
+            Ok(appearances
+                .iter()
+                .copied()
+                .find(|&id| id != self.appearance))
+        }
+        fn said_again(
+            &self,
+            _track: &mut ritornel_playback::TrackDisplay,
+        ) -> Result<(), ritornel_engine::Error> {
+            Ok(())
+        }
+        fn release_tracks(
+            &self,
+            _release: Id,
+        ) -> Result<Option<Vec<ritornel_playback::TrackDisplay>>, ritornel_engine::Error> {
+            Ok(None)
+        }
+        fn copies(
+            &self,
+            appearance: Id,
+            _server: Id,
+        ) -> Result<Vec<ritornel_playback::Copy>, ritornel_engine::Error> {
+            if appearance != self.appearance {
+                return Ok(Vec::new());
+            }
+            Ok(vec![ritornel_playback::Copy::fetched(
+                Id::from_bytes([0x31; 16]),
+                1,
+                Id::from_bytes([0x32; 16]),
+                180_000,
+                self.path.clone(),
+                ritornel_playback::FileFacts {
+                    size_bytes: 1024,
+                    mtime_ms: 0,
+                },
+            )])
+        }
+        fn first_listener(&self) -> Result<Option<Id>, ritornel_engine::Error> {
+            Ok(Some(self.listener))
+        }
+    }
+
+    #[test]
+    fn settled_emits_state_and_progress_when_paused_seek_fails_to_save() {
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, PlayTracks, PlayerSetup, SystemTimekeeper,
+        };
+        let (core, scratch) = crate::testing::core();
+        let listener = Id::from_bytes([0x21; 16]);
+        let appearance = Id::from_bytes([0x22; 16]);
+        let catalog = OneCopyCatalog {
+            listener,
+            appearance,
+            path: scratch.path().join("track.flac"),
+        };
+        let handles = core.store_handles().unwrap();
+        ritornel_playback::set_listener(&handles.server, core.server_id(), listener).unwrap();
+        let setup = PlayerSetup {
+            server_id: core.server_id(),
+            player_id: core.server_id(),
+            device: None,
+            platform: None,
+            run: Id::from_bytes([0x23; 16]),
+            clock: Arc::clone(&core.clock),
+            timekeeper: Arc::new(SystemTimekeeper),
+            entropy: Arc::clone(&core.entropy),
+            checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+            close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+        };
+        let mut player = Player::restore(
+            setup,
+            Box::new(NotArrivedSeekRenderer::default()),
+            &handles.server,
+            None,
+        )
+        .unwrap()
+        .0;
+        player
+            .play(
+                request(1),
+                PlayTracks {
+                    tracks: vec![appearance],
+                    start: Some(0),
+                    context: (ritornel_playback::ContextKind::Manual, None),
+                    actor: None,
+                    shuffle: None,
+                    known: true,
+                },
+                &handles.server,
+                Some(&catalog),
+            )
+            .unwrap();
+        player.pause(request(2), &handles.server).unwrap();
+        let entry = player.state().current.unwrap().entry_id;
+        assert_eq!(player.state().status, ritornel_playback::Status::Paused);
+        assert_eq!(player.state().seeks, 0);
+
+        fail_playback_session_updates(&handles.server);
+        let (_, events) = settled(&mut player, |player| {
+            player.seek(request(3), entry, 45_000, &handles.server, Some(&catalog))
+        })
+        .expect_err("seek should fail when saving playback_session fails");
+
+        assert_eq!(player.state().status, ritornel_playback::Status::Paused);
+        assert_eq!(player.state().position_ms, 45_000);
+        assert_eq!(player.state().seeks, 1);
+        assert!(
+            events.contains(&PlayerEvent::State),
+            "settled must emit State after a failed paused seek, got {events:?}"
+        );
+        assert!(
+            events.contains(&PlayerEvent::Progress {
+                entry,
+                position_ms: 45_000,
+                playing: false,
+            }),
+            "settled must emit Progress at the new position, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_player_wakes_pulls_when_failed_command_wants_fetch() {
+        use ritornel_playback::{AddTracks, Place};
+        let listener = Id::from_bytes([0x41; 16]);
+        let appearance = Id::from_bytes([0x42; 16]);
+        let (core, _scratch) = satellite_core_with_player(listener);
+        let handles = core.store_handles().unwrap();
+        {
+            let hub = core.hub_catalog().unwrap().local();
+            let mut guard = core.own.lock_player().unwrap();
+            guard
+                .as_mut()
+                .unwrap()
+                .add(
+                    request(10),
+                    None,
+                    AddTracks {
+                        known: true,
+                        tracks: vec![appearance],
+                        place: Place::End,
+                        context: (ritornel_playback::ContextKind::Manual, None),
+                        actor: None,
+                        play_if_empty: false,
+                    },
+                    &handles.server,
+                    Some(&hub),
+                )
+                .unwrap();
+        }
+        fail_playback_session_updates(&handles.server);
+        let _ = core.pulls().wait(std::time::Duration::ZERO);
+
+        let guard = core.own.lock_player().unwrap();
+        let result = core.with_player(guard, &handles, &core.own, |player, server, library| {
+            player
+                .resume(request(11), server, library)
+                .map(|done| ((), done.events))
+        });
+        assert!(result.is_err(), "resume must fail when place save fails");
+        assert!(
+            core.own
+                .lock_player()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wanted()
+                .is_some(),
+            "player must still await the satellite fetch"
+        );
+        assert!(
+            core.pulls().wait(std::time::Duration::ZERO),
+            "with_player must wake pulls even when saving failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_borrowed_wakes_pulls_when_failed_tick_wants_fetch() {
+        use ritornel_contract::{
+            HandoffEntry, HandoffSnapshot, LinkHandoffParams, PlayContext, PlaybackMoveParams,
+            Repeat as WireRepeat,
+        };
+        let listener = Id::from_bytes([0x51; 16]);
+        let appearance = Id::from_bytes([0x52; 16]);
+        let entry = Id::from_bytes([0x53; 16]);
+        let (core, _scratch) = satellite_core_with_player(listener);
+        let handles = core.store_handles().unwrap();
+        let load = LinkHandoffParams::Load {
+            movement: PlaybackMoveParams {
+                command_id: Id::from_bytes([0x54; 16]).into(),
+                from_player_id: Id::from_bytes([0x55; 16]).into(),
+                to_player_id: core.server_id().into(),
+                entry_id: entry.into(),
+            },
+            handoff_id: Id::from_bytes([0x56; 16]).into(),
+            snapshot: Some(HandoffSnapshot {
+                entries: vec![HandoffEntry {
+                    entry_id: entry.into(),
+                    track_id: appearance.into(),
+                    context: PlayContext::Manual,
+                    shuffle_position: None,
+                }],
+                entry_id: entry.into(),
+                position_ms: 0,
+                playing: true,
+                shuffle: false,
+                repeat: WireRepeat::Off,
+                observation_id: None,
+                listener_id: Some(listener.into()),
+                queue_revision: 1,
+            }),
+        };
+        {
+            let mut guard = core.own.lock_player().unwrap();
+            guard
+                .as_mut()
+                .unwrap()
+                .handoff(load, &handles.server, &mut Vec::new())
+                .unwrap();
+        }
+        fail_playback_session_updates(&handles.server);
+        let _ = core.pulls().wait(std::time::Duration::ZERO);
+
+        let result = core.tick_player(&core.own);
+        assert!(result.is_err(), "tick must fail when place save fails");
+        assert!(
+            core.own
+                .lock_player()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wanted()
+                .is_some(),
+            "player must still await the satellite fetch"
+        );
+        assert!(
+            core.pulls().wait(std::time::Duration::ZERO),
+            "tick_borrowed must wake pulls even when saving failed"
+        );
     }
 }
