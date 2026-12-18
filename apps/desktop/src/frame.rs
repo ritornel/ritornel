@@ -3,15 +3,18 @@
 //! where it has one, and otherwise opened from a button at the title bar's
 //! left (`drawn.rs`), from the same definition.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Action, App, FontWeight, InteractiveElement, IntoElement, KeyBinding,
-    KeyBindingContextPredicate, Menu, MenuItem, ParentElement, Role as A11yRole, SharedString,
-    StatefulInteractiveElement, Styled, WindowControlArea, actions, div, prelude::FluentBuilder,
-    px,
+    Action, App, Bounds, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    KeyBindingContextPredicate, Menu, MenuItem, ParentElement, Pixels, Role as A11yRole,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div,
+    prelude::FluentBuilder, px,
 };
-use ritornel_ui::InteractiveExt as _;
+use ritornel_ui::{
+    AnchorPlacement, InteractiveExt as _, OutsideDismiss, OverlayAnchor, capture_bounds, popover,
+};
 
 use crate::icons::icon;
 use crate::marks::{Mark, said};
@@ -171,6 +174,8 @@ pub(crate) struct Server {
     /// What it says while the pointer is on it: a first line and a second,
     /// which may be empty.
     pub card: Option<(SharedString, SharedString)>,
+    /// Last measured window bounds of the connection label, for anchoring its hover card.
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Told when the pointer comes onto it, or leaves.
     pub on_hover: OnHover,
 }
@@ -236,6 +241,7 @@ pub(crate) fn title_bar(
     on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     on_forward: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     on_tab: OnTab,
+    window: &Window,
 ) -> impl IntoElement {
     // The lit tab wears the accent on its own tint, as a lit button of the
     // player bar does, and the ink where the accent is a grey. Over a
@@ -360,7 +366,7 @@ pub(crate) fn title_bar(
                 .text_size(px(12.5))
                 .text_color(theme::dim())
                 .whitespace_nowrap()
-                .child(connection(server, unconnected)),
+                .child(connection(server, unconnected, window)),
         )
         .child(search)
         .when(platform::CHROME.app_buttons, |bar| {
@@ -379,12 +385,17 @@ fn connection_mark(away: Option<bool>, unconnected: Status) -> Mark {
 }
 
 /// The connection's mark and name, and what hovering them says.
-fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> impl IntoElement {
+fn connection(
+    server: Option<Server>,
+    unconnected: (&'static str, Status),
+    window: &Window,
+) -> impl IntoElement {
     let (unconnected, status) = unconnected;
     let mark = connection_mark(server.as_ref().map(|server| server.away), status);
     let Some(Server {
         name,
         card,
+        bounds,
         on_hover,
         ..
     }) = server
@@ -393,35 +404,43 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
             .text_color(theme::dim())
             .into_any_element();
     };
+    let anchor = bounds.get().map(|bounds| OverlayAnchor::Bounds {
+        bounds,
+        placement: AnchorPlacement::BelowEnd,
+        gap: 6.,
+    });
     said(mark, name)
         .text_color(theme::dim())
         .id("connection")
         .relative()
         .on_hover(move |over, window, cx| on_hover(*over, window, cx))
-        .children(card.map(|(first, then)| {
-            // Over the page, as the search's results are, under the name
-            // and ending where it ends.
-            gpui::deferred(
-                theme::card(theme::radius::CARD)
-                    .absolute()
-                    .top(px(24.))
-                    .right_0()
-                    .w(px(300.))
-                    .p(px(theme::space::LG))
-                    .whitespace_normal()
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .child(
-                        div()
-                            .font_weight(theme::text::WEIGHT_SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child(first),
-                    )
-                    .when(!then.is_empty(), |card| {
-                        card.child(div().mt(px(3.)).text_color(theme::dim()).child(then))
-                    }),
+        .child(capture_bounds(bounds))
+        .children(card.zip(anchor).map(|((first, then), anchor)| {
+            // Over the page, under the name and ending where it ends.
+            let card = theme::card(theme::radius::CARD)
+                .id("connection-card")
+                .debug_selector(|| "connection-card".into())
+                .w(px(300.))
+                .p(px(theme::space::LG))
+                .whitespace_normal()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                        .text_color(theme::ink())
+                        .child(first),
+                )
+                .when(!then.is_empty(), |card| {
+                    card.child(div().mt(px(3.)).text_color(theme::dim()).child(then))
+                });
+            popover(
+                "connection-card",
+                anchor,
+                OutsideDismiss::Passthrough,
+                card,
+                window,
             )
-            .with_priority(1)
         }))
         .into_any_element()
 }
@@ -549,7 +568,7 @@ mod tests {
     impl gpui::Render for Bar {
         fn render(
             &mut self,
-            _: &mut gpui::Window,
+            window: &mut gpui::Window,
             _: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
             title_bar(
@@ -567,6 +586,7 @@ mod tests {
                 |_, _, _| {},
                 |_, _, _| {},
                 Rc::new(|_, _, _| {}),
+                window,
             )
         }
     }

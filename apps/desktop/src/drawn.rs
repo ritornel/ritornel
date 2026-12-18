@@ -18,8 +18,8 @@ use gpui::{
     Action, Anchor, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity,
     FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     OwnedMenuItem, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas, deferred, div,
-    point, prelude::FluentBuilder, px, size,
+    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
 
 use crate::icons::icon;
@@ -643,7 +643,8 @@ impl Render for Popup {
                      cx: &mut Context<Self>| {
             popup.close(None, window, cx);
         };
-        deferred(
+        ritornel_ui::layer(
+            ritornel_ui::OverlayTier::Menu,
             div()
                 .id("menu")
                 .key_context("Menu")
@@ -665,7 +666,6 @@ impl Render for Popup {
                 .text_color(theme::ink())
                 .children(levels),
         )
-        .with_priority(1)
     }
 }
 

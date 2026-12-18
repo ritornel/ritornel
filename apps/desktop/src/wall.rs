@@ -50,6 +50,8 @@ use crate::net::Net;
 use crate::theme;
 use crate::words;
 
+/// Transient overlay ID for the Wall A–Z letter jump panel.
+const WALL_INDEX_ID: &str = "wall-index";
 const FOOT: f32 = 48.;
 const LIST_GAP: f32 = 12.;
 const NAME_SIZE: f32 = 16.;
@@ -671,8 +673,13 @@ pub(crate) struct Wall {
     here_wake: Option<gpui::Task<()>>,
     /// The tile whose cover is travelling back to it.
     pub away: Option<Subject>,
-    /// Where the index of letters is open, under the letter that opened it.
-    index_at: Option<gpui::Point<Pixels>>,
+    /// Where the index of letters is anchored when open.
+    index_anchor: Option<ritornel_ui::OverlayAnchor>,
+    /// Focus scope owned by the open letter index popover.
+    index_focus: gpui::FocusHandle,
+    /// Last measured window bounds of the wall root, for converting letter
+    /// coordinates into window space.
+    origin: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The page area's height last frame.
     viewport: f32,
     /// The catalog revision the loaded wall pages match.
@@ -831,7 +838,9 @@ impl Wall {
             scroll_wake: None,
             here_wake: None,
             away: None,
-            index_at: None,
+            index_anchor: None,
+            index_focus: cx.focus_handle(),
+            origin: Rc::default(),
             viewport: 600.,
             revision: 0,
             replacing: None,
@@ -1165,7 +1174,7 @@ impl Wall {
         };
         let panel = self.filters_open;
         self.clear_typed();
-        self.index_at = None;
+        self.index_anchor = None;
         self.menu_open = None;
         self.header_menu = None;
         self.here = None;
@@ -1270,7 +1279,7 @@ impl Wall {
 
     pub(crate) fn leave(&mut self) -> Rc<Visit> {
         self.clear_typed();
-        self.index_at = None;
+        self.index_anchor = None;
         self.menu_open = None;
         self.header_menu = None;
         self.filter_search = None;
@@ -1453,10 +1462,49 @@ impl Wall {
         }));
     }
 
-    /// The index of letters, open under the letter that opened it: quiet,
+    pub(crate) fn open_index(
+        &mut self,
+        anchor: ritornel_ui::OverlayAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.index_anchor = Some(anchor);
+        let this = cx.entity().downgrade();
+        ritornel_ui::OverlayHost::open(
+            WALL_INDEX_ID,
+            Some(self.index_focus.clone()),
+            move |cx| {
+                let _ = this.update(cx, |wall, cx| {
+                    wall.index_anchor = None;
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn close_index_overlay(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.index_anchor = None;
+        ritornel_ui::OverlayHost::close(WALL_INDEX_ID, restore_focus, window, cx);
+        cx.notify();
+    }
+
+    /// The index of letters, anchored to the letter that opened it: quiet,
     /// small and faint; a letter with nothing filed under it is faded.
-    /// Clicking anywhere else dismisses it.
-    fn index(&self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Clicking anywhere else dismisses it without clicking through.
+    fn index(
+        &self,
+        anchor: ritornel_ui::OverlayAnchor,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let groups: Vec<(String, usize)> = self
             .layout
             .as_ref()
@@ -1468,25 +1516,6 @@ impl Wall {
                     .collect()
             })
             .unwrap_or_default();
-        // Nothing under it answers the pointer: a click, either button,
-        // only puts the index away.
-        let veil = div()
-            .id("index-veil")
-            .absolute()
-            .size_full()
-            .occlude()
-            .on_click(cx.listener(|wall, _, _, cx| {
-                wall.index_at = None;
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|wall, _, _, cx| {
-                    wall.index_at = None;
-                    cx.notify();
-                }),
-            )
-            .into_any_element();
         let letters: Vec<String> = ('A'..='Z')
             .map(String::from)
             .chain(std::iter::once("#".to_owned()))
@@ -1513,23 +1542,28 @@ impl Wall {
                     .keyboard_button(format!("Jump to {letter}"), theme::focus_ring())
                     .hover(|style| theme::hovered_ink(theme::hovered(style)))
                     .active(theme::pressed)
-                    .on_click(cx.listener(move |wall, _, _, cx| {
-                        wall.index_at = None;
-                        wall.jump(start);
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(move |wall, event: &gpui::ClickEvent, window, cx| {
+                            let keyboard = matches!(event, gpui::ClickEvent::Keyboard(_));
+                            wall.close_index_overlay(keyboard, window, cx);
+                            wall.jump(start);
+                        }),
+                    ),
                 None => button.opacity(theme::DISABLED),
             }
         });
         let panel = div()
             .id("index-panel")
+            .debug_selector(|| "index-panel".into())
             .role(gpui::Role::Dialog)
             .aria_label("Jump to letter")
-            .absolute()
-            // A press on it, but off an enabled letter, does nothing.
-            .occlude()
-            .left(at.x)
-            .top(at.y)
+            .track_focus(&self.index_focus)
+            .on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                    wall.close_index_overlay(true, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .p(px(10.))
             .rounded(px(14.))
             .bg(theme::raised())
@@ -1540,14 +1574,17 @@ impl Wall {
             .flex_wrap()
             .gap(px(2.))
             .w(px(9. * 26. + 8. * 2. + 20. + 2.))
-            .children(buttons)
-            .into_any_element();
-        vec![veil, panel]
-    }
-
-    /// Closes the A–Z letter jump panel when open. Returns whether it was open.
-    pub(crate) fn close_index(&mut self, cx: &mut Context<Self>) -> bool {
-        self.index_at.take().inspect(|_| cx.notify()).is_some()
+            .children(buttons);
+        let this = cx.entity().downgrade();
+        ritornel_ui::popover(
+            WALL_INDEX_ID,
+            anchor,
+            ritornel_ui::OutsideDismiss::Block(Rc::new(move |window, cx| {
+                let _ = this.update(cx, |wall, cx| wall.close_index_overlay(false, window, cx));
+            })),
+            panel,
+            window,
+        )
     }
 
     /// A key pressed while the Library is on screen: letters and digits find
@@ -1563,11 +1600,6 @@ impl Wall {
         let keys = &event.keystroke;
         let mods = keys.modifiers;
         let plain = !mods.platform && !mods.control && !mods.alt && !mods.function;
-        if self.index_at.is_some() && keys.key == "escape" {
-            self.index_at = None;
-            cx.notify();
-            return true;
-        }
         match keys.key.as_str() {
             "left" | "right" | "up" | "down" if plain => {
                 let step = match keys.key.as_str() {
@@ -2609,6 +2641,11 @@ impl Wall {
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
         if let Some(blank) = self.blank(cx) {
+            if self.index_anchor.take().is_some()
+                || ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
+            {
+                ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
+            }
             let header = header - self.scroll_start();
             return div()
                 .id("wall")
@@ -2823,7 +2860,6 @@ impl Wall {
                             .max(strip + 16.)
                             .min(group_top + group.height - 48.);
                         let color = theme::mix(theme::faint(), theme::ink(), ink);
-                        let at = gpui::point(px(gutter), px(y + 48. + 6.));
                         children.push(
                             div()
                                 .id(SharedString::from(format!("letter-{}", group.start)))
@@ -2836,9 +2872,24 @@ impl Wall {
                                 .top(px(y))
                                 .cursor_pointer()
                                 .active(theme::pressed)
-                                .on_click(cx.listener(move |wall, _, _, cx| {
-                                    wall.index_at = Some(at);
-                                    cx.notify();
+                                .on_click(cx.listener(move |wall, _, window, cx| {
+                                    let origin = wall
+                                        .origin
+                                        .get()
+                                        .map_or_else(gpui::Point::default, |b| b.origin);
+                                    let bounds = Bounds::new(
+                                        gpui::point(origin.x + px(gutter), origin.y + px(y)),
+                                        gpui::size(px(40.), px(48.)),
+                                    );
+                                    wall.open_index(
+                                        ritornel_ui::OverlayAnchor::Bounds {
+                                            bounds,
+                                            placement: ritornel_ui::AnchorPlacement::BelowStart,
+                                            gap: 6.,
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 }))
                                 .font_family(DISPLAY_FONT)
                                 .child(crate::tracked::tracked(
@@ -2853,25 +2904,43 @@ impl Wall {
                         );
                     }
                     Shape::Headed => {
-                        let at = gpui::point(px(gutter), px(group_top + 6. + 22. + 6.));
+                        let letter_top = group_top + 6.;
                         children.push(
                             div()
                                 .id(SharedString::from(format!("letter-{}", group.start)))
                                 .rounded(px(6.))
                                 .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .tab_index(1)
-                                .tab_stop(self.open && group_top + 6. >= strip)
+                                .tab_stop(self.open && letter_top >= strip)
                                 .absolute()
                                 .left(px(gutter))
-                                .top(px(group_top + 6.))
+                                .top(px(letter_top))
                                 .h(px(22.))
                                 .text_color(theme::dim())
                                 .hover(theme::hovered_ink)
                                 .active(theme::pressed)
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |wall, _, _, cx| {
-                                    wall.index_at = Some(at);
-                                    cx.notify();
+                                .on_click(cx.listener(move |wall, _, window, cx| {
+                                    let origin = wall
+                                        .origin
+                                        .get()
+                                        .map_or_else(gpui::Point::default, |b| b.origin);
+                                    let bounds = Bounds::new(
+                                        gpui::point(
+                                            origin.x + px(gutter),
+                                            origin.y + px(letter_top),
+                                        ),
+                                        gpui::size(px(40.), px(22.)),
+                                    );
+                                    wall.open_index(
+                                        ritornel_ui::OverlayAnchor::Bounds {
+                                            bounds,
+                                            placement: ritornel_ui::AnchorPlacement::BelowStart,
+                                            gap: 6.,
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 }))
                                 .font_family(DISPLAY_FONT)
                                 .child(crate::tracked::tracked(
@@ -3042,8 +3111,13 @@ impl Wall {
         if let Some(lozenge) = self.lozenge(viewport, rail) {
             children.push(lozenge);
         }
-        if let Some(at) = self.index_at {
-            children.extend(self.index(at, cx));
+        if self.index_anchor.is_none()
+            && ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
+        {
+            ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
+        }
+        if let Some(anchor) = self.index_anchor {
+            children.push(self.index(anchor, window, cx));
         }
         if fading {
             window.request_animation_frame();
@@ -3089,6 +3163,7 @@ impl Wall {
                     }
                 }),
             )
+            .child(ritornel_ui::capture_bounds(Rc::clone(&self.origin)))
             .children(children)
             .into_any_element()
     }
@@ -3872,6 +3947,20 @@ mod tests {
         assert_eq!(empty_words(Some(0)).0, "Your library is empty.");
         assert_eq!(empty_words(None).0, "Your library is empty.");
         assert_eq!(empty_words(Some(12)).0, "No albums yet.");
+    }
+
+    impl Wall {
+        pub(crate) fn seed_for_overlay_test(&mut self, cx: &mut Context<Self>) {
+            let (send, _calls) = mpsc::channel::<String>(1);
+            let (_answers, receive) = mpsc::channel(1);
+            let _rt = crate::net::rt().enter();
+            let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+            self.net = Some(Arc::new(Net::satellite(client, false)));
+            self.open = true;
+            self.total = 1;
+            self.sections = vec![("A".into(), 0)];
+            cx.notify();
+        }
     }
 
     type LocateGate = Arc<Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>>;
@@ -5872,9 +5961,12 @@ mod tests {
         cx.simulate_click(tile, gpui::Modifiers::none());
         assert_eq!(opened.get(), 1);
         let open_index = |cx: &mut gpui::VisualTestContext| {
-            wall.update(cx, |wall, cx| {
-                wall.index_at = Some(point(px(600.), px(400.)));
-                cx.notify();
+            wall.update_in(cx, |wall, window, cx| {
+                wall.open_index(
+                    ritornel_ui::OverlayAnchor::Point(point(px(600.), px(400.))),
+                    window,
+                    cx,
+                );
             });
             draw(&wall, &fake, 1, cx);
         };
@@ -5885,10 +5977,13 @@ mod tests {
         cx.simulate_mouse_up(tile, MouseButton::Right, gpui::Modifiers::none());
         cx.run_until_parked();
         wall.read_with(cx, |wall, _| {
-            assert!(wall.index_at.is_none(), "the index is put away");
-            assert!(wall.menu_open.is_none(), "no menu opened under the veil");
+            assert!(wall.index_anchor.is_none(), "the index is put away");
+            assert!(
+                wall.menu_open.is_none(),
+                "no menu opened under the backdrop"
+            );
         });
-        assert_eq!(opened.get(), 1, "no tile opened under the veil");
+        assert_eq!(opened.get(), 1, "no tile opened under the backdrop");
 
         // Inside the panel (border 1, padding 10, 26-point letters 2 apart),
         // with rows under A and I and none under B.
@@ -5909,7 +6004,7 @@ mod tests {
         cx.run_until_parked();
         wall.read_with(cx, |wall, _| {
             assert!(
-                wall.index_at.is_some(),
+                wall.index_anchor.is_some(),
                 "a press in the panel keeps it open"
             );
             assert!(wall.menu_open.is_none());
@@ -5918,9 +6013,48 @@ mod tests {
         cx.simulate_click(letter(8), gpui::Modifiers::none());
         draw(&wall, &fake, 1, cx);
         wall.read_with(cx, |wall, _| {
-            assert!(wall.index_at.is_none(), "I puts the index away");
+            assert!(wall.index_anchor.is_none(), "I puts the index away");
             assert!(wall.top > 0., "and jumps to its rows");
         });
+    }
+
+    #[gpui::test]
+    fn letter_index_fits_inside_minimum_window_without_clipping(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(860.), px(560.)));
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+
+        // Anchor to a letter near the bottom-left edge of an 860×560 window:
+        // opening below would clip past y=560, so OverlayHost flips it above.
+        let letter_bounds = Bounds::new(point(px(24.), px(500.)), gpui::size(px(40.), px(48.)));
+        wall.update_in(cx, |wall, window, cx| {
+            wall.open_index(
+                ritornel_ui::OverlayAnchor::Bounds {
+                    bounds: letter_bounds,
+                    placement: ritornel_ui::AnchorPlacement::BelowStart,
+                    gap: 6.,
+                },
+                window,
+                cx,
+            );
+        });
+        draw(&wall, &fake, 1, cx);
+        let panel = cx
+            .debug_bounds("index-panel")
+            .unwrap_or_else(|| unreachable!("index-panel should be drawn"));
+        assert!(panel.left() >= px(0.), "panel left clipped: {panel:?}");
+        assert!(panel.right() <= px(860.), "panel right clipped: {panel:?}");
+        assert!(panel.top() >= px(0.), "panel top clipped: {panel:?}");
+        assert!(
+            panel.bottom() <= px(560.),
+            "panel bottom clipped: {panel:?}"
+        );
+        assert!(
+            panel.bottom() <= letter_bounds.top(),
+            "panel should flip above a bottom-edge letter: {panel:?}"
+        );
     }
 
     /// Row 200 at the top of a drawn wall, 10 points of it out of sight,

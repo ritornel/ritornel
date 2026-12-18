@@ -846,9 +846,13 @@ impl Places {
         }
     }
 
-    /// A key while the window has it. Whether it was taken: the picker's
-    /// keys while it is open, and the volume's while a slider is shown.
-    pub(crate) fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+    /// Handles keys inside the open output picker (`OverlayHost` focus scope).
+    /// Returns whether the key was consumed.
+    pub(crate) fn picker_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.picker.is_some()
             && let Some(key) = PickerKey::of(keystroke)
         {
@@ -869,6 +873,15 @@ impl Places {
             }
             return true;
         }
+        false
+    }
+
+    /// Handles window-level volume nudge keys (`⌥↑` / `⌥↓`) when a slider is active.
+    pub(crate) fn volume_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(by) = volume_key(keystroke)
             && self.adjustable(cx)
         {
@@ -1859,7 +1872,7 @@ pub(crate) mod tests {
         for key in ["up", "down"] {
             let took = rig
                 .places
-                .update(cx, |places, cx| places.key(&volume(key), cx));
+                .update(cx, |places, cx| places.volume_key(&volume(key), cx));
             assert!(!took, "{key}");
         }
         assert!(asked.of("playback.set").is_empty());
@@ -2012,7 +2025,7 @@ pub(crate) mod tests {
         until(cx, "read the places and the player", |cx| listed(&rig, cx));
         let press = |source: &'static str, cx: &mut TestAppContext| {
             rig.places
-                .update(cx, |places, cx| places.key(&key(source), cx))
+                .update(cx, |places, cx| places.picker_key(&key(source), cx))
         };
         // Closed, the picker takes no keys.
         assert!(!press("down", cx));
@@ -2076,7 +2089,7 @@ pub(crate) mod tests {
         // Here, under `remote`, there is no slider: the key is the window's.
         assert!(
             !rig.places
-                .update(cx, |places, cx| places.key(&volume("up"), cx))
+                .update(cx, |places, cx| places.volume_key(&volume("up"), cx))
         );
         rig.places
             .update(cx, |places, cx| places.choose(STUDIO, cx));
@@ -2088,7 +2101,7 @@ pub(crate) mod tests {
         });
         assert!(
             rig.places
-                .update(cx, |places, cx| places.key(&volume("up"), cx))
+                .update(cx, |places, cx| places.volume_key(&volume("up"), cx))
         );
         until(cx, "set the studio's volume", |_| {
             !asked.of("playback.set").is_empty()
