@@ -437,12 +437,20 @@ pub(crate) struct Here(pub gpui::WeakEntity<crate::shell::Shell>);
 
 impl Global for Here {}
 
+/// The app-level player, kept alive across main-window closes on macOS so the
+/// menu bar and Dock menu keep acting when no main window is open.
+pub(crate) struct AppPlayer(pub gpui::Entity<crate::player::Player>);
+
+impl Global for AppPlayer {}
+
 fn shell(cx: &App) -> Option<gpui::Entity<crate::shell::Shell>> {
     cx.try_global::<Here>()?.0.upgrade()
 }
 
 pub(crate) fn player(cx: &App) -> Option<gpui::Entity<crate::player::Player>> {
-    Some(shell(cx)?.read(cx).player.clone())
+    shell(cx)
+        .map(|shell| shell.read(cx).player.clone())
+        .or_else(|| cx.try_global::<AppPlayer>().map(|app| app.0.clone()))
 }
 
 /// A record by its release, as a page opens it.

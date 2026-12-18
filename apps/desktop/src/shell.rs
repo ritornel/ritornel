@@ -343,11 +343,12 @@ impl MainWindow {
         wall: Entity<Wall>,
         player: Entity<Player>,
         notices: Entity<Notices>,
+        places: Entity<crate::places::Places>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let slot = ScrubSlot::default();
-        let shell = cx.new(|cx| Shell::new(link, wall, player, notices, window, cx));
+        let shell = cx.new(|cx| Shell::new(link, wall, player, notices, places, window, cx));
         let scrub = shell.update(cx, |shell, cx| shell.host_scrub(slot.clone(), cx));
         Self { shell, scrub, slot }
     }
@@ -402,6 +403,7 @@ impl Shell {
         wall: Entity<Wall>,
         player: Entity<Player>,
         notices: Entity<Notices>,
+        places: Entity<crate::places::Places>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -429,8 +431,6 @@ impl Shell {
         // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
         let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
-        let places =
-            cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
         let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
         // The tab's badge says what they ask for.
         let badged = cx.observe(&devices, |_, _, cx| cx.notify());
@@ -466,6 +466,12 @@ impl Shell {
         cx.on_release(|shell, cx| {
             shell.tints.clear();
             shell.carry = None;
+            shell
+                .player
+                .update(cx, |player, cx| player.toggle_card(Some(false), cx));
+            shell
+                .places
+                .update(cx, |places, cx| places.close_picker(cx));
             frost::clear(cx);
             crate::carry::clear(cx);
             crate::platform::forget_main_window();
@@ -2768,8 +2774,11 @@ mod notice_tests {
                 let link = crate::link::unlinked(cx);
                 let notices = cx.new(|_| Notices::default());
                 let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+                let places = cx.new(|cx| {
+                    crate::places::Places::new(&link, player.clone(), notices.clone(), cx)
+                });
                 let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-                MainWindow::new(link, wall, player, notices, window, cx)
+                MainWindow::new(link, wall, player, notices, places, window, cx)
             });
             let shell = root.read_with(cx, |root, _| root.shell.clone());
             shell.update(cx, |shell, cx| shell.go(Tab::Devices, cx));
@@ -2806,8 +2815,10 @@ mod notice_tests {
             let link = crate::link::unlinked(cx);
             let notices = cx.new(|_| Notices::default());
             let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+            let places =
+                cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
             let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-            MainWindow::new(link, wall, player, notices, window, cx)
+            MainWindow::new(link, wall, player, notices, places, window, cx)
         });
         let shell = root.read_with(cx, |root, _| root.shell.clone());
         cx.run_until_parked();
@@ -2874,8 +2885,11 @@ mod scrub_isolation_tests {
         let (root, cx) = cx.add_window_view(|window, cx| {
             let notices = cx.new(|_| Notices::default());
             let player = cx.new(|cx| Player::new(&link_for_window, notices.clone(), cx));
+            let places = cx.new(|cx| {
+                crate::places::Places::new(&link_for_window, player.clone(), notices.clone(), cx)
+            });
             let wall = cx.new(|cx| Wall::new(link_for_window.clone(), player.clone(), 1., cx));
-            MainWindow::new(link_for_window, wall, player, notices, window, cx)
+            MainWindow::new(link_for_window, wall, player, notices, places, window, cx)
         });
         cx.run_until_parked();
         let (shell, scrub) = root.read_with(cx, |root, _| (root.shell.clone(), root.scrub.clone()));

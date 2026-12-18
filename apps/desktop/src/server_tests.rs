@@ -692,6 +692,85 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
         })
     });
 
+    // Exercise Dock menu state and actions against the live server: Pause,
+    // Resume, and setting/clearing the track's rating through Player::rate.
+    let dock_state = player.read_with(cx, |p, _| crate::dock::DockState::from_player(p));
+    assert!(dock_state.loaded && dock_state.playing && dock_state.reachable);
+    let recording = must_some(
+        dock_state.track.as_ref().and_then(|t| t.recording),
+        "live playing track carries recording_id",
+    );
+    let (items, _) = crate::dock::build_menu(&dock_state);
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            crate::platform::MenuItem::Action {
+                title,
+                enabled: true,
+                ..
+            } if title == "Pause"
+        )),
+        "playing Dock menu should offer Pause: {items:?}"
+    );
+    cx.update(|cx| crate::dock::apply_action(crate::dock::DockAction::Toggle, &player, cx));
+    wait_until(cx, "Dock Toggle paused real server playback", |cx| {
+        player.read_with(cx, |p, _| {
+            p.state
+                .as_ref()
+                .is_some_and(|s| s.status == PlaybackStatus::Paused)
+        })
+    });
+    cx.update(|cx| crate::dock::apply_action(crate::dock::DockAction::Toggle, &player, cx));
+    wait_until(cx, "Dock Toggle resumed real server playback", |cx| {
+        player.read_with(cx, |p, _| {
+            p.state
+                .as_ref()
+                .is_some_and(|s| s.status == PlaybackStatus::Playing)
+        })
+    });
+    cx.update(|cx| {
+        crate::dock::apply_action(
+            crate::dock::DockAction::Rate {
+                recording,
+                rating: Some(80),
+            },
+            &player,
+            cx,
+        );
+    });
+    wait_until(cx, "Dock rating 80 persisted on real server", |_| {
+        let confirmed = rt()
+            .block_on(
+                net.client
+                    .call::<PlaybackGet>(&PlaybackGetParams::default()),
+            )
+            .ok()
+            .and_then(|s| s.track)
+            .and_then(|t| t.rating);
+        confirmed == Some(80)
+    });
+    cx.update(|cx| {
+        crate::dock::apply_action(
+            crate::dock::DockAction::Rate {
+                recording,
+                rating: None,
+            },
+            &player,
+            cx,
+        );
+    });
+    wait_until(cx, "Dock rating cleared on real server", |_| {
+        let confirmed = rt()
+            .block_on(
+                net.client
+                    .call::<PlaybackGet>(&PlaybackGetParams::default()),
+            )
+            .ok()
+            .and_then(|s| s.track)
+            .and_then(|t| t.rating);
+        confirmed.is_none()
+    });
+
     drop(net);
     futures::executor::block_on(link.read_with(cx, |link, _| link.stop_started()));
 }

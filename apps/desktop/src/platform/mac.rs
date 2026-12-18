@@ -145,6 +145,7 @@ pub(crate) fn defer_native_quit(
     let stop = stop.clone();
     let replying = std::cell::Cell::new(false);
     let should_terminate = block2::RcBlock::new(move |_: &AnyObject, app: &NSApplication| {
+        super::mac_menu::clear_dock_menu();
         if stop.peek().is_some() {
             return NSApplicationTerminateReply::TerminateNow;
         }
@@ -216,6 +217,59 @@ pub(crate) fn defer_native_quit(
             serde_json::json!({ "selector": "applicationShouldTerminate:" }),
         );
     }
+}
+
+/// Replaces GPUI's `applicationDockMenu:` on `NSApplication`'s delegate so the
+/// Dock menu is built fresh from live state on every right-click without
+/// growing GPUI's `menu_actions` vector or hitting its `autoenablesItems` hook.
+pub(crate) fn install_dock_menu(
+    build: impl Fn() -> Vec<super::MenuItem> + 'static,
+    on_choose: impl Fn(usize) + 'static,
+) {
+    use std::rc::Rc;
+
+    use objc2::MainThreadMarker;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSApplication, NSMenu};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    let Some(delegate) = app.delegate() else {
+        return;
+    };
+    let on_choose: Rc<dyn Fn(usize)> = Rc::new(on_choose);
+    let dock_menu = block2::RcBlock::new(move |_: &AnyObject, _: &NSApplication| -> *mut NSMenu {
+        if quitting() {
+            super::mac_menu::clear_dock_menu();
+            return std::ptr::null_mut();
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return std::ptr::null_mut();
+        };
+        let items = build();
+        super::mac_menu::dock_menu(&items, Rc::clone(&on_choose), mtm)
+    });
+    let object: &AnyObject = (*delegate).as_ref();
+    // SAFETY: GPUI installs its own `NSApplicationDelegate` before calling us.
+    // `applicationDockMenu:` has ABI `NSMenu * (self, _cmd, NSApplication *)`,
+    // returning an unowned menu pointer kept alive on the main thread until the
+    // next call or quit. The runtime retains the block for the method's life;
+    // `class_replaceMethod` replaces GPUI's stub or adds the method if absent.
+    unsafe {
+        let imp =
+            objc2::ffi::imp_implementationWithBlock(block2::RcBlock::as_ptr(&dock_menu).cast());
+        objc2::ffi::class_replaceMethod(
+            std::ptr::from_ref(object.class()).cast_mut(),
+            objc2::sel!(applicationDockMenu:),
+            imp,
+            c"@@:@".as_ptr(),
+        );
+    }
+    // Refresh AppKit's cached optional delegate methods.
+    app.setDelegate(None);
+    app.setDelegate(Some(&delegate));
 }
 
 /// The accent chosen in System Settings › Appearance, read now and again
