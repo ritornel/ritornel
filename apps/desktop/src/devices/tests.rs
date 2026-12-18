@@ -6559,7 +6559,7 @@ fn idle_tab_to_offscreen_rules_select_requests_redraw_and_scrolls_into_view(
         .unwrap_or_else(|| unreachable!("device-purpose"));
     assert!(
         initial.bottom() > body.bottom(),
-        "precondition: Made for starts off-screen at 860x560: body={body:?} select={initial:?}"
+        "precondition: Made for starts off-screen at 860x380: body={body:?} select={initial:?}"
     );
 
     // Step Tab with the app completely idle until autoscroll triggers on the first
@@ -6598,5 +6598,191 @@ fn idle_tab_to_offscreen_rules_select_requests_redraw_and_scrolls_into_view(
         now.bottom() <= body.bottom() && now.top() - gpui::px(24.) >= body.top(),
         "step {step}: Made for and its label must be painted inside device-body right after \
          the Tab that focuses it: body={body:?} select={now:?}"
+    );
+}
+
+#[gpui::test]
+fn idle_tab_forward_and_shift_tab_backward_keep_every_rules_control_in_view(
+    cx: &mut TestAppContext,
+) {
+    let mut dap = folder(1, "Pocket DAP");
+    dap.rules = vec![
+        SyncRule {
+            spec: spec(10, DeviceRole::InOrder, None),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
+    let fake = Fake::with(vec![dap]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // 860x432 matches the shell's content area inside an 860x560 window (560 - 52 - 76).
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(432.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let stops: [(&'static str, f32); 12] = [
+        ("add-rule", 0.),
+        ("rule-row", 0.),
+        ("add-always", 0.),
+        ("add-exclude", 0.),
+        ("review-changes", 0.),
+        ("device-purpose", 24.),
+        ("device-format", 24.),
+        ("device-covers", 24.),
+        ("device-reserve", 24.),
+        ("device-limit", 24.),
+        ("device-full", 24.),
+        ("device-on-change", 24.),
+    ];
+    let initial_last = open
+        .cx
+        .debug_bounds("device-on-change")
+        .unwrap_or_else(|| unreachable!("device-on-change"));
+    assert!(
+        initial_last.bottom() > body.bottom(),
+        "precondition: lower rules controls start off-screen: body={body:?} last={initial_last:?}"
+    );
+
+    let step_idle = |cx: &mut gpui::VisualTestContext, forward: bool| {
+        cx.update(|window, cx| {
+            if forward {
+                window.focus_next(cx);
+            } else {
+                window.focus_prev(cx);
+            }
+            window.refresh();
+        });
+        assert!(cx.refresh().is_ok());
+        if cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            assert!(cx.refresh().is_ok());
+        }
+    };
+
+    // Advance Tab past the fixed device header until focus enters device-body (first stop),
+    // recording header handles so wrap-around past the last body stop is verified directly.
+    let mut header_handles = Vec::new();
+    let mut entered = false;
+    for _ in 0..20 {
+        step_idle(open.cx, true);
+        if open
+            .page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_some())
+        {
+            entered = true;
+            break;
+        }
+        if let Some(handle) = open.cx.update(|window, cx| window.focused(cx)) {
+            header_handles.push(handle);
+        }
+    }
+    assert!(
+        entered,
+        "Tab must enter device-body and reveal its first stop"
+    );
+    assert!(
+        !header_handles.is_empty(),
+        "precondition: device header has tab stops"
+    );
+
+    // Walk forward across every focusable control in Rules with the window idle.
+    let mut visited: Vec<gpui::FocusHandle> = Vec::with_capacity(stops.len());
+    for (idx, &(selector, label_above)) in stops.iter().enumerate() {
+        if idx > 0 {
+            step_idle(open.cx, true);
+        }
+        let focused = open
+            .cx
+            .update(|window, cx| window.focused(cx))
+            .unwrap_or_else(|| unreachable!("forward stop {idx} ({selector}) must have focus"));
+        assert!(
+            !visited.contains(&focused),
+            "forward stop {idx} ({selector}) repeated an earlier FocusHandle"
+        );
+        visited.push(focused);
+        let bounds = open
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| unreachable!("forward stop {idx} ({selector}) missing bounds"));
+        assert!(
+            bounds.top() - gpui::px(label_above) >= body.top() && bounds.bottom() <= body.bottom(),
+            "forward stop {idx} ({selector}) must be inside device-body: \
+             body={body:?} bounds={bounds:?} label_above={label_above}"
+        );
+    }
+    let scrolled_bottom = open.page.read_with(open.cx, |p, _| p.top);
+    assert!(
+        scrolled_bottom > 0.,
+        "tabbing to the bottom of Rules must scroll device-body"
+    );
+    let top_control_scrolled_out = open
+        .cx
+        .debug_bounds("add-rule")
+        .unwrap_or_else(|| unreachable!("add-rule"));
+    assert!(
+        top_control_scrolled_out.top() < body.top(),
+        "precondition: add-rule scrolled above device-body before Shift-Tab pass: \
+         body={body:?} add_rule={top_control_scrolled_out:?}"
+    );
+
+    // One more Tab must wrap back to the first header stop outside device-body,
+    // proving `stops` covered every focusable control on the Rules page.
+    step_idle(open.cx, true);
+    assert!(
+        open.page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_none()),
+        "Tab past last Rules control must leave device-body"
+    );
+    assert_eq!(
+        open.cx.update(|window, cx| window.focused(cx)),
+        header_handles.first().cloned(),
+        "Tab past last Rules control must wrap back to the first header stop"
+    );
+    step_idle(open.cx, false);
+    assert_eq!(
+        open.cx.update(|window, cx| window.focused(cx)),
+        visited.last().cloned(),
+        "Shift-Tab back into device-body must land on the last Rules control"
+    );
+
+    // Now Shift-Tab backwards through every single stop in reverse order with the window idle.
+    for idx in (0..stops.len() - 1).rev() {
+        let (selector, label_above) = stops[idx];
+        step_idle(open.cx, false);
+        let focused = open
+            .cx
+            .update(|window, cx| window.focused(cx))
+            .unwrap_or_else(|| unreachable!("reverse stop {idx} ({selector}) must have focus"));
+        assert_eq!(
+            focused, visited[idx],
+            "reverse stop {idx} ({selector}) must visit exact same FocusHandle"
+        );
+        let bounds = open
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| unreachable!("reverse stop {idx} ({selector}) missing bounds"));
+        assert!(
+            bounds.top() - gpui::px(label_above) >= body.top() && bounds.bottom() <= body.bottom(),
+            "reverse stop {idx} ({selector}) must be inside device-body: \
+             body={body:?} bounds={bounds:?} label_above={label_above}"
+        );
+    }
+    assert!(
+        open.page.read_with(open.cx, |p, _| p.top) < 1.,
+        "Shift-Tab back to add-rule must return device-body to the top"
+    );
+    step_idle(open.cx, false);
+    assert!(
+        open.page
+            .read_with(open.cx, |p, _| p.revealed.borrow().is_none()),
+        "Shift-Tab past first Rules control must leave device-body"
     );
 }

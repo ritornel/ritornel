@@ -232,7 +232,7 @@ impl DevicesPage {
                 label(format!("{}{left}", plural(all, "change")))
                     .debug_selector(|| "changes-count".into())
             });
-            view = view.child(
+            view = view.child(ritornel_ui::reveal_focus(
                 rows::bar()
                     .flex_wrap()
                     .children(chips)
@@ -240,7 +240,7 @@ impl DevicesPage {
                     .child(div().flex_1())
                     .children(skip)
                     .children(groups.filter(|_| !none)),
-            );
+            ));
         }
         if let Some(problem) = &open.rows.problem {
             let message = match open.whose() {
@@ -270,7 +270,7 @@ impl DevicesPage {
             );
         }
         if open.shown == Shown::Kind(SyncActionKind::Conflict) {
-            view = view.child(self.for_all(model, rows, cx));
+            view = view.child(ritornel_ui::reveal_focus(self.for_all(model, rows, cx)));
         }
         view.child(self.rows(model, open, detail, rows, clock, cx))
     }
@@ -389,7 +389,7 @@ impl DevicesPage {
             Some(state) => row.about_with(state),
             None => row.about(why),
         };
-        group_button(
+        ritornel_ui::reveal_focus(group_button(
             row,
             format!("group-{id}"),
             label,
@@ -398,7 +398,7 @@ impl DevicesPage {
                 page.devices
                     .update(cx, |devices, cx| devices.toggle_group(&id, cx));
             }),
-        )
+        ))
         .into_any_element()
     }
 
@@ -501,7 +501,7 @@ impl DevicesPage {
                 cx,
             ));
         }
-        whole.into_any_element()
+        ritornel_ui::reveal_focus(whole).into_any_element()
     }
 }
 

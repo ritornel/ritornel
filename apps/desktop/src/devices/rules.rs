@@ -284,7 +284,7 @@ impl DevicesPage {
         } else {
             "No rules yet. Add a rule, an artist, an album or a track."
         };
-        view = view.child(
+        view = view.child(ritornel_ui::reveal_focus(
             rows::bar()
                 .child(label(said).debug_selector(|| "rules-said".into()))
                 .child(div().flex_1())
@@ -295,7 +295,7 @@ impl DevicesPage {
                     may_change_rules,
                     cx,
                 )),
-        );
+        ));
         if may_change && !may_change_rules {
             view = view.child(
                 rows::line("Rules can’t be changed here until the app is updated.")
@@ -323,7 +323,7 @@ impl DevicesPage {
                 empty.push(self.add_button(role, text, Role::Quiet, may_change_rules, cx));
                 continue;
             }
-            view = view.child(
+            view = view.child(ritornel_ui::reveal_focus(
                 div()
                     .mt(px(14.))
                     .flex()
@@ -339,7 +339,7 @@ impl DevicesPage {
                     .child(label(what))
                     .child(div().flex_1())
                     .child(self.add_button(role, "Add", Role::Secondary, may_change_rules, cx)),
-            );
+            ));
             view = view.children(typing);
             for rule in rows {
                 view = view.child(self.rule_row(open, rule, None, may_change_rules, cx));
@@ -442,11 +442,12 @@ impl DevicesPage {
         place: Option<(usize, usize)>,
         may_change: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> gpui::AnyElement {
         let ShownRule::Read(spec, read) = rule else {
             return numbered(Row::new(words::UNREADABLE_RULE), place)
                 .draw()
-                .debug_selector(|| "rule-unreadable".into());
+                .debug_selector(|| "rule-unreadable".into())
+                .into_any_element();
         };
         let read = *read;
         let id = spec.sync_rule_id;
@@ -493,12 +494,17 @@ impl DevicesPage {
             .size(bytes.unwrap_or_default())
             .end(dots, DOTS);
         let row = numbered(row, place);
-        match cut {
-            Some(cut) => row.about_with(div().truncate().text_color(theme::need_text()).child(cut)),
-            None => row,
-        }
-        .draw()
-        .debug_selector(|| "rule-row".into())
+        ritornel_ui::reveal_focus(
+            match cut {
+                Some(cut) => {
+                    row.about_with(div().truncate().text_color(theme::need_text()).child(cut))
+                }
+                None => row,
+            }
+            .draw()
+            .debug_selector(|| "rule-row".into()),
+        )
+        .into_any_element()
     }
 
     /// What a rule's dots offer.
@@ -675,36 +681,38 @@ impl DevicesPage {
         let none = !found.text.is_empty() && found.hits.is_empty() && found.failed.is_none();
         let rows = found.hits.iter().enumerate().map(|(at, hit)| {
             let kept = hit.clone();
-            div()
-                .id(("found", at))
-                .debug_selector(move || format!("found-{at}"))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(32.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .keyboard_button(hit.name.clone(), theme::focus_ring())
-                .hover(theme::hovered)
-                .active(theme::pressed)
-                .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.5))
-                        .child(hit.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(180.))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(theme::dim())
-                        .child(hit.about.clone()),
-                )
+            ritornel_ui::reveal_focus(
+                div()
+                    .id(("found", at))
+                    .debug_selector(move || format!("found-{at}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .keyboard_button(hit.name.clone(), theme::focus_ring())
+                    .hover(theme::hovered)
+                    .active(theme::pressed)
+                    .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .child(hit.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(theme::dim())
+                            .child(hit.about.clone()),
+                    ),
+            )
         });
         let note = match (&found.failed, none) {
             (Some(why), _) => Some((why.clone(), theme::fail_text())),
@@ -718,7 +726,7 @@ impl DevicesPage {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
+                .child(ritornel_ui::reveal_focus(
                     div()
                         .flex()
                         .items_center()
@@ -728,7 +736,7 @@ impl DevicesPage {
                             icon_button("find-close", "close", "Close search")
                                 .on_click(cx.listener(|page, _, _, cx| page.stop_typing(cx))),
                         ),
-                )
+                ))
                 .children(rows)
                 .children(note.map(|(text, color)| {
                     div()
@@ -955,9 +963,11 @@ impl DevicesPage {
                     .children(made_for.map(|c| field("Made for", c)))
                     .child(field("Format", formats))
                     .child(field("Album art", covers))
-                    .children(
-                        id3.map(|toggle| div().h(px(30.)).flex().items_center().child(toggle)),
-                    ),
+                    .children(id3.map(|toggle| {
+                        ritornel_ui::reveal_focus(
+                            div().h(px(30.)).flex().items_center().child(toggle),
+                        )
+                    })),
             )
             .child(
                 row()
@@ -1105,7 +1115,7 @@ const DOTS: f32 = 28.;
 /// counted once, before anything is cut for room, in line with their sizes.
 /// Beside it, what does not fit, and `review`, the way to what a sync would
 /// now do.
-fn wanted(plan: &SyncPlan, review: Option<Button>) -> Div {
+fn wanted(plan: &SyncPlan, review: Option<Button>) -> impl IntoElement {
     let wanted = &plan.wanted;
     let sub = if wanted.albums > 0 || wanted.tracks == 0 {
         format!(
@@ -1144,12 +1154,14 @@ fn wanted(plan: &SyncPlan, review: Option<Button>) -> Div {
     } else {
         row
     };
-    div()
-        .debug_selector(|| "wanted".into())
-        .mt(px(6.))
-        .border_t_1()
-        .border_color(theme::line())
-        .child(row.draw())
+    ritornel_ui::reveal_focus(
+        div()
+            .debug_selector(|| "wanted".into())
+            .mt(px(6.))
+            .border_t_1()
+            .border_color(theme::line())
+            .child(row.draw()),
+    )
 }
 
 /// Adds a rule after those of its role.

@@ -173,7 +173,7 @@ impl Select {
 
 impl RenderOnce for Select {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.into_div()
+        crate::reveal_focus(self.into_div())
     }
 }
 

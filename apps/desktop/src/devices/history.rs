@@ -102,7 +102,7 @@ impl DevicesPage {
                 .gap_x(px(24.))
                 .gap_y(px(10.))
                 .text_size(px(13.))
-                .child(self.setting_toggle(
+                .child(ritornel_ui::reveal_focus(self.setting_toggle(
                     "read-plays",
                     "Import plays",
                     import,
@@ -115,9 +115,9 @@ impl DevicesPage {
                         )
                     },
                     cx,
-                ))
+                )))
                 .children(detail.capabilities.scrobble.then(|| {
-                    self.setting_toggle(
+                    ritornel_ui::reveal_focus(self.setting_toggle(
                         "scrobble-plays",
                         "Scrobble to Last.fm",
                         scrobble,
@@ -131,7 +131,7 @@ impl DevicesPage {
                             );
                         },
                         cx,
-                    )
+                    ))
                 }))
                 .child(ritornel_ui::reveal_focus(
                     div()
