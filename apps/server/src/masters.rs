@@ -582,10 +582,45 @@ fn range_failed(error: ritornel_client::Error, in_order: bool) -> Failed {
     }
 }
 
+/// Sleeps until `until`, or pends forever when no drain deadline is active.
 async fn drain_deadline(until: Option<tokio::time::Instant>) {
     match until {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Awaits the next chunk (or EOF) from `body`, abandoning early (`None`) when
+/// the prioritized waiter needs bytes outside `at..end` and either more than
+/// one search block remains or `DRAIN_WAIT` elapses before the drain finishes.
+async fn next_range_chunk(
+    master: &Master,
+    body: &mut ritornel_client::Ranged,
+    in_order: bool,
+    at: u64,
+    end: u64,
+    drain_max: u64,
+    drain_until: &mut Option<tokio::time::Instant>,
+) -> Option<Result<Option<axum::body::Bytes>, ritornel_client::Error>> {
+    loop {
+        let wanted_elsewhere = !in_order && master.arriving.is_wanted_elsewhere(at, end);
+        if wanted_elsewhere && end.saturating_sub(at) > drain_max {
+            return None;
+        }
+        if wanted_elsewhere {
+            drain_until.get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_WAIT);
+        }
+        tokio::select! {
+            chunk = body.chunk() => return Some(chunk),
+            // A reader began waiting, or a newer waiter left and exposed an older one.
+            () = master.arriving.wanted(), if !in_order && drain_until.is_none() => continue,
+            () = drain_deadline(*drain_until) => {
+                if master.arriving.is_wanted_elsewhere(at, end) {
+                    return None;
+                }
+                *drain_until = None;
+            }
+        }
     }
 }
 
@@ -616,29 +651,17 @@ async fn write_range(
     if let Err(error) = written {
         return (0, Err(Failed::Refused(error.to_string())));
     }
+    // Drain up to one search block to keep the connection reusable across seek
+    // probes, bounded by `DRAIN_WAIT` if a reader waits elsewhere.
     let drain_max = master.arriving.block_bytes();
     let mut drain_until = None;
     let mut arrived_bytes = 0u64;
     let mut pending_final = None;
     while at < end {
-        let wanted_elsewhere = !in_order && master.arriving.is_wanted_elsewhere(at, end);
-        if wanted_elsewhere && end - at > drain_max {
+        let Some(chunk) =
+            next_range_chunk(master, body, in_order, at, end, drain_max, &mut drain_until).await
+        else {
             return (arrived_bytes, Ok(false));
-        }
-        if wanted_elsewhere {
-            drain_until.get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_WAIT);
-        }
-        let chunk = tokio::select! {
-            chunk = body.chunk() => chunk,
-            // A reader has begun to wait, perhaps for something else.
-            () = master.arriving.wanted(), if !in_order && drain_until.is_none() => continue,
-            () = drain_deadline(drain_until) => {
-                if master.arriving.is_wanted_elsewhere(at, end) {
-                    return (arrived_bytes, Ok(false));
-                }
-                drain_until = None;
-                continue;
-            }
         };
         let chunk = match chunk {
             Ok(Some(chunk)) => chunk,
@@ -665,37 +688,35 @@ async fn write_range(
         at = to;
     }
     // Confirm the response body ended cleanly before marking the final bytes
-    // arrived or returning the connection to the keep-alive pool.
+    // arrived or returning the connection to the keep-alive pool. Abandoning
+    // here drops `pending_final` so those bytes are fetched again cleanly.
     let eof_start = pending_final.as_ref().map_or(at, |range| range.start);
-    loop {
-        if !in_order && master.arriving.is_wanted_elsewhere(eof_start, end) {
-            drain_until.get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_WAIT);
+    let Some(eof) = next_range_chunk(
+        master,
+        body,
+        in_order,
+        eof_start,
+        end,
+        drain_max,
+        &mut drain_until,
+    )
+    .await
+    else {
+        return (arrived_bytes, Ok(false));
+    };
+    match eof {
+        Ok(None) => {
+            if let Some(final_range) = pending_final {
+                arrived_bytes += final_range.end - final_range.start;
+                master.arriving.arrived(final_range);
+            }
+            (arrived_bytes, Ok(true))
         }
-        let eof = tokio::select! {
-            chunk = body.chunk() => chunk,
-            () = master.arriving.wanted(), if !in_order && drain_until.is_none() => continue,
-            () = drain_deadline(drain_until) => {
-                if master.arriving.is_wanted_elsewhere(eof_start, end) {
-                    return (arrived_bytes, Ok(false));
-                }
-                drain_until = None;
-                continue;
-            }
-        };
-        match eof {
-            Ok(None) => {
-                if let Some(final_range) = pending_final {
-                    arrived_bytes += final_range.end - final_range.start;
-                    master.arriving.arrived(final_range);
-                }
-                return (arrived_bytes, Ok(true));
-            }
-            Ok(Some(_)) => {
-                let why = "the hub sent more of a master than it was asked for".to_owned();
-                return (arrived_bytes, Err(Failed::Refused(why)));
-            }
-            Err(error) => return (arrived_bytes, Err(range_failed(error, in_order))),
+        Ok(Some(_)) => {
+            let why = "the hub sent more of a master than it was asked for".to_owned();
+            (arrived_bytes, Err(Failed::Refused(why)))
         }
+        Err(error) => (arrived_bytes, Err(range_failed(error, in_order))),
     }
 }
 
@@ -1323,5 +1344,151 @@ mod tests {
         assert!(matches!(result, Ok(false)));
         assert!(elapsed >= DRAIN_WAIT, "elapsed={elapsed:?}");
         assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_range_abandons_after_cancelling_newer_waiter_including_eof() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+        let first_chunk = 16 * 1024usize;
+        let data_bytes = 64 * 16_000u32;
+        let total = 44 + u64::from(data_bytes);
+
+        for stall_at_eof in [false, true] {
+            let scratch = Scratch::new();
+            let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
+            let head_bytes = wav_head_chunk(first_chunk, data_bytes);
+            writer.write_all(&head_bytes).unwrap();
+            arriving.arrived(0..first_chunk as u64);
+            // Mark the tail arrived so Symphonia's ID3v1 probe finishes and
+            // each reader blocks at its actual seek target.
+            arriving.arrived(total - 1024..total);
+
+            // Older waiter at 40 s (~640 KiB), distant from the range below.
+            let keep_older = Arc::new(AtomicBool::new(true));
+            let older_flag = Arc::clone(&keep_older);
+            let older_arriving = Arc::clone(&arriving);
+            let older = std::thread::spawn(move || {
+                ritornel_playback::ready(
+                    Path::new("older.wav"),
+                    &older_arriving,
+                    (40_000, 100),
+                    move || older_flag.load(Ordering::SeqCst),
+                )
+            });
+            let end = first_chunk as u64 + arriving.block_bytes();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !arriving.is_wanted_elsewhere(first_chunk as u64, end) {
+                assert!(Instant::now() < deadline, "older waiter never registered");
+                // sleep: wait for older background reader thread to register.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Newer waiter at 1 s (~16 KiB), inside the range `first_chunk..end`,
+            // temporarily masking the older distant waiter.
+            let keep_newer = Arc::new(AtomicBool::new(true));
+            let newer_flag = Arc::clone(&keep_newer);
+            let newer_arriving = Arc::clone(&arriving);
+            let newer = std::thread::spawn(move || {
+                ritornel_playback::ready(
+                    Path::new("newer.wav"),
+                    &newer_arriving,
+                    (1_000, 100),
+                    move || newer_flag.load(Ordering::SeqCst),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while arriving.is_wanted_elsewhere(first_chunk as u64, end) {
+                assert!(Instant::now() < deadline, "newer waiter never masked older");
+                // sleep: wait for newer background reader thread to register.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Drain any pending Notify permit so cancellation must wake `write_range`.
+            let _ = tokio::time::timeout(Duration::from_millis(1), arriving.wanted()).await;
+
+            let range_len = if stall_at_eof {
+                4u64
+            } else {
+                arriving.block_bytes()
+            };
+            let range_end = first_chunk as u64 + range_len;
+            let start = tokio::time::Instant::now();
+            let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = async move {
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(theirs.read_u8().await.unwrap());
+                }
+                let head = if stall_at_eof {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         content-range: bytes {first_chunk}-{}/{total}\r\n\
+                         transfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n",
+                        range_end - 1
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         content-range: bytes {first_chunk}-{}/{total}\r\n\
+                         content-length: {range_len}\r\n\r\n",
+                        range_end - 1
+                    )
+                };
+                theirs.write_all(head.as_bytes()).await.unwrap();
+                theirs.flush().await.unwrap();
+                let _ = stalled_tx.send(());
+                let _ = done_rx.await;
+            };
+            let cancel_newer = async {
+                let _ = stalled_rx.await;
+                // Let `write_range` park inside `select!` before cancelling the newer waiter.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                keep_newer.store(false, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !arriving.is_wanted_elsewhere(first_chunk as u64, range_end) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "older waiter never regained priority"
+                    );
+                    // sleep: wait for cancelled reader thread to exit `read_at`.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let client = async {
+                let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                    .await
+                    .unwrap();
+                let mut ranged = conn
+                    .get_range(
+                        "/v1/audio",
+                        &ritornel_client::Credential::new("test"),
+                        first_chunk as u64..range_end,
+                    )
+                    .await
+                    .unwrap();
+                let outcome = write_range(&master, &mut ranged, &mut writer).await;
+                let _ = done_tx.send(());
+                outcome
+            };
+            let ((bytes, result), (), ()) = tokio::join!(client, server, cancel_newer);
+            let elapsed = start.elapsed();
+
+            keep_older.store(false, Ordering::SeqCst);
+            arriving.cut_off("done".to_owned());
+            let _ = newer.join();
+            let _ = older.join();
+
+            assert_eq!(bytes, 0, "stall_at_eof={stall_at_eof}");
+            assert!(matches!(result, Ok(false)), "stall_at_eof={stall_at_eof}");
+            assert!(elapsed >= DRAIN_WAIT, "elapsed={elapsed:?}");
+            assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
+        }
     }
 }

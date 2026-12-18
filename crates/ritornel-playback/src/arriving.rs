@@ -52,6 +52,7 @@ pub struct Arriving {
     asked: Notify,
 }
 
+/// One blocked reader's offset and the byte position that unblocks it.
 #[derive(Debug, Clone, Copy)]
 struct Waiter {
     at: u64,
@@ -160,8 +161,7 @@ impl Arriving {
         self.len
     }
 
-    /// The size of one search block (the largest range remainder worth
-    /// draining to reuse a keep-alive connection).
+    /// The byte length of one search block.
     pub fn block_bytes(&self) -> u64 {
         self.block
     }
@@ -312,6 +312,9 @@ impl Arriving {
             if let Some(gave_up) = gives_up {
                 if let Some(reader) = reader {
                     state.waiting.remove(&reader);
+                    if !state.waiting.is_empty() {
+                        self.asked.notify_one();
+                    }
                 }
                 wait.note(gave_up);
                 return Err(Error::new(ErrorKind::WouldBlock, "the bytes are not here"));
@@ -334,6 +337,9 @@ impl Arriving {
         };
         if let Some(reader) = reader {
             state.waiting.remove(&reader);
+            if !state.waiting.is_empty() {
+                self.asked.notify_one();
+            }
             wait.goes_on();
         }
         let room = usize::try_from(end - at).unwrap_or(usize::MAX);
