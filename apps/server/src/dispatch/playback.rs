@@ -941,13 +941,13 @@ impl Core {
     /// meanwhile. Its queue stays.
     pub(super) fn leave_library<T>(
         &self,
-        stores: &Stores,
+        server: &ServerStore,
         library: Id,
         unlink: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let (_disposing, mut guard) = self.lock_own_if_present()?;
         self.stop_player(
-            stores,
+            server,
             guard.as_deref_mut().and_then(Option::as_mut),
             Some(library),
         )?;
@@ -960,7 +960,7 @@ impl Core {
     /// touched for a link that is refused.
     pub(super) fn take_library(
         &self,
-        stores: &Stores,
+        server: &ServerStore,
         link: impl FnOnce() -> Result<bool, RpcError>,
         follow: impl FnOnce(),
     ) -> Result<bool, RpcError> {
@@ -970,7 +970,7 @@ impl Core {
         }
         // The link is made, whatever becomes of this.
         if let Err(e) =
-            self.stop_player(stores, guard.as_deref_mut().and_then(Option::as_mut), None)
+            self.stop_player(server, guard.as_deref_mut().and_then(Option::as_mut), None)
         {
             error!(error = %e.message, "the player could not be stopped as its library changed");
         }
@@ -983,14 +983,12 @@ impl Core {
     /// What it came to is said even should that fail.
     fn stop_player(
         &self,
-        stores: &Stores,
+        server: &ServerStore,
         player: Option<&mut Player>,
         library: Option<Id>,
     ) -> Result<(), RpcError> {
         if let Some(player) = player {
-            let left = settled(player, |player| {
-                player.leave_library(&stores.server, library)
-            });
+            let left = settled(player, |player| player.leave_library(server, library));
             self.note_sounding(&self.own, player);
             self.refresh_live(&self.own, player);
             let (left, events) = match left {
@@ -1001,7 +999,7 @@ impl Core {
             left?;
         } else if library.is_some() || self.own.player.is_poisoned() || self.own.open.is_poisoned()
         {
-            ritornel_playback::clear_listener(&stores.server, self.server_id).map_err(refused)?;
+            ritornel_playback::clear_listener(server, self.server_id).map_err(refused)?;
         }
         Ok(())
     }
@@ -2167,7 +2165,7 @@ mod tests {
         let (absent, _scratch) = crate::testing::core();
         absent
             .with_stores(|s| {
-                absent.leave_library(s, Id::from_bytes([1; 16]), || Ok(()))?;
+                absent.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(()))?;
                 let sessions: i64 = s
                     .server
                     .read(|db| {
@@ -2252,7 +2250,7 @@ mod tests {
         core.dispose_poisoned_slot(&core.own);
         assert!(!core.has_player());
 
-        core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
+        core.with_stores(|s| core.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(())))
             .unwrap()
             .unwrap();
         let (remaining_listener, remaining_entry, remaining_pos): (
@@ -2442,7 +2440,7 @@ mod tests {
         .unwrap();
 
         let _ = core.shutdown_player();
-        core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
+        core.with_stores(|s| core.leave_library(s.server(), Id::from_bytes([1; 16]), || Ok(())))
             .unwrap()
             .unwrap();
         let row: (Option<Vec<u8>>, i64, Option<Vec<u8>>) = core

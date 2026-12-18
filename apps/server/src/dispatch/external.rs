@@ -1890,13 +1890,17 @@ mod tests {
                 "disposed local player must serve an empty feed for reconnect"
             );
             assert!(
-                core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
-                    .unwrap()
-                    .is_ok(),
+                core.with_stores(|s| core.leave_library(
+                    s.server(),
+                    Id::from_bytes([1; 16]),
+                    || Ok(())
+                ))
+                .unwrap()
+                .is_ok(),
                 "leave_library must succeed after local player disposal"
             );
             assert!(
-                core.with_stores(|s| core.take_library(s, || Ok(true), || {}))
+                core.with_stores(|s| core.take_library(s.server(), || Ok(true), || {}))
                     .unwrap()
                     .unwrap(),
                 "take_library must succeed after local player disposal"
