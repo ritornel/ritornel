@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Bounds, Context, Global, Pixels, Point, SharedString, Window};
+use gpui::{App, Bounds, Context, Global, Pixels, Point, Window};
 use ritornel_contract::{AlbumRef, Credit, Id, PlayContext, PlaySource, QueuePlace, TrackSummary};
 
 use crate::platform::MenuItem;
@@ -360,30 +360,6 @@ pub(crate) fn select(
         min_width: f32::from(bounds.size.width),
     };
     present_menu(key.into(), items, runs, at, window, cx);
-}
-
-/// A `Select` wired to one `id` for its open state (`aria_expanded`), disabled
-/// state, and lazy bounds-anchored menu. `prepare` may scroll the control into
-/// view and return its adjusted window bounds before opening.
-pub(crate) fn select_button<V: 'static>(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    width: f32,
-    enabled: bool,
-    prepare: fn(&mut V, Bounds<Pixels>, &mut Context<V>) -> Bounds<Pixels>,
-    build: impl Fn(&mut V, &mut Context<V>) -> Vec<Option<Entry>> + 'static,
-    cx: &Context<V>,
-) -> crate::controls::Select {
-    crate::controls::Select::new(id, label, width)
-        .expanded(is_open(id, cx))
-        .disabled(!enabled)
-        .on_open(
-            cx.listener(move |view, bounds: &Bounds<Pixels>, window, cx| {
-                let bounds = prepare(view, *bounds, cx);
-                let entries = build(view, cx);
-                select(id, entries, bounds, window, cx);
-            }),
-        )
 }
 
 fn present_menu(

@@ -12,7 +12,6 @@ use super::model::{Devices, Open};
 use super::rows::{self, Row};
 use super::{DevicesPage, label, setting_entries, words};
 use crate::marks::said;
-use crate::menu;
 use crate::settings::words::Clock;
 use crate::theme::{self, Status};
 use crate::words::plural;
@@ -140,12 +139,11 @@ impl DevicesPage {
                         .items_center()
                         .gap(px(10.))
                         .child(label("Remind to connect"))
-                        .child(menu::select_button(
+                        .child(self.select_button(
                             "device-remind",
                             remind(remind_after),
                             138.,
                             may_change,
-                            Self::reveal_select,
                             move |page, _| {
                                 setting_entries(
                                     &page.devices,

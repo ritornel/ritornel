@@ -20,7 +20,6 @@ use super::{DevicesPage, label, words};
 use crate::button::{Button, Role};
 use crate::controls::Select;
 use crate::marks::said;
-use crate::menu;
 use crate::settings::words::{Clock, when};
 use crate::theme::{self, Status};
 use crate::words::{plural, thousands};
@@ -411,12 +410,11 @@ impl DevicesPage {
         on_pick: fn(&mut Devices, DeviceGroupBy, &mut Context<Devices>),
         cx: &Context<Self>,
     ) -> Select {
-        menu::select_button(
+        self.select_button(
             id,
             words::group_by(by),
             116.,
             true,
-            Self::reveal_select,
             move |page, _| {
                 super::setting_entries(
                     &page.devices,

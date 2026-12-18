@@ -6461,13 +6461,17 @@ fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
     assert_eq!(open.page.read_with(open.cx, |p, _| p.top), 0.);
 
     // Step Tab through the page until focus reaches the lower Format and storage row;
-    // autoscroll_on_focus must bring the focused select and its label into device-body.
+    // autoscroll_on_focus schedules the scroll on the next frame and brings the select
+    // and its label cleanly inside device-body.
     for _ in 0..24 {
         open.cx.update(|window, cx| {
             window.focus_next(cx);
             window.refresh();
         });
-        open.settle();
+        assert!(open.cx.refresh().is_ok());
+        if open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            assert!(open.cx.refresh().is_ok());
+        }
         if open.page.read_with(open.cx, |p, _| p.top) > 0. {
             break;
         }
@@ -6478,8 +6482,8 @@ fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
         "tabbing to off-screen rules fields must scroll device-body"
     );
 
-    // Even if scrolled manually back to top, reveal_select scrolls the select and its
-    // label back into device-body and shifts the menu anchor bounds to match.
+    // Even if scrolled manually back to top, reveal_and_open scrolls the select and its
+    // label back into device-body and delivers the freshly painted post-scroll bounds.
     open.page.update(open.cx, |page, cx| {
         page.top = 0.;
         cx.notify();
@@ -6490,10 +6494,36 @@ fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
         .debug_bounds("device-full")
         .unwrap_or_else(|| unreachable!("device-full"));
     assert!(offscreen.bottom() > body.bottom());
-    let adjusted = open
-        .page
-        .update(open.cx, |page, cx| page.reveal_select(offscreen, cx));
-    open.settle();
+    let opened_at = std::rc::Rc::new(std::cell::Cell::new(None));
+    let capture = std::rc::Rc::clone(&opened_at);
+    let page_entity = open.page.clone();
+    open.cx.update(|window, cx| {
+        page_entity.update(cx, |page, cx| {
+            page.reveal_and_open(
+                "device-full",
+                offscreen,
+                window,
+                cx,
+                move |_, fresh, _, _| capture.set(Some(fresh)),
+            );
+        });
+    });
+    // Frame N+1 paints the scrolled body and updates the tracked bounds cell;
+    // Frame N+2 delivers those freshly painted post-scroll bounds to the menu opener.
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    assert!(open.cx.refresh().is_ok());
+    assert!(open.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    let adjusted = opened_at
+        .get()
+        .unwrap_or_else(|| unreachable!("reveal_and_open must deliver post-scroll bounds"));
+    let painted = open
+        .cx
+        .debug_bounds("device-full")
+        .unwrap_or_else(|| unreachable!("device-full"));
+    assert_eq!(
+        adjusted, painted,
+        "menu anchor must use the real post-scroll painted bounds"
+    );
     assert!(
         adjusted.bottom() <= body.bottom(),
         "adjusted menu anchor must sit inside device-body: body={body:?} adjusted={adjusted:?}"
@@ -6502,5 +6532,71 @@ fn tabbing_to_offscreen_devices_rule_select_scrolls_field_and_label_into_view(
         adjusted.top() - gpui::px(24.) >= body.top(),
         "field label above select must stay inside device-body: \
          body={body:?} adjusted={adjusted:?}"
+    );
+}
+
+#[gpui::test]
+fn idle_tab_to_offscreen_rules_select_requests_redraw_and_scrolls_into_view(
+    cx: &mut TestAppContext,
+) {
+    let fake = Fake::with(vec![folder(1, "Pocket DAP"), folder(2, "Other Folder")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx.simulate_window_resize(
+        open.cx.window_handle(),
+        gpui::size(gpui::px(860.), gpui::px(380.)),
+    );
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.settle();
+
+    let body = open
+        .cx
+        .debug_bounds("device-body")
+        .unwrap_or_else(|| unreachable!("device-body"));
+    let initial = open
+        .cx
+        .debug_bounds("device-purpose")
+        .unwrap_or_else(|| unreachable!("device-purpose"));
+    assert!(
+        initial.bottom() > body.bottom(),
+        "precondition: Made for starts off-screen at 860x560: body={body:?} select={initial:?}"
+    );
+
+    // Step Tab with the app completely idle until autoscroll triggers on the first
+    // off-screen Rules select ("Made for"). Do NOT press another Tab or fake a playback
+    // frame afterwards: the single Tab that focuses Made for must itself schedule a
+    // redraw so Made for and its label actually appear inside device-body.
+    let mut triggered_step = None;
+    for step in 1..=24 {
+        open.cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.refresh();
+        });
+        assert!(open.cx.refresh().is_ok());
+        let scheduled = open.cx.update(|window, cx| window.simulate_next_frame(cx));
+        let top_before_next = open.page.read_with(open.cx, |p, _| p.top);
+        if scheduled > 0 {
+            assert!(open.cx.refresh().is_ok());
+        }
+        let top_after = open.page.read_with(open.cx, |p, _| p.top);
+        if top_before_next > 0. || top_after > 0. {
+            triggered_step = Some((step, scheduled));
+            break;
+        }
+    }
+    let (step, scheduled) =
+        triggered_step.unwrap_or_else(|| unreachable!("Tab never reached off-screen Rules select"));
+    assert!(
+        scheduled > 0,
+        "step {step}: autoscroll during prepaint must request a follow-up frame when idle"
+    );
+    let now = open
+        .cx
+        .debug_bounds("device-purpose")
+        .unwrap_or_else(|| unreachable!("device-purpose"));
+    assert!(
+        now.bottom() <= body.bottom() && now.top() - gpui::px(24.) >= body.top(),
+        "step {step}: Made for and its label must be painted inside device-body right after \
+         the Tab that focuses it: body={body:?} select={now:?}"
     );
 }

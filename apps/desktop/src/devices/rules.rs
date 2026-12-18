@@ -781,11 +781,17 @@ impl DevicesPage {
             },
             244.,
         )
+        .track_bounds(self.select_bounds("device-format"))
         .expanded(menu::is_open("device-format", cx))
         .disabled(!may_change)
         .on_open(cx.listener(|page, bounds: &Bounds<Pixels>, window, cx| {
-            let bounds = page.reveal_select(*bounds, cx);
-            page.open_formats(bounds, window, cx);
+            page.reveal_and_open(
+                "device-format",
+                *bounds,
+                window,
+                cx,
+                |page, fresh, window, cx| page.open_formats(fresh, window, cx),
+            );
         }));
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
@@ -793,12 +799,11 @@ impl DevicesPage {
             sizes.push(cover);
         }
         let embedded_art = detail.capabilities.embedded_cover;
-        let covers = menu::select_button(
+        let covers = self.select_button(
             "device-covers",
             words::cover(cover, embedded_art),
             172.,
             may_change,
-            Self::reveal_select,
             move |page, _| {
                 setting_entries(
                     &page.devices,
@@ -817,12 +822,11 @@ impl DevicesPage {
             },
             cx,
         );
-        let fulls = menu::select_button(
+        let fulls = self.select_button(
             "device-full",
             words::when_full(full),
             146.,
             may_change,
-            Self::reveal_select,
             move |page, _| {
                 setting_entries(
                     &page.devices,
@@ -855,12 +859,11 @@ impl DevicesPage {
         });
         // A folder that is always here is synced as the library changes.
         let on_change = settings.on_library_change.map(|now| {
-            menu::select_button(
+            self.select_button(
                 "device-on-change",
                 words::on_library_change(now),
                 112.,
                 may_change,
-                Self::reveal_select,
                 move |page, _| {
                     setting_entries(
                         &page.devices,
@@ -883,12 +886,11 @@ impl DevicesPage {
         // What a folder is made for sets its format and covers to begin
         // with, so it is chosen beside them.
         let made_for = (detail.device.kind == DeviceKind::Folder).then(|| {
-            menu::select_button(
+            self.select_button(
                 "device-purpose",
                 purpose.map_or("Nothing in particular", words::purpose),
                 if purpose.is_some() { 138. } else { 190. },
                 may_change,
-                Self::reveal_select,
                 move |page, _| {
                     let mut entries = vec![
                         super::menu_note("Also sets format and album art"),
@@ -995,12 +997,11 @@ impl DevicesPage {
         } else {
             "device-limit"
         };
-        div().child(menu::select_button(
+        div().child(self.select_button(
             id,
             said(now),
             142.,
             may_change,
-            Self::reveal_select,
             move |page, cx| {
                 let mut entries = setting_entries(
                     &page.devices,

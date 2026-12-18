@@ -56,6 +56,7 @@ pub struct Select {
     width: f32,
     expanded: bool,
     disabled: bool,
+    bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     on_open: Option<SelectHandler>,
 }
 
@@ -79,8 +80,16 @@ impl Select {
             width,
             expanded: false,
             disabled: false,
+            bounds: None,
             on_open: None,
         }
+    }
+
+    /// Shares a bounds cell updated on every paint so callers can read freshly
+    /// painted window bounds after scrolling the control into view.
+    pub fn track_bounds(mut self, cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> Self {
+        self.bounds = Some(cell);
+        self
     }
 
     /// Whether this select's menu is currently open (`aria_expanded`).
@@ -110,7 +119,7 @@ impl Select {
     /// focus handle (such as the UI gallery).
     pub fn into_div(self) -> Stateful<gpui::Div> {
         let debug_id = self.id.clone();
-        let bounds = Rc::new(Cell::new(None));
+        let bounds = self.bounds.unwrap_or_else(|| Rc::new(Cell::new(None)));
         let mut control = div()
             .id(self.id)
             .debug_selector(move || debug_id.to_string())
