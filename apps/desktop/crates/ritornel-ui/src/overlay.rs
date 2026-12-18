@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, FocusHandle, Global, InteractiveElement, IntoElement,
-    MouseDownEvent, ParentElement, Pixels, Point, Styled, Window, WindowId, anchored, canvas,
-    deferred, div, point, px,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Styled, Window, WindowId, anchored,
+    canvas, deferred, div, point, px,
 };
 
 /// Minimum inset from any window edge when clamping anchored overlays.
@@ -265,7 +265,11 @@ pub fn popover(
     let card_box = div()
         .id((id, 1usize))
         .occlude()
-        .on_any_mouse_down(|_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation())
+        .on_any_mouse_down(|event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            if !matches!(event.button, MouseButton::Navigate(_)) {
+                cx.stop_propagation();
+            }
+        })
         .child(card);
     let positioned = match anchor {
         OverlayAnchor::Bounds {
@@ -299,9 +303,11 @@ pub fn popover(
                         .w(viewport.width)
                         .h(viewport.height)
                         .occlude()
-                        .on_any_mouse_down(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss(window, cx);
+                        .on_any_mouse_down(move |event, window, cx| {
+                            if !matches!(event.button, MouseButton::Navigate(_)) {
+                                cx.stop_propagation();
+                                on_dismiss(window, cx);
+                            }
                         })
                         .child(positioned),
                 )
@@ -324,8 +330,8 @@ pub fn capture_bounds(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElemen
 #[cfg(test)]
 mod tests {
     use gpui::{
-        Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PlatformInput,
-        Render, StatefulInteractiveElement, TestAppContext, VisualContext, size,
+        Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, PlatformInput, Render,
+        StatefulInteractiveElement, TestAppContext, VisualContext, size,
     };
 
     use super::*;
