@@ -2768,3 +2768,149 @@ fn write_scope_for_counter_changes() {
         });
     }
 }
+
+#[test]
+fn cut_off_replace_before_first_enable_does_not_double_count_carried_plays() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    // Add track A while play reading is off and no endpoint exists, then cut
+    // off a replace after writing B with carried counters (3, 8), leaving both
+    // A and B live (`old_remains = true`).
+    let key_a = ObjectKey::Persistent(0x3100_0001).to_storage();
+    let key_b = ObjectKey::Persistent(0x3100_0002).to_storage();
+    let obj_a = at.sync_add(1, true, 0x3100_0001, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0002, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    // Enable play reading for the first time and read both live copies.
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let first = at.ingest(&[
+        CounterEntry {
+            object_key: key_a.clone(),
+            play_count: 3,
+            rating: TEST_HEART_RATING,
+        },
+        CounterEntry {
+            object_key: key_b.clone(),
+            play_count: 3,
+            rating: TEST_HEART_RATING,
+        },
+    ]);
+    assert_eq!(first.plays, 3, "carried history must not be counted twice");
+    assert_eq!(first.loves, 1, "carried heart must not be written twice");
+
+    // Subsequent plays on the new copy after its initial baseline still count.
+    at.clock.set(T0 + 3 * HOUR);
+    let next = at.ingest(&[
+        CounterEntry {
+            object_key: key_a,
+            play_count: 3,
+            rating: TEST_HEART_RATING,
+        },
+        CounterEntry {
+            object_key: key_b,
+            play_count: 4,
+            rating: TEST_HEART_RATING,
+        },
+    ]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn cut_off_replace_retagged_before_first_enable_does_not_double_count() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    // Cut off A -> B (`old_remains`), then retag B -> B' before first enable.
+    let key_a = ObjectKey::Persistent(0x3100_0011).to_storage();
+    let key_b = ObjectKey::Persistent(0x3100_0012).to_storage();
+    let obj_a = at.sync_add(1, true, 0x3100_0011, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    let obj_b = at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0012, [0xbb; 32]),
+        Some((4, TEST_HEART_RATING)),
+        true,
+    );
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_retag(3, obj_b, 0x3100_0012, [0xcc; 32]);
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let first = at.ingest(&[
+        CounterEntry {
+            object_key: key_a,
+            play_count: 4,
+            rating: TEST_HEART_RATING,
+        },
+        CounterEntry {
+            object_key: key_b.clone(),
+            play_count: 5,
+            rating: TEST_HEART_RATING,
+        },
+    ]);
+    assert_eq!(first.plays, 4);
+    assert_eq!(first.loves, 1);
+
+    at.clock.set(T0 + 4 * HOUR);
+    let next = at.ingest(&[CounterEntry {
+        object_key: key_b,
+        play_count: 6,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!(next.plays, 1);
+    assert_eq!(next.loves, 0);
+}
+
+#[test]
+fn cut_off_replace_whose_old_copy_ended_before_first_enable_counts_from_zero() {
+    let at = rig();
+    at.set_read_plays(false);
+
+    let key_b = ObjectKey::Persistent(0x3100_0022).to_storage();
+    let obj_a = at.sync_add(1, true, 0x3100_0021, [0xaa; 32]);
+    at.clock.set(T0 + HOUR);
+    at.sync_replace_settled(
+        2,
+        obj_a,
+        at.first(),
+        (0x3100_0022, [0xbb; 32]),
+        Some((3, TEST_HEART_RATING)),
+        true,
+    );
+    // Old copy is closed as missing before play reading is ever enabled:
+    // B has no live predecessor, so B counts its carried history from zero.
+    at.library
+        .sync_close(
+            at.target,
+            vec![crate::sync::Closing {
+                object: obj_a,
+                reason: crate::sync::EndReason::Missing,
+            }],
+        )
+        .unwrap();
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let first = at.ingest(&[CounterEntry {
+        object_key: key_b,
+        play_count: 3,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!(first.plays, 3);
+    assert_eq!(first.loves, 1);
+}

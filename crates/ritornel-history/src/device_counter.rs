@@ -311,6 +311,37 @@ fn previous_snapshot(
         .map_err(Error::from)
 }
 
+/// Whether `live_object_id`'s replacement chain within `epoch_id` reaches a
+/// predecessor that is still live (`ended_at_ms IS NULL`), as after a replace
+/// cut off before its old copy was deleted (`old_remains`), including across
+/// any intervening retags or replaces whose intermediate rows ended as
+/// `'replaced'`.
+fn has_live_predecessor(
+    connection: &Connection,
+    epoch_id: i64,
+    live_object_id: i64,
+) -> Result<bool, Error> {
+    connection
+        .prepare_cached(
+            "WITH RECURSIVE chain(id) AS (
+               SELECT ?2
+               UNION ALL
+               SELECT prev.id FROM device_object cur
+               JOIN chain c ON cur.id = c.id
+               JOIN device_object prev ON prev.id = cur.replaces_object_id
+               WHERE prev.epoch_id = ?1 AND prev.end_reason = 'replaced' AND prev.id < cur.id
+             )
+             SELECT EXISTS (
+               SELECT 1 FROM chain c
+               JOIN device_object cur ON cur.id = c.id
+               JOIN device_object prev ON prev.id = cur.replaces_object_id
+               WHERE prev.epoch_id = ?1 AND prev.ended_at_ms IS NULL AND prev.id < cur.id
+             )",
+        )?
+        .query_row((epoch_id, live_object_id), |row| row.get(0))
+        .map_err(Error::from)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LiveObject {
     id: i64,
@@ -532,19 +563,33 @@ impl ToIngest {
         };
         let mut changed = Vec::new();
         for (object_key, play_count, rating, live) in live_entries {
-            let previous =
+            let stored =
                 previous_snapshot(connection, endpoint, live.epoch_id, object_key, live.id)?;
-            let unchanged =
-                previous.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
-            if !unchanged {
-                changed.push(ChangedEntry {
-                    object_key,
-                    play_count,
-                    rating,
-                    previous,
-                    live,
-                });
+            if stored.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating) {
+                continue;
             }
+            let previous = match stored {
+                Some(prev) => Some(prev),
+                None if has_live_predecessor(connection, live.epoch_id, live.id)? => {
+                    // Conservative baseline: while a replaced predecessor is
+                    // still live, record this copy's current counters without
+                    // emitting plays or heart transitions so carried history is
+                    // never counted twice.
+                    Some(PreviousSnapshot {
+                        play_count,
+                        rating,
+                        at_ms: self.read_at_ms,
+                    })
+                }
+                None => None,
+            };
+            changed.push(ChangedEntry {
+                object_key,
+                play_count,
+                rating,
+                previous,
+                live,
+            });
         }
         Ok(Observed {
             endpoint: Some(endpoint),
