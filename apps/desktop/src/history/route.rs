@@ -2,8 +2,9 @@
 //! for History navigation.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
-use ritornel_contract::{HistoryPlay, Play};
+use ritornel_contract::{HistoryPlay, Play, PlayId};
 
 use super::flow::{FULL_MONTHS, SHORT_MONTHS};
 
@@ -117,11 +118,23 @@ impl HistoryPeriod {
     }
 }
 
+/// Which screen is shown within the active History period.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HistoryScreen {
+    /// Standard period view (Lifetime, Year, Month, or Day).
+    #[default]
+    Period,
+    /// Single play opened in its surrounding chronological timeline.
+    PlayContext { play_id: PlayId },
+}
+
 /// One navigable visit inside History, kept on Shell's Back/Forward stack.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HistoryVisit {
     /// Active time period (Lifetime, Year, Month, or Day).
     pub period: HistoryPeriod,
+    /// Screen inside that period.
+    pub screen: HistoryScreen,
     /// Saved vertical scroll position for Back/Forward restoration.
     pub top: f32,
     /// Session indices expanded on a Day view.
@@ -139,15 +152,74 @@ impl HistoryVisit {
         }
     }
 
+    /// Convenience constructor for opening a single play in context.
+    pub(crate) fn play_context(period: HistoryPeriod, play_id: PlayId) -> Self {
+        Self {
+            period,
+            screen: HistoryScreen::PlayContext { play_id },
+            ..Self::default()
+        }
+    }
+
     /// Whether two visits address the same screen (ignoring scroll and disclosure state).
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.period == other.period
+        self.period == other.period && self.screen == other.screen
     }
 
     /// Whether this visit is the root Lifetime overview.
     pub(crate) fn is_lifetime(&self) -> bool {
-        self.period.is_lifetime()
+        self.period.is_lifetime() && matches!(self.screen, HistoryScreen::Period)
     }
+}
+
+/// Finds the contiguous run of plays by the same artist surrounding `focal_idx`,
+/// stopping at session boundaries or artist changes.
+pub(crate) fn compute_artist_run(plays: &[HistoryPlay], focal_idx: usize) -> Range<usize> {
+    let Some(focal) = plays.get(focal_idx) else {
+        return 0..0;
+    };
+    let focal_artist = focal
+        .play
+        .track
+        .artist
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    if focal_artist.is_empty() {
+        return focal_idx..focal_idx + 1;
+    }
+    let same_artist = |hp: &HistoryPlay| {
+        hp.play
+            .track
+            .artist
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case(focal_artist)
+    };
+    let mut start = focal_idx;
+    while start > 0 {
+        let Some(curr) = plays.get(start) else { break };
+        if curr.session_start {
+            break;
+        }
+        let Some(prev) = plays.get(start - 1) else {
+            break;
+        };
+        if !same_artist(prev) {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = focal_idx + 1;
+    while end < plays.len() {
+        let Some(next) = plays.get(end) else { break };
+        if next.session_start || !same_artist(next) {
+            break;
+        }
+        end += 1;
+    }
+    start..end
 }
 
 /// One listening session on a Day view, grouped by server `session_start` boundaries.
@@ -602,5 +674,20 @@ mod tests {
             sessions.get(1).and_then(|s| s.top_artists.first()),
             Some(&("Briony".to_owned(), 1))
         );
+    }
+
+    #[test]
+    fn artist_run_stops_at_session_starts_and_artist_changes() {
+        let base = 1_487_949_840_000i64;
+        let plays = vec![
+            fake_play(base, -300, "Alder", true),
+            fake_play(base + 180_000, -300, "Alder", false),
+            fake_play(base + 360_000, -300, "Alder", false),
+            fake_play(base + 3_600_000, -300, "Alder", true),
+            fake_play(base + 3_780_000, -300, "Briony", false),
+        ];
+        assert_eq!(compute_artist_run(&plays, 1), 0..3);
+        assert_eq!(compute_artist_run(&plays, 3), 3..4);
+        assert_eq!(compute_artist_run(&plays, 4), 4..5);
     }
 }

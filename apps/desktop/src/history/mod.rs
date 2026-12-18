@@ -6,6 +6,7 @@
 //! moving the pointer lights a year; picking a year opens that year to its
 //! twelve months as one continuous picture.
 
+mod context;
 pub(crate) mod flow;
 mod jump;
 mod periods;
@@ -28,16 +29,17 @@ use gpui::{
 };
 use ritornel_contract::methods::{
     AlbumsGet, ArtistsGet, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay,
-    HistoryPlaysCall, HistorySongs, HistorySpanCall, HistoryStreamCall,
+    HistoryPlaysCall, HistorySongs, HistorySpanCall, HistoryStreamCall, LibrarySearch,
 };
 use ritornel_contract::{
     AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistId, Event, HeardAlbum, HeardArtist,
     HeardListParams, HeardOrder, HistoryArtistParams, HistoryPlaysParams, HistorySpanParams,
-    HistorySubject, Id, LibraryChange, NoParams, OnThisDayParams, Phrase, ReleaseGroupId,
-    SpanGranularity, YearPlays,
+    HistorySubject, Id, LibraryChange, NoParams, OnThisDayParams, Phrase, PlayId, ReleaseGroupId,
+    SearchParams, SpanGranularity, TrackId, YearPlays,
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
+use self::context::{CONTEXT_HEADER_H, ContextRead, render_context_header, render_play_context};
 use self::flow::{CalendarStream, Feel, RIVER_HUE, Spring, Stage, Waters, lerp, ramp};
 use self::jump::{JumpMode, JumpState, date_jump_popover, hover_readout};
 use self::periods::{
@@ -45,7 +47,7 @@ use self::periods::{
     render_v20_required,
 };
 use self::river::{MONTHS_OPEN, MONTHS_STRIP, RiverHover, RiverPick, axis_height, river};
-pub(crate) use self::route::{HistoryPeriod, HistoryVisit};
+pub(crate) use self::route::{HistoryPeriod, HistoryScreen, HistoryVisit};
 use self::route::{days_in_month, parse_quick_date, parse_ymd};
 use crate::covers::ImageCache;
 use crate::icons::icon;
@@ -96,6 +98,8 @@ pub(crate) enum HistoryEvent {
     OpenArtist(Id, SharedString),
     /// Opened an owned album's page.
     OpenAlbum(AlbumTile),
+    /// Starts playback of one or more library-bound tracks from History.
+    PlayTracks(Vec<TrackId>),
 }
 
 /// Checks whether the connected server (and its hub when on a satellite) supports Contract 20
@@ -195,21 +199,26 @@ pub(crate) struct HistoryPage {
     pub(super) read: Option<Read>,
     period_read: Option<PeriodRead>,
     songs_read: SongsRead,
+    context_read: Option<ContextRead>,
     problem: Option<Problem>,
     unheld: bool,
     revision: u64,
     enrich_epoch: u64,
     period_epoch: u64,
     songs_epoch: u64,
+    context_epoch: u64,
     freshness: crate::stage::Freshness,
     reading: Option<Task<()>>,
     reading_period: Option<Task<()>>,
     reading_songs: Option<Task<()>>,
+    reading_context: Option<Task<()>>,
+    reading_context_more: Option<Task<()>>,
     enriching: Option<Task<()>>,
     enriching_period: Option<Task<()>>,
     reading_jump_days: Option<Task<()>>,
     quiet: Option<Task<()>>,
     period: HistoryPeriod,
+    screen: HistoryScreen,
     column: Spring,
     lit: Spring,
     open: Spring,
@@ -251,6 +260,8 @@ impl HistoryPage {
                     page.enriching_period = None;
                     page.reading_period = None;
                     page.reading_songs = None;
+                    page.reading_context = None;
+                    page.reading_context_more = None;
                     page.reading_jump_days = None;
                     page.jump_days_cache.clear();
                     page.jump_days_loading = None;
@@ -271,6 +282,8 @@ impl HistoryPage {
                     page.enriching_period = None;
                     page.reading_period = None;
                     page.reading_songs = None;
+                    page.reading_context = None;
+                    page.reading_context_more = None;
                     page.reading_jump_days = None;
                     page.jump_days_cache.clear();
                     page.jump_days_loading = None;
@@ -340,21 +353,26 @@ impl HistoryPage {
             read: None,
             period_read: None,
             songs_read: SongsRead::default(),
+            context_read: None,
             problem: None,
             unheld: false,
             revision: 0,
             enrich_epoch: 0,
             period_epoch: 0,
             songs_epoch: 0,
+            context_epoch: 0,
             freshness,
             reading: None,
             reading_period: None,
             reading_songs: None,
+            reading_context: None,
+            reading_context_more: None,
             enriching: None,
             enriching_period: None,
             reading_jump_days: None,
             quiet: None,
             period: HistoryPeriod::Lifetime,
+            screen: HistoryScreen::Period,
             column: Spring::settled(0.),
             lit: Spring::settled(0.),
             open: Spring::settled(0.),
@@ -406,10 +424,11 @@ impl HistoryPage {
         self.jump_open
     }
 
-    /// Captures the live visit (period, scroll position, and Day disclosure state) for Shell.
+    /// Captures the live visit (period, screen, scroll position, and Day state) for Shell.
     pub(crate) fn snapshot_visit(&self, cx: &gpui::App) -> HistoryVisit {
         HistoryVisit {
             period: self.period,
+            screen: self.screen.clone(),
             top: self.scroll.read(cx).top(),
             expanded_sessions: self.expanded_sessions.clone(),
             expand_all_sessions: self.expand_all_sessions,
@@ -427,11 +446,15 @@ impl HistoryPage {
         self.session_hover = None;
         self.expanded_sessions = visit.expanded_sessions;
         self.expand_all_sessions = visit.expand_all_sessions;
+        self.screen = visit.screen;
         self.apply_period(visit.period);
         if self.period != visit.period {
             cx.emit(HistoryEvent::SyncPeriod(self.period));
         }
-        self.load_active_period(cx);
+        match self.screen {
+            HistoryScreen::Period => self.load_active_period(cx),
+            HistoryScreen::PlayContext { play_id } => self.load_play_context(play_id, cx),
+        }
         let top = visit.top.max(0.);
         if top <= 0. {
             self.pending_top = None;
@@ -727,16 +750,18 @@ impl HistoryPage {
         self.row_hover_month = None;
         self.day_hover = None;
         self.session_hover = None;
-        if self.period == period {
+        if self.period == period && matches!(self.screen, HistoryScreen::Period) {
             cx.notify();
             return;
         }
         let prev = self.snapshot_visit(cx);
-        let prev_was_river = matches!(
-            self.period,
-            HistoryPeriod::Lifetime | HistoryPeriod::Year(_)
-        );
+        let prev_was_river = matches!(self.screen, HistoryScreen::Period)
+            && matches!(
+                self.period,
+                HistoryPeriod::Lifetime | HistoryPeriod::Year(_)
+            );
         let next_is_river = matches!(period, HistoryPeriod::Lifetime | HistoryPeriod::Year(_));
+        self.screen = HistoryScreen::Period;
         self.expanded_sessions.clear();
         self.expand_all_sessions = false;
         self.apply_period(period);
@@ -753,6 +778,227 @@ impl HistoryPage {
         let target = HistoryVisit::of_period(self.period);
         cx.emit(HistoryEvent::Visit { target, prev });
         cx.notify();
+    }
+
+    /// Opens a single play in its surrounding chronological timeline ("Listening in context").
+    pub(super) fn open_play_context(&mut self, play_id: PlayId, cx: &mut Context<Self>) {
+        self.jump_open = false;
+        self.jump_query.clear();
+        self.hover = None;
+        let prev = self.snapshot_visit(cx);
+        self.screen = HistoryScreen::PlayContext { play_id };
+        self.scroll_unfold = None;
+        self.pending_top = None;
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        self.load_play_context(play_id, cx);
+        let target = HistoryVisit::play_context(self.period, play_id);
+        cx.emit(HistoryEvent::Visit { target, prev });
+        cx.notify();
+    }
+
+    /// Re-focuses another play already visible inside the Listening in context timeline.
+    pub(super) fn focus_context_play(&mut self, play_id: PlayId, cx: &mut Context<Self>) {
+        self.screen = HistoryScreen::PlayContext { play_id };
+        if let Some(read) = &mut self.context_read {
+            read.focal_play_id = play_id;
+            read.focal_art = None;
+            read.focal_album_tile = None;
+            let focal_meta = read.focal_index().and_then(|idx| {
+                let hp = read.plays.get(idx)?;
+                Some((hp.play.track.artist.clone(), hp.play.track.album.clone()))
+            });
+            if let Some((artist, album)) = focal_meta {
+                self.lookup_context_art(play_id, artist, album, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_play_context(&mut self, play_id: PlayId, cx: &mut Context<Self>) {
+        if !self.v20 {
+            self.reading_context = None;
+            self.reading_context_more = None;
+            self.context_read = None;
+            return;
+        }
+        let Some(net) = &self.net else { return };
+        self.context_epoch = self.context_epoch.wrapping_add(1);
+        let epoch = self.context_epoch;
+        self.context_read = Some(ContextRead::loading(play_id));
+        self.reading_context_more = None;
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            client
+                .call::<HistoryPlaysCall>(&HistoryPlaysParams {
+                    around_play_id: Some(play_id),
+                    limit: Some(40),
+                    ..Default::default()
+                })
+                .await
+                .ok()
+        });
+        self.reading_context = Some(cx.spawn(async move |this, cx| {
+            if let Ok(resp) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.context_epoch != epoch {
+                        return;
+                    }
+                    let Some(page_data) = resp else {
+                        if let Some(r) = &mut page.context_read {
+                            r.loading = false;
+                        }
+                        cx.notify();
+                        return;
+                    };
+                    let mut read = ContextRead::loading(play_id);
+                    read.plays = page_data.plays;
+                    read.older = page_data.older;
+                    read.newer = page_data.newer;
+                    read.loading = false;
+                    let meta = read.focal_index().and_then(|idx| {
+                        let hp = read.plays.get(idx)?;
+                        Some((hp.play.track.artist.clone(), hp.play.track.album.clone()))
+                    });
+                    page.context_read = Some(read);
+                    if let Some((artist, album)) = meta {
+                        page.lookup_context_art(play_id, artist, album, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn lookup_context_art(
+        &mut self,
+        play_id: PlayId,
+        artist: Option<String>,
+        album: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(net) = &self.net else { return };
+        let query = album
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(artist.as_deref().filter(|s| !s.is_empty()));
+        let Some(q) = query.map(str::to_owned) else {
+            return;
+        };
+        let epoch = self.context_epoch;
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            let res = client
+                .call::<LibrarySearch>(&SearchParams {
+                    text: q,
+                    limit: Some(5),
+                })
+                .await
+                .ok()?;
+            let matched_album = album.as_deref().and_then(|al| {
+                res.albums.iter().find(|tile| {
+                    tile.title
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(al))
+                        && artist.as_deref().is_none_or(|ar| {
+                            tile.artist_credit
+                                .as_ref()
+                                .is_some_and(|ac| ac.text.eq_ignore_ascii_case(ar))
+                        })
+                })
+            });
+            if let Some(tile) = matched_album {
+                return Some((tile.image_id.map(Id::from), Some(tile.clone())));
+            }
+            let matched_artist = artist.as_deref().and_then(|ar| {
+                res.artists.iter().find(|a| {
+                    a.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(ar))
+                })
+            });
+            matched_artist.map(|a| (a.image_id.map(Id::from), None))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some((art, tile))) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.context_epoch == epoch
+                        && let Some(read) = &mut page.context_read
+                        && read.focal_play_id == play_id
+                    {
+                        read.focal_art = art;
+                        read.focal_album_tile = tile;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Loads earlier (`older = true`) or later (`older = false`) plays in Listening in context.
+    pub(super) fn load_context_more(&mut self, older: bool, cx: &mut Context<Self>) {
+        let (Some(net), Some(read)) = (&self.net, &mut self.context_read) else {
+            return;
+        };
+        let cursor = if older {
+            if read.loading_older {
+                return;
+            }
+            let Some(c) = read.older else { return };
+            read.loading_older = true;
+            c
+        } else {
+            if read.loading_newer {
+                return;
+            }
+            let Some(c) = read.newer else { return };
+            read.loading_newer = true;
+            c
+        };
+        cx.notify();
+        let epoch = self.context_epoch;
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            client
+                .call::<HistoryPlaysCall>(&HistoryPlaysParams {
+                    before: older.then_some(cursor),
+                    after: (!older).then_some(cursor),
+                    limit: Some(40),
+                    ..Default::default()
+                })
+                .await
+                .ok()
+        });
+        self.reading_context_more = Some(cx.spawn(async move |this, cx| {
+            if let Ok(resp) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.context_epoch != epoch {
+                        return;
+                    }
+                    let Some(read) = &mut page.context_read else {
+                        return;
+                    };
+                    if older {
+                        read.loading_older = false;
+                        if let Some(mut extra) = resp {
+                            read.older = extra.older;
+                            extra.plays.append(&mut read.plays);
+                            read.plays = extra.plays;
+                        }
+                    } else {
+                        read.loading_newer = false;
+                        if let Some(extra) = resp {
+                            read.newer = extra.newer;
+                            read.plays.extend(extra.plays);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
     }
 
     pub(super) fn toggle_session(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -1363,6 +1609,17 @@ impl HistoryPage {
             && let Ok(idx) = rest.trim().parse::<usize>()
         {
             self.toggle_session(idx, cx);
+        } else if let Some(rest) = trimmed.strip_prefix("play ")
+            && let Ok(idx) = rest.trim().parse::<usize>()
+        {
+            if let Some(play_id) = self
+                .period_read
+                .as_ref()
+                .and_then(|r| r.plays.get(idx))
+                .map(|hp| hp.play.play_id)
+            {
+                self.open_play_context(play_id, cx);
+            }
         } else if let Some(cal) = self.calendar()
             && let Some(period) = parse_quick_date(trimmed, cal.first_year, cal.last_year)
         {
@@ -1910,105 +2167,131 @@ impl Render for HistoryPage {
                 target
             });
 
-            let (header, body, top_inset, spacer_h, anchor_left, anchor_top) = match self.period {
-                HistoryPeriod::Lifetime | HistoryPeriod::Year(_) => {
-                    let selected_year = self.river_selected_year();
-                    let pose = Pose::at(fold_top, open_val, river_open_for(viewport));
-                    let view = ViewFrame {
-                        width,
-                        gutter,
-                        column: col_val,
-                        lit: lit_val,
-                        open: open_val,
-                        pose,
+            let (header, body, top_inset, spacer_h, anchor_left, anchor_top) = match self.screen {
+                HistoryScreen::PlayContext { .. } => {
+                    let header = render_context_header(
+                        self.period,
+                        self.context_read.as_ref(),
+                        &waters,
+                        (width, gutter),
+                        self.jump_open,
+                        cx,
+                    );
+                    let body = if self.v20 {
+                        render_play_context(self, &waters, (content, gutter), cx)
+                    } else {
+                        render_v20_required(self.period, &waters, gutter, cx)
                     };
-                    let active_hover_month = self.row_hover_month.or_else(|| {
-                        let hovered = self.hover?;
-                        let sel_idx = selected_year.and_then(|y| cal.year_index(y))?;
-                        (hovered.year_idx == sel_idx)
-                            .then_some(hovered.month)
-                            .flatten()
-                    });
-                    let header = self.render_header(&cal, &waters, view, active_hover_month, cx);
-                    let body = match selected_year {
-                        Some(year) => views::render_year(
-                            self,
-                            active_hover_month,
+                    (
+                        header,
+                        body,
+                        CONTEXT_HEADER_H,
+                        CONTEXT_HEADER_H,
+                        false,
+                        (CONTEXT_HEADER_H - 4.).max(50.),
+                    )
+                }
+                HistoryScreen::Period => match self.period {
+                    HistoryPeriod::Lifetime | HistoryPeriod::Year(_) => {
+                        let selected_year = self.river_selected_year();
+                        let pose = Pose::at(fold_top, open_val, river_open_for(viewport));
+                        let view = ViewFrame {
+                            width,
+                            gutter,
+                            column: col_val,
+                            lit: lit_val,
+                            open: open_val,
+                            pose,
+                        };
+                        let active_hover_month = self.row_hover_month.or_else(|| {
+                            let hovered = self.hover?;
+                            let sel_idx = selected_year.and_then(|y| cal.year_index(y))?;
+                            (hovered.year_idx == sel_idx)
+                                .then_some(hovered.month)
+                                .flatten()
+                        });
+                        let header =
+                            self.render_header(&cal, &waters, view, active_hover_month, cx);
+                        let body = match selected_year {
+                            Some(year) => views::render_year(
+                                self,
+                                active_hover_month,
+                                &cal,
+                                year,
+                                &waters,
+                                (content, gutter),
+                                cx,
+                            ),
+                            None => views::render_lifetime(
+                                self, &cal, &waters, content, gutter, window, cx,
+                            ),
+                        };
+                        let spacer = (pose.open_total
+                            - (unfold_top - frame.top).max(0.).min(pose.travel))
+                        .max(pose.total());
+                        let a_top = if selected_year.is_some() {
+                            (pose.title - 6.).max(50.)
+                        } else {
+                            (pose.title - 10.).max(50.)
+                        };
+                        (
+                            header,
+                            body,
+                            pose.total(),
+                            spacer,
+                            selected_year.is_some(),
+                            a_top,
+                        )
+                    }
+                    HistoryPeriod::Month(year, month) => {
+                        let (header, header_h) = render_period_header(
+                            self.period,
                             &cal,
-                            year,
+                            self.period_read.as_ref(),
                             &waters,
-                            (content, gutter),
+                            (fold_top, width, gutter),
+                            self.jump_open,
                             cx,
-                        ),
-                        None => {
-                            views::render_lifetime(self, &cal, &waters, content, gutter, window, cx)
-                        }
-                    };
-                    let spacer = (pose.open_total
-                        - (unfold_top - frame.top).max(0.).min(pose.travel))
-                    .max(pose.total());
-                    let a_top = if selected_year.is_some() {
-                        (pose.title - 6.).max(50.)
-                    } else {
-                        (pose.title - 10.).max(50.)
-                    };
-                    (
-                        header,
-                        body,
-                        pose.total(),
-                        spacer,
-                        selected_year.is_some(),
-                        a_top,
-                    )
-                }
-                HistoryPeriod::Month(year, month) => {
-                    let (header, header_h) = render_period_header(
-                        self.period,
-                        &cal,
-                        self.period_read.as_ref(),
-                        &waters,
-                        (fold_top, width, gutter),
-                        self.jump_open,
-                        cx,
-                    );
-                    let body = if self.v20 {
-                        render_month(self, (year, month), &waters, content, gutter, cx)
-                    } else {
-                        render_v20_required(self.period, &waters, gutter, cx)
-                    };
-                    (
-                        header,
-                        body,
-                        header_h,
-                        PERIOD_TITLE_OPEN,
-                        false,
-                        (header_h - 6.).max(50.),
-                    )
-                }
-                HistoryPeriod::Day(year, month, day) => {
-                    let (header, header_h) = render_period_header(
-                        self.period,
-                        &cal,
-                        self.period_read.as_ref(),
-                        &waters,
-                        (fold_top, width, gutter),
-                        self.jump_open,
-                        cx,
-                    );
-                    let body = if self.v20 {
-                        render_day(self, (year, month, day), &waters, content, gutter, cx)
-                    } else {
-                        render_v20_required(self.period, &waters, gutter, cx)
-                    };
-                    (
-                        header,
-                        body,
-                        header_h,
-                        PERIOD_TITLE_OPEN,
-                        false,
-                        (header_h - 6.).max(50.),
-                    )
-                }
+                        );
+                        let body = if self.v20 {
+                            render_month(self, (year, month), &waters, content, gutter, cx)
+                        } else {
+                            render_v20_required(self.period, &waters, gutter, cx)
+                        };
+                        (
+                            header,
+                            body,
+                            header_h,
+                            PERIOD_TITLE_OPEN,
+                            false,
+                            (header_h - 6.).max(50.),
+                        )
+                    }
+                    HistoryPeriod::Day(year, month, day) => {
+                        let (header, header_h) = render_period_header(
+                            self.period,
+                            &cal,
+                            self.period_read.as_ref(),
+                            &waters,
+                            (fold_top, width, gutter),
+                            self.jump_open,
+                            cx,
+                        );
+                        let body = if self.v20 {
+                            render_day(self, (year, month, day), &waters, content, gutter, cx)
+                        } else {
+                            render_v20_required(self.period, &waters, gutter, cx)
+                        };
+                        (
+                            header,
+                            body,
+                            header_h,
+                            PERIOD_TITLE_OPEN,
+                            false,
+                            (header_h - 6.).max(50.),
+                        )
+                    }
+                },
             };
 
             if let Some(net) = self.net.clone() {

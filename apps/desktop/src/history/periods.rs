@@ -1280,6 +1280,7 @@ fn render_day_sessions(
                     hp.play.track.artist.clone().unwrap_or_default()
                 };
                 let owned = hp.play.track.track_id.is_some();
+                let play_id = hp.play.play_id;
                 let play_row = div()
                     .id(("day-play-row", play_idx))
                     .debug_selector(move || format!("day-play-row-{play_idx}"))
@@ -1288,7 +1289,12 @@ fn render_day_sessions(
                     .mx(px(-theme::space::SM))
                     .py(px(theme::space::SM))
                     .rounded(px(theme::radius::SM))
+                    .cursor_pointer()
                     .hover(theme::hovered)
+                    .active(theme::pressed)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.open_play_context(play_id, cx);
+                    }))
                     .flex()
                     .items_center()
                     .gap(px(theme::space::MD))
@@ -1329,7 +1335,8 @@ fn render_day_sessions(
                         icon("play", 11., waters.lit).into_any_element()
                     } else {
                         div().w(px(11.)).flex_none().into_any_element()
-                    });
+                    })
+                    .child(trailing_chevron(true));
                 rows = rows.child(play_row);
             }
         }

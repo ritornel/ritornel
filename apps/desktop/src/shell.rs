@@ -1004,6 +1004,23 @@ impl Shell {
                 let row = Arc::new(TileRow::of_album(tile.clone()));
                 self.open_album(row, None, None, window, cx);
             }
+            HistoryEvent::PlayTracks(track_ids) => {
+                if track_ids.is_empty() {
+                    return;
+                }
+                let source = ritornel_contract::PlaySource::Tracks {
+                    track_ids: track_ids.clone(),
+                };
+                let context = Some(ritornel_contract::PlayContext::of(
+                    ritornel_contract::ContextKind::Manual,
+                    None,
+                ));
+                self.player
+                    .update(cx, |player, cx| {
+                        player.play(source, None, context, false, cx)
+                    })
+                    .detach();
+            }
         }
     }
 
