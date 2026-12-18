@@ -8087,4 +8087,261 @@ mod failed_call_says {
         assert!(events.contains(&PlayerEvent::ListenClosed));
         assert_eq!(Rig::failed(&events), 1);
     }
+
+    #[test]
+    fn failed_seek_crossing_gapless_join_keeps_error_on_first_entry() {
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1, 2]);
+        let entries = rig.queue();
+        rig.fake.advance(239_995);
+        rig.between_ticks(239_995);
+        rig.fake.rewrite_loaded();
+        rig.busy(10);
+
+        let request = rig.request("playback.seek");
+        let done = rig
+            .player
+            .seek(
+                request,
+                entries[0].0,
+                5_000,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+        rig.busy(0);
+
+        let failed_entries: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerEvent::Failed { entry, .. } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_entries, vec![entries[0].0], "{:?}", done.events);
+        let queue = rig.queue();
+        assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(queue[1].2, None);
+        assert_eq!(queue[2].2, None);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.entry(), entries[1].0);
+
+        // Finish the healthy second track (300 s); it also joins gaplessly into
+        // the third track because `try_prepare_next` ran after keeping it playing.
+        rig.pass(300_000);
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 3, "{staged:?}");
+        assert_eq!(staged[0].started.appearance, rig.tracks[0]);
+        assert_eq!(staged[0].heard.played_ms, 240_000);
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason,
+            EndReason::Finished
+        );
+        assert_eq!(staged[1].started.appearance, rig.tracks[1]);
+        assert_eq!(staged[1].heard.played_ms, 300_000);
+        assert_eq!(
+            staged[1].ended.as_ref().unwrap().end_reason,
+            EndReason::Finished
+        );
+        assert_eq!(staged[2].started.appearance, rig.tracks[2]);
+        assert_eq!(staged[2].ended, None);
+        assert_eq!(rig.entry(), entries[2].0);
+    }
+
+    #[test]
+    fn failed_seek_joining_during_unload_keeps_error_on_first_entry() {
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1, 2]);
+        let entries = rig.queue();
+        // 12 ms left with 10 ms per call: seek leaves 2 ms on entry 0, then
+        // unload crosses the gapless boundary into entry 1 for 8 ms.
+        rig.fake.advance(239_988);
+        rig.between_ticks(239_988);
+        rig.fake.rewrite_loaded();
+        rig.busy(10);
+
+        let request = rig.request("playback.seek");
+        let done = rig
+            .player
+            .seek(
+                request,
+                entries[0].0,
+                5_000,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+        rig.busy(0);
+
+        let failed_entries: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerEvent::Failed { entry, .. } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_entries, vec![entries[0].0], "{:?}", done.events);
+        let queue = rig.queue();
+        assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(queue[1].2, None);
+        assert_eq!(queue[2].2, None);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.entry(), entries[1].0);
+
+        let [first, second] = rig.staged().try_into().unwrap();
+        assert_eq!(first.started.appearance, rig.tracks[0]);
+        assert_eq!(first.heard.played_ms, 240_000);
+        assert_eq!(first.ended.unwrap().end_reason, EndReason::Finished);
+        assert_eq!(second.started.appearance, rig.tracks[1]);
+        assert_eq!(second.heard.played_ms, 8);
+        assert_eq!(second.ended.unwrap().end_reason, EndReason::Jump);
+    }
+
+    #[test]
+    fn failed_seek_without_join_ends_first_listen_with_error_and_plays_second() {
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1, 2]);
+        let entries = rig.queue();
+        rig.fake.advance(10_000);
+        rig.between_ticks(10_000);
+        rig.fake.rewrite_loaded();
+        rig.busy(10);
+
+        let request = rig.request("playback.seek");
+        let done = rig
+            .player
+            .seek(
+                request,
+                entries[0].0,
+                5_000,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+        rig.busy(0);
+
+        let failed_entries: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerEvent::Failed { entry, .. } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_entries, vec![entries[0].0], "{:?}", done.events);
+        let queue = rig.queue();
+        assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(queue[1].2, None);
+        assert_eq!(queue[2].2, None);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.entry(), entries[1].0);
+
+        rig.pass(300_000);
+        let [first, second] = rig.staged().try_into().unwrap();
+        assert_eq!(first.started.appearance, rig.tracks[0]);
+        assert_eq!(first.ended.unwrap().end_reason, EndReason::Error);
+        assert_eq!(second.started.appearance, rig.tracks[1]);
+        assert_eq!(second.heard.played_ms, 300_000);
+        assert_eq!(second.ended.unwrap().end_reason, EndReason::Finished);
+    }
+
+    #[test]
+    fn failed_seek_crossing_repeat_one_join_does_not_keep_rewritten_entry_playing() {
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.set(None, Some(crate::Repeat::One));
+        rig.play_tracks(&[0, 1, 2]);
+        let entries = rig.queue();
+        rig.fake.advance(239_995);
+        rig.between_ticks(239_995);
+        rig.fake.rewrite_loaded();
+        rig.busy(10);
+
+        let request = rig.request("playback.seek");
+        let done = rig
+            .player
+            .seek(
+                request,
+                entries[0].0,
+                5_000,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+        rig.busy(0);
+
+        let failed_entries: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerEvent::Failed { entry, .. } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_entries, vec![entries[0].0], "{:?}", done.events);
+        let queue = rig.queue();
+        assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(queue[1].2, None);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.entry(), entries[1].0);
+
+        let [first, repeated] = rig.staged().try_into().unwrap();
+        assert_eq!(first.started.appearance, rig.tracks[0]);
+        assert_eq!(first.ended.unwrap().end_reason, EndReason::Finished);
+        assert_eq!(repeated.started.appearance, rig.tracks[0]);
+        assert_eq!(repeated.ended.unwrap().end_reason, EndReason::Error);
+    }
+
+    #[test]
+    fn failed_previous_restart_joining_during_unload_keeps_previous_end_reason() {
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1, 2]);
+        let entries = rig.queue();
+        rig.fake.advance(239_988);
+        rig.between_ticks(239_988);
+        rig.fake.rewrite_loaded();
+        rig.busy(10);
+
+        let request = rig.request("playback.skip");
+        let done = rig
+            .player
+            .skip(
+                request,
+                entries[0].0,
+                Direction::Previous,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+        rig.busy(0);
+
+        let failed_entries: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerEvent::Failed { entry, .. } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_entries, vec![entries[0].0], "{:?}", done.events);
+        let queue = rig.queue();
+        assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(queue[1].2, None);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.entry(), entries[1].0);
+
+        let [first, second] = rig.staged().try_into().unwrap();
+        assert_eq!(first.started.appearance, rig.tracks[0]);
+        assert_eq!(first.heard.played_ms, 240_000);
+        assert_eq!(first.ended.unwrap().end_reason, EndReason::Finished);
+        assert_eq!(second.started.appearance, rig.tracks[1]);
+        assert_eq!(second.heard.played_ms, 8);
+        assert_eq!(second.ended.unwrap().end_reason, EndReason::Previous);
+    }
 }
