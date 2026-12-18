@@ -27,7 +27,7 @@ use ritornel_contract::{Event, LibraryChange, NoParams, OnThisDayParams, Phrase}
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use self::flow::{CalendarStream, Feel, RIVER_HUE, Spring, Stage, Waters, lerp, ramp};
-use self::jump::{hover_readout, year_jump_popover};
+use self::jump::{JumpState, hover_readout, year_jump_popover};
 use self::river::{MONTHS_OPEN, MONTHS_STRIP, RiverHover, axis_height, river};
 use crate::icons::icon;
 use crate::library_header::DISPLAY_FONT;
@@ -44,13 +44,16 @@ const MEASURE: f32 = 1520.;
 /// Debounce before refreshing History after incoming plays settle.
 const SETTLE: Duration = Duration::from_secs(2);
 /// Expanded title-band heights for Lifetime and Year views.
-const TITLE_LIFE: f32 = 96.;
-const TITLE_YEAR: f32 = 116.;
+const TITLE_LIFE: f32 = 104.;
+const TITLE_YEAR: f32 = 124.;
 /// Compact pinned title-band height when scrolled past the fold.
 const TITLE_COMPACT: f32 = 46.;
-/// Full and folded strip heights of the river body.
-pub(super) const RIVER_OPEN: f32 = 204.;
+/// Folded strip height of the river body.
 const RIVER_STRIP: f32 = 44.;
+
+fn river_open_for(viewport: f32) -> f32 {
+    (viewport * 0.26).clamp(136., 204.)
+}
 
 /// One navigable visit inside History, kept on Shell's Back/Forward stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,6 +69,8 @@ pub(crate) struct HistoryVisit {
 pub(crate) enum HistoryEvent {
     /// Opened a year or returned to Lifetime (`None`), carrying the outgoing scroll offset.
     Visit { year: Option<i32>, prev_top: f32 },
+    /// Synchronizes the current Shell visit when a reload invalidates the open year.
+    SyncYear(Option<i32>),
 }
 
 impl EventEmitter<HistoryEvent> for HistoryPage {}
@@ -75,6 +80,7 @@ impl EventEmitter<HistoryEvent> for HistoryPage {}
 pub(super) struct Pose {
     pub title: f32,
     pub river: f32,
+    pub river_open: f32,
     pub axis: f32,
     pub closed: f32,
     pub compact: f32,
@@ -83,12 +89,13 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    fn at(top: f32, open: f32, is_year: bool) -> Self {
-        let title_open = if is_year { TITLE_YEAR } else { TITLE_LIFE };
+    fn at(top: f32, open: f32, river_open: f32) -> Self {
+        let open_eased = Stage::at(open).eased().value();
+        let title_open = lerp(TITLE_LIFE, TITLE_YEAR, open_eased);
         let title_delta = title_open - TITLE_COMPACT;
         let m_open = Stage::at(open).part(0., 0.6).eased().value();
         let months_delta = (MONTHS_OPEN - MONTHS_STRIP) * m_open;
-        let river_delta = RIVER_OPEN - RIVER_STRIP;
+        let river_delta = river_open - RIVER_STRIP;
         let lower_delta = river_delta + months_delta;
         let travel = title_delta + lower_delta;
         let clamped = top.clamp(0., travel);
@@ -100,12 +107,13 @@ impl Pose {
         } else {
             0.
         };
-        let river = lerp(RIVER_OPEN, RIVER_STRIP, closed);
+        let river = lerp(river_open, RIVER_STRIP, closed);
         let axis = axis_height(open, closed);
-        let open_total = title_open + RIVER_OPEN + axis_height(open, 0.);
+        let open_total = title_open + river_open + axis_height(open, 0.);
         Self {
             title,
             river,
+            river_open,
             axis,
             closed,
             compact: title_stage.value(),
@@ -123,6 +131,7 @@ impl Pose {
 #[derive(Clone, Copy)]
 pub(super) struct ViewFrame {
     pub width: f32,
+    pub viewport: f32,
     pub gutter: f32,
     pub column: f32,
     pub lit: f32,
@@ -152,27 +161,18 @@ pub(crate) struct HistoryPage {
     hover: Option<RiverHover>,
     jump_open: bool,
     jump_query: String,
+    jump_scroll: gpui::ScrollHandle,
+    jump_scroll_target: Option<i32>,
     river_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pending_top: Option<f32>,
+    pending_top: Option<(f32, u8)>,
     pub(crate) scroll: Entity<ScrollState>,
     link: Entity<Link>,
     _subs: [Subscription; 2],
 }
 
 impl HistoryPage {
-    #[cfg(test)]
-    pub(crate) fn new(link: &Entity<Link>, cx: &mut Context<Self>) -> Self {
-        let mut page = Self::build(link, false, cx);
-        page.load(cx);
-        page
-    }
-
     /// Creates a dormant page held by [`crate::shell::Shell`] that loads on first display.
     pub(crate) fn new_dormant(link: &Entity<Link>, cx: &mut Context<Self>) -> Self {
-        Self::build(link, true, cx)
-    }
-
-    fn build(link: &Entity<Link>, dormant: bool, cx: &mut Context<Self>) -> Self {
         let followed = cx.subscribe(
             link,
             |page: &mut Self, _, event: &LinkEvent, cx| match event {
@@ -217,10 +217,8 @@ impl HistoryPage {
         let scroll = cx.new(|_| ScrollState::new());
         let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
         let mut freshness = crate::stage::Freshness::default();
-        if dormant {
-            freshness.shown(false);
-            let _ = freshness.heard(false);
-        }
+        freshness.shown(false);
+        let _ = freshness.heard(false);
         Self {
             net: link.read(cx).net(),
             read: None,
@@ -237,6 +235,8 @@ impl HistoryPage {
             hover: None,
             jump_open: false,
             jump_query: String::new(),
+            jump_scroll: gpui::ScrollHandle::new(),
+            jump_scroll_target: None,
             river_bounds: Rc::new(Cell::new(Bounds::default())),
             pending_top: None,
             scroll,
@@ -260,14 +260,24 @@ impl HistoryPage {
         self.read.is_some() || self.problem.is_some() || self.unheld || self.net.is_none()
     }
 
+    /// Whether the quick year-jump popover is currently open.
+    pub(crate) fn jump_open(&self) -> bool {
+        self.jump_open
+    }
+
     /// Restores a visit (from Back/Forward or tab click), animating the river smoothly.
     pub(crate) fn restore(&mut self, visit: HistoryVisit, cx: &mut Context<Self>) {
         self.jump_open = false;
         self.jump_query.clear();
         self.hover = None;
         self.apply_year(visit.year);
-        self.pending_top = Some(visit.top.max(0.));
-        self.scroll.update(cx, |s, _| s.shift(visit.top - s.top()));
+        let top = visit.top.max(0.);
+        if top <= 0. {
+            self.pending_top = None;
+            self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        } else {
+            self.pending_top = Some((top, 2));
+        }
         cx.notify();
     }
 
@@ -287,6 +297,7 @@ impl HistoryPage {
             }
             if keys.key == "backspace" {
                 self.jump_query.pop();
+                self.jump_scroll_target = self.matched_jump_year();
                 cx.notify();
                 return true;
             }
@@ -307,18 +318,31 @@ impl HistoryPage {
                     self.jump_query.clear();
                     self.jump_query.push_str(ch);
                 }
+                let matched = self.matched_jump_year();
                 if self.jump_query.len() == 4
-                    && let Some(year) = self.matched_jump_year()
+                    && let Some(year) = matched
                 {
                     self.choose_year(Some(year), cx);
                     return true;
                 }
+                self.jump_scroll_target = matched;
                 cx.notify();
                 return true;
             }
-            return true;
+            return false;
         }
         self.scroll.update(cx, |s, cx| s.scroll_key(keys, cx))
+    }
+
+    fn toggle_jump(&mut self, cx: &mut Context<Self>) {
+        self.jump_open = !self.jump_open;
+        self.jump_query.clear();
+        self.jump_scroll_target = if self.jump_open {
+            self.selected_year
+        } else {
+            None
+        };
+        cx.notify();
     }
 
     /// Closes the quick year-jump popover if open.
@@ -380,7 +404,7 @@ impl HistoryPage {
         }
         let prev_top = self.scroll.read(cx).top();
         self.apply_year(year);
-        self.pending_top = Some(0.);
+        self.pending_top = None;
         self.scroll.update(cx, |s, _| s.shift(-s.top()));
         cx.emit(HistoryEvent::Visit {
             year: self.selected_year,
@@ -410,10 +434,11 @@ impl HistoryPage {
         if self.selected_year.is_none() {
             match hover {
                 Some(h) => {
-                    if self.lit.value() <= 0.05 {
-                        self.column.snap(h.year_idx as f32);
+                    let target = h.year_idx as f32;
+                    if self.lit.value() <= 0.05 || (self.column.value() - target).abs() > 3. {
+                        self.column.snap(target);
                     } else {
-                        self.column.aim(h.year_idx as f32, still, now);
+                        self.column.aim(target, still, now);
                     }
                     self.lit.aim(1., still, now);
                 }
@@ -449,7 +474,8 @@ impl HistoryPage {
                             (Some(day), Some(year)) => thisday::remember(&day, year),
                             _ => Vec::new(),
                         };
-                        let selected = page.selected_year.filter(|&y| {
+                        let prev_selected = page.selected_year;
+                        let selected = prev_selected.filter(|&y| {
                             calendar
                                 .as_ref()
                                 .is_some_and(|cal| cal.year_index(y).is_some())
@@ -458,9 +484,13 @@ impl HistoryPage {
                             calendar,
                             remembered,
                         });
+                        page.hover = None;
                         page.problem = None;
                         page.unheld = false;
                         page.apply_year(selected);
+                        if selected != prev_selected {
+                            cx.emit(HistoryEvent::SyncYear(selected));
+                        }
                     }
                     Ok((Err(error), _)) if no_library(&error) => {
                         page.read = None;
@@ -497,7 +527,7 @@ impl HistoryPage {
         let x = f32::from(at.x - bounds.origin.x).clamp(0., w);
         let spread = cal.flow.spread(&flow::Shape {
             width: w,
-            height: RIVER_OPEN,
+            height: 204.,
             closed: 0.,
             column: self.column.value(),
             open: self.open.value(),
@@ -524,9 +554,7 @@ impl HistoryPage {
         if trimmed.eq_ignore_ascii_case("life") || trimmed.eq_ignore_ascii_case("all") {
             self.choose_year(None, cx);
         } else if trimmed.eq_ignore_ascii_case("jump") {
-            self.jump_open = !self.jump_open;
-            self.jump_query.clear();
-            cx.notify();
+            self.toggle_jump(cx);
         } else if trimmed.eq_ignore_ascii_case("leave") {
             self.set_hover(None, cx);
         } else if let Ok(year) = trimmed.parse::<i32>() {
@@ -575,11 +603,7 @@ impl HistoryPage {
                 .items_center()
                 .gap(px(theme::space::SM))
                 .keyboard_disclosure("Jump to year", self.jump_open, theme::focus_ring())
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.jump_open = !page.jump_open;
-                    page.jump_query.clear();
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
                 .child(icon("calendar", 14., waters.lit))
                 .child(
                     div()
@@ -596,14 +620,21 @@ impl HistoryPage {
             Some(year) => year.to_string(),
             None => "History".to_owned(),
         };
-        let display_size = if width < 680. { 32. } else { 42. };
+        let display_size = if width >= 1100. {
+            54.
+        } else if width >= 860. {
+            46.
+        } else {
+            36.
+        };
+        let open_eased = Stage::at(view.open).eased().value();
         let heading = crate::tracked::tracked(
             title_text,
             display_size,
             display_size + 4.,
             FontWeight::BOLD,
             theme::ink(),
-            -0.034,
+            -0.036,
         )
         .toward(20., -0.02, compact);
 
@@ -623,40 +654,36 @@ impl HistoryPage {
             None => (plural(cal.total_plays, "play"), cal.span_label.clone()),
         };
 
-        let make_back_link = |cx: &mut Context<Self>| {
-            self.selected_year.map(|_| {
-                div()
-                    .id("history-back-lifetime")
-                    .debug_selector(|| "history-back-lifetime".into())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space::XXS))
-                    .px(px(theme::space::SM))
-                    .ml(px(-theme::space::SM))
-                    .h(px(22.))
-                    .rounded(px(theme::radius::SM))
-                    .cursor_pointer()
-                    .hover(theme::hovered)
-                    .active(theme::pressed)
-                    .on_click(cx.listener(|page, _, _, cx| page.choose_year(None, cx)))
-                    .child(icon("back", 12., waters.lit))
-                    .child(
-                        div()
-                            .text_size(px(theme::text::CONTROL))
-                            .font_weight(theme::text::WEIGHT_MEDIUM)
-                            .text_color(waters.lit)
-                            .child("Lifetime"),
-                    )
-            })
-        };
-        let back_top = (compact < 0.75).then(|| make_back_link(cx)).flatten();
-        let back_inline = (compact >= 0.75).then(|| make_back_link(cx)).flatten();
+        let back_link = self.selected_year.map(|_| {
+            div()
+                .id("history-back-lifetime")
+                .debug_selector(|| "history-back-lifetime".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::XXS))
+                .px(px(theme::space::SM))
+                .ml(px(-theme::space::SM))
+                .h(px(22.))
+                .rounded(px(theme::radius::SM))
+                .cursor_pointer()
+                .hover(theme::hovered)
+                .active(theme::pressed)
+                .on_click(cx.listener(|page, _, _, cx| page.choose_year(None, cx)))
+                .child(icon("back", 12., waters.lit))
+                .child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .font_weight(theme::text::WEIGHT_MEDIUM)
+                        .text_color(waters.lit)
+                        .child("Lifetime"),
+                )
+        });
 
         let title_node: AnyElement = if self.selected_year.is_some() {
             div()
                 .id("history-year-title")
-                .debug_selector(|| "history-year-jump".into())
+                .debug_selector(|| "history-year-title".into())
                 .flex()
                 .items_center()
                 .gap(px(theme::space::SM))
@@ -667,11 +694,7 @@ impl HistoryPage {
                 .keyboard_disclosure("Jump to year", self.jump_open, theme::focus_ring())
                 .hover(theme::hovered)
                 .active(theme::pressed)
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.jump_open = !page.jump_open;
-                    page.jump_query.clear();
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|page, _, _, cx| page.toggle_jump(cx)))
                 .child(div().font_family(DISPLAY_FONT).child(heading))
                 .child(icon("chevron", 14., theme::dim()))
                 .into_any_element()
@@ -682,57 +705,72 @@ impl HistoryPage {
                 .into_any_element()
         };
 
+        // Explicit continuous vertical coordinates keep title and controls smooth through fold.
+        let expanded_row_top = lerp(12., 34., open_eased);
+        let compact_row_top = (TITLE_COMPACT - 24.) / 2.;
+        let row_top = lerp(expanded_row_top, compact_row_top, compact);
+        let title_h = lerp(display_size + 4., 24., compact);
+        let sub_top = row_top + title_h + 2.;
+        let back_top = lerp(10., (TITLE_COMPACT - 22.) / 2., compact);
+        let back_shift = if self.selected_year.is_some() {
+            Stage::at(compact).eased().of(0., 84.)
+        } else {
+            0.
+        };
+
         let title_band = div()
+            .relative()
             .w_full()
             .h(px(pose.title))
-            .px(px(gutter))
             .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .when_some(back_top, |col, link| {
-                col.child(
+            .when_some(back_link, |band, link| {
+                band.child(
                     div()
-                        .opacity(1. - ramp(compact, 0.25, 0.75))
-                        .mb(px(theme::space::XXS))
+                        .absolute()
+                        .top(px(back_top))
+                        .left(px(gutter))
+                        .opacity(open_eased.max(compact))
                         .child(link),
                 )
             })
             .child(
                 div()
+                    .absolute()
+                    .top(px(row_top))
+                    .left(px(gutter + back_shift))
+                    .right(px(gutter))
                     .flex()
                     .items_center()
-                    .gap(px(theme::space::MD))
-                    .children(back_inline)
                     .child(title_node)
                     .child(div().flex_1())
                     .children(jump_button),
             )
-            .when(sub_opacity > 0.01, |col| {
-                col.child(
-                    div()
-                        .mt(px(theme::space::XXS))
-                        .opacity(sub_opacity)
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::space::MD))
-                        .text_size(px(theme::text::BODY))
-                        .font_features(crate::bar::tabular())
-                        .child(
-                            div()
-                                .font_weight(theme::text::WEIGHT_MEDIUM)
-                                .text_color(theme::ink())
-                                .child(primary_stat),
-                        )
-                        .child(div().text_color(theme::faint()).child("·"))
-                        .child(div().text_color(theme::dim()).child(secondary_stat)),
-                )
-            });
+            .child(
+                div()
+                    .absolute()
+                    .top(px(sub_top))
+                    .left(px(gutter))
+                    .right(px(gutter))
+                    .opacity(sub_opacity)
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space::MD))
+                    .text_size(px(15.))
+                    .font_features(crate::bar::tabular())
+                    .child(
+                        div()
+                            .font_weight(theme::text::WEIGHT_MEDIUM)
+                            .text_color(theme::ink())
+                            .child(primary_stat),
+                    )
+                    .child(div().text_color(theme::faint()).child("·"))
+                    .child(div().text_color(theme::dim()).child(secondary_stat)),
+            );
 
         let river_el = river("history-river", Arc::clone(cal), waters.clone())
             .height(pose.river, pose.closed)
             .chosen(view.column, view.lit)
-            .open(view.open)
+            .open(view.open, self.selected_year)
             .hover_state(
                 self.hover.map(|h| h.year_idx),
                 self.hover.and_then(|h| h.month),
@@ -986,13 +1024,16 @@ impl Render for HistoryPage {
         let gutter = gutter(width);
         let content = (width - 2. * gutter).max(200.);
 
-        if let Some(target) = self.pending_top.take() {
+        if let Some((target, tries)) = self.pending_top.take() {
             let max = self.scroll.read(cx).max();
             if target <= max + 1. {
                 self.scroll.update(cx, |s, _| s.shift(target - s.top()));
-            } else {
-                self.pending_top = Some(target);
+            } else if tries > 1 {
+                self.pending_top = Some((target, tries - 1));
                 window.request_animation_frame();
+            } else {
+                self.scroll
+                    .update(cx, |s, _| s.shift(target.min(max) - s.top()));
             }
         }
 
@@ -1006,7 +1047,7 @@ impl Render for HistoryPage {
         let col_feel = if self.selected_year.is_some() {
             Feel::SMOOTH
         } else {
-            Feel::QUICK
+            Feel::SNAP
         };
         let (col_val, m_col) = self.column.step_to(col_feel, still, now);
         let (lit_val, m_lit) = self.lit.step_to(Feel::QUICK, still, now);
@@ -1021,9 +1062,10 @@ impl Render for HistoryPage {
 
         if let Some(cal) = self.calendar().cloned() {
             let waters = Waters::new(RIVER_HUE, cal.flow.bands().max(1), theme::dark());
-            let pose = Pose::at(frame.top, open_val, self.selected_year.is_some());
+            let pose = Pose::at(frame.top, open_val, river_open_for(viewport));
             let view = ViewFrame {
                 width,
+                viewport,
                 gutter,
                 column: col_val,
                 lit: lit_val,
@@ -1047,18 +1089,28 @@ impl Render for HistoryPage {
                 },
             );
             let matched = self.matched_jump_year();
+            let scroll_target = self.jump_scroll_target.take();
             let popover = self.jump_open.then(|| {
                 year_jump_popover(
                     &cal,
-                    self.selected_year,
-                    &self.jump_query,
-                    matched,
+                    JumpState {
+                        selected_year: self.selected_year,
+                        query: &self.jump_query,
+                        matched,
+                        scroll: &self.jump_scroll,
+                        scroll_target,
+                    },
                     &waters,
                     view,
                     cx,
                 )
             });
-            let overlay = div().relative().size_full().child(header).children(popover);
+            let overlay = div()
+                .relative()
+                .w(px(width))
+                .h_full()
+                .child(header)
+                .children(popover);
 
             if animating {
                 window.request_animation_frame();
@@ -1167,19 +1219,25 @@ mod tests {
 
     use super::*;
 
+    fn shown_page(link: &Entity<Link>, cx: &mut Context<HistoryPage>) -> HistoryPage {
+        let mut page = HistoryPage::new_dormant(link, cx);
+        page.seen(true, cx);
+        page
+    }
+
     #[test]
-    fn pose_gives_up_exact_scroll_and_never_grows() {
-        for is_year in [false, true] {
+    fn pose_gives_up_exact_scroll_and_interpolates_continuously() {
+        for river_open in [136., 204.] {
             for open in [0., 0.5, 1.] {
-                let start = Pose::at(0., open, is_year);
+                let start = Pose::at(0., open, river_open);
                 let mut prev = start;
                 let steps = start.travel.ceil() as u32;
                 for top in 1..=steps {
                     let top_f = (top as f32).min(start.travel);
-                    let now = Pose::at(top_f, open, is_year);
+                    let now = Pose::at(top_f, open, river_open);
                     assert!(
                         (now.total() - (start.open_total - top_f)).abs() < 0.02,
-                        "is_year={is_year} open={open} top={top_f}: {now:?}"
+                        "river_open={river_open} open={open} top={top_f}: {now:?}"
                     );
                     assert!(now.title <= prev.title + 1e-4);
                     assert!(now.river <= prev.river + 1e-4);
@@ -1189,10 +1247,18 @@ mod tests {
                 assert!((prev.title - TITLE_COMPACT).abs() < 0.02);
                 assert!((prev.river - RIVER_STRIP).abs() < 0.02);
                 assert_eq!(
-                    Pose::at(start.travel + 200., open, is_year),
-                    Pose::at(start.travel, open, is_year)
+                    Pose::at(start.travel + 200., open, river_open),
+                    Pose::at(start.travel, open, river_open)
                 );
             }
+        }
+        // Opening smoothly increases title height with no discontinuous jump.
+        let mut prev_title = Pose::at(0., 0., 204.).title;
+        for step in 1..=20 {
+            let now_title = Pose::at(0., step as f32 / 20., 204.).title;
+            assert!(now_title >= prev_title - 1e-4);
+            assert!(now_title - prev_title < 3.5);
+            prev_title = now_title;
         }
     }
 
@@ -1204,7 +1270,7 @@ mod tests {
 
         cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
-        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         page.update(cx, |page, _| page.revision = 50);
         let (net, _) = hub(Vec::new(), Answers::default());
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
@@ -1230,7 +1296,7 @@ mod tests {
 
         cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
-        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         let (net, _) = hub(Vec::new(), Answers::default());
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         let titles = LibraryEvent {
@@ -1272,7 +1338,7 @@ mod tests {
         let net = Arc::new(net);
         let link = cx.update(crate::link::unlinked);
         let followed = link.clone();
-        let (page, cx) = cx.add_window_view(move |_, cx| HistoryPage::new(&followed, cx));
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net)));
         until(cx, "said it could not be read", |cx| {
             page.read_with(cx, |page, _| page.problem.is_some())
@@ -1313,7 +1379,7 @@ mod tests {
         cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
         let (net, _) = hub(Vec::new(), Answers::default());
-        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         let retrying = |cx: &mut gpui::TestAppContext| {
             page.read_with(cx, |page, _| {
@@ -1356,7 +1422,7 @@ mod tests {
         }
         let (first, _) = hub(Vec::new(), answers);
         let link = cx.update(crate::link::unlinked);
-        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(first))));
         until(cx, "loaded once", |cx| {
             page.read_with(cx, |page, _| page.read.is_some())
@@ -1382,7 +1448,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn year_jump_popover_picks_a_year_when_clicked(cx: &mut gpui::TestAppContext) {
+    fn year_jump_popover_picks_a_year_and_unreachable_restore_settles(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use crate::places::tests::{Answers, hub, until};
 
         cx.executor().allow_parking();
@@ -1411,7 +1479,7 @@ mod tests {
         let (net, _) = hub(Vec::new(), answers);
         let link = cx.update(crate::link::unlinked);
         let followed = link.clone();
-        let (page, cx) = cx.add_window_view(move |_, cx| HistoryPage::new(&followed, cx));
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         until(cx, "loaded stream", |cx| {
             page.read_with(cx, |page, _| page.calendar().is_some())
@@ -1429,6 +1497,28 @@ mod tests {
         page.read_with(cx, |page, _| {
             assert_eq!(page.selected_year, Some(2017));
             assert!(!page.jump_open);
+        });
+
+        // Restoring an unreachable scroll offset settles within two frames and clears pending_top.
+        page.update(cx, |page, cx| {
+            page.restore(
+                HistoryVisit {
+                    year: None,
+                    top: 900.,
+                },
+                cx,
+            );
+        });
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.selected_year, None);
+            assert!(
+                page.pending_top.is_none(),
+                "unreachable scroll offset must clamp and stop requesting frames"
+            );
         });
     }
 }

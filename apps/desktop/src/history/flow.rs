@@ -84,14 +84,6 @@ pub(crate) fn mix_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
     }
 }
 
-/// Formats `value` with thousands commas (e.g. `254,397`).
-pub(crate) fn number(value: u64) -> String {
-    if value < 1000 {
-        return value.to_string();
-    }
-    format!("{},{:03}", number(value / 1000), value % 1000)
-}
-
 /// A unitless progress value (`0..=1`) that can be sliced into sub-stages and eased.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Stage(f32);
@@ -127,9 +119,14 @@ pub(crate) struct Feel {
 }
 
 impl Feel {
-    /// Crisp pointer hover response.
+    /// Tight pointer column tracking during Lifetime hover.
+    pub(crate) const SNAP: Self = Self {
+        response: 0.14,
+        damping: 1.,
+    };
+    /// Crisp pointer hover fade response.
     pub(crate) const QUICK: Self = Self {
-        response: 0.22,
+        response: 0.20,
         damping: 1.,
     };
     /// Continuous year opening and gliding across the river.
@@ -204,7 +201,7 @@ impl Spring {
         (self.value(), moving)
     }
 
-    pub(crate) fn step_dt(&mut self, feel: Feel, dt: f32) {
+    fn step_dt(&mut self, feel: Feel, dt: f32) {
         if self.arrived() {
             return;
         }
@@ -263,35 +260,35 @@ impl Waters {
             let back = (at % 2) as f32;
             let (lightness, chroma) = if dark {
                 (
-                    lerp(0.42, 0.85, along) - back * 0.052,
-                    lerp(0.082, 0.122, along) + back * 0.008,
+                    lerp(0.36, 0.87, along) - back * 0.048,
+                    lerp(0.088, 0.132, along) + back * 0.008,
                 )
             } else {
                 (
-                    lerp(0.84, 0.54, along) + back * 0.052,
-                    lerp(0.058, 0.148, along) - back * 0.006,
+                    lerp(0.80, 0.48, along) + back * 0.048,
+                    lerp(0.088, 0.156, along) - back * 0.006,
                 )
             };
-            oklch(lightness, chroma, hue + lerp(-18., 14., along))
+            oklch(lightness, chroma, hue + lerp(-26., 18., along))
         };
         Self {
             ground: if dark {
-                oklch(0.22, 0.026, hue - 14.)
+                oklch(0.20, 0.028, hue - 18.)
             } else {
-                oklch(0.968, 0.011, hue)
+                oklch(0.968, 0.012, hue)
             },
             wash_top: if dark {
-                oklch(0.325, 0.068, hue - 10.)
+                oklch(0.31, 0.072, 16.)
             } else {
-                oklch(0.935, 0.026, hue + 8.)
+                oklch(0.935, 0.028, hue + 6.)
             },
             bands: (0..count).map(band).collect(),
             lit: if dark {
-                oklch(0.87, 0.11, hue + 12.)
+                oklch(0.87, 0.115, hue + 12.)
             } else {
-                oklch(0.49, 0.155, hue + 8.)
+                oklch(0.47, 0.158, hue + 8.)
             },
-            dim: if dark { 0.36 } else { 0.5 },
+            dim: if dark { 0.38 } else { 0.56 },
         }
     }
 }
@@ -1177,13 +1174,5 @@ mod tests {
             library_revision: 1,
         };
         assert!(CalendarStream::from_stream(empty).is_none());
-    }
-
-    #[test]
-    fn thousands_formatting() {
-        assert_eq!(number(0), "0");
-        assert_eq!(number(995), "995");
-        assert_eq!(number(12_634), "12,634");
-        assert_eq!(number(254_397), "254,397");
     }
 }

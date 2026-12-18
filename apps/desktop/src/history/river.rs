@@ -20,35 +20,35 @@ use gpui::{
 };
 
 use super::flow::{
-    CalendarStream, Poured, SHORT_MONTHS, Seam, Shape, Spread, Stage, Waters, lerp, mix_rgba,
-    number, ramp,
+    CalendarStream, Poured, SHORT_MONTHS, Seam, Shape, Spread, Stage, Waters, lerp, mix_rgba, ramp,
 };
 use crate::theme;
 use crate::tracked::{Tracked, tracked};
+use crate::words::thousands;
 
 /// Gap between bands at full height, and overlap when folded into a strip.
-const GAP: f32 = 1.1;
+const GAP: f32 = 0.75;
 const UNDER: f32 = 0.6;
 
 /// Year label strip height beneath the river.
-pub(crate) const AXIS: f32 = 30.;
+pub(crate) const AXIS: f32 = 32.;
 /// Month label strip height when a year is open and unfolded (name + count).
-pub(crate) const MONTHS_OPEN: f32 = 34.;
+pub(crate) const MONTHS_OPEN: f32 = 38.;
 /// Month label strip height when a year is open and folded into a strip (name only).
-pub(crate) const MONTHS_STRIP: f32 = 20.;
+pub(crate) const MONTHS_STRIP: f32 = 22.;
 /// Vertical gap from the river or months strip to the year labels.
 const DROP: f32 = 6.;
 /// Month column width range over which month names fade in.
-const MONTH_NAMED: (f32, f32) = (24., 34.);
+const MONTH_NAMED: (f32, f32) = (26., 36.);
 /// Month column width range over which monthly play counts fade in.
-const MONTH_COUNTED: (f32, f32) = (32., 44.);
+const MONTH_COUNTED: (f32, f32) = (34., 46.);
 
-const YEAR_SIZE: f32 = theme::text::LABEL;
-const YEAR_LINE: f32 = 18.;
-const SMALL_SIZE: f32 = 11.5;
-const SMALL_LINE: f32 = 15.;
-const COUNT_SIZE: f32 = 11.;
-const COUNT_LINE: f32 = 14.;
+const YEAR_SIZE: f32 = 14.;
+const YEAR_LINE: f32 = 20.;
+const SMALL_SIZE: f32 = 12.5;
+const SMALL_LINE: f32 = 16.;
+const COUNT_SIZE: f32 = 11.5;
+const COUNT_LINE: f32 = 15.;
 
 /// Room reserved below the river body for years and (when open) months.
 pub(crate) fn axis_height(open: f32, closed: f32) -> f32 {
@@ -82,6 +82,7 @@ pub(crate) fn river(
         column: 0.,
         lit: 0.,
         open: 0.,
+        selected_year: None,
         hovered_year: None,
         hovered_month: None,
         on_pick: None,
@@ -99,6 +100,7 @@ pub(crate) struct River {
     column: f32,
     lit: f32,
     open: f32,
+    selected_year: Option<i32>,
     hovered_year: Option<usize>,
     hovered_month: Option<usize>,
     on_pick: Option<OnPick>,
@@ -132,8 +134,9 @@ impl River {
         self
     }
 
-    pub(crate) fn open(mut self, open: f32) -> Self {
+    pub(crate) fn open(mut self, open: f32, selected_year: Option<i32>) -> Self {
         self.open = open.clamp(0., 1.);
+        self.selected_year = selected_year;
         self
     }
 
@@ -209,7 +212,7 @@ impl River {
         let bed = (seam.gap > 0.)
             .then(|| poured.whole(0.6))
             .flatten()
-            .map(|path| (path, mix_rgba(self.waters.ground, self.waters.lit, 0.08)));
+            .map(|path| (path, mix_rgba(self.waters.ground, self.waters.lit, 0.16)));
         let unlit = 1. - self.lit;
         let mut frost_colors = Vec::with_capacity(count);
         let bands: Vec<_> = (0..count)
@@ -297,7 +300,7 @@ impl River {
                 };
                 let century = make(year.div_euclid(100));
                 let short = make(year.rem_euclid(100));
-                let whole = ramp(w, 42., 50.);
+                let whole = ramp(w, 46., 54.);
                 let (before, short_w) = (century.width(window), short.width(window));
                 let start = (w - before * whole - short_w) / 2. + before * (whole - 1.);
                 let on_pick = self.on_pick.clone();
@@ -326,83 +329,100 @@ impl River {
             .collect()
     }
 
+    /// The single settled year eligible to display interior month/cohort labels,
+    /// avoiding duplicate or cropped intermediate labels during year-to-year glides.
+    fn focused_open_year(&self) -> Option<(usize, f32)> {
+        if self.open <= 0.05 {
+            return None;
+        }
+        let target = self.column.round() as usize;
+        if let Some(sel) = self.selected_year
+            && self.calendar.year_at(target) != Some(sel)
+        {
+            return None;
+        }
+        let rest = 1. - ramp((self.column - target as f32).abs(), 0.04, 0.22);
+        let strength = rest * self.open;
+        (strength > 0.01).then_some((target, strength))
+    }
+
     fn months(&self, spread: &Spread, window: &Window) -> Vec<Placed> {
+        let Some((year_idx, year_light)) = self.focused_open_year() else {
+            return Vec::new();
+        };
+        let Some(year) = self.calendar.year_at(year_idx) else {
+            return Vec::new();
+        };
         let dim = theme::dim();
         let faint = theme::faint();
         let ink = theme::ink();
         let per = self.calendar.flow.per();
+        let (clip_from, clip_to) = spread.column(self.column);
         let count_fade = 1. - ramp(self.closed, 0.1, 0.55);
         let mut out = Vec::new();
-        for year_idx in self.lit_years() {
-            let year_light = self.light(year_idx) * self.open;
-            if year_light <= 0.01 {
+        for (m, &name_str) in SHORT_MONTHS.iter().take(per).enumerate() {
+            let step = (year_idx * per + m) as f32;
+            let (from, to) = (spread.x(step), spread.x(step + 1.));
+            let col_w = to - from;
+            let mid = (from + to) / 2.;
+            let inside = ramp((mid - clip_from).min(clip_to - mid), 14., 30.);
+            let shown = ramp(col_w, MONTH_NAMED.0, MONTH_NAMED.1) * year_light * inside;
+            if shown <= 0.01 {
                 continue;
             }
-            let Some(year) = self.calendar.year_at(year_idx) else {
-                continue;
+            let plays = self.calendar.month_plays(year, m);
+            let is_hovered = self.hovered_month == Some(m) && self.open > 0.85;
+            let name_color = if is_hovered {
+                ink
+            } else if plays == 0 {
+                Rgba { a: 0.45, ..dim }
+            } else {
+                dim
             };
-            for (m, &name_str) in SHORT_MONTHS.iter().take(per).enumerate() {
-                let step = (year_idx * per + m) as f32;
-                let (from, to) = (spread.x(step), spread.x(step + 1.));
-                let col_w = to - from;
-                let shown = ramp(col_w, MONTH_NAMED.0, MONTH_NAMED.1) * year_light;
-                if shown <= 0.01 {
-                    continue;
-                }
-                let plays = self.calendar.month_plays(year, m);
-                let is_hovered = self.hovered_month == Some(m) && self.open > 0.85;
-                let name_color = if is_hovered {
-                    ink
+            let name_line = tracked(
+                name_str,
+                SMALL_SIZE,
+                SMALL_LINE,
+                if is_hovered {
+                    theme::text::WEIGHT_SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                name_color,
+                0.,
+            );
+            let nx = (from + to - name_line.width(window)) / 2.;
+            out.push(Placed::new(nx, self.height + 4., faded(name_line, shown)));
+
+            let count_shown =
+                ramp(col_w, MONTH_COUNTED.0, MONTH_COUNTED.1) * year_light * count_fade * inside;
+            if count_shown > 0.01 {
+                let text = if plays > 0 {
+                    thousands(plays)
+                } else {
+                    "–".to_owned()
+                };
+                let count_color = if is_hovered {
+                    self.waters.lit
                 } else if plays == 0 {
-                    Rgba { a: 0.45, ..dim }
+                    Rgba { a: 0.45, ..faint }
                 } else {
                     dim
                 };
-                let name_line = tracked(
-                    name_str,
-                    SMALL_SIZE,
-                    SMALL_LINE,
-                    if is_hovered {
-                        theme::text::WEIGHT_SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    },
-                    name_color,
+                let count_line = tracked(
+                    text,
+                    COUNT_SIZE,
+                    COUNT_LINE,
+                    FontWeight::NORMAL,
+                    count_color,
                     0.,
                 );
-                let nx = (from + to - name_line.width(window)) / 2.;
-                out.push(Placed::new(nx, self.height + 4., faded(name_line, shown)));
-
-                let count_shown =
-                    ramp(col_w, MONTH_COUNTED.0, MONTH_COUNTED.1) * year_light * count_fade;
-                if count_shown > 0.01 {
-                    let text = if plays > 0 {
-                        number(plays)
-                    } else {
-                        "–".to_owned()
-                    };
-                    let count_color = if is_hovered {
-                        self.waters.lit
-                    } else if plays == 0 {
-                        Rgba { a: 0.4, ..faint }
-                    } else {
-                        faint
-                    };
-                    let count_line = tracked(
-                        text,
-                        COUNT_SIZE,
-                        COUNT_LINE,
-                        FontWeight::NORMAL,
-                        count_color,
-                        0.,
-                    );
-                    let cx_pos = (from + to - count_line.width(window)) / 2.;
-                    out.push(Placed::new(
-                        cx_pos,
-                        self.height + 19.,
-                        faded(count_line, count_shown),
-                    ));
-                }
+                let cx_pos = (from + to - count_line.width(window)) / 2.;
+                out.push(Placed::new(
+                    cx_pos,
+                    self.height + 20.,
+                    faded(count_line, count_shown),
+                ));
             }
         }
         out
@@ -444,50 +464,47 @@ impl River {
         if self.open <= 0.55 || self.closed >= 0.75 {
             return Vec::new();
         }
+        let Some((year, focus)) = self.focused_open_year() else {
+            return Vec::new();
+        };
         let count = self.calendar.flow.bands();
         let (from, to) = spread.column(self.column);
         let unfold = 1. - ramp(self.closed, 0.35, 0.75);
         let mut out = Vec::new();
-        for year in self.lit_years() {
-            let year_light = self.light(year);
-            if year_light <= 0.01 {
+        for at in 0..count {
+            let band = count.saturating_sub(1 + at);
+            let Some(cohort_year) = self.calendar.layer_years.get(band).copied() else {
+                continue;
+            };
+            let Some(step) = self.calendar.flow.roomiest(at, year) else {
+                continue;
+            };
+            let Some((top, bottom)) = poured.band(at, step) else {
+                continue;
+            };
+            let Some(&x) = poured.xs.get(step) else {
+                continue;
+            };
+            let inside = ramp((x - from).min(to - x), 24., 40.);
+            let room = ramp(bottom - top, 18., 23.);
+            if room <= 0.05 {
                 continue;
             }
-            for at in 0..count {
-                let band = count.saturating_sub(1 + at);
-                let Some(cohort_year) = self.calendar.layer_years.get(band).copied() else {
-                    continue;
-                };
-                let Some(step) = self.calendar.flow.roomiest(at, year) else {
-                    continue;
-                };
-                let Some((top, bottom)) = poured.band(at, step) else {
-                    continue;
-                };
-                let Some(&x) = poured.xs.get(step) else {
-                    continue;
-                };
-                let inside = ramp((x - from).min(to - x), 20., 36.);
-                let shown = ramp(self.open, 0.55, 1.)
-                    * ramp(bottom - top, 15., 21.)
-                    * inside
-                    * unfold
-                    * year_light;
-                if shown <= 0.01 {
-                    continue;
-                }
-                let label = tracked(
-                    cohort_year.to_string(),
-                    SMALL_SIZE,
-                    SMALL_LINE,
-                    theme::text::WEIGHT_MEDIUM,
-                    contrast_on(self.color(band, 1.)),
-                    -0.01,
-                );
-                let lx = x - label.width(window) / 2.;
-                let ly = (top + bottom - SMALL_LINE) / 2.;
-                out.push(Placed::new(lx, ly, faded(label, shown)));
+            let shown = ramp(self.open, 0.60, 1.) * room.sqrt() * inside * unfold * focus;
+            if shown <= 0.15 {
+                continue;
             }
+            let label = tracked(
+                cohort_year.to_string(),
+                SMALL_SIZE,
+                SMALL_LINE,
+                theme::text::WEIGHT_SEMIBOLD,
+                contrast_on(self.color(band, 1.)),
+                -0.01,
+            );
+            let lx = x - label.width(window) / 2.;
+            let ly = (top + bottom - SMALL_LINE) / 2.;
+            out.push(Placed::new(lx, ly, faded(label, shown)));
         }
         out
     }

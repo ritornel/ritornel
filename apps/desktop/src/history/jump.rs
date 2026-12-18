@@ -6,11 +6,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::flow::{CalendarStream, FULL_MONTHS, Shape, Waters, number};
+use super::flow::{CalendarStream, FULL_MONTHS, Shape, Waters, ramp};
 use super::river::RiverHover;
-use super::{HistoryPage, RIVER_OPEN, ViewFrame};
+use super::{HistoryPage, ViewFrame};
 use crate::theme;
-use crate::words::plural;
+use crate::words::{plural, thousands};
 
 /// Floating readout pill anchored above the hovered year or month on the river.
 pub(super) fn hover_readout(
@@ -20,10 +20,22 @@ pub(super) fn hover_readout(
     waters: &Waters,
     view: ViewFrame,
 ) -> Option<gpui::Div> {
+    let closed = view.pose.closed;
+    let (top, opacity) = if closed < 0.6 {
+        (theme::space::SM, 1. - ramp(closed, 0.25, 0.55))
+    } else {
+        (
+            view.pose.river + view.pose.axis + theme::space::SM,
+            ramp(closed, 0.68, 0.92),
+        )
+    };
+    if opacity <= 0.02 {
+        return None;
+    }
     let year = cal.year_at(hover.year_idx)?;
     let spread = cal.flow.spread(&Shape {
         width: view.width,
-        height: RIVER_OPEN,
+        height: view.pose.river_open,
         closed: 0.,
         column: view.column,
         open: view.open,
@@ -57,17 +69,13 @@ pub(super) fn hover_readout(
         view.gutter,
         (view.width - view.gutter - card_w).max(view.gutter),
     );
-    let top = if view.pose.closed > 0.5 {
-        view.pose.river + view.pose.axis + theme::space::SM
-    } else {
-        theme::space::SM
-    };
     Some(
         div()
             .absolute()
             .top(px(top))
             .left(px(left))
             .max_w(px(card_w))
+            .opacity(opacity)
             .px(px(theme::space::LG))
             .py(px(theme::space::MD))
             .rounded(px(theme::radius::CARD_SM))
@@ -99,29 +107,67 @@ pub(super) fn hover_readout(
     )
 }
 
+/// State for rendering the year-jump popover grid and keeping the active row visible.
+pub(super) struct JumpState<'a> {
+    pub selected_year: Option<i32>,
+    pub query: &'a str,
+    pub matched: Option<i32>,
+    pub scroll: &'a gpui::ScrollHandle,
+    pub scroll_target: Option<i32>,
+}
+
 /// Compact multi-column popover to jump straight to any year in the history.
 pub(super) fn year_jump_popover(
     cal: &CalendarStream,
-    selected_year: Option<i32>,
-    query: &str,
-    matched: Option<i32>,
+    state: JumpState<'_>,
     waters: &Waters,
     view: ViewFrame,
     cx: &mut Context<HistoryPage>,
 ) -> AnyElement {
-    let card_w = 328f32.min((view.width - 2. * view.gutter).max(220.));
+    let JumpState {
+        selected_year,
+        query,
+        matched,
+        scroll,
+        scroll_target,
+    } = state;
+    let card_w = 320f32.min((view.width - 2. * view.gutter).max(220.));
     let top_y = if selected_year.is_some() {
         (view.pose.title - 6.).max(50.)
     } else {
         (view.pose.title - 10.).max(50.)
     };
+    let card_left = if selected_year.is_some() {
+        view.gutter
+    } else {
+        (view.width - view.gutter - card_w).max(view.gutter)
+    };
+    let chrome_h = if selected_year.is_some() { 112. } else { 70. };
+    let grid_max_h = (view.viewport - top_y - chrome_h - 16.).max(88.);
     let years: Vec<i32> = (cal.first_year..=cal.last_year).rev().collect();
-    let cols = if card_w >= 300. { 4 } else { 3 };
+    let cols = if card_w >= 296. { 4 } else { 3 };
+    if let Some(target) = scroll_target
+        && target >= cal.first_year
+        && target <= cal.last_year
+    {
+        scroll.scroll_to_item(((cal.last_year - target) as usize) / cols);
+    }
     let lit_bg = Rgba {
-        a: if theme::dark() { 0.2 } else { 0.14 },
+        a: if theme::dark() { 0.18 } else { 0.13 },
         ..waters.lit
     };
-    let mut grid = div().flex().flex_col().gap(px(theme::space::SM));
+    let cell_rest = Rgba {
+        a: if theme::dark() { 0.04 } else { 0.035 },
+        ..theme::ink()
+    };
+    let mut grid = div()
+        .id("year-jump-grid")
+        .track_scroll(scroll)
+        .max_h(px(grid_max_h))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::SM));
     for chunk in years.chunks(cols) {
         let mut row = div().flex().gap(px(theme::space::SM));
         for &year in chunk {
@@ -135,9 +181,9 @@ pub(super) fn year_jump_popover(
                     .debug_selector(move || format!("jump-year-{year}"))
                     .flex_1()
                     .min_w_0()
-                    .h(px(46.))
+                    .h(px(40.))
                     .px(px(theme::space::SM))
-                    .rounded(px(theme::radius::MD))
+                    .rounded(px(theme::radius::SM))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -147,7 +193,10 @@ pub(super) fn year_jump_popover(
                         el.bg(lit_bg).border_1().border_color(waters.lit)
                     })
                     .when(!active && !highlighted, |el| {
-                        el.bg(theme::fill()).hover(theme::hovered_on_fill)
+                        el.bg(cell_rest)
+                            .border_1()
+                            .border_color(theme::line())
+                            .hover(theme::hovered_on_fill)
                     })
                     .active(theme::pressed)
                     .on_click(cx.listener(move |page, _, _, cx| {
@@ -177,7 +226,7 @@ pub(super) fn year_jump_popover(
                             .font_features(crate::bar::tabular())
                             .text_color(if active { waters.lit } else { theme::faint() })
                             .child(if plays > 0 {
-                                number(plays)
+                                thousands(plays)
                             } else {
                                 "–".to_owned()
                             }),
@@ -197,8 +246,7 @@ pub(super) fn year_jump_popover(
         .debug_selector(|| "year-jump-popover".into())
         .absolute()
         .top(px(top_y))
-        .when(selected_year.is_some(), |c| c.left(px(view.gutter)))
-        .when(selected_year.is_none(), |c| c.right(px(view.gutter)))
+        .left(px(card_left))
         .w(px(card_w))
         .p(px(theme::space::LG))
         .occlude()
@@ -236,8 +284,10 @@ pub(super) fn year_jump_popover(
                     .id("jump-all-years")
                     .h(px(theme::control::REGULAR))
                     .px(px(theme::space::LG))
-                    .rounded(px(theme::radius::MD))
-                    .bg(theme::fill())
+                    .rounded(px(theme::radius::SM))
+                    .bg(cell_rest)
+                    .border_1()
+                    .border_color(theme::line())
                     .hover(theme::hovered_on_fill)
                     .active(theme::pressed)
                     .cursor_pointer()
@@ -257,7 +307,7 @@ pub(super) fn year_jump_popover(
                             .text_size(px(theme::text::LABEL))
                             .text_color(theme::dim())
                             .font_features(crate::bar::tabular())
-                            .child(format!("{} plays", number(cal.total_plays))),
+                            .child(plural(cal.total_plays, "play")),
                     ),
             )
         })
