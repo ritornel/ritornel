@@ -6,7 +6,11 @@
 //! resolves artist or album arguments via `{artists,albums}.list`.
 
 use std::fmt;
+use std::future::Future;
 use std::io::Write;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
@@ -121,6 +125,59 @@ fn render_day(day: &OnThisDay) -> String {
         text.push_str(&render_play(play));
     }
     text
+}
+
+/// How often `history rebuild` writes an elapsed-time line while the hub works.
+const REBUILD_PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// Formats an elapsed wait as `5s` or `2m 05s`.
+fn format_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let minutes = total / 60;
+    let seconds = total % 60;
+    if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Awaits a `history.rebuild` RPC, printing elapsed-time progress lines every
+/// `every` when not emitting JSON.
+async fn await_rebuild<F, T>(
+    call: F,
+    dry_run: bool,
+    out: &mut dyn Write,
+    json: bool,
+    every: Duration,
+) -> Result<T, ritornel_client::Error>
+where
+    F: Future<Output = Result<T, ritornel_client::Error>>,
+{
+    let mut call = pin!(call);
+    if json || every.is_zero() {
+        return call.await;
+    }
+    let started = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval_at(started + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let verb = if dry_run {
+        "Checking history rebuild"
+    } else {
+        "Rebuilding history"
+    };
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = call.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        while let Poll::Ready(at) = tick.poll_tick(cx) {
+            let elapsed = format_elapsed(at.saturating_duration_since(started));
+            let line = format!("{verb}... ({elapsed})\n");
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 fn render_rebuilt(rebuilt: &HistoryRebuilt) -> String {
@@ -563,13 +620,22 @@ pub(crate) fn history(
         Some(HistoryCommand::TimeZones(zones)) => time_zones(zones, env, out),
         Some(HistoryCommand::Rebuild(rebuild)) => {
             let dry_run = rebuild.dry_run;
-            let rebuilt = server::ask(&rebuild.server, env, async |client| {
-                client
-                    .call::<HistoryRebuild>(&HistoryRebuildParams {
-                        command_id: (ritornel_client::idempotency_key()?).into(),
-                        dry_run,
-                    })
-                    .await
+            let json = rebuild.server.json;
+            // Rebuilding a large history takes as long as the history takes;
+            // the WebSocket heartbeat detects a dead server.
+            let rebuilt = server::ask_for(&rebuild.server, env, None, async |client| {
+                let params = HistoryRebuildParams {
+                    command_id: (ritornel_client::idempotency_key()?).into(),
+                    dry_run,
+                };
+                await_rebuild(
+                    client.call::<HistoryRebuild>(&params),
+                    dry_run,
+                    out,
+                    json,
+                    REBUILD_PROGRESS_EVERY,
+                )
+                .await
             })?;
             server::print(&rebuild.server, out, &rebuilt, render_rebuilt)
         }
@@ -686,5 +752,115 @@ mod tests {
         let (found, ()) = tokio::join!(named(&client, ListKind::Artists, "Match"), serve);
         let found = found.unwrap();
         assert!(matches!(found, Named::One(Target::Artist(id)) if Id::from(id) == wanted));
+    }
+
+    #[test]
+    fn elapsed_formats_seconds_and_minutes() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0s");
+        assert_eq!(format_elapsed(Duration::from_secs(5)), "5s");
+        assert_eq!(format_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1m 00s");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 05s");
+    }
+
+    /// Captures written bytes and fires `ready` once `need_lines` lines have been written.
+    struct LineGate {
+        buf: Vec<u8>,
+        need_lines: usize,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Write for LineGate {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            let lines = self.buf.iter().filter(|&&b| b == b'\n').count();
+            if lines >= self.need_lines
+                && let Some(tx) = self.ready.take()
+            {
+                let _ = tx.send(());
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_prints_elapsed_progress_and_suppresses_it_for_json() {
+        for (dry_run, expected_prefix) in [
+            (false, "Rebuilding history... ("),
+            (true, "Checking history rebuild... ("),
+        ] {
+            let (outgoing, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+            let (replies, incoming) = tokio::sync::mpsc::channel(2);
+            let client = Client::over_memory(outgoing, incoming).with_call_timeout(None);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let mut out = LineGate {
+                buf: Vec::new(),
+                need_lines: 2,
+                ready: Some(ready_tx),
+            };
+            let params = HistoryRebuildParams {
+                command_id: Id::from_bytes([7; 16]).into(),
+                dry_run,
+            };
+            let serve = async {
+                let text = requests.recv().await.unwrap();
+                let call: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(call["method"].as_str(), Some("history.rebuild"));
+                ready_rx.await.unwrap();
+                let result = json!({
+                    "commandId": params.command_id,
+                    "status": "done",
+                    "dryRun": dry_run,
+                    "before": 100,
+                    "after": 100,
+                    "changed": 3,
+                });
+                replies
+                    .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": result}).to_string())
+                    .await
+                    .unwrap();
+            };
+            let (rebuilt, ()) = tokio::join!(
+                await_rebuild(
+                    client.call::<HistoryRebuild>(&params),
+                    dry_run,
+                    &mut out,
+                    false,
+                    Duration::from_millis(10),
+                ),
+                serve
+            );
+            let rebuilt = rebuilt.unwrap();
+            assert_eq!(
+                (rebuilt.before, rebuilt.after, rebuilt.changed),
+                (100, 100, 3)
+            );
+            let printed = String::from_utf8(out.buf).unwrap();
+            let lines: Vec<&str> = printed.lines().collect();
+            assert!(lines.len() >= 2, "{printed}");
+            for line in lines {
+                assert!(line.starts_with(expected_prefix), "{line}");
+                assert!(line.ends_with("s)"), "{line}");
+            }
+        }
+
+        // JSON mode writes no progress lines while waiting.
+        let mut json_out = Vec::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u64>();
+        let call = async move { Ok::<u64, ritornel_client::Error>(done_rx.await.unwrap()) };
+        let release = async move {
+            tokio::task::yield_now().await;
+            let _ = done_tx.send(42);
+        };
+        let (value, ()) = tokio::join!(
+            await_rebuild(call, false, &mut json_out, true, Duration::from_millis(1)),
+            release
+        );
+        assert_eq!(value.unwrap(), 42);
+        assert!(json_out.is_empty());
     }
 }

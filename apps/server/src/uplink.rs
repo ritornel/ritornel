@@ -86,16 +86,18 @@ const RETRY_AFTER_MS: i64 = 2_000;
 /// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), device I/O calls as
 /// long as the system can ([`HUB_DEVICE_WAIT`](crate::bounds::HUB_DEVICE_WAIT)),
 /// listening-history zone rebuilds
-/// ([`HUB_REBUILD_WAIT`](crate::bounds::HUB_REBUILD_WAIT)), and any other
-/// `call_wait`.
-fn wait_for(method: &str, call_wait: std::time::Duration) -> std::time::Duration {
+/// ([`HUB_REBUILD_WAIT`](crate::bounds::HUB_REBUILD_WAIT)), full history
+/// rebuilds until the hub answers (bounded by the uplink socket's WebSocket
+/// heartbeat and shutdown), and any other `call_wait`.
+fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::Duration> {
     match method {
-        "curation.lookup" => call_wait.max(crate::bounds::HUB_LOOKUP_WAIT),
+        "curation.lookup" => Some(call_wait.max(crate::bounds::HUB_LOOKUP_WAIT)),
         "devices.eject" | "devices.forget" | "devices.formats" => {
-            call_wait.max(crate::bounds::HUB_DEVICE_WAIT)
+            Some(call_wait.max(crate::bounds::HUB_DEVICE_WAIT))
         }
-        "history.setTimeZones" => call_wait.max(crate::bounds::HUB_REBUILD_WAIT),
-        _ => call_wait,
+        "history.setTimeZones" => Some(call_wait.max(crate::bounds::HUB_REBUILD_WAIT)),
+        "history.rebuild" => None,
+        _ => Some(call_wait),
     }
 }
 
@@ -828,16 +830,13 @@ impl Uplink {
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
-        match self
-            .wait_async(Some(wait), client.call_raw(method, params))
-            .await
-        {
+        match self.wait_async(wait, client.call_raw(method, params)).await {
             Some(answer) => (answer, true),
             None => (
-                Err(ritornel_client::Error::Transport(if self.stopped() {
-                    self.why_stopped().to_owned()
-                } else {
-                    format!("no answer in {} seconds", wait.as_secs())
+                Err(ritornel_client::Error::Transport(match wait {
+                    _ if self.stopped() => self.why_stopped().to_owned(),
+                    Some(wait) => format!("no answer in {} seconds", wait.as_secs()),
+                    None => self.why_stopped().to_owned(),
                 })),
                 false,
             ),
@@ -1653,19 +1652,20 @@ pub(crate) mod wait_tests {
     #[test]
     fn a_lookup_waits_as_long_as_it_can_take_and_any_other_call_the_usual_wait() {
         let usual = Duration::from_secs(8);
-        assert_eq!(super::wait_for("library.status", usual), usual);
+        assert_eq!(super::wait_for("library.status", usual), Some(usual));
         assert_eq!(
             super::wait_for("curation.lookup", usual),
-            crate::bounds::HUB_LOOKUP_WAIT
+            Some(crate::bounds::HUB_LOOKUP_WAIT)
         );
         assert_eq!(
             super::wait_for("devices.formats", usual),
-            crate::bounds::HUB_DEVICE_WAIT
+            Some(crate::bounds::HUB_DEVICE_WAIT)
         );
         assert_eq!(
             super::wait_for("history.setTimeZones", usual),
-            crate::bounds::HUB_REBUILD_WAIT
+            Some(crate::bounds::HUB_REBUILD_WAIT)
         );
+        assert_eq!(super::wait_for("history.rebuild", usual), None);
     }
 
     /// A link to a hub that is not there.
