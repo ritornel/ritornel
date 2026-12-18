@@ -15,7 +15,7 @@ use super::flow::{
     mix_rgba,
 };
 use super::periods::{render_period_albums, render_period_artists, render_songs_section};
-use super::route::HistoryPeriod;
+use super::route::{HistoryPeriod, HistorySubjectRef};
 use super::{HistoryEvent, HistoryPage, THUMB_PX, this_day_block};
 use crate::covers::ImageCache;
 use crate::icons::icon;
@@ -39,6 +39,7 @@ pub(super) fn render_lifetime(
     window: &Window,
     cx: &mut Context<HistoryPage>,
 ) -> Div {
+    let v20 = page.v20;
     let HistoryPage {
         read: Some(read),
         songs_read,
@@ -97,17 +98,26 @@ pub(super) fn render_lifetime(
         let open_artist = artist
             .artist_id
             .map(|id| (Id::from(id), SharedString::from(artist.name.clone())));
-        let clickable = open_artist.is_some();
+        let subj = HistorySubjectRef::from_artist(artist);
+        let clickable = v20 || open_artist.is_some();
         let inner = row_inner(
             ("hist-artist", idx),
             artist_row_h,
             theme::space::MD,
             clickable,
         )
-        .when_some(open_artist, |row, (id, name)| {
-            row.on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(HistoryEvent::OpenArtist(id, name.clone()));
+        .when(v20, |row| {
+            let s = subj.clone();
+            row.on_click(cx.listener(move |page, _, _, cx| {
+                page.open_subject(s.clone(), cx);
             }))
+        })
+        .when(!v20, |row| {
+            row.when_some(open_artist, |row, (id, name)| {
+                row.on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(HistoryEvent::OpenArtist(id, name.clone()));
+                }))
+            })
         })
         .child(portrait)
         .child(
@@ -172,17 +182,26 @@ pub(super) fn render_lifetime(
             .and_then(|rg| read.extras.album_tiles.get(&rg).cloned());
         let art = tile.as_ref().and_then(|t| t.image_id).map(Id::from);
         let cover = thumb(thumbs, art, album_cover_size, theme::radius::SM, "disc");
-        let clickable = tile.is_some();
+        let clickable = v20 || tile.is_some();
+        let subj = HistorySubjectRef::from_album(album);
         let inner = row_inner(
             ("hist-album", idx),
             album_row_h,
             theme::space::SM,
             clickable,
         )
-        .when_some(tile, |row, tile| {
-            row.on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(HistoryEvent::OpenAlbum(tile.clone()));
+        .when(v20, |row| {
+            let s = subj.clone();
+            row.on_click(cx.listener(move |page, _, _, cx| {
+                page.open_subject(s.clone(), cx);
             }))
+        })
+        .when(!v20, |row| {
+            row.when_some(tile, |row, tile| {
+                row.on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(HistoryEvent::OpenAlbum(tile.clone()));
+                }))
+            })
         })
         .child(cover)
         .child(
@@ -221,6 +240,7 @@ pub(super) fn render_lifetime(
         heading_size,
         false,
         Some(5),
+        cx,
     );
     let has_right = !read.albums.is_empty() || songs_block.is_some() || !read.remembered.is_empty();
     let right_col = has_right.then(|| {
@@ -332,6 +352,7 @@ pub(super) fn render_year(
                 read.albums_total,
                 &read.album_tiles,
                 thumbs,
+                true,
                 (right_w, two, heading_size),
                 cx,
             )
@@ -342,6 +363,7 @@ pub(super) fn render_year(
             heading_size,
             false,
             Some(5),
+            cx,
         );
         let right_col = (albums_block.is_some() || songs_block.is_some()).then(|| {
             div()
@@ -370,7 +392,15 @@ pub(super) fn render_year(
         (left_w, heading_size),
         cx,
     );
-    let cohorts_col = render_cohort_rows(year, &cohorts, waters, right_w, heading_size, cx);
+    let cohorts_col = render_cohort_rows(
+        cal,
+        v20,
+        year,
+        &cohorts,
+        waters,
+        (right_w, heading_size),
+        cx,
+    );
 
     div()
         .px(px(gutter))
@@ -677,11 +707,12 @@ fn render_month_rows(
 }
 
 fn render_cohort_rows(
+    cal: &CalendarStream,
+    v20: bool,
     year: i32,
     cohorts: &[CohortShare],
     waters: &Waters,
-    width: f32,
-    heading_size: f32,
+    (width, heading_size): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let mut rows = div().flex().flex_col();
@@ -724,15 +755,35 @@ fn render_cohort_rows(
                         .child(cohort.year.to_string()),
                 )
                 .when(!cohort.artists.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(theme::text::LABEL))
-                            .text_color(theme::dim())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(cohort.artists.join(", ")),
-                    )
+                    let mut artist_line = div().flex().flex_wrap().items_center().gap(px(4.));
+                    for (a_idx, name) in cohort.artists.iter().enumerate() {
+                        if a_idx > 0 {
+                            artist_line = artist_line.child(
+                                div()
+                                    .text_size(px(theme::text::LABEL))
+                                    .text_color(theme::faint())
+                                    .child("·"),
+                            );
+                        }
+                        let link = v20.then(|| cal.artist_ref_by_name(name)).flatten();
+                        artist_line = artist_line.child(
+                            div()
+                                .id(("cohort-artist", idx * 8 + a_idx))
+                                .text_size(px(theme::text::LABEL))
+                                .text_color(theme::dim())
+                                .when_some(link, |el, subj| {
+                                    el.cursor_pointer()
+                                        .rounded(px(3.))
+                                        .hover(|s| s.text_color(waters.lit))
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            cx.stop_propagation();
+                                            page.open_subject(subj.clone(), cx);
+                                        }))
+                                })
+                                .child(name.clone()),
+                        );
+                    }
+                    col.child(artist_line)
                 }),
         )
         .child(

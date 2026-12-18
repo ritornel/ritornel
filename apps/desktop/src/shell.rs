@@ -990,11 +990,11 @@ impl Shell {
                     if visit.same_view(target) {
                         return;
                     }
-                    *visit = prev.clone();
+                    *visit = (**prev).clone();
                 }
                 self.finish_carry(cx);
                 let left = self.shown();
-                self.pages.go(Page::History(target.clone()));
+                self.pages.go(Page::History((**target).clone()));
                 self.moved(left, prev.top, cx);
             }
             HistoryEvent::OpenArtist(artist, name) => {
@@ -4383,35 +4383,43 @@ mod scrub_isolation_tests {
 
         history.update(cx, |_, cx| {
             cx.emit(HistoryEvent::Visit {
-                target: HistoryVisit::of_period(crate::history::HistoryPeriod::Year(2017)),
-                prev: HistoryVisit {
+                target: Box::new(HistoryVisit::of(
+                    crate::history::HistoryPeriod::Year(2017),
+                    None,
+                )),
+                prev: Box::new(HistoryVisit {
                     period: crate::history::HistoryPeriod::Lifetime,
                     top: 180.,
                     ..HistoryVisit::default()
-                },
+                }),
             });
         });
         assert_eq!(
             visit(cx),
-            Some(HistoryVisit::of_period(
-                crate::history::HistoryPeriod::Year(2017)
+            Some(HistoryVisit::of(
+                crate::history::HistoryPeriod::Year(2017),
+                None,
             ))
         );
 
         history.update(cx, |_, cx| {
             cx.emit(HistoryEvent::Visit {
-                target: HistoryVisit::of_period(crate::history::HistoryPeriod::Month(2017, 2)),
-                prev: HistoryVisit {
+                target: Box::new(HistoryVisit::of(
+                    crate::history::HistoryPeriod::Month(2017, 2),
+                    None,
+                )),
+                prev: Box::new(HistoryVisit {
                     period: crate::history::HistoryPeriod::Year(2017),
                     top: 40.,
                     ..HistoryVisit::default()
-                },
+                }),
             });
         });
         assert_eq!(
             visit(cx),
-            Some(HistoryVisit::of_period(
-                crate::history::HistoryPeriod::Month(2017, 2)
+            Some(HistoryVisit::of(
+                crate::history::HistoryPeriod::Month(2017, 2),
+                None,
             ))
         );
 

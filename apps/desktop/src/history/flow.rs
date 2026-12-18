@@ -1039,6 +1039,34 @@ impl CalendarStream {
             .collect()
     }
 
+    /// Looks up the Contract 20 addressable artist reference for a river artist name, if present.
+    pub(crate) fn artist_ref_by_name(&self, name: &str) -> Option<super::route::HistorySubjectRef> {
+        let idx = self.stream.artists.iter().position(|n| n == name)?;
+        let artist_ref = self.stream.artist_refs.as_ref()?.get(idx)?;
+        if artist_ref.artist_id.is_none() && artist_ref.key.is_none() {
+            return None;
+        }
+        Some(super::route::HistorySubjectRef::Artist {
+            name: name.to_owned(),
+            artist_id: artist_ref.artist_id,
+            key: artist_ref.key.clone(),
+        })
+    }
+
+    /// Lead artist for `cohort_year`'s layer inside calendar `year`, when addressable.
+    pub(crate) fn cohort_lead_artist(
+        &self,
+        year: i32,
+        cohort_year: i32,
+    ) -> Option<super::route::HistorySubjectRef> {
+        let col = self.year_index(year)?;
+        let layer = self.stream.layers.iter().find(|l| l.year == cohort_year)?;
+        let mut hits: Vec<(u32, u64)> = Vec::new();
+        self.collect_layer_year(layer, col, &mut hits);
+        let name = self.top_weighted_artists(hits, 1).into_iter().next()?;
+        self.artist_ref_by_name(&name)
+    }
+
     /// Notable artists heard in calendar month `(year, month)` across its leading cohorts.
     pub(crate) fn month_artists(&self, year: i32, month: usize, limit: usize) -> Vec<String> {
         let Some(col) = self.year_index(year) else {

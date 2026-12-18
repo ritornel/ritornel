@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px,
+    StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px,
 };
 use ritornel_contract::{
     AlbumTile, ArtistId, HeardAlbum, HeardArtist, HeardSong, HeardSongs, HistoryPlay, HistorySpan,
@@ -15,8 +15,8 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{CalendarStream, Stage, Waters, lerp, mix_rgba, ramp};
 use super::route::{
-    DaySession, HistoryPeriod, days_in_month, format_clock_from_play, format_short_date,
-    group_sessions, parse_ymd,
+    DaySession, HistoryPeriod, HistorySubjectRef, days_in_month, format_clock_from_play,
+    format_short_date, group_sessions, parse_ymd,
 };
 use super::views::{
     lined_row, mini_sparkline, play_count_column, row_inner, section_heading, split_columns, thumb,
@@ -469,6 +469,7 @@ pub(super) fn render_month(
             read.albums_total,
             &read.album_tiles,
             thumbs,
+            true,
             (right_w, two, heading_size),
             cx,
         )
@@ -480,6 +481,7 @@ pub(super) fn render_month(
         heading_size,
         false,
         None,
+        cx,
     );
 
     let has_right = albums_block.is_some() || songs_block.is_some();
@@ -860,11 +862,12 @@ pub(super) fn render_day(
             read.albums_total,
             &read.album_tiles,
             thumbs,
+            true,
             (right_w, false, heading_size),
             cx,
         )
     });
-    let songs_block = render_songs_section(songs_read, target, heading_size, one_artist, None);
+    let songs_block = render_songs_section(songs_read, target, heading_size, one_artist, None, cx);
 
     let right_col = div()
         .w(px(right_w))
@@ -1417,16 +1420,11 @@ pub(super) fn render_period_artists(
                 .get(&artist.key)
                 .map(|counts| mini_sparkline(counts, waters, highlight_bin, spark_w, spark_h))
         });
-        let open_artist = artist
-            .artist_id
-            .map(|id| (Id::from(id), SharedString::from(artist.name.clone())));
-        let clickable = open_artist.is_some();
-        let inner = row_inner(("period-artist", idx), row_h, theme::space::SM, clickable)
-            .when_some(open_artist, |row, (id, name)| {
-                row.on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(HistoryEvent::OpenArtist(id, name.clone()));
-                }))
-            })
+        let subj = HistorySubjectRef::from_artist(artist);
+        let inner = row_inner(("period-artist", idx), row_h, theme::space::SM, true)
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.open_subject(subj.clone(), cx);
+            }))
             .child(portrait)
             .child(
                 div()
@@ -1460,7 +1458,7 @@ pub(super) fn render_period_artists(
                 })
             })
             .child(play_count_column(artist.heard.plays, 15.5, 64.))
-            .child(trailing_chevron(clickable));
+            .child(trailing_chevron(true));
         rows = rows.child(lined_row(inner));
     }
     div()
@@ -1475,12 +1473,13 @@ pub(super) fn render_period_artists(
         .child(rows)
 }
 
-/// Renders a period's `Most played albums` block (reused by Year, Month, and Day views).
+/// Renders a period's `Most played albums` block (reused by Year, Month, Day, and Subject views).
 pub(super) fn render_period_albums(
     albums: &[HeardAlbum],
     total: u64,
     album_tiles: &HashMap<ReleaseGroupId, AlbumTile>,
     thumbs: &mut ImageCache,
+    open_history: bool,
     (width, wide, heading_size): (f32, bool, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
@@ -1493,12 +1492,21 @@ pub(super) fn render_period_albums(
             .and_then(|rg| album_tiles.get(&rg).cloned());
         let art = tile.as_ref().and_then(|t| t.image_id).map(Id::from);
         let cover = thumb(thumbs, art, cover_size, theme::radius::SM, "disc");
-        let clickable = tile.is_some();
+        let clickable = open_history || tile.is_some();
+        let subj = HistorySubjectRef::from_album(album);
         let inner = row_inner(("period-album", idx), row_h, theme::space::SM, clickable)
-            .when_some(tile, |row, tile| {
-                row.on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(HistoryEvent::OpenAlbum(tile.clone()));
+            .when(open_history, |row| {
+                let s = subj.clone();
+                row.on_click(cx.listener(move |page, _, _, cx| {
+                    page.open_subject(s.clone(), cx);
                 }))
+            })
+            .when(!open_history, |row| {
+                row.when_some(tile, |row, tile| {
+                    row.on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(HistoryEvent::OpenAlbum(tile.clone()));
+                    }))
+                })
             })
             .child(cover)
             .child(
@@ -1549,6 +1557,7 @@ pub(super) fn render_songs_section(
     heading_size: f32,
     one_artist: bool,
     limit: Option<usize>,
+    cx: &mut Context<HistoryPage>,
 ) -> Option<Div> {
     if songs_read.period != period {
         return None;
@@ -1573,24 +1582,50 @@ pub(super) fn render_songs_section(
         return None;
     }
     let cap = limit.unwrap_or(5);
-    let mut rows = div().flex().flex_col();
-    for (idx, song) in data.songs.iter().take(cap).enumerate() {
-        rows = rows.child(lined_row(render_song_row(song, idx, one_artist)));
-    }
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .child(section_heading(
-                "Most played tracks",
-                heading_size,
-                (data.total > 0).then(|| plural(data.total, "track")),
-            ))
-            .child(rows),
-    )
+    let top = data.songs.get(..cap).unwrap_or(&data.songs);
+    Some(render_songs_list(
+        top,
+        data.total,
+        heading_size,
+        one_artist,
+        true,
+        cx,
+    ))
 }
 
-fn render_song_row(song: &HeardSong, idx: usize, one_artist: bool) -> AnyElement {
+/// Renders a numbered `Most played tracks` list (shared by period and subject views).
+pub(super) fn render_songs_list(
+    songs: &[HeardSong],
+    total: u64,
+    heading_size: f32,
+    one_artist: bool,
+    clickable: bool,
+    cx: &mut Context<HistoryPage>,
+) -> Div {
+    let mut rows = div().flex().flex_col();
+    for (idx, song) in songs.iter().enumerate() {
+        rows = rows.child(lined_row(render_song_row(
+            song, idx, one_artist, clickable, cx,
+        )));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .child(section_heading(
+            "Most played tracks",
+            heading_size,
+            (total > 0).then(|| plural(total, "track")),
+        ))
+        .child(rows)
+}
+
+fn render_song_row(
+    song: &HeardSong,
+    idx: usize,
+    one_artist: bool,
+    clickable: bool,
+    cx: &mut Context<HistoryPage>,
+) -> AnyElement {
     let sub = if one_artist {
         song.albums
             .first()
@@ -1599,7 +1634,13 @@ fn render_song_row(song: &HeardSong, idx: usize, one_artist: bool) -> AnyElement
     } else {
         song.artist_name.clone()
     };
-    row_inner(("hist-song", idx), 48., theme::space::SM, false)
+    let subj = HistorySubjectRef::from_song(song);
+    row_inner(("hist-song", idx), 48., theme::space::SM, clickable)
+        .when(clickable, |row| {
+            row.on_click(cx.listener(move |page, _, _, cx| {
+                page.open_subject(subj.clone(), cx);
+            }))
+        })
         .child(
             div()
                 .w(px(22.))
@@ -1637,5 +1678,6 @@ fn render_song_row(song: &HeardSong, idx: usize, one_artist: bool) -> AnyElement
                 ),
         )
         .child(play_count_column(song.heard.plays, 15., 54.))
+        .child(trailing_chevron(clickable))
         .into_any_element()
 }

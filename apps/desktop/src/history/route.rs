@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ritornel_contract::{HistoryPlay, Play, PlayId};
+use ritornel_contract::{
+    AlbumRef, ArtistId, HeardAlbum, HeardArtist, HeardSong, HistoryArtistParams, HistoryPlay,
+    HistorySubject, Play, PlayId, RecordingId, ReleaseGroupId,
+};
 
 use super::flow::{FULL_MONTHS, SHORT_MONTHS};
 
@@ -118,6 +121,145 @@ impl HistoryPeriod {
     }
 }
 
+/// Optional album-name filter when narrowing a Song history via "Heard on".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SongAlbumFilter {
+    pub name: String,
+    pub release_group_id: Option<ReleaseGroupId>,
+}
+
+/// An artist, album, or song whose history is being inspected (matched or outside the library).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HistorySubjectRef {
+    Artist {
+        name: String,
+        artist_id: Option<ArtistId>,
+        key: Option<String>,
+    },
+    Album {
+        name: String,
+        artist_name: String,
+        release_group_id: Option<ReleaseGroupId>,
+        artist_key: String,
+        key: String,
+    },
+    Song {
+        title: String,
+        artist_name: String,
+        recording_id: Option<RecordingId>,
+        artist_key: String,
+        title_key: String,
+        album_filter: Option<SongAlbumFilter>,
+    },
+}
+
+impl HistorySubjectRef {
+    pub(crate) fn from_artist(a: &HeardArtist) -> Self {
+        Self::Artist {
+            name: a.name.clone(),
+            artist_id: a.artist_id,
+            key: Some(a.key.clone()),
+        }
+    }
+
+    pub(crate) fn from_album(a: &HeardAlbum) -> Self {
+        Self::Album {
+            name: a.name.clone(),
+            artist_name: a.artist_name.clone(),
+            release_group_id: a.release_group_id,
+            artist_key: a.artist_key.clone(),
+            key: a.key.clone(),
+        }
+    }
+
+    pub(crate) fn from_song(s: &HeardSong) -> Self {
+        Self::Song {
+            title: s.title.clone(),
+            artist_name: s.artist_name.clone(),
+            recording_id: s.recording_id,
+            artist_key: s.artist_key.clone(),
+            title_key: s.title_key.clone(),
+            album_filter: None,
+        }
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        match self {
+            Self::Artist { name, .. } | Self::Album { name, .. } => name,
+            Self::Song { title, .. } => title,
+        }
+    }
+
+    pub(crate) fn kind_eyebrow(&self) -> String {
+        match self {
+            Self::Artist { .. } => "Artist history".to_owned(),
+            Self::Album { artist_name, .. } => {
+                if artist_name.is_empty() {
+                    "Album history".to_owned()
+                } else {
+                    format!("Album history · {artist_name}")
+                }
+            }
+            Self::Song { artist_name, .. } => {
+                if artist_name.is_empty() {
+                    "Track history".to_owned()
+                } else {
+                    format!("Track history · {artist_name}")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn full_history_label(&self) -> &'static str {
+        match self {
+            Self::Artist { .. } => "Full artist history",
+            Self::Album { .. } => "Full album history",
+            Self::Song { .. } => "Full track history",
+        }
+    }
+
+    /// Converts to the Contract 20 [`HistorySubject`] wire parameter.
+    pub(crate) fn to_contract(&self) -> HistorySubject {
+        match self {
+            Self::Artist { artist_id, key, .. } => HistorySubject::Artist {
+                artist_id: *artist_id,
+                key: artist_id.is_none().then(|| key.clone()).flatten(),
+            },
+            Self::Album {
+                release_group_id,
+                artist_key,
+                key,
+                ..
+            } => HistorySubject::Album {
+                album: release_group_id.map(|id| AlbumRef::ReleaseGroup { id }),
+                artist_key: release_group_id.is_none().then(|| artist_key.clone()),
+                key: release_group_id.is_none().then(|| key.clone()),
+            },
+            Self::Song {
+                recording_id,
+                artist_key,
+                title_key,
+                ..
+            } => HistorySubject::Song {
+                recording_id: *recording_id,
+                artist_key: recording_id.is_none().then(|| artist_key.clone()),
+                title_key: recording_id.is_none().then(|| title_key.clone()),
+            },
+        }
+    }
+
+    /// Artist filter parameter for `history.albums` / `history.songs`, when scoped to an artist.
+    pub(crate) fn artist_filter(&self) -> Option<HistoryArtistParams> {
+        match self {
+            Self::Artist { artist_id, key, .. } => Some(HistoryArtistParams {
+                artist_id: *artist_id,
+                key: artist_id.is_none().then(|| key.clone()).flatten(),
+            }),
+            Self::Album { .. } | Self::Song { .. } => None,
+        }
+    }
+}
+
 /// Which screen is shown within the active History period.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HistoryScreen {
@@ -133,6 +275,8 @@ pub(crate) enum HistoryScreen {
 pub(crate) struct HistoryVisit {
     /// Active time period (Lifetime, Year, Month, or Day).
     pub period: HistoryPeriod,
+    /// Optional subject (Artist, Album, or Song) scoped to `period`.
+    pub subject: Option<HistorySubjectRef>,
     /// Screen inside that period.
     pub screen: HistoryScreen,
     /// Saved vertical scroll position for Back/Forward restoration.
@@ -144,18 +288,24 @@ pub(crate) struct HistoryVisit {
 }
 
 impl HistoryVisit {
-    /// Convenience constructor for a bare period visit starting at the top.
-    pub(crate) fn of_period(period: HistoryPeriod) -> Self {
+    /// Convenience constructor for a period + optional subject visit starting at the top.
+    pub(crate) fn of(period: HistoryPeriod, subject: Option<HistorySubjectRef>) -> Self {
         Self {
             period,
+            subject,
             ..Self::default()
         }
     }
 
     /// Convenience constructor for opening a single play in context.
-    pub(crate) fn play_context(period: HistoryPeriod, play_id: PlayId) -> Self {
+    pub(crate) fn play_context(
+        period: HistoryPeriod,
+        subject: Option<HistorySubjectRef>,
+        play_id: PlayId,
+    ) -> Self {
         Self {
             period,
+            subject,
             screen: HistoryScreen::PlayContext { play_id },
             ..Self::default()
         }
@@ -163,12 +313,14 @@ impl HistoryVisit {
 
     /// Whether two visits address the same screen (ignoring scroll and disclosure state).
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.period == other.period && self.screen == other.screen
+        self.period == other.period && self.subject == other.subject && self.screen == other.screen
     }
 
     /// Whether this visit is the root Lifetime overview.
     pub(crate) fn is_lifetime(&self) -> bool {
-        self.period.is_lifetime() && matches!(self.screen, HistoryScreen::Period)
+        self.period.is_lifetime()
+            && self.subject.is_none()
+            && matches!(self.screen, HistoryScreen::Period)
     }
 }
 

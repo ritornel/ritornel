@@ -74,6 +74,7 @@ pub(crate) struct RiverPick {
 
 type OnPick = Rc<dyn Fn(&RiverPick, &mut Window, &mut App)>;
 type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
+type OnArtist = Rc<dyn Fn(&super::route::HistorySubjectRef, &mut Window, &mut App)>;
 
 /// Builds a [`River`] element for `calendar` with `waters` palette.
 pub(crate) fn river(
@@ -95,6 +96,7 @@ pub(crate) fn river(
         hovered_month: None,
         on_pick: None,
         on_hover: None,
+        on_artist: None,
         origin_out: None,
     }
 }
@@ -113,6 +115,7 @@ pub(crate) struct River {
     hovered_month: Option<usize>,
     on_pick: Option<OnPick>,
     on_hover: Option<OnHover>,
+    on_artist: Option<OnArtist>,
     origin_out: Option<Rc<Cell<Bounds<Pixels>>>>,
 }
 
@@ -167,6 +170,14 @@ impl River {
         f: impl Fn(&Option<RiverHover>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_hover = Some(Rc::new(f));
+        self
+    }
+
+    pub(crate) fn on_artist(
+        mut self,
+        f: impl Fn(&super::route::HistorySubjectRef, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_artist = Some(Rc::new(f));
         self
     }
 
@@ -513,17 +524,45 @@ impl River {
             if shown <= 0.15 {
                 continue;
             }
+            let cal_year = self.calendar.year_at(year);
+            let lead = cal_year
+                .filter(|_| bottom - top >= 26. && (to - from) >= 180.)
+                .and_then(|cy| self.calendar.cohort_lead_artist(cy, cohort_year));
+            let text = match &lead {
+                Some(subj) => format!("{cohort_year} · {}", subj.title()),
+                None => cohort_year.to_string(),
+            };
             let label = tracked(
-                cohort_year.to_string(),
+                text,
                 SMALL_SIZE,
                 SMALL_LINE,
                 theme::text::WEIGHT_SEMIBOLD,
                 contrast_on(self.color(band, 1.)),
                 -0.01,
             );
-            let lx = x - label.width(window) / 2.;
+            let lx = (x - label.width(window) / 2.)
+                .clamp(from + 6., (to - label.width(window) - 6.).max(from + 6.));
             let ly = (top + bottom - SMALL_LINE) / 2.;
-            out.push(Placed::new(lx, ly, faded(label, shown)));
+            let node: AnyElement =
+                if let (Some(subj), Some(on_artist)) = (lead, self.on_artist.clone()) {
+                    div()
+                        .id(("river-layer-artist", band))
+                        .opacity(shown)
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0x0000_0028)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_artist(&subj, window, cx);
+                        })
+                        .child(label)
+                        .into_any_element()
+                } else {
+                    faded(label, shown).into_any_element()
+                };
+            out.push(Placed::new(lx, ly, node));
         }
         out
     }
