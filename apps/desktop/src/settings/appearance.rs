@@ -67,9 +67,9 @@ pub(super) fn render(active: bool, cx: &App) -> impl IntoElement {
                     .child(heading("Dock"))
                     .child(boxed(vec![switch_row(
                         "dock-cover",
-                        grow().child("Album cover as icon").child(sub_wraps(
-                            "Shows the album cover on the Dock icon while a song is loaded.",
-                        )),
+                        grow()
+                            .child("Album cover as icon")
+                            .child(sub_wraps("While a song plays or is paused.")),
                         dock_cover,
                         true,
                         active,

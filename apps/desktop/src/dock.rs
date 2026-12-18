@@ -296,13 +296,39 @@ fn icon_sdf(x: f32, y: f32) -> f32 {
     outside + inside - ICON_RADIUS
 }
 
+/// Average perceived luminance along the outer perimeter of `art`, used to pick
+/// one uniform subtle inner hairline (light on dark covers, dark on light ones)
+/// without per-pixel edge speckle.
+fn border_luma(art: &image::RgbaImage) -> f32 {
+    let (w, h) = art.dimensions();
+    let (mut sum, mut count) = (0.0f64, 0u64);
+    let mut sample = |x: u32, y: u32| {
+        let [r, g, b, _] = art.get_pixel(x, y).0;
+        sum += 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+        count += 1;
+    };
+    for x in 0..w {
+        sample(x, 0);
+        sample(x, h.saturating_sub(1));
+    }
+    for y in 1..h.saturating_sub(1) {
+        sample(0, y);
+        sample(w.saturating_sub(1), y);
+    }
+    if count == 0 {
+        128.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
 /// Decodes a JPEG album cover and shapes it onto a 512x512 transparent canvas
 /// matching current macOS icon proportions (412x412 rounded square centered
-/// with a 50 px margin and a subtle 1 px contrast hairline), in premultiplied
-/// RGBA ready for AppKit's `NSBitmapImageRep`.
+/// with a 50 px margin and a subtle 1 px uniform inner hairline), in
+/// premultiplied sRGB RGBA ready for AppKit's `NSBitmapImageRep`.
 pub(crate) fn render_dock_icon(jpeg: &[u8]) -> Option<DockIconRgba> {
     let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
-    let squared = crate::covers::squared(decoded, 0.5);
+    let squared = crate::covers::squared(decoded, crate::covers::TILE_DOWN);
     let art = squared
         .resize_exact(
             ICON_BODY,
@@ -310,6 +336,11 @@ pub(crate) fn render_dock_icon(jpeg: &[u8]) -> Option<DockIconRgba> {
             image::imageops::FilterType::CatmullRom,
         )
         .into_rgba8();
+    let rim_target = if border_luma(&art) < 128.0 {
+        255.0
+    } else {
+        0.0
+    };
     let mut rgba = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
     for y in 0..ICON_BODY {
         let cy = ICON_INSET + y;
@@ -326,15 +357,13 @@ pub(crate) fn render_dock_icon(jpeg: &[u8]) -> Option<DockIconRgba> {
             let mut r = f32::from(sr);
             let mut g = f32::from(sg);
             let mut b = f32::from(sb);
-            // Subtle 1 px adaptive inner edge so all-black and all-white covers
+            // Subtle 1 px uniform inner edge so all-black and all-white covers
             // keep crisp definition against both dark and light Docks.
-            if sd > -1.5 {
-                let rim = ((sd + 1.5) / 1.5).clamp(0.0, 1.0) * 0.12;
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                let target = if luma < 128.0 { 255.0 } else { 0.0 };
-                r += (target - r) * rim;
-                g += (target - g) * rim;
-                b += (target - b) * rim;
+            if sd > -1.0 {
+                let rim = (sd + 1.0).clamp(0.0, 1.0) * 0.12;
+                r += (rim_target - r) * rim;
+                g += (rim_target - g) * rim;
+                b += (rim_target - b) * rim;
             }
             let offset = ((cy * ICON_SIZE + cx) * 4) as usize;
             if let Some(dst) = rgba.get_mut(offset..offset + 4)
@@ -398,7 +427,10 @@ type ApplyIcon = Rc<dyn Fn(Option<&DockIconRgba>)>;
 struct DockIcon {
     wanted: Option<Id>,
     applied: Option<Id>,
-    failed: Option<Id>,
+    missing: Option<Id>,
+    /// Queue entry where a transient network error occurred; cleared when the
+    /// entry changes so the next track on the same album retries automatically.
+    failed_entry: Option<Id>,
     fetching: Option<(Id, Task<()>)>,
     apply: ApplyIcon,
 }
@@ -408,7 +440,8 @@ impl DockIcon {
         Self {
             wanted: None,
             applied: None,
-            failed: None,
+            missing: None,
+            failed_entry: None,
             fetching: None,
             apply: Rc::new(apply),
         }
@@ -417,20 +450,32 @@ impl DockIcon {
     fn sync(slot: &Rc<RefCell<Self>>, link: &Entity<Link>, player: &Entity<Player>, cx: &mut App) {
         let enabled = crate::remember::looks(cx).dock_cover;
         let quitting = link.read(cx).quitting.get();
+        let playback = player.read(cx).state.as_ref();
+        let entry = playback.and_then(|s| s.entry_id.map(Into::into));
         let wanted = if quitting {
             None
         } else {
-            dock_cover_image(enabled, player.read(cx).state.as_ref())
+            dock_cover_image(enabled, playback)
         };
         let (step, apply) = {
             let mut state = slot.borrow_mut();
             if state.wanted != wanted {
                 state.wanted = wanted;
-                state.failed = None;
+                state.missing = None;
+                state.failed_entry = None;
                 state.fetching = None;
+            } else if state.failed_entry.is_some() && state.failed_entry != entry {
+                state.failed_entry = None;
             }
+            let failed = if state.missing == state.wanted
+                || (entry.is_some() && state.failed_entry == entry)
+            {
+                state.wanted
+            } else {
+                None
+            };
             let fetching_id = state.fetching.as_ref().map(|(id, _)| *id);
-            let step = next_icon_step(state.wanted, state.applied, state.failed, fetching_id);
+            let step = next_icon_step(state.wanted, state.applied, failed, fetching_id);
             (step, Rc::clone(&state.apply))
         };
         match step {
@@ -455,19 +500,19 @@ impl DockIcon {
                 let http = Arc::clone(&net.art);
                 let sizes = net.image_sizes.clone();
                 let job = crate::covers::AbortOnDrop::new(net.rt().spawn(async move {
-                    let bucket = crate::net::bucket_in(&sizes, ICON_BODY);
-                    let mut bytes = http.get(art, bucket).await.ok()?;
-                    if let Some(larger) = crate::covers::sharper(&bytes, ICON_BODY, bucket, &sizes)
-                        && let Ok(again) = http.get(art, larger).await
-                    {
-                        bytes = again;
-                    }
-                    crate::covers::decode(move || render_dock_icon(&bytes)).await
+                    let bytes =
+                        crate::covers::fetch_square_bytes(&http, &sizes, art, ICON_BODY).await?;
+                    crate::covers::decode(move || render_dock_icon(&bytes))
+                        .await
+                        .ok_or(crate::net::NoArt::Missing)
                 }));
                 let done_slot = Rc::clone(slot);
                 let done_link = link.clone();
                 let task = cx.spawn(async move |cx| {
-                    let rendered = job.await.ok().flatten();
+                    let outcome = match job.await {
+                        Ok(result) => result,
+                        Err(_) => Err(crate::net::NoArt::Failed),
+                    };
                     cx.update(|cx| {
                         let quitting = done_link.read(cx).quitting.get();
                         let mut state = done_slot.borrow_mut();
@@ -478,14 +523,17 @@ impl DockIcon {
                             return;
                         }
                         let apply = Rc::clone(&state.apply);
-                        match rendered {
-                            Some(pixels) => {
+                        match outcome {
+                            Ok(pixels) => {
                                 state.applied = Some(art);
                                 drop(state);
                                 apply(Some(&pixels));
                             }
-                            None => {
-                                state.failed = Some(art);
+                            Err(reason) => {
+                                match reason {
+                                    crate::net::NoArt::Missing => state.missing = Some(art),
+                                    crate::net::NoArt::Failed => state.failed_entry = entry,
+                                }
                                 if state.applied.take().is_some() {
                                     drop(state);
                                     apply(None);
@@ -570,7 +618,10 @@ fn observe_icon(
     let player_for_link = player.clone();
     cx.subscribe(link, move |link, event: &LinkEvent, cx| match event {
         LinkEvent::Connected(_) | LinkEvent::Restated(_) => {
-            icon_link.borrow_mut().failed = None;
+            let mut state = icon_link.borrow_mut();
+            state.missing = None;
+            state.failed_entry = None;
+            drop(state);
             DockIcon::sync(&icon_link, &link, &player_for_link, cx);
         }
         LinkEvent::Away => {
@@ -579,6 +630,19 @@ fn observe_icon(
         LinkEvent::Server(_) => {}
     })
     .detach();
+}
+
+/// Installs only the Dock icon observer with a custom sink for integration
+/// tests so live cover fetches can be verified without touching AppKit.
+#[cfg(test)]
+pub(crate) fn observe_icon_with(
+    link: &Entity<Link>,
+    player: &Entity<Player>,
+    apply: impl Fn(Option<&DockIconRgba>) + 'static,
+    cx: &mut App,
+) {
+    let icon = Rc::new(RefCell::new(DockIcon::new(apply)));
+    observe_icon(&icon, link, player, cx);
 }
 
 #[cfg(test)]

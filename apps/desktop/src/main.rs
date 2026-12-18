@@ -332,7 +332,6 @@ fn install_quit(stop: link::ServerStop, quitting: Rc<Cell<bool>>, cx: &mut App) 
         .detach();
     });
     cx.on_app_quit(move |_| {
-        platform::set_dock_icon(None);
         // An OS shutdown can overtake explicit Quit. Its final callback must
         // finish any requested stop before the platform terminates the process.
         if stop.peek().is_none() && (quitting.get() || !platform::SERVER_APART) {

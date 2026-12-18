@@ -277,15 +277,71 @@ pub(crate) fn install_dock_menu(
     }
 }
 
-/// Sets the macOS Dock icon from premultiplied RGBA pixels, or restores the
-/// bundle's default application icon when `icon` is `None`.
-pub(crate) fn set_dock_icon(icon: Option<&super::DockIconRgba>) {
-    use objc2::AnyThread;
-    use objc2::MainThreadMarker;
+/// Builds an sRGB `NSImage` backed by an AppKit-owned premultiplied RGBA
+/// `NSBitmapImageRep` from `icon`. Pure AppKit image construction (does not
+/// touch `NSApplication` or the Dock), so unit tests exercise the FFI path.
+fn build_dock_ns_image(icon: &super::DockIconRgba) -> Option<Retained<objc2_app_kit::NSImage>> {
+    use objc2::{AnyThread, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSImage,
+        NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColorSpace, NSImage,
     };
     use objc2_foundation::NSSize;
+
+    let (Ok(width), Ok(height)) = (isize::try_from(icon.width), isize::try_from(icon.height))
+    else {
+        return None;
+    };
+    let row_bytes = width.checked_mul(4)?;
+    let expected = (row_bytes as usize).checked_mul(height as usize)?;
+    if width <= 0 || height <= 0 || icon.rgba.len() != expected {
+        return None;
+    }
+    // SAFETY: Passing null planes instructs AppKit to allocate and own the
+    // pixel buffer for `width x height` premultiplied 8-bpc RGBA. The
+    // arguments match AppKit's `NSBitmapImageRep` initializer ABI.
+    let rep: Option<Retained<NSBitmapImageRep>> = unsafe {
+        msg_send![
+            NSBitmapImageRep::alloc(),
+            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8isize,
+            samplesPerPixel: 4isize,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: NSCalibratedRGBColorSpace,
+            bitmapFormat: NSBitmapFormat::empty(),
+            bytesPerRow: row_bytes,
+            bitsPerPixel: 32isize,
+        ]
+    };
+    let rep = rep?;
+    let dst = rep.bitmapData();
+    if dst.is_null() || rep.bytesPerRow() != row_bytes {
+        return None;
+    }
+    // SAFETY: `rep` owns a writable buffer of `expected` bytes (`row_bytes * height`)
+    // and `icon.rgba` has exact length `expected`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(icon.rgba.as_ptr(), dst, expected);
+    }
+    // Retag from Generic RGB (gamma 1.8) to sRGB so covers match the player bar.
+    let rep = rep
+        .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
+        .unwrap_or(rep);
+    let image = NSImage::initWithSize(
+        NSImage::alloc(),
+        NSSize::new(f64::from(icon.width), f64::from(icon.height)),
+    );
+    image.addRepresentation(&rep);
+    Some(image)
+}
+
+/// Sets the macOS Dock icon from premultiplied sRGB RGBA pixels, or restores
+/// the bundle's default application icon when `icon` is `None`.
+pub(crate) fn set_dock_icon(icon: Option<&super::DockIconRgba>) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
 
     let Some(main) = MainThreadMarker::new() else {
         return;
@@ -302,53 +358,9 @@ pub(crate) fn set_dock_icon(icon: Option<&super::DockIconRgba>) {
     if quitting() {
         return;
     }
-    let (Ok(width), Ok(height)) = (isize::try_from(icon.width), isize::try_from(icon.height))
-    else {
+    let Some(image) = build_dock_ns_image(icon) else {
         return;
     };
-    let Some(row_bytes) = width.checked_mul(4) else {
-        return;
-    };
-    let Some(expected) = (row_bytes as usize).checked_mul(height as usize) else {
-        return;
-    };
-    if width <= 0 || height <= 0 || icon.rgba.len() != expected {
-        return;
-    }
-    // SAFETY: Passing null planes instructs AppKit to allocate and own the
-    // pixel buffer for `width x height` premultiplied 8-bpc RGBA.
-    let Some(rep) = (unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            4,
-            true,
-            false,
-            NSCalibratedRGBColorSpace,
-            NSBitmapFormat::empty(),
-            row_bytes,
-            32,
-        )
-    }) else {
-        return;
-    };
-    let dst = rep.bitmapData();
-    if dst.is_null() || rep.bytesPerRow() != row_bytes {
-        return;
-    }
-    // SAFETY: `rep` owns a writable buffer of `expected` bytes (`row_bytes * height`)
-    // and `icon.rgba` has exact length `expected`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(icon.rgba.as_ptr(), dst, expected);
-    }
-    let image = NSImage::initWithSize(
-        NSImage::alloc(),
-        NSSize::new(f64::from(icon.width), f64::from(icon.height)),
-    );
-    image.addRepresentation(&rep);
     // SAFETY: `image` is a valid `NSImage` on the main thread.
     unsafe { app.setApplicationIconImage(Some(&image)) };
     CUSTOM_DOCK_ICON.set(true);
@@ -717,7 +729,7 @@ pub(crate) fn memory_line() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::key_text;
+    use super::*;
 
     #[test]
     fn key_text_formats_modifiers_in_apple_order() {
@@ -734,5 +746,30 @@ mod tests {
         assert_eq!(format("cmd-["), "⌘[");
         assert_eq!(format("cmd-f"), "⌘F");
         assert_eq!(format("ctrl-alt-shift-cmd-k"), "⌃⌥⇧⌘K");
+    }
+
+    #[test]
+    fn build_dock_ns_image_creates_srgb_bitmap_rep_and_rejects_mismatched_buffer() {
+        let bad = crate::platform::DockIconRgba {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 12],
+        };
+        assert!(build_dock_ns_image(&bad).is_none());
+
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        if let Some(first) = rgba.get_mut(0..4) {
+            first.copy_from_slice(&[100, 150, 200, 255]);
+        }
+        let good = crate::platform::DockIconRgba {
+            width: 4,
+            height: 4,
+            rgba,
+        };
+        let image =
+            build_dock_ns_image(&good).unwrap_or_else(|| unreachable!("valid RGBA builds NSImage"));
+        let size = image.size();
+        assert_eq!((size.width, size.height), (4.0, 4.0));
+        assert_eq!(image.representations().count(), 1);
     }
 }

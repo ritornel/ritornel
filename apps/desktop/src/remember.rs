@@ -42,7 +42,7 @@ pub(crate) struct Remembered {
     /// as Settings › Appearance chooses.
     pub volume_control: String,
     /// Whether the macOS Dock icon shows the current album cover while a song
-    /// is loaded. Off by default.
+    /// plays or is paused. Off by default.
     pub dock_cover: bool,
 }
 
