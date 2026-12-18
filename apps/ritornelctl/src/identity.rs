@@ -33,15 +33,11 @@ fn length(ms: u64) -> String {
 
 /// A file's tags on one line.
 fn tags(file: &FileFacts) -> String {
-    let or = |text: &Option<String>| {
-        text.as_deref()
-            .map_or_else(|| "?".to_owned(), server::safe_text)
-    };
     format!(
         "{} — {} — {} — {}",
-        or(&file.title),
-        or(&file.artist),
-        or(&file.album),
+        server::safe_or(file.title.as_deref(), "?"),
+        server::safe_or(file.artist.as_deref(), "?"),
+        server::safe_or(file.album.as_deref(), "?"),
         file.duration_ms.map_or_else(|| "?".to_owned(), length)
     )
 }

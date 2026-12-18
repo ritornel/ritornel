@@ -76,10 +76,7 @@ fn render_status(status: &LastfmStatus) -> String {
         ),
         (
             "Account",
-            status
-                .account
-                .clone()
-                .unwrap_or_else(|| "not signed in".to_owned()),
+            server::safe_or(status.account.as_deref(), "not signed in"),
         ),
     ];
     if status.sign_in_again {
@@ -127,7 +124,11 @@ fn render_status(status: &LastfmStatus) -> String {
         import.last.as_ref().map_or_else(
             || "never".to_owned(),
             |last| match &last.failure {
-                Some(failure) => format!("{}, failed: {failure}", utc(last.ended_at_ms)),
+                Some(failure) => format!(
+                    "{}, failed: {}",
+                    utc(last.ended_at_ms),
+                    server::safe_text(failure)
+                ),
                 None => format!("{}, {}", utc(last.ended_at_ms), last.state.as_str()),
             },
         ),
@@ -252,14 +253,8 @@ fn render_report(report: &LastfmReport) -> String {
             for candidate in &track.candidates {
                 text.push_str(&format!(
                     "          near: {} — {}\n",
-                    candidate
-                        .artist
-                        .as_deref()
-                        .map_or_else(|| "?".to_owned(), server::safe_text),
-                    candidate
-                        .title
-                        .as_deref()
-                        .map_or_else(|| "?".to_owned(), server::safe_text)
+                    server::safe_or(candidate.artist.as_deref(), "?"),
+                    server::safe_or(candidate.title.as_deref(), "?")
                 ));
             }
         }
@@ -269,20 +264,8 @@ fn render_report(report: &LastfmReport) -> String {
 
 fn render_track(track: &TrackDetail) -> String {
     let mut lines = vec![
-        (
-            "Title",
-            track
-                .title
-                .as_deref()
-                .map_or_else(|| "?".to_owned(), server::safe_text),
-        ),
-        (
-            "Artist",
-            track
-                .artist
-                .as_deref()
-                .map_or_else(|| "?".to_owned(), server::safe_text),
-        ),
+        ("Title", server::safe_or(track.title.as_deref(), "?")),
+        ("Artist", server::safe_or(track.artist.as_deref(), "?")),
     ];
     if let Some(album) = &track.album {
         lines.push(("Album", server::safe_text(album)));
@@ -365,7 +348,7 @@ pub(crate) fn lastfm(
             server::print(args, out, &account, |done| {
                 format!(
                     "Signed in to Last.fm as {}.\n",
-                    done.account.as_deref().unwrap_or("?")
+                    server::safe_or(done.account.as_deref(), "?")
                 )
             })
         }

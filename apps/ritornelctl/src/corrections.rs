@@ -123,9 +123,9 @@ fn render_lookup(done: &LookupDone) -> String {
             LookupOutcome::Kept => "asked before",
             LookupOutcome::Failed => "could not be asked",
         };
-        text.push_str(&format!("{}  {said}\n", disc.disc_id));
+        text.push_str(&format!("{}  {said}\n", server::safe_text(&disc.disc_id)));
         if let Some(failure) = &disc.failure {
-            text.push_str(&format!("    {failure}\n"));
+            text.push_str(&format!("    {}\n", server::safe_text(failure)));
         }
         for album in &disc.albums {
             let year = album
@@ -138,7 +138,8 @@ fn render_lookup(done: &LookupDone) -> String {
             };
             text.push_str(&format!(
                 "    {} by {}{year}, {releases}\n",
-                album.title, album.artist
+                server::safe_text(&album.title),
+                server::safe_text(&album.artist)
             ));
         }
     }
@@ -560,20 +561,12 @@ fn render_answer(got: &AnswerGot) -> String {
         };
         text.push_str(&format!(
             "\nSaid {said} to: {} by {} ({})\n",
+            server::safe_or(candidate.title.as_deref(), "an untitled album"),
+            server::safe_or(candidate.artist.as_deref(), "?"),
             candidate
-                .title
+                .mb_release_id
                 .as_deref()
-                .map_or_else(|| "an untitled album".to_owned(), server::safe_text),
-            candidate
-                .artist
-                .as_deref()
-                .map_or_else(|| "?".to_owned(), server::safe_text),
-            server::safe_text(
-                candidate
-                    .mb_release_id
-                    .as_deref()
-                    .unwrap_or(&candidate.mb_release_group_id)
-            )
+                .unwrap_or(&candidate.mb_release_group_id)
         ));
     }
     if evidence.candidates.len() > 1 {
@@ -581,16 +574,11 @@ fn render_answer(got: &AnswerGot) -> String {
         for shown in &evidence.candidates {
             text.push_str(&format!(
                 "  {} ({})\n",
+                server::safe_or(shown.title.as_deref(), "an untitled album"),
                 shown
-                    .title
+                    .mb_release_id
                     .as_deref()
-                    .map_or_else(|| "an untitled album".to_owned(), server::safe_text),
-                server::safe_text(
-                    shown
-                        .mb_release_id
-                        .as_deref()
-                        .unwrap_or(&shown.mb_release_group_id)
-                )
+                    .unwrap_or(&shown.mb_release_group_id)
             ));
         }
     }
@@ -637,38 +625,28 @@ fn render_answer(got: &AnswerGot) -> String {
 }
 
 fn answer_line(answer: &Answer) -> String {
-    let safe_title = |fallback: &str| {
-        answer
-            .title
-            .as_deref()
-            .map_or_else(|| fallback.to_owned(), server::safe_text)
-    };
     let said = match &answer.verb {
         AnswerVerb::Confirm => match &answer.mb_release_id {
             Some(release) => format!(
-                "yes: edition {} (release {}), {}",
-                safe_title("an untitled release"),
-                server::safe_text(release),
+                "yes: edition {} (release {release}), {}",
+                server::safe_or(answer.title.as_deref(), "an untitled release"),
                 plural(answer.files, "file", "files")
             ),
             None => format!(
                 "yes: {} ({}), {}",
-                safe_title("an album"),
-                answer
-                    .mb_release_group_id
-                    .as_deref()
-                    .map_or_else(|| "?".to_owned(), server::safe_text),
+                server::safe_or(answer.title.as_deref(), "an album"),
+                answer.mb_release_group_id.as_deref().unwrap_or("?"),
                 plural(answer.files, "file", "files")
             ),
         },
         AnswerVerb::Decline => format!(
             "no: not {} ({}), {}",
-            safe_title("that album"),
+            server::safe_or(answer.title.as_deref(), "that album"),
             answer
                 .mb_release_id
                 .as_deref()
                 .or(answer.mb_release_group_id.as_deref())
-                .map_or_else(|| "?".to_owned(), server::safe_text),
+                .unwrap_or("?"),
             plural(answer.files, "file", "files")
         ),
         AnswerVerb::StopAsking => "no: ask no more about these files".to_owned(),
@@ -780,7 +758,7 @@ fn render_proposal(proposal: &Proposal) -> String {
         let methods: Vec<String> = evidence.methods.iter().map(method).collect();
         text.push_str(&format!(
             "  disc {}, from {}; MusicBrainz names {}\n",
-            evidence.disc_id,
+            server::safe_text(&evidence.disc_id),
             methods.join("; "),
             plural(evidence.releases, "release", "releases")
         ));
@@ -1040,5 +1018,38 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("Dir/01\\u{1b}[2J\\n.flac"), "{rendered}");
+    }
+
+    #[test]
+    fn lookup_escapes_musicbrainz_title_artist_and_failure() {
+        let done: LookupDone = serde_json::from_value(serde_json::json!({
+            "commandId": ritornel_client::contract::CommandId::from(
+                ritornel_client::contract::Id::from_bytes([2; 16])
+            ),
+            "status": "done",
+            "discs": [{
+                "discId": "disc\x1b[31m",
+                "outcome": "replied",
+                "failure": "err\nline\u{202e}",
+                "albums": [{
+                    "mbReleaseGroupId": "00000000-0000-0000-0000-000000000001",
+                    "title": "Album\x1b]0;pwn\x07\u{202e}",
+                    "artist": "Artist\nInjected",
+                    "releases": 1
+                }]
+            }]
+        }))
+        .unwrap();
+        let rendered = render_lookup(&done);
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(rendered.contains("disc\\u{1b}[31m  asked\n"), "{rendered}");
+        assert!(rendered.contains("    err\\nline\\u{202e}\n"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "    Album\\u{1b}]0;pwn\\u{7}\\u{202e} by Artist\\nInjected, 1 release\n"
+            ),
+            "{rendered}"
+        );
     }
 }

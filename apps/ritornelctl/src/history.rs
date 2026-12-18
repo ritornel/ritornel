@@ -887,24 +887,19 @@ mod tests {
             last_played_date: Some("2026-05-01".to_owned()),
         };
         let rows = vec![
-            ("坂本龍一".to_owned(), &heard),
+            ("山田花子".to_owned(), &heard),
             ("Cafe\u{0301}".to_owned(), &heard),
             ("Desk\x1b[31m\n".to_owned(), &heard),
         ];
         let rendered = heard_rows(&rows, 3, "artists");
-        assert!(!rendered.contains('\x1b'), "{rendered}");
-        let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(lines.len(), 3, "{rendered}");
-        // Every row's play count ("12") must begin at the exact same terminal column.
-        let columns: Vec<usize> = lines
-            .iter()
-            .map(|line| {
-                let before = line.split("12").next().unwrap();
-                server::display_width(before)
-            })
-            .collect();
-        assert_eq!(columns[0], columns[1], "{rendered}");
-        assert_eq!(columns[1], columns[2], "{rendered}");
+        // Width of "Desk\u{1b}[31m\n" is 16; "山田花子" is 8 cols (+8 spaces);
+        // "Cafe\u{0301}" is 4 cols (+12 spaces), plus the 2-space column gap.
+        assert_eq!(
+            rendered,
+            "山田花子          12  2024\u{2013}2026\n\
+             Cafe\u{0301}              12  2024\u{2013}2026\n\
+             Desk\\u{1b}[31m\\n  12  2024\u{2013}2026\n"
+        );
     }
 
     #[test]
@@ -947,6 +942,7 @@ mod tests {
         }))
         .unwrap();
         let rendered = render_of(&of);
+        assert!(rendered.starts_with("Five plays\\u{1b}[2J\n"), "{rendered}");
         assert!(!rendered.contains('\x1b'), "{rendered}");
         assert!(!rendered.contains('\u{202e}'), "{rendered}");
         let record_lines: Vec<&str> = rendered
@@ -954,14 +950,15 @@ mod tests {
             .skip_while(|line| *line != "Played most")
             .skip(1)
             .collect();
-        assert_eq!(record_lines.len(), 3, "{rendered}");
-        // "東京" and "ABCD" both occupy 4 columns, so their play counts align at the same column.
-        let cjk_col = server::display_width(record_lines[0].split('3').next().unwrap());
-        let ascii_col = server::display_width(record_lines[1].split('2').next().unwrap());
-        assert_eq!(cjk_col, ascii_col, "{rendered}");
-        assert!(
-            record_lines[2].contains("Bad\\u{202e}\\nTitle"),
-            "{rendered}"
+        // Both "東京" and "ABCD" occupy 4 columns and get 36 spaces inside the 40-col slot,
+        // plus 1 separator space and 5 spaces from `{:>6}` before the single digit (42 total).
+        assert_eq!(
+            record_lines,
+            vec![
+                format!("  東京{}3", " ".repeat(42)),
+                format!("  ABCD{}2", " ".repeat(42)),
+                format!("  Bad\\u{{202e}}\\nTitle{}1", " ".repeat(28)),
+            ]
         );
     }
 }

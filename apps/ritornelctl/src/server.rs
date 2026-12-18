@@ -148,138 +148,24 @@ pub(crate) fn safe_text(text: &str) -> String {
     out
 }
 
-/// Returns whether `c` occupies zero terminal columns (combining marks and
-/// zero-width format characters).
-fn is_zero_width(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0300}'..='\u{036F}'
-            | '\u{0483}'..='\u{0489}'
-            | '\u{0591}'..='\u{05BD}'
-            | '\u{05BF}'
-            | '\u{05C1}'..='\u{05C2}'
-            | '\u{05C4}'..='\u{05C5}'
-            | '\u{05C7}'
-            | '\u{0610}'..='\u{061A}'
-            | '\u{061C}'
-            | '\u{064B}'..='\u{065F}'
-            | '\u{0670}'
-            | '\u{06D6}'..='\u{06DC}'
-            | '\u{06DF}'..='\u{06E4}'
-            | '\u{06E7}'..='\u{06E8}'
-            | '\u{06EA}'..='\u{06ED}'
-            | '\u{0900}'..='\u{0902}'
-            | '\u{093A}'
-            | '\u{093C}'
-            | '\u{0941}'..='\u{0948}'
-            | '\u{094D}'
-            | '\u{0951}'..='\u{0957}'
-            | '\u{0962}'..='\u{0963}'
-            | '\u{0E31}'
-            | '\u{0E34}'..='\u{0E3A}'
-            | '\u{0E47}'..='\u{0E4E}'
-            | '\u{1160}'..='\u{11FF}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{3099}'..='\u{309A}'
-            | '\u{D7B0}'..='\u{D7FF}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FE20}'..='\u{FE2F}'
-            | '\u{FEFF}'
-            | '\u{E0100}'..='\u{E01EF}'
-    )
+/// Escapes `text` with [`safe_text`], or returns `fallback` when `None`.
+pub(crate) fn safe_or(text: Option<&str>, fallback: &str) -> String {
+    text.map_or_else(|| fallback.to_owned(), safe_text)
 }
 
-/// Returns whether `c` occupies two terminal columns (East Asian Wide /
-/// Fullwidth characters and wide emoji blocks).
-fn is_wide(c: char) -> bool {
-    matches!(
-        c,
-        '\u{1100}'..='\u{115F}'
-            | '\u{231A}'..='\u{231B}'
-            | '\u{2329}'..='\u{232A}'
-            | '\u{23E9}'..='\u{23EC}'
-            | '\u{23F0}'
-            | '\u{23F3}'
-            | '\u{25FD}'..='\u{25FE}'
-            | '\u{2614}'..='\u{2615}'
-            | '\u{2648}'..='\u{2653}'
-            | '\u{267F}'
-            | '\u{2693}'
-            | '\u{26A1}'
-            | '\u{26AA}'..='\u{26AB}'
-            | '\u{26BD}'..='\u{26BE}'
-            | '\u{26C4}'..='\u{26C5}'
-            | '\u{26CE}'
-            | '\u{26D4}'
-            | '\u{26EA}'
-            | '\u{26F2}'..='\u{26F3}'
-            | '\u{26F5}'
-            | '\u{26FA}'
-            | '\u{26FD}'
-            | '\u{2705}'
-            | '\u{270A}'..='\u{270B}'
-            | '\u{2728}'
-            | '\u{274C}'
-            | '\u{274E}'
-            | '\u{2753}'..='\u{2755}'
-            | '\u{2757}'
-            | '\u{2795}'..='\u{2797}'
-            | '\u{27B0}'
-            | '\u{27BF}'
-            | '\u{2B1B}'..='\u{2B1C}'
-            | '\u{2B50}'
-            | '\u{2B55}'
-            | '\u{2E80}'..='\u{303E}'
-            | '\u{3041}'..='\u{3247}'
-            | '\u{3250}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{A4C6}'
-            | '\u{A960}'..='\u{A97C}'
-            | '\u{AC00}'..='\u{D7A3}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{FE10}'..='\u{FE19}'
-            | '\u{FE30}'..='\u{FE6B}'
-            | '\u{FF01}'..='\u{FF60}'
-            | '\u{FFE0}'..='\u{FFE6}'
-            | '\u{1F004}'
-            | '\u{1F0CF}'
-            | '\u{1F18E}'
-            | '\u{1F191}'..='\u{1F19A}'
-            | '\u{1F200}'..='\u{1F251}'
-            | '\u{1F300}'..='\u{1F64F}'
-            | '\u{1F680}'..='\u{1F6FF}'
-            | '\u{1F900}'..='\u{1FAFF}'
-            | '\u{20000}'..='\u{2FFFD}'
-            | '\u{30000}'..='\u{3FFFD}'
-    )
-}
-
-/// Terminal column width of `text`, summing per-scalar `wcwidth`-style widths
-/// (wide East Asian / emoji scalars count as 2; combining marks and controls
-/// count as 0; multi-scalar emoji ZWJ sequences are summed per scalar).
+/// Terminal column width of `text` per Unicode East Asian Width / UAX #11.
 pub(crate) fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || is_zero_width(c) {
-                0
-            } else if is_wide(c) {
-                2
-            } else {
-                1
-            }
-        })
-        .sum()
+    unicode_width::UnicodeWidthStr::width(text)
 }
 
 /// Pads `text` on the right with ASCII spaces to at least `width` terminal
 /// columns, measured by [`display_width`].
 pub(crate) fn pad_right(text: &str, width: usize) -> String {
     let pad = width.saturating_sub(display_width(text));
-    format!("{text}{:pad$}", "")
+    let mut out = String::with_capacity(text.len().saturating_add(pad));
+    out.push_str(text);
+    out.extend(std::iter::repeat_n(' ', pad));
+    out
 }
 
 /// Outcome of resolving a user-supplied name against a set of items.
@@ -521,22 +407,30 @@ mod tests {
     #[test]
     fn display_width_counts_wide_and_combining_scalars_for_terminal_columns() {
         assert_eq!(display_width("Desk"), 4);
-        // CJK ideographs, Hiragana/Katakana, Hangul, and fullwidth forms are 2 columns each.
+        // CJK ideographs, Hangul, fullwidth forms, and archaic kana are 2 columns each.
         assert_eq!(display_width("東京"), 4);
-        assert_eq!(display_width("坂本龍一"), 8);
+        assert_eq!(display_width("山田花子"), 8);
         assert_eq!(display_width("한국어"), 6);
         assert_eq!(display_width("ＡＢ"), 4);
-        // NFD combining marks take 0 columns, matching NFC display width.
+        assert_eq!(display_width("𛀁"), 2);
+        // Combining marks take 0 columns across Latin, Japanese, Bengali, and CJK tone marks.
         assert_eq!(display_width("Cafe\u{0301}"), 4);
         assert_eq!(display_width("Café"), 4);
-        // Combining Japanese voiced sound mark (U+3099) takes 0 columns, not 2.
         assert_eq!(display_width("か\u{3099}"), 2);
-        // Wide emoji take 2 columns.
+        assert_eq!(display_width("কু"), 1);
+        assert_eq!(display_width("一\u{302A}"), 2);
+        // Emoji presentation vs text presentation.
         assert_eq!(display_width("🎵"), 2);
-        // `pad_right` pads to terminal column width, not scalar count.
+        assert_eq!(display_width("🟢"), 2);
+        assert_eq!(display_width("❤️"), 2);
+        assert_eq!(display_width("🎙"), 1);
+        // `pad_right` pads to terminal column width, including widths above `u16::MAX`.
         assert_eq!(pad_right("東京", 6), "東京  ");
         assert_eq!(pad_right("Cafe\u{0301}", 6), "Cafe\u{0301}  ");
-        assert_eq!(pad_right("坂本龍一", 6), "坂本龍一");
+        assert_eq!(pad_right("山田花子", 6), "山田花子");
+        let wide = pad_right("AB", 65_538);
+        assert_eq!(wide.len(), 65_538);
+        assert!(wide.starts_with("AB   "));
     }
 
     #[test]

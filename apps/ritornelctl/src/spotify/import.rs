@@ -406,10 +406,10 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
                 if sample.second { ", second" } else { "" },
                 sample.from_start_ms / 1000,
                 minutes(sample.played_ms),
-                sample.stream_artist,
-                sample.stream_title,
-                sample.scrobble_artist,
-                sample.scrobble_title
+                server::safe_text(&sample.stream_artist),
+                server::safe_text(&sample.stream_title),
+                server::safe_text(&sample.scrobble_artist),
+                server::safe_text(&sample.scrobble_title)
             );
         }
     }

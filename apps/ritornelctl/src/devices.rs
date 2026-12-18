@@ -1321,7 +1321,7 @@ fn render_formats(formats: &DeviceFormats) -> String {
                 .unwrap_or_default();
             format!(
                 "{}  {}{over}, about {}\n",
-                server::pad_right(&server::safe_text(&open_format_name(&offer.format)), 8),
+                server::pad_right(&open_format_name(&offer.format), 8),
                 size(offer.estimated_bytes),
                 took(offer.estimated_ms)
             )

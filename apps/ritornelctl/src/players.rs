@@ -305,13 +305,11 @@ mod tests {
             ],
         };
         let rendered = render(&list);
-        let cols: Vec<usize> = rendered
-            .lines()
-            .map(|line| {
-                let before = line.split("external").next().unwrap();
-                server::display_width(before)
-            })
-            .collect();
-        assert_eq!(cols, vec![6, 6, 6], "{rendered}");
+        assert_eq!(
+            rendered,
+            "東京  external     Stopped\n\
+             Desk  external     Stopped\n\
+             Cafe\u{0301}  external     Stopped\n"
+        );
     }
 }
