@@ -21,11 +21,11 @@ pub(super) fn tinted_text() -> gpui::Rgba {
 }
 
 /// First row at rest, and the strip that remains above the scrolling rows.
-pub(crate) const HEADER: f32 = 104.;
+pub(crate) const HEADER: f32 = 96.;
 pub(crate) const STRIP: f32 = 56.;
 const HEADER_GAP: f32 = 16.;
 pub(crate) const COLLAPSE: f32 = HEADER - HEADER_GAP - STRIP;
-const TITLE_WIDTH_FRACTION: f32 = 0.033;
+pub(crate) const DISPLAY_FONT: &str = "Inter Tight";
 
 pub(crate) fn header_height(top: f32) -> f32 {
     STRIP + COLLAPSE - top.clamp(0., COLLAPSE)
@@ -72,32 +72,34 @@ pub(crate) struct Header {
     pub filter: Option<(usize, bool)>,
     pub panel: Option<AnyElement>,
     pub gutter: f32,
+    pub scroll_start: f32,
 }
 
 impl Header {
     pub(crate) fn render(
         self,
-        width: f32,
         rail: f32,
         top: f32,
         button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
     ) -> AnyElement {
+        let top = top.max(self.scroll_start);
         let compact = (top / COLLAPSE).clamp(0., 1.);
+        let count_opacity = 1. - compact + self.scroll_start / COLLAPSE;
         let edge = self.gutter;
         let title = self.title;
-        let size = (width * TITLE_WIDTH_FRACTION).clamp(34., 41.);
         let heading =
-            crate::tracked::tracked(title, size, 48., FontWeight(650.), theme::ink(), -0.034)
-                .toward(22., -0.024, compact);
+            crate::tracked::tracked(title, 40., 48., FontWeight::SEMIBOLD, theme::ink(), -0.03)
+                .toward(24., -0.02, compact);
         let enabled = self.enabled;
         let line = theme::line();
         let row = div()
+            .debug_selector(|| "library-header-row".into())
             .h(px(header_height(top)))
             .flex()
             .items_center()
-            .pt(px(4. * (1. - compact)))
+            .pt(px(8. * (1. - compact)))
             .px(px(edge))
-            .child(if enabled {
+            .child(div().font_family(DISPLAY_FONT).child(if enabled {
                 button(HeaderMenu::Collection, title)
                     .ml(px(-8.))
                     .h(px(48.))
@@ -106,16 +108,17 @@ impl Header {
                     .into_any_element()
             } else {
                 heading.into_any_element()
-            })
+            }))
             .child(div().flex_1())
-            .when_some(self.count.filter(|_| compact < 1.), |bar, count| {
+            .when_some(self.count.filter(|_| count_opacity > 0.), |bar, count| {
                 bar.child(
                     div()
-                        .opacity(1. - compact)
+                        .debug_selector(|| "library-count".into())
+                        .opacity(count_opacity)
                         .mr(px(9.))
                         .pr(px(16.))
-                        .h(px(16.))
-                        .line_height(px(16.))
+                        .h(px(18.))
+                        .line_height(px(18.))
                         .border_r_1()
                         .border_color(line)
                         .font_features(crate::bar::tabular())
@@ -133,6 +136,7 @@ impl Header {
                         .ml(px(4.))
                         .h(px(32.))
                         .text_size(px(13.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::mix(theme::ink(), theme::dim(), 0.36))
                         .child(order)
@@ -154,7 +158,8 @@ impl Header {
                         .ml(px(9.))
                         .px(px(11.))
                         .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ink)
                         .bg(if active { tint() } else { theme::fill() })
                         .child(icon("filters", 16., ink))

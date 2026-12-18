@@ -226,6 +226,7 @@ case "${1:-}" in
             bundle=$stage/ritornel
             mkdir -p "$bundle"
             cp "$app/bundle/icon.png" "$bundle/icon.png"
+            cp "$app/fonts/OFL.txt" "$bundle/InterTight-OFL.txt"
             payload=$bundle
         else
             bundle=$stage/Ritornel.app
@@ -233,6 +234,7 @@ case "${1:-}" in
             mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
             sed "s/VERSION/$version/" "$app/bundle/Info.plist" >"$bundle/Contents/Info.plist"
             cp "$app/bundle/icon.icns" "$bundle/Contents/Resources/icon.icns"
+            cp "$app/fonts/OFL.txt" "$bundle/Contents/Resources/InterTight-OFL.txt"
             payload=$bundle/Contents/MacOS
         fi
         cp "$desktop" "$payload/ritornel-desktop"

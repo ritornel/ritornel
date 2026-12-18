@@ -170,6 +170,12 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         cx.set_global(scene_clock);
+        if let Err(error) = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/InterTight-Medium.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/InterTight-SemiBold.ttf")),
+        ]) {
+            complain(format_args!("could not load Library fonts: {error}"));
+        }
         frame::menus(cx);
         input::bind_keys(cx);
         // Whatever the system needs set up: on a Mac, reading what a

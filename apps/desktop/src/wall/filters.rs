@@ -273,6 +273,11 @@ impl Wall {
             || self.order.key == SortKey::Plays
             || self.filters_open
     }
+
+    pub(super) fn scroll_start(&self) -> f32 {
+        self.panel.scroll_start.value
+    }
+
     pub(super) fn panel_height(&self) -> f32 {
         if !self.available() {
             return 0.;
@@ -313,15 +318,29 @@ impl Wall {
         } else {
             QUICK
         };
-        let instant = std::mem::take(&mut self.panel.snap)
+        let snap = std::mem::take(&mut self.panel.snap);
+        let instant = snap
             || cx.reduce_motion()
             || !self.available()
             || (self.kind == WallKind::Artists && !self.listening_supported());
-        let a = self
+        let terms_moving = self
             .panel
             .terms
             .advance(if terms { TERMS } else { 0. }, now, instant);
-        let b = self.panel.body.advance(target, now, instant);
+        let body_moving = self.panel.body.advance(target, now, instant);
+        let at_start = self.top <= self.scroll_start();
+        let collapsing = self.panel.scroll_start.advance(
+            if self.available() && target > 0. {
+                COLLAPSE
+            } else {
+                0.
+            },
+            now,
+            instant,
+        );
+        if at_start && !snap {
+            self.top = self.scroll_start();
+        }
         if !self.filters_open && self.panel.body.value == 0. {
             self.filter_search = None;
         }
@@ -335,7 +354,7 @@ impl Wall {
                 window.request_animation_frame();
             }
         }
-        if a || b || dim {
+        if terms_moving || body_moving || collapsing || dim {
             window.request_animation_frame();
         }
     }
@@ -470,13 +489,15 @@ impl Wall {
                     .px(px(edge))
                     .flex()
                     .items_center()
-                    .gap(px(16.))
-                    .text_size(px(12.))
+                    .gap(px(LIST_GAP))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::dim())
                     .child(
                         div()
                             .flex_1()
-                            .ml(px(self.style.side() + 16.))
+                            .ml(px(self.style.side() + LIST_GAP))
                             .child(if artists { "Artist" } else { "Album" }),
                     )
                     .when(self.tile_plays(), |h| {
@@ -498,6 +519,7 @@ impl Wall {
 #[derive(Default)]
 pub(super) struct Panel {
     body: motion::Slide,
+    scroll_start: motion::Slide,
     terms: motion::Slide,
     group: Group,
     names: HashMap<ArtistId, String>,

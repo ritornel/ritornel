@@ -52,6 +52,9 @@ class Publication(unittest.TestCase):
         )
         for binary in ("ritornel-server", "ritornel-gpui", "ritornelctl"):
             (self.root / binary).write_bytes(b"release artifact")
+        fonts = self.root / "apps/desktop/fonts"
+        fonts.mkdir(parents=True)
+        shutil.copy2(SCRIPTS.parent / "apps/desktop/fonts/OFL.txt", fonts)
         self.env = os.environ.copy()
         if os.name != "nt":
             # Exercise the Linux entry points even on a Mac or a headless CI runner.

@@ -66,4 +66,4 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md). In short: open an issue before a large
 
 ## Licence
 
-MIT. See [`LICENSE`](LICENSE). A few files are adapted from WebKit and from Zed, and carry their original notices; [`LICENSES/README.md`](LICENSES/README.md) lists them.
+MIT. See [`LICENSE`](LICENSE). A few files are adapted from WebKit and from Zed, and the desktop app bundles Inter Tight under the SIL Open Font License 1.1; [`LICENSES/README.md`](LICENSES/README.md) lists them with their notices.
