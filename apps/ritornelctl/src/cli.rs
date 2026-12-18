@@ -66,6 +66,8 @@ pub(crate) enum Error {
     UnreadableRule,
     /// A sync ended with some of it not done.
     SyncInPart,
+    /// A sync ended, but its outcome could not be determined.
+    SyncOutcomeUnknown,
     /// There was nothing to do it to.
     Nothing(&'static str),
     /// The target player could not be used.
@@ -111,6 +113,9 @@ impl fmt::Display for Error {
                 "set its rules with a newer version",
             )),
             Self::SyncInPart => f.write_str("some of it was not done"),
+            Self::SyncOutcomeUnknown => {
+                f.write_str("the sync ended, but its outcome could not be determined")
+            }
             Self::Nothing(what) => f.write_str(what),
             Self::Target(why) => write!(f, "target player: {why}"),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
