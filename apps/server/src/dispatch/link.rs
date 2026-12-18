@@ -22,7 +22,7 @@ use ritornel_engine::{
     ListenRecord, SendStamps, SessionToken,
 };
 use ritornel_playback::{
-    Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_to,
+    Catalog, Copy, Delivered, DeliveryError, DeliveryOutcome, Destination, deliver_listens_to,
     reschedule_transient_deliveries,
 };
 use tracing::{error, info, warn};
@@ -1440,26 +1440,37 @@ impl Core {
         clock: &dyn Clock,
         stamps: &dyn Fn() -> SendStamps,
         after_ingest: &dyn Fn() -> Result<(), ritornel_engine::Error>,
-    ) -> Option<Result<Delivered, ritornel_engine::Error>> {
+    ) -> Option<Result<Delivered, DeliveryError>> {
         let uplink = self.uplink()?;
         let library = uplink.library_id();
-        let delivered = {
-            let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-            let stores = stores.as_ref()?;
-            let send = |record: &ListenRecord| {
-                let stamps = stamps();
-                let params = LinkObservationParams {
-                    command_id: Id::from(record.observation_id).into(),
-                    record: serde_json::to_value(record)?,
-                    sent_at_ms: stamps.sent_at_ms,
-                    sent_mono_ms: stamps.sent_mono_ms,
-                    sent_boot_id: stamps.sent_boot.into(),
-                };
-                let answer = uplink
-                    .call(LinkObservation::NAME, serde_json::to_value(params)?)
-                    .map_err(listen_refused)?;
-                taken_by_hub(record, serde_json::from_value(answer)?)
+        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
+        let stores = stores.as_ref()?;
+        let send = |record: &ListenRecord| {
+            let stamps = stamps();
+            let params = LinkObservationParams {
+                command_id: Id::from(record.observation_id).into(),
+                record: serde_json::to_value(record)?,
+                sent_at_ms: stamps.sent_at_ms,
+                sent_mono_ms: stamps.sent_mono_ms,
+                sent_boot_id: stamps.sent_boot.into(),
             };
+            let answer = uplink
+                .call(LinkObservation::NAME, serde_json::to_value(params)?)
+                .map_err(listen_refused)?;
+            taken_by_hub(record, serde_json::from_value(answer)?)
+        };
+        let warn_quarantined = |done: &Delivered| {
+            for (listen, reason) in &done.quarantined {
+                let listen_id = listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
+                warn!(
+                    %listen_id,
+                    %reason,
+                    "a listen was permanently rejected and quarantined in the outbox; \
+                     inspect or discard it with `ritornel-server outbox`"
+                );
+            }
+        };
+        Some(
             deliver_listens_to(
                 &stores.server,
                 &Destination {
@@ -1471,20 +1482,9 @@ impl Core {
                 HUB_BACKOFF_MS,
                 &|| uplink.stopped(),
             )
-        };
-        if let Ok(done) = &delivered {
-            for (listen, reason) in &done.quarantined {
-                let listen_id = listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
-                warn!(
-                    %listen_id,
-                    %reason,
-                    "a listen was permanently rejected and quarantined in the outbox; \
-                     inspect or discard it with `ritornel-server outbox`"
-                );
-            }
-            self.forget_resumes(&done.unresumable());
-        }
-        Some(delivered)
+            .inspect(warn_quarantined)
+            .inspect_err(|failed| warn_quarantined(&failed.partial)),
+        )
     }
 
     /// `link.status`.

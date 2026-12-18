@@ -1074,30 +1074,30 @@ impl Player {
     }
 
     /// Forgets a staged resume pointer and any unsaved continuation naming
-    /// `listen_id` after the destination rejected or superseded it. Returns
-    /// whether this player held any reference to `listen_id`.
-    pub fn forget_resume(&mut self, listen_id: Id) -> bool {
-        let mut cleared = false;
+    /// `listen_id` after the destination rejected or superseded it.
+    pub fn forget_resume(&mut self, listen_id: Id) {
         if self.resume_listen == Some(listen_id) {
             self.resume_listen = None;
-            cleared = true;
         }
-        if self.recorder.forget_continuation(listen_id) {
-            cleared = true;
-        }
-        if let Some(a) = self.phase.active_mut() {
-            if a.loaded.copy.listen.continues == Some(listen_id) {
-                a.loaded.copy.listen.continues = None;
-                cleared = true;
+        self.recorder.forget_continuation(listen_id);
+        match &mut self.phase {
+            Phase::Playing(a) | Phase::PausedLoaded(a, _) => {
+                if a.loaded.copy.listen.continues == Some(listen_id) {
+                    a.loaded.copy.listen.continues = None;
+                }
+                if let NextTrack::Loaded(_, next, _) = &mut a.next
+                    && next.copy.listen.continues == Some(listen_id)
+                {
+                    next.copy.listen.continues = None;
+                }
             }
-            if let NextTrack::Loaded(_, next, _) = &mut a.next
-                && next.copy.listen.continues == Some(listen_id)
-            {
-                next.copy.listen.continues = None;
-                cleared = true;
+            Phase::PausedHeld(copy, ..) => {
+                if copy.listen.continues == Some(listen_id) {
+                    copy.listen.continues = None;
+                }
             }
+            Phase::Unloaded(_) => {}
         }
-        cleared
     }
 
     /// The state, whole.

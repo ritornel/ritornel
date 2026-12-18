@@ -55,6 +55,38 @@ impl Delivered {
     }
 }
 
+/// An error that cut a delivery pass short, paired with every delivery,
+/// quarantine, and conflict already committed before the failure so callers
+/// still clear live players' in-memory resume pointers.
+#[derive(Debug)]
+pub struct DeliveryError {
+    /// What ended the pass.
+    pub error: Error,
+    /// Work already committed to `server.db` before `error`.
+    pub partial: Box<Delivered>,
+}
+
+impl DeliveryError {
+    fn new(error: Error, partial: Delivered) -> Self {
+        Self {
+            error,
+            partial: Box::new(partial),
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for DeliveryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Whether `error`, from the destination, is a permanent rejection of the
 /// listen that retrying will never fix. The destination's own corruption is
 /// not the listen's, and is tried again.
@@ -263,69 +295,127 @@ pub fn deliver_listens_to(
     after_ingest: &dyn Fn() -> Result<(), Error>,
     max_backoff_ms: i64,
     stop: &dyn Fn() -> bool,
-) -> Result<Delivered, Error> {
+) -> Result<Delivered, DeliveryError> {
     let now = clock.now_ms();
-    let (due, mut next_due_ms) = due_deliveries(server, to.library, now, PER_PASS)?;
-    // A full pass may have left more that are due already: the next pass
-    // is due at once.
-    if due.len() >= PER_PASS as usize {
-        next_due_ms = Some(now);
-    }
     let mut done = Delivered::default();
-    for delivery in due {
+    let mut remaining = PER_PASS;
+    let mut next_due_ms: Option<i64> = None;
+    let mut stopped = false;
+
+    while remaining > 0 {
         if stop() {
-            next_due_ms = None;
+            stopped = true;
             break;
         }
-        let Some(listen_id) = delivery.listen_id else {
-            let reason =
-                Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
-            delivery_quarantined(server, delivery.row, None, reason.clone(), now)?;
-            done.quarantined.push((None, reason));
-            continue;
+        let (due, queried_next) = match due_deliveries(server, to.library, now, remaining) {
+            Ok(batch) => batch,
+            Err(error) => return Err(DeliveryError::new(error, done)),
         };
-        let sent = match record_to_send(server, listen_id)? {
-            Ok(record) => (to.ingest)(&record),
-            // A staged listen that cannot be read here is never sent.
-            Err(unreadable @ Error::Corrupt(_)) => {
-                let reason = unreadable.to_string();
-                delivery_quarantined(server, delivery.row, Some(listen_id), reason.clone(), now)?;
-                done.quarantined.push((Some(listen_id), reason));
-                continue;
-            }
-            Err(error) => Err(error),
-        };
-        match sent {
-            Ok(outcome) => {
-                after_ingest()?;
-                let conflict = outcome == DeliveryOutcome::Conflict;
-                delivered(server, listen_id, conflict)?;
-                if outcome == DeliveryOutcome::Duplicate {
-                    done.duplicates += 1;
-                } else if conflict {
-                    done.conflicts.push(listen_id);
-                }
-                done.delivered.push(listen_id);
-            }
-            // Cut short by the stop, it may have reached the hub or not:
-            // the next run sends it again, and the hub takes it once.
-            Err(_) if stop() => {
-                next_due_ms = None;
+        if let Some(at) = queried_next {
+            next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
+        }
+        if due.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for delivery in due {
+            if stop() {
+                stopped = true;
                 break;
             }
-            Err(error) if is_permanent(&error) => {
-                let reason = error.to_string();
-                delivery_quarantined(server, delivery.row, Some(listen_id), reason.clone(), now)?;
-                done.quarantined.push((Some(listen_id), reason));
-            }
-            Err(error) => {
-                let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
-                let at = now.saturating_add(wait);
-                delivery_failed(server, delivery.row, error.to_string(), at)?;
-                next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
-                done.failed.push((listen_id, error.to_string()));
+            remaining -= 1;
+            let Some(listen_id) = delivery.listen_id else {
+                let reason =
+                    Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
+                if let Err(error) =
+                    delivery_quarantined(server, delivery.row, None, reason.clone(), now)
+                {
+                    return Err(DeliveryError::new(error, done));
+                }
+                done.quarantined.push((None, reason));
+                progressed = true;
+                continue;
+            };
+            let sent = match record_to_send(server, listen_id) {
+                Ok(Ok(record)) => (to.ingest)(&record),
+                // A staged listen that cannot be read here is never sent.
+                Ok(Err(unreadable @ Error::Corrupt(_))) => {
+                    let reason = unreadable.to_string();
+                    if let Err(error) = delivery_quarantined(
+                        server,
+                        delivery.row,
+                        Some(listen_id),
+                        reason.clone(),
+                        now,
+                    ) {
+                        return Err(DeliveryError::new(error, done));
+                    }
+                    done.quarantined.push((Some(listen_id), reason));
+                    progressed = true;
+                    continue;
+                }
+                Ok(Err(error)) => Err(error),
+                Err(error) => return Err(DeliveryError::new(error, done)),
+            };
+            match sent {
+                Ok(outcome) => {
+                    if let Err(error) = after_ingest() {
+                        return Err(DeliveryError::new(error, done));
+                    }
+                    let conflict = outcome == DeliveryOutcome::Conflict;
+                    if let Err(error) = delivered(server, listen_id, conflict) {
+                        return Err(DeliveryError::new(error, done));
+                    }
+                    if outcome == DeliveryOutcome::Duplicate {
+                        done.duplicates += 1;
+                    } else if conflict {
+                        done.conflicts.push(listen_id);
+                    }
+                    done.delivered.push(listen_id);
+                    progressed = true;
+                }
+                // Cut short by the stop, it may have reached the hub or not:
+                // the next run sends it again, and the hub takes it once.
+                Err(_) if stop() => {
+                    stopped = true;
+                    break;
+                }
+                Err(error) if is_permanent(&error) => {
+                    let reason = error.to_string();
+                    if let Err(error) = delivery_quarantined(
+                        server,
+                        delivery.row,
+                        Some(listen_id),
+                        reason.clone(),
+                        now,
+                    ) {
+                        return Err(DeliveryError::new(error, done));
+                    }
+                    done.quarantined.push((Some(listen_id), reason));
+                    progressed = true;
+                }
+                Err(error) => {
+                    let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
+                    let at = now.saturating_add(wait);
+                    if let Err(error) = delivery_failed(server, delivery.row, error.to_string(), at)
+                    {
+                        return Err(DeliveryError::new(error, done));
+                    }
+                    next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
+                    done.failed.push((listen_id, error.to_string()));
+                }
             }
         }
+        if stopped || !progressed {
+            break;
+        }
+    }
+    if stopped {
+        next_due_ms = None;
+    } else if remaining == 0 {
+        // A full pass may have left more that are due already: the next pass
+        // is due at once.
+        next_due_ms = Some(now);
     }
     Ok(Delivered {
         next_due_ms,
@@ -1026,5 +1116,126 @@ mod tests {
             })
             .unwrap();
         assert_eq!(follow_continues, None);
+    }
+
+    #[test]
+    fn delivery_defers_successor_while_predecessor_is_backed_off() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let player = Id::from_bytes([0x80; 16]);
+        let predecessor = Id::from_bytes([0x81; 16]);
+        let successor = Id::from_bytes([0x82; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, predecessor, player, None, None, T0)?;
+                insert_closed_outbox(tx, successor, player, Some(predecessor), None, T0)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Pass 1: predecessor fails transiently; successor must not overtake it.
+        let pass1 = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x83; 16]),
+                ingest: &|record| {
+                    let id = Id::from(record.observation_id);
+                    assert_eq!(id, predecessor, "successor overtook backed-off predecessor");
+                    Err(Error::Playback("hub unreachable".to_owned()))
+                },
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert!(pass1.delivered.is_empty());
+        assert_eq!(pass1.failed.len(), 1);
+        assert_eq!(pass1.next_due_ms, Some(T0 + 1000));
+
+        // Pass 2 once backoff expires: predecessor is quarantined, releasing
+        // successor in the same pass with `continues_observation_id == None`.
+        let later_clock = FixedClock::at(T0 + 1000);
+        let sent_continues = std::sync::Mutex::new(Vec::new());
+        let pass2 = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x83; 16]),
+                ingest: &|record| {
+                    let id = Id::from(record.observation_id);
+                    if id == predecessor {
+                        return Err(Error::RejectedListen(
+                            "that listen's ID is already another observation's".to_owned(),
+                        ));
+                    }
+                    sent_continues
+                        .lock()
+                        .unwrap()
+                        .push((id, record.continues_observation_id));
+                    Ok(DeliveryOutcome::Stored)
+                },
+            },
+            &later_clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(pass2.quarantined.len(), 1);
+        assert_eq!(pass2.quarantined[0].0, Some(predecessor));
+        assert_eq!(pass2.delivered, vec![successor]);
+        assert_eq!(*sent_continues.lock().unwrap(), vec![(successor, None)]);
+    }
+
+    #[test]
+    fn delivery_error_mid_pass_preserves_committed_unresumables() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let player = Id::from_bytes([0x90; 16]);
+        let conflicted = Id::from_bytes([0x91; 16]);
+        let later = Id::from_bytes([0x92; 16]);
+        server
+            .transact(move |tx, _, _| {
+                insert_closed_outbox(tx, conflicted, player, None, None, T0)?;
+                insert_closed_outbox(tx, later, player, None, None, T0)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let failed = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x93; 16]),
+                ingest: &|record| {
+                    if Id::from(record.observation_id) == conflicted {
+                        Ok(DeliveryOutcome::Conflict)
+                    } else {
+                        Ok(DeliveryOutcome::Stored)
+                    }
+                },
+            },
+            &*clock,
+            &|| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    Err(Error::Invalid("injected mid-pass failure"))
+                } else {
+                    Ok(())
+                }
+            },
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap_err();
+
+        assert_eq!(failed.partial.conflicts, vec![conflicted]);
+        assert_eq!(failed.partial.unresumable(), vec![conflicted]);
     }
 }

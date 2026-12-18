@@ -22,9 +22,9 @@ use ritornel_engine::{
 use ritornel_playback::OutputOpener;
 use ritornel_playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, Delivered,
-    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, PendingAudioGlitches,
-    Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve, clock_boot,
-    close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
+    DeliveryError, DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output,
+    PendingAudioGlitches, Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve,
+    clock_boot, close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
     forget_unresumable_resumes,
 };
 use tracing::{debug, error, info, warn};
@@ -557,7 +557,7 @@ fn deliver_to_library(
     clock: &dyn Clock,
     stamps: &dyn Fn() -> SendStamps,
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
-) -> Result<Delivered, EngineError> {
+) -> Result<Delivered, DeliveryError> {
     let history = library.history();
     let dest = Destination {
         library: library.library_id(),
@@ -578,17 +578,19 @@ fn deliver_now(
     clock: &dyn Clock,
     run_id: Id,
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
-) -> Option<Result<Delivered, EngineError>> {
+) -> Option<Result<Delivered, DeliveryError>> {
     let stamps = || stamps(clock, run_id);
-    if let Some(done) = core.with_library(|server, library| {
-        deliver_to_library(server, library, clock, &stamps, after_ingest)
-    }) {
-        if let Ok(delivered) = &done {
-            core.forget_resumes(&delivered.unresumable());
-        }
-        return Some(done);
+    let done = core
+        .with_library(|server, library| {
+            deliver_to_library(server, library, clock, &stamps, after_ingest)
+        })
+        .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest));
+    match &done {
+        Some(Ok(delivered)) => core.forget_resumes(&delivered.unresumable()),
+        Some(Err(failed)) => core.forget_resumes(&failed.partial.unresumable()),
+        None => {}
     }
-    core.deliver_to_hub(clock, &stamps, after_ingest)
+    done
 }
 
 /// Reads what the current entry shows and fetches what the player waits for,

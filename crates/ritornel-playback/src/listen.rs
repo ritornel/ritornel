@@ -265,18 +265,15 @@ impl Recorder {
     }
 
     /// Clears `continues` on any queued, open, or unsaved listen naming
-    /// `listen_id`, returning whether any was cleared.
-    pub(crate) fn forget_continuation(&mut self, listen_id: Id) -> bool {
-        let mut cleared = false;
+    /// `listen_id`.
+    pub(crate) fn forget_continuation(&mut self, listen_id: Id) {
         let spans = self.spans.values_mut().map(|span| &mut span.listen);
         let listens = self.closed.iter_mut().chain(&mut self.open);
         for started in spans.chain(listens.map(|listen| &mut listen.started)) {
             if started.continues == Some(listen_id) {
                 started.continues = None;
-                cleared = true;
             }
         }
-        cleared
     }
 
     /// The listen open, if one is.

@@ -705,7 +705,7 @@ impl Core {
 
     /// Clears in-memory and persisted resume pointers and unsaved continuations
     /// for listens that delivery permanently quarantined or found conflicted.
-    /// Acquires `store_handles` before player locks and runs the final DB
+    /// Reads `store_handles` before taking player locks and runs the final DB
     /// cleanup after every player has dropped its in-memory references, so no
     /// concurrent command can resurrect a cleared pointer.
     pub(crate) fn forget_resumes(&self, listens: &[Id]) {
@@ -730,7 +730,7 @@ impl Core {
                     warn!(
                         %listen_id,
                         %error,
-                        "could not clear superseded resume pointer after delivery"
+                        "could not clear unresumable resume pointer after delivery"
                     );
                 }
             }

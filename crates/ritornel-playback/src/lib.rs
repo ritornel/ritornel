@@ -45,8 +45,8 @@ pub use move_store::{
     PendingMove, accepted_load, begin_move, expect_load, forget_move, move_receipt, pending_moves,
 };
 pub use outbox::{
-    Delivered, DeliveryOutcome, Destination, Ingest, MAX_BACKOFF_MS, deliver_listens_to,
-    forget_superseded_resumes, forget_unresumable_resumes,
+    Delivered, DeliveryError, DeliveryOutcome, Destination, Ingest, MAX_BACKOFF_MS,
+    deliver_listens_to, forget_superseded_resumes, forget_unresumable_resumes,
 };
 pub use platform::current_platform;
 pub use player::{

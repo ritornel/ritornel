@@ -693,7 +693,7 @@ fn deliver_to_history(
     clock: &dyn Clock,
     stamps: &dyn Fn() -> ritornel_history::SendStamps,
     before_forget: &dyn Fn() -> Result<(), crate::Error>,
-) -> Result<super::Delivered, crate::Error> {
+) -> Result<super::Delivered, super::DeliveryError> {
     let history = History::new(library);
     deliver_listens_to(
         server,
@@ -852,8 +852,7 @@ fn forgetting_a_resume_clears_in_memory_pointer_before_next_resume() {
     rig.pass(10_000);
     let listen = rig.staged()[0].started.listen_id;
     rig.restart(0xb1);
-    assert!(rig.player.forget_resume(listen));
-    assert!(!rig.player.forget_resume(listen));
+    rig.player.forget_resume(listen);
     rig.resume();
     rig.pass(1_000);
     let again = rig.staged().last().unwrap().clone();
@@ -862,6 +861,79 @@ fn forgetting_a_resume_clears_in_memory_pointer_before_next_resume() {
         again.started.start_reason,
         ritornel_domain::history::StartReason::UserPick
     );
+}
+
+#[test]
+fn forgetting_a_resume_clears_paused_held_and_unsaved_continuations() {
+    // 1. PausedHeld: resume, pause before first frame, idle-close output,
+    // forget the superseded predecessor, then reopen and play.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let first = rig.staged()[0].started.listen_id;
+    rig.restart(0xb2);
+    rig.resume();
+    // Pause before any frame of the resumed span is rendered, then idle-close.
+    rig.pause();
+    rig.keeper.advance(super::CLOSE_OUTPUT_AFTER_MS + 1);
+    rig.tick();
+    rig.player.forget_resume(first);
+    rig.resume();
+    rig.pass(1_000);
+    let reopened = rig.staged().last().unwrap().clone();
+    assert_eq!(reopened.started.continues, None);
+
+    // 2. Unsaved Recorder open listen: resume, hear audio while saving fails,
+    // forget the predecessor, then let the save succeed.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let first = rig.staged()[0].started.listen_id;
+    rig.restart(0xb3);
+    rig.player = rig.player.with_save_failure(Some(0));
+    rig.resume();
+    rig.pass(1_000);
+    rig.player.forget_resume(first);
+    rig.player = rig.player.with_save_failure(None);
+    rig.stop();
+    let saved = rig.staged().last().unwrap().clone();
+    assert_eq!(saved.started.continues, None);
+}
+
+#[test]
+fn handoff_take_replay_strips_forgotten_observation_id() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let listen = rig.staged()[0].started.listen_id;
+    rig.restart(0xb4);
+    let take = LinkHandoffParams::Take {
+        movement: PlaybackMoveParams {
+            command_id: id(0xd1).into(),
+            from_player_id: rig.identity.server_id.into(),
+            to_player_id: id(0xa9).into(),
+            entry_id: rig.entry().into(),
+        },
+    };
+    let HandoffResult::Taken { snapshot } = rig
+        .player
+        .handoff(take.clone(), &rig.server, &mut Vec::new())
+        .unwrap()
+    else {
+        panic!("expected Taken snapshot");
+    };
+    assert_eq!(snapshot.observation_id, Some(listen.into()));
+
+    rig.player.forget_resume(listen);
+    let HandoffResult::Taken { snapshot: replayed } = rig
+        .player
+        .handoff(take, &rig.server, &mut Vec::new())
+        .unwrap()
+    else {
+        panic!("expected Taken snapshot on replay");
+    };
+    assert_eq!(replayed.observation_id, None);
 }
 
 #[test]
@@ -1744,7 +1816,16 @@ fn a_listen_delivered_twice_is_written_once() {
     let cut = deliver_to_history(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
         Err(crate::Error::FailPoint)
     });
-    assert!(matches!(cut, Err(crate::Error::FailPoint)), "{cut:?}");
+    assert!(
+        matches!(
+            cut,
+            Err(super::DeliveryError {
+                error: crate::Error::FailPoint,
+                ..
+            })
+        ),
+        "{cut:?}"
+    );
     assert!(
         staged_listen(&rig.server, staged.started.listen_id)
             .unwrap()

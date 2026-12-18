@@ -1779,7 +1779,7 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_satellite_forgets_its_staged_resume_when_the_hub_quarantines_a_colliding_listen() {
+async fn satellite_forgets_staged_resume_when_hub_quarantines_colliding_listen() {
     bounded(async {
         let scratch = Scratch::new();
         let music = scratch.data_dir("music");
@@ -1934,8 +1934,8 @@ async fn a_satellite_forgets_its_staged_resume_when_the_hub_quarantines_a_collid
 
         // Restart hub and satellite (with no local library.db on the satellite).
         let _hub = restart_hub(&scratch, hub_port).await;
-        let _desk = start_playing_with(&scratch, "desk", 100, None).await;
-        let desk_client = client(&scratch, "desk", &_desk).await;
+        let desk = start_playing_with(&scratch, "desk", 100, None).await;
+        let desk_client = client(&scratch, "desk", &desk).await;
 
         // Wait until the hub rejects the colliding listen and the satellite
         // quarantines it.

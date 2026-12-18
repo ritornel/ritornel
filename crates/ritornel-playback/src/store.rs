@@ -1015,13 +1015,17 @@ pub(crate) fn close_crashed_listens_of(server: &ServerStore, player: Id) -> Resu
     close_crashed(server, Some(player))
 }
 
-/// The closed listens still staged here that a resume would continue.
+/// The closed listens still staged here that a resume or queued follow-up
+/// listen would continue.
 pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     server.read(|connection| {
         let mut statement = connection.prepare(
             "SELECT observation_uuid FROM observation_outbox
              WHERE ended_at_ms IS NOT NULL
-               AND observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+               AND (
+                 observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
+                 OR observation_uuid IN (SELECT continues_observation_uuid FROM observation_outbox)
+               )
              ORDER BY id",
         )?;
         Ok(statement
@@ -1119,13 +1123,25 @@ pub(crate) fn due_deliveries(
     // out than that was put off while the clock ran ahead, and is due.
     let latest_due_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
     server.read(|connection| {
+        // Hold back a successor while the listen it continues is still staged
+        // in `observation_outbox`, so a backed-off or unresolved predecessor
+        // cannot be overtaken by a follow-up that would attach to a colliding
+        // capture on the hub before the predecessor is rejected.
         let mut statement = connection.prepare(
-            "SELECT id, observation_uuid, attempts FROM observation_outbox
-             WHERE next_attempt_at_ms IS NOT NULL
-               AND quarantined_at_ms IS NULL
-               AND (next_attempt_at_ms <= ?1 OR next_attempt_at_ms > ?4)
-               AND (target_library_uuid IS NULL OR target_library_uuid = ?2)
-             ORDER BY id LIMIT ?3",
+            "SELECT id, observation_uuid, attempts FROM observation_outbox o
+             WHERE o.next_attempt_at_ms IS NOT NULL
+               AND o.quarantined_at_ms IS NULL
+               AND (o.next_attempt_at_ms <= ?1 OR o.next_attempt_at_ms > ?4)
+               AND (o.target_library_uuid IS NULL OR o.target_library_uuid = ?2)
+               AND (
+                 o.continues_observation_uuid IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM observation_outbox p
+                   WHERE p.observation_uuid = o.continues_observation_uuid
+                     AND p.id != o.id
+                 )
+               )
+             ORDER BY o.id LIMIT ?3",
         )?;
         let due = statement
             .query_map((now_ms, library.as_bytes(), limit, latest_due_ms), |row| {
@@ -1137,11 +1153,19 @@ pub(crate) fn due_deliveries(
             })?
             .collect::<Result<_, _>>()?;
         let next: Option<i64> = connection.query_row(
-            "SELECT min(next_attempt_at_ms) FROM observation_outbox
-             WHERE next_attempt_at_ms IS NOT NULL
-               AND quarantined_at_ms IS NULL
-               AND next_attempt_at_ms > ?1 AND next_attempt_at_ms <= ?3
-               AND (target_library_uuid IS NULL OR target_library_uuid = ?2)",
+            "SELECT min(o.next_attempt_at_ms) FROM observation_outbox o
+             WHERE o.next_attempt_at_ms IS NOT NULL
+               AND o.quarantined_at_ms IS NULL
+               AND o.next_attempt_at_ms > ?1 AND o.next_attempt_at_ms <= ?3
+               AND (o.target_library_uuid IS NULL OR o.target_library_uuid = ?2)
+               AND (
+                 o.continues_observation_uuid IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM observation_outbox p
+                   WHERE p.observation_uuid = o.continues_observation_uuid
+                     AND p.id != o.id
+                 )
+               )",
             (now_ms, library.as_bytes(), latest_due_ms),
             sql_row::scalar,
         )?;
@@ -1150,17 +1174,17 @@ pub(crate) fn due_deliveries(
 }
 
 /// The hub has the listen: its closed outbox row goes, in one transaction.
-/// When `forget` is set (the hub already held a conflicting record under this
+/// When `conflict` is set (the hub already held a different record under this
 /// ID), any staged resume pointer or queued continuation naming `listen_id` is
 /// cleared in the same transaction.
-pub(crate) fn delivered(server: &ServerStore, listen_id: Id, forget: bool) -> Result<(), Error> {
+pub(crate) fn delivered(server: &ServerStore, listen_id: Id, conflict: bool) -> Result<(), Error> {
     server.transact(move |transaction, now_ms, _| {
         transaction.execute(
             "DELETE FROM observation_outbox
              WHERE observation_uuid = ?1 AND ended_at_ms IS NOT NULL",
             [listen_id.as_bytes()],
         )?;
-        if forget {
+        if conflict {
             forget_resume_in(transaction, listen_id, now_ms)?;
         }
         Ok(())
@@ -1393,12 +1417,20 @@ pub fn retry_outbox_listens(
         let targets = select_outbox_rows(transaction, &selection)?;
         let mut retried = Vec::with_capacity(targets.len());
         for (row_id, listen_id) in targets {
+            let was_quarantined: bool = transaction.query_row(
+                "SELECT quarantined_at_ms IS NOT NULL FROM observation_outbox WHERE id = ?1",
+                [row_id],
+                sql_row::scalar,
+            )?;
             transaction.execute(
                 "UPDATE observation_outbox
                  SET attempts = 0, next_attempt_at_ms = ?2, quarantined_at_ms = NULL
                  WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
                 (row_id, now_ms),
             )?;
+            if was_quarantined && let Some(listen_id) = listen_id {
+                forget_resume_in(transaction, listen_id, now_ms)?;
+            }
             retried.push(listen_id);
         }
         Ok(retried)
