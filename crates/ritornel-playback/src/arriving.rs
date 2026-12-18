@@ -52,12 +52,18 @@ pub struct Arriving {
     asked: Notify,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Waiter {
+    at: u64,
+    enough: u64,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// What has come, as ranges that do not touch, by their starts.
     here: BTreeMap<u64, u64>,
     /// Where each reader that waits does, and how far it needs bytes to go on.
-    waiting: BTreeMap<u64, (u64, u64)>,
+    waiting: BTreeMap<u64, Waiter>,
     readers: u64,
     /// Where the last read ended.
     read_to: u64,
@@ -79,6 +85,22 @@ impl State {
     /// Where what has come after `at`, which has not, begins again.
     fn here_after(&self, at: u64) -> Option<u64> {
         self.here.range(at..).next().map(|(start, _)| *start)
+    }
+
+    /// The first missing byte needed by the newest unsatisfied waiter, if any.
+    fn prioritized_missing(&self, len: u64) -> Option<u64> {
+        self.waiting.values().rev().find_map(|waiter| {
+            let missing = self.missing_from(waiter.at);
+            (missing < waiter.enough.min(len)).then_some(missing)
+        })
+    }
+
+    /// Start of a non-zero arrived island ending at `at`, if one exists.
+    fn island_before(&self, at: u64) -> Option<u64> {
+        self.here
+            .range(..at)
+            .next_back()
+            .and_then(|(&start, &end)| (start > 0 && end == at).then_some(start))
     }
 
     fn add(&mut self, range: Range<u64>) {
@@ -138,6 +160,12 @@ impl Arriving {
         self.len
     }
 
+    /// The size of one search block (the largest range remainder worth
+    /// draining to reuse a keep-alive connection).
+    pub fn block_bytes(&self) -> u64 {
+        self.block
+    }
+
     /// Whether nothing of it has come.
     pub fn is_empty(&self) -> bool {
         self.lock().is_ok_and(|state| state.here.is_empty())
@@ -189,12 +217,14 @@ impl Arriving {
         &self.file
     }
 
-    /// The bytes to fetch next, or `Ok(None)` once all have come: what a
-    /// reader waits for, then what follows what was read last, then what was
-    /// passed over. A reader that waits far from anything that has come is a
-    /// search, and gets one [`BLOCK`]; the end is fetched [`TAIL`] at a time.
-    /// Returns an error if the internal mutex is poisoned so a failure never
-    /// masquerades as completion.
+    /// The bytes to fetch next, or `Ok(None)` once all have come: what the
+    /// newest unsatisfied waiter needs first, then what follows the latest
+    /// waiter or last read, then what was passed over. A reader waiting far
+    /// from anything that has come is a search and gets one [`BLOCK`];
+    /// follow-up fetches after a non-zero island stay capped to one [`BLOCK`]
+    /// until reading advances past that first block. The end is fetched
+    /// [`TAIL`] at a time. Returns an error if the internal mutex is poisoned
+    /// so a failure never masquerades as completion.
     pub fn next(&self) -> std::io::Result<Option<Range<u64>>> {
         let state = self.lock()?;
         let gap = |from: u64| {
@@ -202,13 +232,7 @@ impl Arriving {
             let end = state.here_after(start).unwrap_or(self.len);
             (start < self.len).then_some(start..end)
         };
-        let unsatisfied = state
-            .waiting
-            .values()
-            .filter(|&&(at, enough)| state.missing_from(at) < enough.min(self.len))
-            .filter_map(|&(at, _)| gap(at))
-            .next_back();
-        if let Some(wanted) = unsatisfied {
+        if let Some(wanted) = state.prioritized_missing(self.len).and_then(&gap) {
             let follows =
                 wanted.start == 0 || state.missing_from(wanted.start - 1) > wanted.start - 1;
             if follows {
@@ -222,47 +246,32 @@ impl Arriving {
                 wanted.start..wanted.end.min(wanted.start + self.block),
             ));
         }
-        // A satisfied waiter has not woken up to advance `read_to` yet; follow
-        // its position in one-block steps so an imminent seek jump can still
-        // drain and reuse the connection.
-        let satisfied = state
+        let from = state
             .waiting
             .values()
-            .filter_map(|&(at, _)| gap(at))
-            .next_back();
-        if let Some(range) = satisfied {
-            return Ok(Some(range.start..range.end.min(range.start + self.block)));
-        }
-        let Some(range) = gap(state.read_to).or_else(|| gap(0)) else {
+            .next_back()
+            .map_or(state.read_to, |waiter| waiter.at);
+        let Some(range) = gap(from).or_else(|| gap(0)) else {
             return Ok(None);
         };
-        let from_island =
-            state
-                .here
-                .range(..range.start)
-                .next_back()
-                .is_some_and(|(&start, &end)| {
-                    start > 0
-                        && end == range.start
-                        && state.read_to < start.saturating_add(self.block)
-                });
-        if from_island {
+        if state
+            .island_before(range.start)
+            .is_some_and(|start| from < start.saturating_add(self.block))
+        {
             return Ok(Some(range.start..range.end.min(range.start + self.block)));
         }
         Ok(Some(range))
     }
 
     /// Whether a fetch that has reached `at` on its way to `end` is to be left
-    /// for what a reader waits for elsewhere.
+    /// for what the prioritized waiter needs elsewhere.
     pub fn is_wanted_elsewhere(&self, at: u64, end: u64) -> bool {
         let Ok(state) = self.lock() else {
             return false;
         };
-        state.waiting.values().any(|&(wanted, enough)| {
-            let missing = state.missing_from(wanted);
-            missing < enough.min(self.len)
-                && !(at..end.min(at.saturating_add(NEAR))).contains(&missing)
-        })
+        state
+            .prioritized_missing(self.len)
+            .is_some_and(|missing| !(at..end.min(at.saturating_add(NEAR))).contains(&missing))
     }
 
     /// Resolves when a reader begins to wait.
@@ -313,7 +322,7 @@ impl Arriving {
                 if wait.playing.get().is_some() {
                     enough = at.saturating_add(self.lead);
                 }
-                state.waiting.insert(number, (at, enough));
+                state.waiting.insert(number, Waiter { at, enough });
                 reader = Some(number);
                 self.asked.notify_one();
             }
@@ -504,9 +513,9 @@ impl Arriving {
         let Ok(state) = self.state.lock() else {
             return false;
         };
-        state.waiting.values().any(|&(at, _)| {
-            let wanted = at.saturating_add(bytes).min(self.len);
-            state.missing_from(at) < wanted
+        state.waiting.values().any(|waiter| {
+            let wanted = waiter.at.saturating_add(bytes).min(self.len);
+            state.missing_from(waiter.at) < wanted
         })
     }
 }
@@ -529,7 +538,7 @@ mod tests {
             .lock()
             .unwrap()
             .waiting
-            .insert(7, (at, at + 1));
+            .insert(7, Waiter { at, enough: at + 1 });
         let next = arriving.next().unwrap();
         arriving.state.lock().unwrap().waiting.clear();
         next
@@ -571,24 +580,26 @@ mod tests {
             Some(far + BLOCK..len - TAIL)
         );
         // One that waits for what is nearly here goes on.
-        arriving
-            .state
-            .lock()
-            .unwrap()
-            .waiting
-            .insert(7, (1000, 1001));
+        arriving.state.lock().unwrap().waiting.insert(
+            7,
+            Waiter {
+                at: 1000,
+                enough: 1001,
+            },
+        );
         assert!(!arriving.is_wanted_elsewhere(900, len));
         assert!(arriving.is_wanted_elsewhere(2000, len));
         assert!(arriving.is_wanted_elsewhere(0, 1000));
         arriving.state.lock().unwrap().waiting.clear();
         // A satisfied search waiter does not trigger an unbounded range or
         // pull an unrelated fetch away before the reader wakes.
-        arriving
-            .state
-            .lock()
-            .unwrap()
-            .waiting
-            .insert(7, (far, far + 1));
+        arriving.state.lock().unwrap().waiting.insert(
+            7,
+            Waiter {
+                at: far,
+                enough: far + 1,
+            },
+        );
         assert!(!arriving.is_wanted_elsewhere(0, 1000));
         assert_eq!(arriving.next().unwrap(), Some(far + BLOCK..far + 2 * BLOCK));
         arriving.state.lock().unwrap().waiting.clear();
@@ -603,6 +614,50 @@ mod tests {
         assert_eq!(arriving.next().unwrap(), Some(1000..far));
         arriving.arrived(1000..far);
         assert_eq!(arriving.next().unwrap(), None);
+    }
+
+    #[test]
+    fn two_distant_waiters_do_not_livelock_and_both_progress() {
+        let len = 4 << 20;
+        let lead = 128 << 10;
+        let (mut arriving, _scratch) = arriving(len);
+        arriving.lead = lead;
+        let early = 128 << 10;
+        let late = (2 << 20) + (512 << 10);
+        arriving.arrived(0..early);
+        arriving.arrived(2 << 20..late);
+        {
+            let mut state = arriving.state.lock().unwrap();
+            // Older waiter at 128 KiB (e.g. lookahead on repeat-one), newer
+            // playing waiter at 2.5 MiB needing its lead.
+            state.waiting.insert(
+                1,
+                Waiter {
+                    at: early,
+                    enough: early + 1,
+                },
+            );
+            state.waiting.insert(
+                2,
+                Waiter {
+                    at: late,
+                    enough: late + lead,
+                },
+            );
+        }
+        let selected = arriving.next().unwrap().unwrap();
+        assert_eq!(selected, late..len);
+        // The older waiter must not veto the range selected for the newer one.
+        assert!(!arriving.is_wanted_elsewhere(selected.start, selected.end));
+        // Partial progress toward the playing waiter's lead still stays on it.
+        arriving.arrived(late..late + (32 << 10));
+        assert!(!arriving.is_wanted_elsewhere(late + (32 << 10), selected.end));
+        // Once the newer waiter's lead arrives, the older waiter takes priority.
+        arriving.arrived(late + (32 << 10)..late + lead);
+        assert!(arriving.is_wanted_elsewhere(late + lead, selected.end));
+        assert_eq!(arriving.next().unwrap(), Some(early..2 << 20));
+        // And the range selected for the older waiter is not vetoed either.
+        assert!(!arriving.is_wanted_elsewhere(early, 2 << 20));
     }
 
     #[test]

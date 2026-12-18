@@ -42,11 +42,10 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 /// wanted.
 const LOOK: Duration = Duration::from_millis(100);
 
-/// When at most this many bytes remain in a range response, finish reading it
-/// to clean EOF even if a reader begins waiting elsewhere so the media
-/// connection can return to the keep-alive pool. Matches `Arriving`'s search
-/// `BLOCK` (64 KiB).
-const KEEP_CONNECTION_DRAIN_BYTES: u64 = 64 * 1024;
+/// How long `write_range` waits to finish draining a small remainder (at most
+/// one search block) or clean EOF while another reader waits elsewhere before
+/// abandoning a stalled connection.
+const DRAIN_WAIT: Duration = Duration::from_secs(2);
 
 /// Why no more of a master is coming.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,6 +582,13 @@ fn range_failed(error: ritornel_client::Error, in_order: bool) -> Failed {
     }
 }
 
+async fn drain_deadline(until: Option<tokio::time::Instant>) {
+    match until {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Writes `body` into `writer`, publishing arrived ranges as chunks land and
 /// holding back the final chunk's arrival until EOF is confirmed. Returns
 /// `(arrived_bytes, Ok(true))` when the response body reached clean EOF
@@ -610,17 +616,29 @@ async fn write_range(
     if let Err(error) = written {
         return (0, Err(Failed::Refused(error.to_string())));
     }
+    let drain_max = master.arriving.block_bytes();
+    let mut drain_until = None;
     let mut arrived_bytes = 0u64;
     let mut pending_final = None;
     while at < end {
-        let may_abandon = !in_order && end - at > KEEP_CONNECTION_DRAIN_BYTES;
-        if may_abandon && master.arriving.is_wanted_elsewhere(at, end) {
+        let wanted_elsewhere = !in_order && master.arriving.is_wanted_elsewhere(at, end);
+        if wanted_elsewhere && end - at > drain_max {
             return (arrived_bytes, Ok(false));
+        }
+        if wanted_elsewhere {
+            drain_until.get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_WAIT);
         }
         let chunk = tokio::select! {
             chunk = body.chunk() => chunk,
             // A reader has begun to wait, perhaps for something else.
-            () = master.arriving.wanted(), if may_abandon => continue,
+            () = master.arriving.wanted(), if !in_order && drain_until.is_none() => continue,
+            () = drain_deadline(drain_until) => {
+                if master.arriving.is_wanted_elsewhere(at, end) {
+                    return (arrived_bytes, Ok(false));
+                }
+                drain_until = None;
+                continue;
+            }
         };
         let chunk = match chunk {
             Ok(Some(chunk)) => chunk,
@@ -648,19 +666,36 @@ async fn write_range(
     }
     // Confirm the response body ended cleanly before marking the final bytes
     // arrived or returning the connection to the keep-alive pool.
-    match body.chunk().await {
-        Ok(None) => {
-            if let Some(final_range) = pending_final {
-                arrived_bytes += final_range.end - final_range.start;
-                master.arriving.arrived(final_range);
+    let eof_start = pending_final.as_ref().map_or(at, |range| range.start);
+    loop {
+        if !in_order && master.arriving.is_wanted_elsewhere(eof_start, end) {
+            drain_until.get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_WAIT);
+        }
+        let eof = tokio::select! {
+            chunk = body.chunk() => chunk,
+            () = master.arriving.wanted(), if !in_order && drain_until.is_none() => continue,
+            () = drain_deadline(drain_until) => {
+                if master.arriving.is_wanted_elsewhere(eof_start, end) {
+                    return (arrived_bytes, Ok(false));
+                }
+                drain_until = None;
+                continue;
             }
-            (arrived_bytes, Ok(true))
+        };
+        match eof {
+            Ok(None) => {
+                if let Some(final_range) = pending_final {
+                    arrived_bytes += final_range.end - final_range.start;
+                    master.arriving.arrived(final_range);
+                }
+                return (arrived_bytes, Ok(true));
+            }
+            Ok(Some(_)) => {
+                let why = "the hub sent more of a master than it was asked for".to_owned();
+                return (arrived_bytes, Err(Failed::Refused(why)));
+            }
+            Err(error) => return (arrived_bytes, Err(range_failed(error, in_order))),
         }
-        Ok(Some(_)) => {
-            let why = "the hub sent more of a master than it was asked for".to_owned();
-            (arrived_bytes, Err(Failed::Refused(why)))
-        }
-        Err(error) => (arrived_bytes, Err(range_failed(error, in_order))),
     }
 }
 
@@ -953,6 +988,40 @@ mod tests {
         assert!(Arc::ptr_eq(&pulled, &active));
     }
 
+    /// A fresh unarrived master in `scratch` ready for `write_range` tests.
+    fn ranged_master(
+        scratch: &Scratch,
+        size: u64,
+        duration_ms: i64,
+        extension: &str,
+    ) -> (Master, File, Arc<Arriving>) {
+        let through = Arc::new(uplink());
+        let copy = HubCopy {
+            source_item_id: (Id::from_bytes([1; 16])).into(),
+            revision: 1,
+            audio_asset_id: (Id::from_bytes([2; 16])).into(),
+            duration_ms,
+            size_bytes: size,
+            extension: extension.to_owned(),
+        };
+        let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
+        let (part, file) = partial(&kept).unwrap();
+        let writer = file.try_clone().unwrap();
+        let arriving = Arc::new(Arriving::new(file, size, 1).unwrap());
+        let master = Master {
+            copy,
+            kept,
+            part,
+            arriving: Arc::clone(&arriving),
+            through,
+            appearance: TRACK,
+            appearances: Mutex::new(vec![TRACK]),
+            stage: Mutex::new(Stage::Coming),
+            cancel: tokio::sync::watch::Sender::new(false),
+        };
+        (master, writer, arriving)
+    }
+
     #[tokio::test]
     async fn range_eof_failure_holds_back_final_arrival_until_clean_end() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -972,30 +1041,7 @@ mod tests {
             ),
         ] {
             let scratch = Scratch::new();
-            let through = Arc::new(uplink());
-            let copy = HubCopy {
-                source_item_id: (Id::from_bytes([1; 16])).into(),
-                revision: 1,
-                audio_asset_id: (Id::from_bytes([2; 16])).into(),
-                duration_ms: 1_000,
-                size_bytes: 4,
-                extension: "flac".to_owned(),
-            };
-            let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
-            let (part, file) = partial(&kept).unwrap();
-            let mut writer = file.try_clone().unwrap();
-            let arriving = Arc::new(Arriving::new(file, 4, 1).unwrap());
-            let master = Master {
-                copy,
-                kept,
-                part,
-                arriving: Arc::clone(&arriving),
-                through,
-                appearance: TRACK,
-                appearances: Mutex::new(vec![TRACK]),
-                stage: Mutex::new(Stage::Coming),
-                cancel: tokio::sync::watch::Sender::new(false),
-            };
+            let (master, mut writer, arriving) = ranged_master(&scratch, 4, 1_000, "flac");
 
             let (ours, mut theirs) = tokio::io::duplex(4096);
             let server = async {
@@ -1050,20 +1096,9 @@ mod tests {
         assert!(masters.pulling_kept().is_empty());
     }
 
-    #[tokio::test]
-    async fn write_range_drains_small_remainder_and_abandons_large_one() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use std::sync::atomic::AtomicBool;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
-        let first_chunk = 16 * 1024usize;
-        let exact_boundary = first_chunk + KEEP_CONNECTION_DRAIN_BYTES as usize;
-        let one_over = exact_boundary + 1;
-        let data_bytes = 64 * 16_000u32;
-        let total = 44 + u64::from(data_bytes);
-
-        let mut head_chunk = Vec::with_capacity(first_chunk);
+    /// Valid WAV header padded to `len` bytes for a 64-second mono 8 kHz stream.
+    fn wav_head_chunk(len: usize, data_bytes: u32) -> Vec<u8> {
+        let mut head = Vec::with_capacity(len);
         for part in [
             &b"RIFF"[..],
             &(36 + data_bytes).to_le_bytes(),
@@ -1078,118 +1113,215 @@ mod tests {
             b"data",
             &data_bytes.to_le_bytes(),
         ] {
-            head_chunk.extend_from_slice(part);
+            head.extend_from_slice(part);
         }
-        head_chunk.resize(first_chunk, 0);
+        head.resize(len, 0);
+        head
+    }
 
-        for (range_len, expect_reusable) in [(exact_boundary, true), (one_over, false)] {
-            let scratch = Scratch::new();
-            let through = Arc::new(uplink());
-            let copy = HubCopy {
-                source_item_id: (Id::from_bytes([1; 16])).into(),
-                revision: 1,
-                audio_asset_id: (Id::from_bytes([2; 16])).into(),
-                duration_ms: 64_000,
-                size_bytes: total,
-                extension: "wav".to_owned(),
-            };
-            let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
-            let (part, file) = partial(&kept).unwrap();
-            let mut writer = file.try_clone().unwrap();
-            let arriving = Arc::new(Arriving::new(file, total, 1).unwrap());
-            let master = Master {
-                copy,
-                kept,
-                part,
-                arriving: Arc::clone(&arriving),
-                through,
-                appearance: TRACK,
-                appearances: Mutex::new(vec![TRACK]),
-                stage: Mutex::new(Stage::Coming),
-                cancel: tokio::sync::watch::Sender::new(false),
-            };
+    async fn run_drain_boundary(extra_after_block: usize, expect_reusable: bool) {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-            let (ours, mut theirs) = tokio::io::duplex(256 * 1024);
-            let (jumped_tx, jumped_rx) = tokio::sync::oneshot::channel::<()>();
-            let first_bytes = head_chunk.clone();
-            let server = async move {
-                let mut req = Vec::new();
-                while !req.ends_with(b"\r\n\r\n") {
-                    req.push(theirs.read_u8().await.unwrap());
-                }
-                let head = format!(
-                    "HTTP/1.1 206 Partial Content\r\n\
-                     content-range: bytes 0-{}/{total}\r\n\
-                     content-length: {range_len}\r\n\r\n",
-                    range_len - 1
-                );
-                theirs.write_all(head.as_bytes()).await.unwrap();
-                theirs.write_all(&first_bytes).await.unwrap();
-                theirs.flush().await.unwrap();
-                let _ = jumped_rx.await;
-                if expect_reusable {
-                    theirs
-                        .write_all(&vec![0u8; range_len - first_chunk])
-                        .await
-                        .unwrap();
-                    theirs.flush().await.unwrap();
-                }
-                let _ = theirs.shutdown().await;
-            };
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+        let first_chunk = 16 * 1024usize;
+        let data_bytes = 64 * 16_000u32;
+        let total = 44 + u64::from(data_bytes);
+        let scratch = Scratch::new();
+        let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
+        let range_len = first_chunk + arriving.block_bytes() as usize + extra_after_block;
+        let first_bytes = wav_head_chunk(first_chunk, data_bytes);
 
-            let keep_waiting = Arc::new(AtomicBool::new(true));
-            let reader_waiting = Arc::clone(&keep_waiting);
-            let reader_arriving = Arc::clone(&arriving);
-            let reader = tokio::task::spawn_blocking(move || {
-                while reader_arriving.is_empty() {
-                    // sleep: wait for write_range to publish the first chunk before seeking.
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                // Seeks to 40 s (~640 KiB), well beyond NEAR of `0..range_len`.
-                ritornel_playback::ready(
-                    Path::new("jump.wav"),
-                    &reader_arriving,
-                    (40_000, 100),
-                    move || reader_waiting.load(Ordering::SeqCst),
-                )
-            });
-
-            let waiter_arriving = Arc::clone(&arriving);
-            let wait_for_jump = async move {
-                while !waiter_arriving.is_wanted_elsewhere(first_chunk as u64, range_len as u64) {
-                    // sleep: poll so Arriving's single-waiter Notify stays for write_range.
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                let _ = jumped_tx.send(());
-            };
-
-            let client = async {
-                let mut conn = ritornel_client::Connection::over(ours, endpoint)
-                    .await
-                    .unwrap();
-                let mut ranged = conn
-                    .get_range(
-                        "/v1/audio",
-                        &ritornel_client::Credential::new("test"),
-                        0..range_len as u64,
-                    )
-                    .await
-                    .unwrap();
-                write_range(&master, &mut ranged, &mut writer).await
-            };
-
-            let ((bytes, result), (), ()) = tokio::join!(client, server, wait_for_jump);
-            keep_waiting.store(false, Ordering::SeqCst);
-            arriving.cut_off("done".to_owned());
-            let _ = reader.await;
-
-            if expect_reusable {
-                assert_eq!(bytes, range_len as u64);
-                assert!(matches!(result, Ok(true)));
-            } else {
-                assert_eq!(bytes, first_chunk as u64);
-                assert!(matches!(result, Ok(false)));
+        let (ours, mut theirs) = tokio::io::duplex(256 * 1024);
+        let (jumped_tx, jumped_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(theirs.read_u8().await.unwrap());
             }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 content-range: bytes 0-{}/{total}\r\n\
+                 content-length: {range_len}\r\n\r\n",
+                range_len - 1
+            );
+            theirs.write_all(head.as_bytes()).await.unwrap();
+            theirs.write_all(&first_bytes).await.unwrap();
+            theirs.flush().await.unwrap();
+            let _ = jumped_rx.await;
+            if expect_reusable {
+                theirs
+                    .write_all(&vec![0u8; range_len - first_chunk])
+                    .await
+                    .unwrap();
+                theirs.flush().await.unwrap();
+            }
+            let _ = theirs.shutdown().await;
+        };
+
+        let keep_waiting = Arc::new(AtomicBool::new(true));
+        let reader_waiting = Arc::clone(&keep_waiting);
+        let reader_arriving = Arc::clone(&arriving);
+        let reader = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while reader_arriving
+                .next()
+                .ok()
+                .flatten()
+                .is_none_or(|r| r.start < first_chunk as u64)
+            {
+                assert!(Instant::now() < deadline, "first chunk never arrived");
+                if !reader_waiting.load(Ordering::SeqCst) {
+                    return ritornel_playback::Readied::Unwanted;
+                }
+                // sleep: wait until the whole first chunk is published before seeking.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Seeks to 40 s (~640 KiB), well beyond NEAR of `0..range_len`.
+            ritornel_playback::ready(
+                Path::new("jump.wav"),
+                &reader_arriving,
+                (40_000, 100),
+                move || reader_waiting.load(Ordering::SeqCst),
+            )
+        });
+
+        let waiter_arriving = Arc::clone(&arriving);
+        let wait_for_jump = async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !waiter_arriving.is_wanted_elsewhere(first_chunk as u64, range_len as u64) {
+                assert!(Instant::now() < deadline, "reader never waited elsewhere");
+                // sleep: poll so Arriving's single-waiter Notify stays for write_range.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = jumped_tx.send(());
+        };
+
+        let client = async {
+            let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                .await
+                .unwrap();
+            let mut ranged = conn
+                .get_range(
+                    "/v1/audio",
+                    &ritornel_client::Credential::new("test"),
+                    0..range_len as u64,
+                )
+                .await
+                .unwrap();
+            write_range(&master, &mut ranged, &mut writer).await
+        };
+
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(client, server, wait_for_jump)
+        })
+        .await;
+        keep_waiting.store(false, Ordering::SeqCst);
+        arriving.cut_off("done".to_owned());
+        let _ = reader.await;
+
+        let ((bytes, result), (), ()) = outcome.expect("drain boundary test timed out");
+        if expect_reusable {
+            assert_eq!(bytes, range_len as u64);
+            assert!(matches!(result, Ok(true)));
+        } else {
+            assert_eq!(bytes, first_chunk as u64);
+            assert!(matches!(result, Ok(false)));
         }
+    }
+
+    #[tokio::test]
+    async fn write_range_drains_at_block_limit() {
+        run_drain_boundary(0, true).await;
+    }
+
+    #[tokio::test]
+    async fn write_range_abandons_above_block_limit() {
+        run_drain_boundary(1, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_range_abandons_stalled_drain_when_reader_waits_elsewhere() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+        let first_chunk = 16 * 1024usize;
+        let data_bytes = 64 * 16_000u32;
+        let total = 44 + u64::from(data_bytes);
+        let scratch = Scratch::new();
+        let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
+        let head_bytes = wav_head_chunk(first_chunk, data_bytes);
+        writer.write_all(&head_bytes).unwrap();
+        arriving.arrived(0..first_chunk as u64);
+
+        let keep_waiting = Arc::new(AtomicBool::new(true));
+        let reader_waiting = Arc::clone(&keep_waiting);
+        let reader_arriving = Arc::clone(&arriving);
+        let reader = std::thread::spawn(move || {
+            ritornel_playback::ready(
+                Path::new("jump.wav"),
+                &reader_arriving,
+                (40_000, 100),
+                move || reader_waiting.load(Ordering::SeqCst),
+            )
+        });
+        let end = first_chunk as u64 + arriving.block_bytes();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !arriving.is_wanted_elsewhere(first_chunk as u64, end) {
+            assert!(Instant::now() < deadline, "reader never waited elsewhere");
+            // sleep: wait for background reader thread to register its seek wait.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let start = tokio::time::Instant::now();
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(theirs.read_u8().await.unwrap());
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 content-range: bytes {first_chunk}-{}/{total}\r\n\
+                 content-length: {}\r\n\r\n",
+                end - 1,
+                end - first_chunk as u64
+            );
+            theirs.write_all(head.as_bytes()).await.unwrap();
+            theirs.flush().await.unwrap();
+            // Stall without sending body bytes until client abandons.
+            let _ = done_rx.await;
+        };
+        let client = async {
+            let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                .await
+                .unwrap();
+            let mut ranged = conn
+                .get_range(
+                    "/v1/audio",
+                    &ritornel_client::Credential::new("test"),
+                    first_chunk as u64..end,
+                )
+                .await
+                .unwrap();
+            let outcome = write_range(&master, &mut ranged, &mut writer).await;
+            let _ = done_tx.send(());
+            outcome
+        };
+        let ((bytes, result), ()) = tokio::join!(client, server);
+        let elapsed = start.elapsed();
+
+        keep_waiting.store(false, Ordering::SeqCst);
+        arriving.cut_off("done".to_owned());
+        let _ = reader.join();
+
+        assert_eq!(bytes, 0);
+        assert!(matches!(result, Ok(false)));
+        assert!(elapsed >= DRAIN_WAIT, "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
     }
 }

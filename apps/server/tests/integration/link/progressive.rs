@@ -15,16 +15,17 @@ const PACE: Duration = Duration::from_secs(1);
 const LONG: u32 = 600;
 const SHORT: u32 = 60;
 
-/// A hub with one track of `seconds`, sent a part each `pace`, and a satellite
-/// that plays at `speed`, not linked to it yet, with a client of each.
-async fn hub_of_one_track(
+/// A hub with one track written by `write`, sent a part each `pace`, and a
+/// satellite that plays at `speed`, not linked to it yet, with a client of
+/// each.
+async fn hub_of(
     scratch: &Scratch,
-    seconds: u32,
     pace: Option<Duration>,
     speed: u32,
+    write: impl FnOnce(&Path),
 ) -> (Server, Client, Server, Client) {
     let music = scratch.data_dir("music");
-    write_track(&music.join("a.wav"), seconds, 100);
+    write(&music);
     let hub = Server::start_run(
         HeldDir::take(scratch.data_dir("hub")).unwrap(),
         Listen::on_port(0),
@@ -56,6 +57,21 @@ async fn hub_of_one_track(
     let desk = start_playing_with(scratch, "desk", speed, None).await;
     let desk_client = client(scratch, "desk", &desk).await;
     (hub, hub_client, desk, desk_client)
+}
+
+/// A hub with one WAV track of `seconds`, sent a part each `pace`, and a
+/// satellite that plays at `speed`, not linked to it yet, with a client of
+/// each.
+async fn hub_of_one_track(
+    scratch: &Scratch,
+    seconds: u32,
+    pace: Option<Duration>,
+    speed: u32,
+) -> (Server, Client, Server, Client) {
+    hub_of(scratch, pace, speed, |music| {
+        write_track(&music.join("a.wav"), seconds, 100);
+    })
+    .await
 }
 
 /// The one track there is.
@@ -677,81 +693,64 @@ fn write_flac(path: &Path, seconds: u32, with_seek_table: bool) {
     std::fs::write(path, out).unwrap();
 }
 
-/// Seeking in an arriving FLAC (with or without a seek table) reuses its media
-/// connection across search steps, opening at most one new connection after
-/// leaving the initial sequential range.
-#[tokio::test(flavor = "multi_thread")]
-async fn flac_seek_reuses_media_connection() {
+/// Seeking in an arriving FLAC reuses its media connection across search steps,
+/// adding at most one audio-carrying connection through the relay after leaving
+/// the initial sequential range.
+async fn assert_flac_seek_reuses_media_connection(with_seek_table: bool) {
     bounded(async {
-        for with_seek_table in [true, false] {
-            let scratch = Scratch::new();
-            let music = scratch.data_dir("music");
-            write_flac(&music.join("a.flac"), 120, with_seek_table);
-            let hub = Server::start_run(
-                HeldDir::take(scratch.data_dir("hub")).unwrap(),
-                Listen::on_port(0),
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
-                Bounds {
-                    stop_grace: Duration::from_millis(100),
-                    header_wait: Duration::from_secs(60),
-                    ..Bounds::default()
-                },
-                Run {
-                    audio_pace: Some(Duration::from_millis(250)),
-                    ..Run::default()
-                },
-            )
-            .await
-            .unwrap();
-            let mut hub_client = client(&scratch, "hub", &hub).await;
-            hub_client
-                .call::<LibraryCreate>(&LibraryCreateParams {
-                    command_id: key().into(),
-                })
-                .await
-                .unwrap();
-            scan_folder(&mut hub_client, &music).await;
-            let relay = Relay::to(&scratch, "hub", &hub).await;
-            let _desk = start_playing_with(&scratch, "desk", 1, None).await;
-            let desk_client = client(&scratch, "desk", &_desk).await;
-            let link = hub_client
-                .call::<LinkInvite>(&LinkInviteParams {
-                    routes: vec![relay.address.to_string()],
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .link;
-            join(&desk_client, link.expose()).await.unwrap();
-            let id = track(&desk_client).await;
-            play(&desk_client, &[id.into()]).await;
-            heard(&desk_client, id.into()).await;
-            assert_eq!(partial(&scratch).len(), 1);
-            assert_eq!(kept(&scratch), []);
-            let before = relay.requests(route::AUDIO);
-
-            seek(&desk_client, 75_000).await;
-            let sought = until(&desk_client, |state| {
-                state.status == PlaybackStatus::Playing && state.position_ms >= 75_000
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) =
+            hub_of(&scratch, Some(Duration::from_millis(250)), 1, |music| {
+                write_flac(&music.join("a.flac"), 120, with_seek_table);
             })
             .await;
-            assert!(sought.position_ms < 85_000, "{sought:?}");
-            assert_eq!(failed_reason(&desk_client).await, None);
-            let after = relay.requests(route::AUDIO);
-            let opened = after.len().saturating_sub(before.len());
-            let added_requests = after.iter().sum::<usize>() - before.iter().sum::<usize>();
-            assert!(
-                added_requests >= 2,
-                "with_seek_table={with_seek_table}: expected multiple range requests \
-                 during seek (before={before:?}, after={after:?})"
-            );
-            assert!(
-                opened <= 1,
-                "with_seek_table={with_seek_table}: seek opened {opened} new connections \
-                 (before={before:?}, after={after:?})"
-            );
-        }
+        let relay = Relay::to(&scratch, "hub", &hub).await;
+        let link = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![relay.address.to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .link;
+        join(&desk_client, link.expose()).await.unwrap();
+        let id = track(&desk_client).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
+        assert_eq!(partial(&scratch).len(), 1);
+        assert_eq!(kept(&scratch), []);
+        let before = relay.requests(route::AUDIO);
+
+        seek(&desk_client, 75_000).await;
+        let sought = until(&desk_client, |state| {
+            state.status == PlaybackStatus::Playing && state.position_ms >= 75_000
+        })
+        .await;
+        assert!(sought.position_ms < 85_000, "{sought:?}");
+        assert_eq!(failed_reason(&desk_client).await, None);
+        let after = relay.requests(route::AUDIO);
+        let opened = after.len().saturating_sub(before.len());
+        let added_requests = after.iter().sum::<usize>() - before.iter().sum::<usize>();
+        assert!(
+            added_requests >= 2,
+            "with_seek_table={with_seek_table}: expected multiple range requests \
+             during seek (before={before:?}, after={after:?})"
+        );
+        assert!(
+            opened <= 1,
+            "with_seek_table={with_seek_table}: seek opened {opened} new connections \
+             (before={before:?}, after={after:?})"
+        );
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_seek_with_seek_table_reuses_media_connection() {
+    assert_flac_seek_reuses_media_connection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_seek_without_seek_table_reuses_media_connection() {
+    assert_flac_seek_reuses_media_connection(false).await;
 }
