@@ -3,15 +3,15 @@
 //! in `settings/controls.rs`.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, InteractiveElement, ParentElement, Role as A11yRole,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    App, ClickEvent, ElementId, InteractiveElement, ParentElement, Role as A11yRole, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::InteractiveExt as _;
 use crate::button::Button;
 use crate::marks::{Mark, SAID};
 use crate::theme::{self, Status};
-use crate::tracked::{Tracked, tracked};
+use crate::tracked::Tracked;
 
 /// A pop-up button: its choice on `fill`, `width` wide so that it does not
 /// change size with the choice, and the chevron at its right in the accent,
@@ -30,16 +30,16 @@ pub fn pop_up(
         .flex_none()
         .items_center()
         .w(px(width))
-        .h(px(30.))
-        .pl(px(12.))
-        .rounded(px(8.))
+        .h(px(theme::control::POP_UP))
+        .pl(px(theme::space::LG))
+        .rounded(px(theme::radius::MD))
         .bg(theme::fill())
         .keyboard_disclosure(label.clone(), false, theme::focus_ring())
         .hover(theme::hovered_on_fill)
         .active(theme::pressed)
-        .text_size(px(13.))
+        .text_size(px(theme::text::CONTROL))
         .text_color(theme::ink())
-        .font_weight(FontWeight(600.))
+        .font_weight(theme::text::WEIGHT_SEMIBOLD)
         .on_click(on_click)
         .child(label)
         .child(
@@ -54,7 +54,7 @@ pub fn pop_up(
 /// A page's title, at its top left: 30 points on a line of 42, bold, drawn
 /// a little tighter (−0.022 em), as the system's large titles are.
 pub fn page_title(text: impl Into<gpui::SharedString>) -> Tracked {
-    tracked(text, 30., 42., FontWeight::BOLD, theme::ink(), -0.022)
+    theme::text::PAGE_TITLE.tracked(text, theme::ink())
 }
 
 /// The most a notice box is wide: its words stay easy to read.
@@ -89,10 +89,10 @@ pub fn notice_with(
         .max_w(px(NOTICE))
         .flex()
         .items_center()
-        .gap(px(16.))
+        .gap(px(theme::space::XL))
         .px(px(14.))
-        .py(px(12.))
-        .rounded(px(10.))
+        .py(px(theme::space::LG))
+        .rounded(px(theme::radius::CARD_SM))
         .when_some(status.tint(), |notice, tint| notice.bg(tint))
         .child(
             div()
@@ -100,8 +100,8 @@ pub fn notice_with(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .gap(px(8.))
-                .text_size(px(13.5))
+                .gap(px(theme::space::MD))
+                .text_size(px(theme::text::NOTICE))
                 .line_height(px(19.))
                 .text_color(theme::ink())
                 .child(
@@ -115,17 +115,27 @@ pub fn notice_with(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_weight(FontWeight(600.)).child(what.into()))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                                .child(what.into()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::text::CONTROL))
                                 .text_color(theme::dim())
                                 .child(then.into()),
                         ),
                 ),
         )
         .when(!actions.is_empty(), |notice| {
-            notice.child(div().flex().flex_none().gap(px(8.)).children(actions))
+            notice.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(theme::space::MD))
+                    .children(actions),
+            )
         })
 }
 
@@ -153,7 +163,7 @@ pub fn toggle(
         .flex_none()
         .items_center()
         .gap(px(9.))
-        .rounded(px(6.))
+        .rounded(px(theme::radius::SM))
         .role(A11yRole::Switch)
         .aria_label(label.clone())
         .aria_toggled(on.into())

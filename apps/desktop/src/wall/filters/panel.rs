@@ -754,7 +754,7 @@ impl Wall {
                             b.bg(if theme::dark() {
                                 theme::fill2()
                             } else {
-                                gpui::rgb(0xffffff)
+                                theme::raised()
                             })
                         })
                         .hover(theme::hovered)

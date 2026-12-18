@@ -384,8 +384,8 @@ impl Tracks {
             .keyboard_button(title.clone(), theme::focus_ring())
             .focus_visible(|s| {
                 focus_ring(theme::focus_ring(), s)
-                    .rounded(px(9.))
-                    .border_color(gpui::rgba(0xffffff00))
+                    .rounded(px(theme::radius::ROW))
+                    .border_color(theme::clear_white())
             })
             .keyboard_activate(move |_, cx| {
                 let _ = activate_list
@@ -398,14 +398,14 @@ impl Tracks {
             .group(group)
             .h(px(ROW))
             .flex_none()
-            .text_size(px(14.))
-            .font_weight(FontWeight(500.))
+            .text_size(px(theme::text::ROW_TITLE))
+            .font_weight(theme::text::WEIGHT_MEDIUM)
             .border_b_1()
-            .border_color(theme::mix(theme::line(), gpui::rgba(0xffffff00), 0.3))
+            .border_color(theme::mix(theme::line(), theme::clear_white(), 0.3))
             .hover(|style| {
                 theme::hovered(style)
-                    .rounded(px(9.))
-                    .border_color(gpui::rgba(0xffffff00))
+                    .rounded(px(theme::radius::ROW))
+                    .border_color(theme::clear_white())
             })
             // A double-click plays from this row, and the rest of the list follows.
             .on_mouse_down(
@@ -426,8 +426,8 @@ impl Tracks {
         if current {
             row = row
                 .bg(theme::fill())
-                .rounded(px(9.))
-                .border_color(gpui::rgba(0xffffff00));
+                .rounded(px(theme::radius::ROW))
+                .border_color(theme::clear_white());
         }
         // The row can be carried to Up next.
         row = row.on_drag(
@@ -443,16 +443,16 @@ impl Tracks {
         if let Some((_, shown)) = self.menued.as_ref().filter(|(menued, _)| *menued == key) {
             row = row
                 .bg(crate::menu::fill(*shown))
-                .rounded(px(9.))
-                .border_color(gpui::rgba(0xffffff00));
+                .rounded(px(theme::radius::ROW))
+                .border_color(theme::clear_white());
         }
         if self.mark == Some(song.track_id.into()) {
             let marked = std::rc::Rc::clone(&self.marked);
             row = row
                 .relative()
                 .bg(theme::fill2())
-                .rounded(px(9.))
-                .border_color(gpui::rgba(0xffffff00))
+                .rounded(px(theme::radius::ROW))
+                .border_color(theme::clear_white())
                 .child(
                     gpui::canvas(
                         move |bounds, _, _| marked.set(Some(bounds)),
@@ -470,7 +470,7 @@ impl Tracks {
                     .min_w_0()
                     .truncate()
                     .text_color(theme::ink())
-                    .when(current, |title| title.font_weight(FontWeight(650.)))
+                    .when(current, |title| title.font_weight(theme::text::WEIGHT_DEMI))
                     // A song credited otherwise runs on in the same line,
                     // its credit dim, the whole cut short as one.
                     .child(match by {

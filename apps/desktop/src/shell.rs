@@ -2367,7 +2367,7 @@ impl Render for Shell {
                 // Clipped to the page, between the title bar and the player
                 // bar, as the album's cover and its shadow are.
                 let shade = (cast > 0.).then(|| {
-                    let shadows = crate::banner::cover_shadow()
+                    let shadows = theme::elevation::cover()
                         .into_iter()
                         .map(|mut shadow| {
                             shadow.offset *= scale;
@@ -2473,8 +2473,8 @@ impl Render for Shell {
             .font_family(crate::platform::UI_FONT)
             // Base body text: 14 points on a 1.4 line height. GPUI's default
             // line height is taller, and every block of text grows with it.
-            .text_size(px(14.))
-            .line_height(gpui::relative(1.4))
+            .text_size(px(theme::text::BODY))
+            .line_height(gpui::relative(theme::text::BODY_LINE_HEIGHT))
             .text_color(theme::ink())
             .overflow_hidden()
             .children(layers)

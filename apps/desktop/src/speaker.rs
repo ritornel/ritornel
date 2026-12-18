@@ -62,11 +62,11 @@ const REST: Duration = Duration::from_millis(250);
 const GESTURE_GAP: Duration = Duration::from_millis(200);
 
 /// Lighting up, going out, and turning to the warning colour.
-const LIGHT_UP: Duration = Duration::from_millis(240);
-const GO_OUT: Duration = Duration::from_millis(160);
+const LIGHT_UP: Duration = theme::motion::EMPHASIS;
+const GO_OUT: Duration = theme::motion::EXIT;
 const NAME_AFTER: Duration = Duration::from_millis(60);
 const NAME_OUT: Duration = Duration::from_millis(80);
-const WARN: Duration = Duration::from_millis(300);
+const WARN: Duration = theme::motion::SLOW;
 /// How far the name rises as it comes.
 const NAME_RISE: f32 = 3.;
 
@@ -768,7 +768,7 @@ impl Speaker {
             .max(4. * 48.);
         Some(
             gpui::deferred(
-                theme::card(12.)
+                theme::card(theme::radius::CARD)
                     .id("picker")
                     .role(gpui::Role::Dialog)
                     .aria_label("Playback outputs")

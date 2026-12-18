@@ -64,10 +64,10 @@ fn look(role: Role) -> Look {
             arc: theme::working(),
         },
         Role::MediaPrimary | Role::MediaOptions => Look {
-            ground: Some(gpui::rgb(0xf5f5f6)),
-            words: gpui::rgb(0x17181b),
+            ground: Some(theme::on_media::ink()),
+            words: theme::on_media::dark(),
             edge: None,
-            arc: gpui::rgb(0x17181b),
+            arc: theme::on_media::dark(),
         },
         Role::Quiet => Look {
             ground: None,
@@ -198,9 +198,13 @@ impl RenderOnce for Button {
             arc,
         } = look(role);
         let (height, pad, text) = if self.compact {
-            (28., 12., 13.)
+            (
+                theme::control::COMPACT,
+                theme::space::LG,
+                theme::text::CONTROL,
+            )
         } else {
-            (36., 18., 14.)
+            (theme::control::REGULAR, 18., theme::text::BODY)
         };
         // Fade the whole word before taking any space from it. Scrolling can
         // stop at any fraction, including halfway through a long label.
@@ -277,7 +281,7 @@ impl RenderOnce for Button {
                     .when(self.menu_open, |b| b.opacity(theme::PRESSED))
                     .rounded_l(px(0.))
                     .border_l_1()
-                    .border_color(gpui::rgba(0x17181b30))
+                    .border_color(theme::on_media::divider())
             })
             .flex()
             .flex_none()
@@ -349,7 +353,7 @@ pub fn icon_button(
         id: id.into(),
         name,
         aria_label: label.into(),
-        size: 28.,
+        size: theme::control::COMPACT,
         lit: false,
         enabled: true,
         on_click: None,
@@ -416,7 +420,7 @@ impl RenderOnce for IconButton {
             .group(GROUP)
             .size(px(self.size))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(theme::radius::MD))
             .flex()
             .items_center()
             .justify_center()

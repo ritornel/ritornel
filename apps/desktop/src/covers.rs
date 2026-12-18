@@ -42,7 +42,7 @@ const MAX_FETCHES: usize = 8;
 /// Compressed covers kept: about 1,000 at 384 pixels.
 const COMPRESSED_BUDGET: usize = 32 * 1024 * 1024;
 /// A cover that arrives while its tile is on screen comes up over this.
-pub(crate) const FADE: Duration = Duration::from_millis(120);
+pub(crate) const FADE: Duration = crate::theme::motion::FAST;
 
 /// What the wall wants, most wanted first, and the pixels it draws them at.
 #[derive(Clone, Default, PartialEq)]

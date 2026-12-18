@@ -34,7 +34,7 @@ const MIN_OVERSCROLL_THUMB: f32 = 18.;
 /// How long the scrollbar stays fully visible after scrolling stops.
 const HOLD_DURATION: Duration = Duration::from_millis(900);
 /// How long the scrollbar takes to fade out after [`HOLD_DURATION`].
-const FADE_DURATION: Duration = Duration::from_millis(300);
+const FADE_DURATION: Duration = crate::theme::motion::SLOW;
 /// Overflow threshold below which no scrollbar is shown.
 const OVERFLOW_EPSILON: f32 = 0.5;
 

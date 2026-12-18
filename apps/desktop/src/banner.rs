@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
-    rgba,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
+    img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
 };
 use image::RgbaImage;
 use ritornel_ui::InteractiveExt as _;
@@ -164,7 +163,7 @@ fn came(at: Instant, ms: f32) -> (f32, bool) {
 
 /// The same dark backing for a header and the interval between two headers.
 pub(crate) fn on_dark(element: gpui::Div) -> gpui::Div {
-    let dark = gpui::rgb(0x17181b);
+    let dark = theme::on_media::dark();
     element
         .bg(dark)
         .children(frost::piece(frost::Fill::Solid(dark), 1.))
@@ -194,9 +193,9 @@ impl Banner {
         // Counter the artwork's travel, leaving elastic overscroll alone.
         let offset = p * SLIDE;
         // On the picture the words are light, whatever the palette.
-        let ink = gpui::rgb(0xf5f5f6);
-        let dim = rgba(0xffffffc7);
-        let fill = rgba(0xffffff29);
+        let ink = theme::on_media::ink();
+        let dim = theme::on_media::dim();
+        let fill = theme::on_media::fill();
 
         let mut banner = div()
             .absolute()
@@ -225,7 +224,7 @@ impl Banner {
                 let top = -60. + 0.3 * (HEIGHT + 120. - side);
                 let grown = side * scale;
                 let (centre_x, centre_y) = (width / 2., HEIGHT / 2.);
-                let (shown, going) = came(*at, 300.);
+                let (shown, going) = came(*at, theme::motion::SLOW_MS);
                 animating |= going;
                 let (x, y) = (
                     centre_x + (left - centre_x) * scale,
@@ -246,34 +245,37 @@ impl Banner {
                             .map(|piece| piece.left(px(x)).top(px(y)).size(px(grown))),
                     );
             }
-            let gloom = |toward, from: u32, to: u32, end| {
+            let gloom = |toward, (from, to): (Rgba, Rgba), end| {
                 frost::piece(
                     frost::Fill::Gradient {
                         toward,
-                        from: rgba(from),
-                        to: rgba(to),
+                        from,
+                        to,
                         start: 0.,
                         end,
                     },
                     1.,
                 )
             };
+            let scrim = theme::scrim::dim();
+            let left = theme::scrim::banner_left();
+            let bottom = theme::scrim::banner_bottom();
             banner = banner
-                .children(frost::piece(frost::Fill::Solid(rgba(0x00000066)), 1.))
-                .children(gloom(frost::Toward::Right, 0x0c0c_0e9e, 0x0c0c_0e0a, 0.8))
-                .children(gloom(frost::Toward::Up, 0x0c0c_0e73, 0x0c0c_0e00, 0.6))
+                .children(frost::piece(frost::Fill::Solid(scrim), 1.))
+                .children(gloom(frost::Toward::Right, left, 0.8))
+                .children(gloom(frost::Toward::Up, bottom, 0.6))
                 // `brightness(0.6)`.
-                .child(div().absolute().size_full().bg(rgba(0x00000066)))
+                .child(div().absolute().size_full().bg(scrim))
                 // Darker where the words are, so they read on any picture.
                 .child(div().absolute().size_full().bg(linear_gradient(
                     90.,
-                    linear_color_stop(rgba(0x0c0c0e9e), 0.),
-                    linear_color_stop(rgba(0x0c0c0e0a), 0.8),
+                    linear_color_stop(left.0, 0.),
+                    linear_color_stop(left.1, 0.8),
                 )))
                 .child(div().absolute().size_full().bg(linear_gradient(
                     0.,
-                    linear_color_stop(rgba(0x0c0c0e73), 0.),
-                    linear_color_stop(rgba(0x0c0c0e00), 0.6),
+                    linear_color_stop(bottom.0, 0.),
+                    linear_color_stop(bottom.1, 0.6),
                 )));
         }
 
@@ -281,7 +283,7 @@ impl Banner {
         // melting into the blur of itself (`melted`), and fades as the strip
         // comes. Gone, it is not drawn at all.
         if let Some((portrait, at)) = &self.portrait {
-            let (shown, going) = came(*at, 300.);
+            let (shown, going) = came(*at, theme::motion::SLOW_MS);
             animating |= going;
             let opacity = (1. - p * 1.25).max(0.) * shown;
             if opacity > 0. {
@@ -322,7 +324,7 @@ impl Banner {
                     .bottom_0()
                     .w(px(full - gutter))
                     .h(px(1.))
-                    .bg(rgba(0xffffff1f)),
+                    .bg(theme::on_media::line()),
             );
         }
 
@@ -531,15 +533,6 @@ pub(crate) fn melted(source: &RgbaImage, w: u32, h: u32) -> RenderImage {
         pixel.0 = [b, g, r, (f32::from(a) * shown).round() as u8];
     }
     RenderImage::new(vec![image::Frame::new(out)])
-}
-
-/// The real cover's shadow, in each palette.
-pub(crate) fn cover_shadow() -> Vec<BoxShadow> {
-    vec![if theme::dark() {
-        theme::css_shadow(22., 54., theme::cover_shadow())
-    } else {
-        theme::css_shadow(16., 40., theme::cover_shadow())
-    }]
 }
 
 #[cfg(test)]

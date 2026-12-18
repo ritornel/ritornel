@@ -70,9 +70,9 @@ impl Blank {
                     .child(
                         div()
                             .mb(px(10.))
-                            .text_size(px(30.))
+                            .text_size(px(theme::text::PAGE_TITLE.size))
                             .line_height(px(36.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(theme::text::PAGE_TITLE.weight)
                             .when(self.failed, |title| title.text_color(theme::fail_text()))
                             .child(self.title),
                     )
@@ -92,7 +92,7 @@ impl Blank {
                         blank.child(
                             div()
                                 .mt(px(22.))
-                                .text_size(px(12.5))
+                                .text_size(px(theme::text::LABEL))
                                 .text_color(theme::faint())
                                 .child(facts),
                         )
@@ -124,7 +124,7 @@ pub(crate) fn not_built(tab: crate::stage::Tab, height: f32) -> AnyElement {
             div()
                 .absolute()
                 .top(px(20.))
-                .left(px(40.))
+                .left(px(theme::space::PAGE_X))
                 .child(crate::controls::page_title(tab.label())),
         )
         .child(

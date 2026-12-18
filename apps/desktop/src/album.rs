@@ -869,7 +869,7 @@ impl Album {
                         .items_baseline()
                         .gap(px(10.))
                         .text_size(px(15.))
-                        .font_weight(FontWeight(650.))
+                        .font_weight(theme::text::WEIGHT_DEMI)
                         .text_color(theme::dim())
                         .hover(theme::hovered_ink)
                         .active(theme::pressed)
@@ -1049,13 +1049,13 @@ impl Render for Album {
             .relative()
             .size(px(side))
             .flex_none()
-            .rounded(px(12.))
+            .rounded(px(theme::radius::CARD))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(self.row.soft.0, 0.),
                 linear_color_stop(self.row.soft.1, 1.),
             ))
-            .shadow(banner::cover_shadow())
+            .shadow(theme::elevation::cover())
             .when(self.cover_away, |cover| cover.invisible())
             .when(!self.cover_away, |cover| {
                 cover.children(crate::frost::piece(crate::frost::ground(self.row.soft), 1.))
@@ -1213,7 +1213,7 @@ impl Render for Album {
                             .debug_selector(|| "album-release".into())
                             .keyboard_button(
                                 format!("Filter by release type: {label}"),
-                                gpui::white().into(),
+                                theme::on_media::white(),
                             )
                             .hover(theme::hovered_ink)
                             .active(theme::pressed)

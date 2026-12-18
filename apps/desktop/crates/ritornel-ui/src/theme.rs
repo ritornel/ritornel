@@ -570,6 +570,276 @@ pub fn card(radius: f32) -> Div {
     div().rounded(px(radius)).bg(raised()).shadow(shadow())
 }
 
+/// Transparent white, used where an invisible border or `mix` target keeps
+/// RGB channels bright while fading alpha to zero.
+pub fn clear_white() -> Rgba {
+    rgba(0xffffff00)
+}
+
+/// Named typography scale ("Visual scales" in docs/internals/desktop.md).
+/// Preserves weight 650 alongside 500, 600, and bold without collapsing it.
+pub mod text {
+    use gpui::{FontWeight, Hsla, SharedString};
+
+    use crate::tracked::{Tracked, tracked};
+
+    /// Semi-bold emphasis used on section headings, panel titles, and active rows.
+    pub const WEIGHT_DEMI: FontWeight = FontWeight(650.);
+    pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight(600.);
+    pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500.);
+
+    /// A named heading role: point size, fixed line height, weight, and tracking in ems.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Role {
+        pub size: f32,
+        pub line_height: f32,
+        pub weight: FontWeight,
+        pub tracking: f32,
+    }
+
+    impl Role {
+        /// Shapes `text` in this role's size, line height, weight, and tracking.
+        pub fn tracked(self, text: impl Into<SharedString>, color: impl Into<Hsla>) -> Tracked {
+            tracked(
+                text,
+                self.size,
+                self.line_height,
+                self.weight,
+                color,
+                self.tracking,
+            )
+        }
+    }
+
+    /// Page title (History, blank tabs): 30 pt on 42 pt, bold, −0.022 em.
+    pub const PAGE_TITLE: Role = Role {
+        size: 30.,
+        line_height: 42.,
+        weight: FontWeight::BOLD,
+        tracking: -0.022,
+    };
+    /// Dated wall group heading: 24 pt on 30 pt, semibold, −0.015 em.
+    pub const GROUP_HEADING: Role = Role {
+        size: 24.,
+        line_height: 30.,
+        weight: FontWeight::SEMIBOLD,
+        tracking: -0.015,
+    };
+    /// Panel or shelf heading (Up next, album/artist shelves): 18 pt on 1.4×, weight 650, −0.01 em.
+    pub const PANEL_TITLE: Role = Role {
+        size: 18.,
+        line_height: 18. * 1.4,
+        weight: WEIGHT_DEMI,
+        tracking: -0.01,
+    };
+    /// Sub-heading (gallery sections, banners, history callouts): 17 pt on 22 pt, weight 650.
+    pub const SUB_HEADING: Role = Role {
+        size: 17.,
+        line_height: 22.,
+        weight: WEIGHT_DEMI,
+        tracking: 0.,
+    };
+    /// Section heading (Devices sections, wall letter headings): 16 pt on 22 pt, weight 650.
+    pub const SECTION_HEADING: Role = Role {
+        size: 16.,
+        line_height: 22.,
+        weight: WEIGHT_DEMI,
+        tracking: -0.01,
+    };
+
+    /// Base body text size (14 pt) and relative line-height multiplier (1.4).
+    pub const BODY: f32 = 14.;
+    pub const BODY_LINE_HEIGHT: f32 = 1.4;
+    /// Track and song row title: 14 pt, weight 500.
+    pub const ROW_TITLE: f32 = 14.;
+    /// Notice and toast copy: 13.5 pt.
+    pub const NOTICE: f32 = 13.5;
+    /// Compact control, chip, and menu text: 13 pt.
+    pub const CONTROL: f32 = 13.;
+    /// Secondary line and quiet label: 12.5 pt.
+    pub const SECOND_LINE: f32 = 12.5;
+    pub const LABEL: f32 = 12.5;
+    /// Dense metadata and caption copy: 12 pt.
+    pub const CAPTION: f32 = 12.;
+}
+
+/// Corner radii in points ("Visual scales" in docs/internals/desktop.md).
+pub mod radius {
+    pub const XS: f32 = 4.;
+    pub const SM: f32 = 6.;
+    pub const MD: f32 = 8.;
+    pub const ROW: f32 = 9.;
+    pub const CARD_SM: f32 = 10.;
+    pub const CARD: f32 = 12.;
+    pub const CARD_LG: f32 = 14.;
+    pub const SHEET: f32 = 16.;
+}
+
+/// Spacing scale in points ("Visual scales" in docs/internals/desktop.md).
+pub mod space {
+    pub const XXS: f32 = 2.;
+    pub const XS: f32 = 4.;
+    pub const SM: f32 = 6.;
+    pub const MD: f32 = 8.;
+    pub const LG: f32 = 12.;
+    pub const XL: f32 = 16.;
+    pub const XXL: f32 = 24.;
+    pub const PAGE_X: f32 = 40.;
+}
+
+/// Recurring control heights in points ("Visual scales" in docs/internals/desktop.md).
+pub mod control {
+    pub const COMPACT: f32 = 28.;
+    pub const POP_UP: f32 = 30.;
+    pub const INPUT: f32 = 32.;
+    pub const REGULAR: f32 = 36.;
+}
+
+/// Palette-independent ink, fills, and hairlines drawn over artwork.
+pub mod on_media {
+    use gpui::{Rgba, rgb, rgba};
+
+    /// Dark ground behind artwork banners and dark words on light media buttons.
+    pub fn dark() -> Rgba {
+        rgb(0x17181b)
+    }
+    /// Hairline between joined light media buttons.
+    pub fn divider() -> Rgba {
+        rgba(0x17181b30)
+    }
+    /// Primary light ink and media button ground over darkened artwork.
+    pub fn ink() -> Rgba {
+        rgb(0xf5f5f6)
+    }
+    /// Secondary light text over darkened artwork.
+    pub fn dim() -> Rgba {
+        rgba(0xffffffc7)
+    }
+    /// Hover/button fill over darkened artwork.
+    pub fn fill() -> Rgba {
+        rgba(0xffffff29)
+    }
+    /// Hairline divider over darkened artwork.
+    pub fn line() -> Rgba {
+        rgba(0xffffff1f)
+    }
+    /// Soft-tile artist monogram over placeholder artwork.
+    pub fn initial() -> Rgba {
+        rgba(0xffffffeb)
+    }
+    /// Pure white glyph or focus ring over artwork.
+    pub fn white() -> Rgba {
+        rgb(0xffffff)
+    }
+    /// Inner 1-pt hairline around artwork so dark covers meet dark pages cleanly.
+    pub fn art_edge() -> Rgba {
+        rgba(0x80808024)
+    }
+}
+
+/// Darkening washes and gradient stops over artwork backdrops.
+pub mod scrim {
+    use gpui::{Rgba, rgba};
+
+    /// Uniform darkening wash (`brightness(0.6)`) over banner artwork.
+    pub fn dim() -> Rgba {
+        rgba(0x00000066)
+    }
+    /// Dark veil behind the play glyph on hovered search song artwork.
+    pub fn cover_overlay() -> Rgba {
+        rgba(0x00000073)
+    }
+    /// Left-to-right banner gradient stops darkening behind banner text.
+    pub fn banner_left() -> (Rgba, Rgba) {
+        (rgba(0x0c0c_0e9e), rgba(0x0c0c_0e0a))
+    }
+    /// Bottom-to-top banner gradient stops darkening behind banner text.
+    pub fn banner_bottom() -> (Rgba, Rgba) {
+        (rgba(0x0c0c_0e73), rgba(0x0c0c_0e00))
+    }
+}
+
+/// Named elevation shadows ("Visual scales" in docs/internals/desktop.md).
+pub mod elevation {
+    use gpui::{BoxShadow, Hsla, Rgba, px, rgba};
+
+    use super::{acc, cover_shadow, css_shadow, dark};
+
+    /// Shadow under a toast pill over the player bar.
+    pub fn toast() -> Vec<BoxShadow> {
+        vec![css_shadow(10., 30., rgba(0x00000059))]
+    }
+
+    /// Outer shadow for a docked side sheet (Up next when shifting the page).
+    pub fn sheet_docked() -> BoxShadow {
+        css_shadow(10., 30., rgba(0x00000033))
+    }
+
+    /// Outer shadow for a floating side sheet (Up next overlaying the page).
+    pub fn sheet_floating() -> BoxShadow {
+        css_shadow(24., 70., rgba(0x0000006b))
+    }
+
+    /// Shadow under an album cover on a detail page.
+    pub fn cover() -> Vec<BoxShadow> {
+        vec![if dark() {
+            css_shadow(22., 54., cover_shadow())
+        } else {
+            css_shadow(16., 40., cover_shadow())
+        }]
+    }
+
+    /// Scaled shadow under Lean back's stage artwork and cover flight.
+    pub fn stage_cover(opacity: f32, scale: f32) -> BoxShadow {
+        let (y, blur, color) = if dark() {
+            (30., 80., rgba(0x00000073))
+        } else {
+            (18., 44., rgba(0x28261e38))
+        };
+        let color = Rgba {
+            a: color.a * opacity,
+            ..color
+        };
+        css_shadow(y * scale, blur * scale, color)
+    }
+
+    /// Focused search field accent glow.
+    pub fn field_focus() -> Vec<BoxShadow> {
+        vec![
+            BoxShadow::new(px(0.), px(0.), Hsla::from(Rgba { a: 0.55, ..acc() }))
+                .spread_radius(px(2.)),
+        ]
+    }
+}
+
+/// Named UI transition durations in milliseconds. Deliberate choreography and
+/// debounce timers (`TINT_MS`, `EQ_PERIOD`, `FACT_MS`, `DRIFT_MS`, etc.) stay
+/// local to their subsystems.
+pub mod motion {
+    use std::time::Duration;
+
+    /// Fast fade or drop (120 ms): cover reveal, dropped cover flight.
+    pub const FAST_MS: f32 = 120.;
+    pub const FAST: Duration = Duration::from_millis(120);
+    /// Popover and inline-panel entrance (140 ms): Search results, filter panel.
+    pub const POPOVER_MS: f32 = 140.;
+    pub const POPOVER: Duration = Duration::from_millis(140);
+    /// Crisp exit (160 ms): Up next slide-out, Play on dim-out.
+    pub const EXIT_MS: f32 = 160.;
+    pub const EXIT: Duration = Duration::from_millis(160);
+    /// Standard UI transition (200 ms): cover flight, banner hold, menu mark-in.
+    pub const MEDIUM_MS: f32 = 200.;
+    /// Emphasized entrance (240 ms): Play on light-up, Lean back fade.
+    pub const EMPHASIS_MS: f32 = 240.;
+    pub const EMPHASIS: Duration = Duration::from_millis(240);
+    /// Settle and mark-out (250 ms): menu mark-out, arrival readiness wait.
+    pub const SETTLE_MS: f32 = 250.;
+    pub const SETTLE: Duration = Duration::from_millis(250);
+    /// Deliberate UI transition (300 ms): page arrival, backdrop fade, scrollbar fade.
+    pub const SLOW_MS: f32 = 300.;
+    pub const SLOW: Duration = Duration::from_millis(300);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +1121,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn named_type_and_scale_tokens_preserve_established_values() {
+        assert_eq!(text::WEIGHT_DEMI, gpui::FontWeight(650.));
+        assert_ne!(text::WEIGHT_DEMI, gpui::FontWeight::SEMIBOLD);
+        assert_ne!(text::WEIGHT_DEMI, gpui::FontWeight::BOLD);
+        assert_eq!(text::PAGE_TITLE.size, 30.);
+        assert_eq!(text::PAGE_TITLE.line_height, 42.);
+        assert_eq!(text::GROUP_HEADING.size, 24.);
+        assert_eq!(text::GROUP_HEADING.line_height, 30.);
+        assert_eq!(text::PANEL_TITLE.size, 18.);
+        assert_eq!(text::PANEL_TITLE.weight, text::WEIGHT_DEMI);
+        assert_eq!(text::SUB_HEADING.size, 17.);
+        assert_eq!(text::SUB_HEADING.line_height, 22.);
+        assert_eq!(text::SUB_HEADING.weight, text::WEIGHT_DEMI);
+        assert_eq!(text::SECTION_HEADING.size, 16.);
+        assert_eq!(text::SECTION_HEADING.line_height, 22.);
+        assert_eq!(text::BODY, 14.);
+        assert_eq!(text::BODY_LINE_HEIGHT, 1.4);
+        assert_eq!(text::ROW_TITLE, 14.);
+        assert_eq!(text::SECOND_LINE, 12.5);
+        assert_eq!(text::LABEL, 12.5);
+        assert_eq!(
+            (
+                radius::XS,
+                radius::SM,
+                radius::MD,
+                radius::ROW,
+                radius::CARD_SM,
+                radius::CARD,
+                radius::CARD_LG,
+                radius::SHEET,
+            ),
+            (4., 6., 8., 9., 10., 12., 14., 16.)
+        );
+        assert_eq!(
+            (
+                control::COMPACT,
+                control::POP_UP,
+                control::INPUT,
+                control::REGULAR
+            ),
+            (28., 30., 32., 36.)
+        );
+        assert_eq!(
+            (
+                motion::FAST_MS,
+                motion::POPOVER_MS,
+                motion::EXIT_MS,
+                motion::MEDIUM_MS,
+                motion::EMPHASIS_MS,
+                motion::SETTLE_MS,
+                motion::SLOW_MS,
+            ),
+            (120., 140., 160., 200., 240., 250., 300.)
+        );
     }
 }

@@ -17,21 +17,22 @@ use std::time::{Duration, Instant};
 use gpui::{Bounds, Pixels};
 
 use crate::shell::bezier;
+use crate::theme::motion;
 
 /// The outgoing page has the first 70 ms to itself.
 const LEAVE_MS: f32 = 70.;
-pub(crate) const ARRIVE_MS: f32 = 300.;
-pub(crate) const FLY_MS: f32 = 200.;
-pub(crate) const BANNER_MS: f32 = 200.;
+pub(crate) const ARRIVE_MS: f32 = motion::SLOW_MS;
+pub(crate) const FLY_MS: f32 = motion::MEDIUM_MS;
+pub(crate) const BANNER_MS: f32 = motion::MEDIUM_MS;
 pub(crate) const COLOUR_MS: f32 = 500.;
 pub(crate) const PICTURE_MS: f32 = 900.;
 pub(crate) const PICTURE_DELAY_MS: f32 = 60.;
 pub(crate) const EBB_MS: f32 = 520.;
 pub(crate) const TINT_MS: f32 = 900.;
 /// A cover with nowhere to land fades where it stands.
-pub(crate) const DROP_MS: f32 = 120.;
+pub(crate) const DROP_MS: f32 = motion::FAST_MS;
 /// How long a page may take to be ready before it is shown as it is.
-pub(crate) const READY_WITHIN: Duration = Duration::from_millis(250);
+pub(crate) const READY_WITHIN: Duration = motion::SETTLE;
 /// The hop a page arrives with.
 pub(crate) const HOP: f32 = 8.;
 

@@ -80,7 +80,7 @@ const LONG_HEAD: usize = 60;
 const OPEN_MS: f32 = 500.;
 const CLOSE_MS: f32 = crate::moves::FLY_MS;
 /// A fact gives way before the next comes up.
-const FADE_MS: f32 = 240.;
+const FADE_MS: f32 = theme::motion::EMPHASIS_MS;
 /// The largest the cover is drawn, in points: at 2,000 points across, 30% of the window.
 const COVER: f32 = 600.;
 /// How long the group takes to find its new middle when a new record's
@@ -92,12 +92,12 @@ const RISE_DELAY_MS: f32 = 80.;
 /// A new record's cover comes up over the last (`comeUp(…, 400)`).
 const FACE_MS: f32 = 400.;
 /// The dot of the fact shown changes colour (`transition: background-color 0.3s`).
-const DOT_MS: f32 = 300.;
+const DOT_MS: f32 = theme::motion::SLOW_MS;
 /// The blur behind drifts one way and back (`animation: drift 44s ease-in-out infinite alternate`).
 const DRIFT_MS: f32 = 44_000.;
 /// How long the view waits, unseen, for the large cover, and for the words
 /// to be measured, so that what travels is sharp and lands where it stays.
-const WAIT_COVER: Duration = Duration::from_millis(250);
+const WAIT_COVER: Duration = theme::motion::SETTLE;
 const WAIT_FIT: Duration = Duration::from_millis(400);
 /// How long a new record's pictures are waited for, so that they come up whole.
 const WAIT_PICTURE: Duration = Duration::from_millis(1500);
@@ -1251,16 +1251,7 @@ fn face(
 
 /// The large cover's shadow, in each palette.
 fn cover_shadow(opacity: f32, scale: f32) -> BoxShadow {
-    let (y, blur, color) = if theme::dark() {
-        (30., 80., gpui::rgba(0x00000073))
-    } else {
-        (18., 44., gpui::rgba(0x28261e38))
-    };
-    let color = gpui::Rgba {
-        a: color.a * opacity,
-        ..color
-    };
-    theme::css_shadow(y * scale, blur * scale, color)
+    theme::elevation::stage_cover(opacity, scale)
 }
 
 /// The player bar cover's ring: `0 0 0 1px var(--line)`.
@@ -1868,13 +1859,17 @@ impl Render for LeanBack {
             let row = |text: SharedString, strong: bool| {
                 let row = div().truncate();
                 if strong {
-                    row.text_size(px(17.))
-                        .line_height(px(line(17. * 1.4)))
-                        .font_weight(FontWeight(650.))
+                    row.text_size(px(theme::text::SUB_HEADING.size))
+                        .line_height(px(line(
+                            theme::text::SUB_HEADING.size * theme::text::BODY_LINE_HEIGHT,
+                        )))
+                        .font_weight(theme::text::SUB_HEADING.weight)
                         .child(text)
                 } else {
-                    row.text_size(px(13.5))
-                        .line_height(px(line(13.5 * 1.4)))
+                    row.text_size(px(theme::text::NOTICE))
+                        .line_height(px(line(
+                            theme::text::NOTICE * theme::text::BODY_LINE_HEIGHT,
+                        )))
                         .text_color(theme::dim())
                         .font_features(tabular())
                         .child(text)
