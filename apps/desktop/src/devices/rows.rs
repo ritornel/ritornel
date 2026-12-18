@@ -6,8 +6,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, App, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use ritornel_contract::{SyncActionKind, SyncActionReason};
 use ritornel_ui::InteractiveExt as _;
@@ -301,7 +301,15 @@ pub(super) fn line(words: impl Into<SharedString>) -> Div {
 }
 
 /// One choice at the head of a list: its name and how many it lists.
-pub(super) fn chip(label: &'static str, count: Option<u64>, on: bool) -> gpui::Stateful<Div> {
+/// When `disabled`, it dims to `theme::DISABLED` and omits focus, hover,
+/// press, and click handling.
+pub(super) fn chip(
+    label: &'static str,
+    count: Option<u64>,
+    on: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
     div()
         .id(SharedString::from(format!("filter-{label}")))
         .debug_selector(move || format!("filter-{label}"))
@@ -312,15 +320,20 @@ pub(super) fn chip(label: &'static str, count: Option<u64>, on: bool) -> gpui::S
         .h(px(28.))
         .px(px(11.))
         .rounded_full()
-        .keyboard_button(label, theme::focus_ring())
+        .role(A11yRole::Button)
+        .aria_label(label)
         .aria_toggled(on.into())
         .text_size(px(13.))
         .whitespace_nowrap()
         .when(on, |chip| chip.bg(theme::fill2()).text_color(theme::ink()))
-        .when(!on, |chip| {
-            chip.text_color(theme::dim())
-                .hover(theme::hovered)
-                .active(theme::pressed)
+        .when(!on, |chip| chip.text_color(theme::dim()))
+        .when(disabled, |chip| chip.opacity(theme::DISABLED))
+        .when(!disabled, |chip| {
+            chip.keyboard_focus(theme::focus_ring())
+                .when(!on, |chip| {
+                    chip.hover(theme::hovered).active(theme::pressed)
+                })
+                .on_click(on_click)
         })
         .child(label)
         .children(count.map(|count| {

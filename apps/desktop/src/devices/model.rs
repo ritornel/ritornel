@@ -1654,6 +1654,9 @@ impl Devices {
     }
 
     pub(crate) fn toggle_skip_retags(&mut self, cx: &mut Context<Self>) {
+        if !self.may_change() {
+            return;
+        }
         if let Some(open) = &mut self.open {
             let key = open.skip_retags_key();
             open.skip_retags = if open.skips_retags() { None } else { key };

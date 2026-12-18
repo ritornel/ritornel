@@ -7156,3 +7156,341 @@ fn deferred_format_menu_from_dropped_device_does_not_open_for_newly_selected_dev
         "open_formats bound to Device B opens normally"
     );
 }
+
+#[test]
+fn chip_disabled_exposes_a11y_without_focus_or_click_actions() {
+    use gpui::{AccessibleAction, Element as _, Role as A11yRole, Toggled};
+
+    for on in [false, true] {
+        for disabled in [false, true] {
+            let chip = super::rows::chip("Skip retags", None, on, disabled, |_, _, _| {});
+            let mut node = Default::default();
+            chip.write_a11y_info(&mut node);
+            assert_eq!(chip.a11y_role(), Some(A11yRole::Button));
+            assert_eq!(node.label(), Some("Skip retags"));
+            assert_eq!(node.toggled(), Some(Toggled::from(on)));
+            assert_eq!(
+                node.supports_action(AccessibleAction::Focus),
+                !disabled,
+                "on={on}, disabled={disabled}"
+            );
+            assert_eq!(
+                node.supports_action(AccessibleAction::Click),
+                !disabled,
+                "on={on}, disabled={disabled}"
+            );
+        }
+    }
+}
+
+fn press_key(cx: &mut VisualTestContext, spec: &'static str) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+    let keystroke = Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    });
+    assert!(cx.refresh().is_ok());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn chip_keyboard_activation_works_while_disabled_blocks_input(cx: &mut TestAppContext) {
+    use gpui::{Context, FocusHandle, InteractiveElement as _, KeyDownEvent, Render, Window, div};
+
+    struct ChipHost {
+        focus: FocusHandle,
+        disabled_clicks: usize,
+        first_clicks: usize,
+        second_clicks: usize,
+    }
+
+    impl Render for ChipHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+            div()
+                .id("chip-host")
+                .track_focus(&self.focus)
+                .size_full()
+                .p(px(32.))
+                .flex()
+                .gap(px(12.))
+                .on_key_down(|event: &KeyDownEvent, window, cx| {
+                    if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(super::rows::chip(
+                    "Skip retags",
+                    None,
+                    false,
+                    true,
+                    cx.listener(|host, _, _, _| host.disabled_clicks += 1),
+                ))
+                .child(super::rows::chip(
+                    "Add",
+                    Some(14),
+                    false,
+                    false,
+                    cx.listener(|host, _, _, cx| {
+                        host.first_clicks += 1;
+                        cx.notify();
+                    }),
+                ))
+                .child(super::rows::chip(
+                    "All",
+                    Some(47),
+                    true,
+                    false,
+                    cx.listener(|host, _, _, cx| {
+                        host.second_clicks += 1;
+                        cx.notify();
+                    }),
+                ))
+        }
+    }
+
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        ChipHost {
+            focus,
+            disabled_clicks: 0,
+            first_clicks: 0,
+            second_clicks: 0,
+        }
+    });
+    cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(200.)));
+    assert!(cx.refresh().is_ok());
+
+    let has_hover_fill = |cx: &mut VisualTestContext| {
+        let hover_bg = gpui::Hsla::from(crate::theme::fill());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window
+                .rendered_scene()
+                .quads
+                .iter()
+                .any(|quad| quad.background.as_solid() == Some(hover_bg))
+        })
+    };
+
+    let disabled = cx
+        .debug_bounds("filter-Skip retags")
+        .unwrap_or_else(|| unreachable!("filter-Skip retags"));
+    let first_bounds = cx
+        .debug_bounds("filter-Add")
+        .unwrap_or_else(|| unreachable!("filter-Add"));
+
+    // Hovering a disabled off-chip paints no hover fill; hovering an enabled one does.
+    assert!(!has_hover_fill(cx));
+    cx.simulate_mouse_move(disabled.center(), None, Modifiers::none());
+    assert!(cx.refresh().is_ok());
+    assert!(!has_hover_fill(cx));
+
+    cx.simulate_mouse_move(first_bounds.center(), None, Modifiers::none());
+    assert!(cx.refresh().is_ok());
+    assert!(has_hover_fill(cx));
+
+    cx.simulate_mouse_move(disabled.center(), None, Modifiers::none());
+    assert!(cx.refresh().is_ok());
+    assert!(!has_hover_fill(cx));
+
+    // Clicking the disabled chip never fires its handler.
+    cx.simulate_click(disabled.center(), Modifiers::none());
+    assert_eq!(host.read_with(cx, |h, _| h.disabled_clicks), 0);
+
+    // Tab skips the disabled chip and lands on Add; Enter, Space, and click all activate it.
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    press_key(cx, "space");
+    assert_eq!(host.read_with(cx, |h, _| h.first_clicks), 2);
+    assert_eq!(host.read_with(cx, |h, _| h.disabled_clicks), 0);
+
+    cx.simulate_click(first_bounds.center(), Modifiers::none());
+    assert_eq!(host.read_with(cx, |h, _| h.first_clicks), 3);
+
+    // Focus cycles across only the two enabled chips (disabled is never a tab stop).
+    let first = cx.update(|w, cx| w.focused(cx));
+    press_key(cx, "tab");
+    let second = cx.update(|w, cx| w.focused(cx));
+    press_key(cx, "tab");
+    let third = cx.update(|w, cx| w.focused(cx));
+    assert_ne!(first, second);
+    assert_eq!(third, first, "disabled chip must not take Tab focus");
+}
+
+#[gpui::test]
+fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAppContext) {
+    use gpui::{Context, FocusHandle, InteractiveElement as _, KeyDownEvent, Render, Window, div};
+
+    struct DevicesHost {
+        focus: FocusHandle,
+        page: Entity<DevicesPage>,
+    }
+
+    impl Render for DevicesHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            div()
+                .id("devices-host")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_key_down(|event: &KeyDownEvent, window, cx| {
+                    if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(self.page.clone())
+        }
+    }
+
+    fn tab_stop_count(focus: &FocusHandle, cx: &mut VisualTestContext) -> usize {
+        cx.update(|w, cx| w.focus(focus, cx));
+        assert!(cx.refresh().is_ok());
+        let mut stops = Vec::new();
+        for _ in 0..64 {
+            press_key(cx, "tab");
+            let now = cx.update(|w, cx| w.focused(cx));
+            assert!(now.is_some(), "expected a focusable stop");
+            if stops.first() == Some(&now) {
+                return stops.len();
+            }
+            stops.push(now);
+        }
+        unreachable!("focus ring did not wrap within 64 stops");
+    }
+
+    fn mount(
+        changes_library: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Fake,
+        Entity<Link>,
+        Entity<Devices>,
+        FocusHandle,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let mut device = player(1, "Player");
+        if let Some(plan) = &mut device.plan {
+            // Keep an audio replace so the Replace filter chip stays present when
+            // tag/cover retags drop to zero and only Skip retags disappears.
+            plan.counts.replace.audio = read!(count(1, 50_000_000));
+        }
+        let fake = Fake::with(vec![device]);
+        let mut net = hub(&fake);
+        net.changes_library = changes_library;
+        let Some(client) = Arc::get_mut(&mut net.client) else {
+            unreachable!("test net owns the only client handle");
+        };
+        let events = client.take_events();
+        let net = Arc::new(net);
+        let link = cx.update(crate::link::unlinked);
+        let notices = cx.new(|_| Notices::default());
+        let devices = cx.new(|cx| Devices::new(&link, notices, cx));
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let page = cx.new(|cx| DevicesPage::new(devices.clone(), focus.clone(), cx));
+            window.focus(&focus, cx);
+            DevicesHost { focus, page }
+        });
+        let focus = host.read_with(vcx, |h, _| h.focus.clone());
+        vcx.simulate_window_resize(vcx.window_handle(), size(px(1400.), px(1000.)));
+        link.update(vcx, |link, cx| link.connect(net, events, cx));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while vcx.debug_bounds("skip-retags").is_none() {
+            assert!(Instant::now() < deadline, "skip-retags never appeared");
+            vcx.run_until_parked();
+            assert!(vcx.refresh().is_ok());
+            std::thread::yield_now();
+        }
+        (fake, link, devices, focus, vcx)
+    }
+
+    fn drop_retags(fake: &Fake, link: &Entity<Link>, vcx: &mut VisualTestContext) {
+        fake.change(1, |device| {
+            if let Some(plan) = &mut device.plan {
+                plan.counts.replace.tags = Default::default();
+                plan.counts.replace.cover = Default::default();
+            }
+        });
+        let event = DevicesEvent {
+            device_id: id(1).into(),
+            device_revision: 2,
+            changed: vec![DeviceChange::Plan],
+            run: None,
+        };
+        link.update(vcx, |_, cx| {
+            cx.emit(crate::link::LinkEvent::Server(Event::Devices(Box::new(
+                event,
+            ))));
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while vcx.debug_bounds("skip-retags").is_some() {
+            assert!(Instant::now() < deadline, "skip-retags never disappeared");
+            vcx.run_until_parked();
+            assert!(vcx.refresh().is_ok());
+            std::thread::yield_now();
+        }
+    }
+
+    // Read-only session: Skip retags is drawn, ignores clicks and model toggles, and adds
+    // no tab stops.
+    let (fake, link, devices, focus, vcx) = mount(false, cx);
+    let skip_bounds = vcx
+        .debug_bounds("skip-retags")
+        .unwrap_or_else(|| unreachable!("skip-retags"));
+    vcx.simulate_click(skip_bounds.center(), Modifiers::none());
+    assert!(vcx.refresh().is_ok());
+    devices.update(vcx, |d, cx| d.toggle_skip_retags(cx));
+    assert!(!devices.read_with(vcx, |d, _| {
+        d.open
+            .as_ref()
+            .is_some_and(super::model::Open::skips_retags)
+    }));
+    let stops_with_skip = tab_stop_count(&focus, vcx);
+    drop_retags(&fake, &link, vcx);
+    assert_eq!(
+        tab_stop_count(&focus, vcx),
+        stops_with_skip,
+        "read-only Skip retags must not be a tab stop"
+    );
+
+    // Enabled filter chips still work in the same read-only session.
+    let remove = vcx
+        .debug_bounds("filter-Remove")
+        .unwrap_or_else(|| unreachable!("filter-Remove"));
+    vcx.simulate_click(remove.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        devices.read_with(vcx, |d, _| d.open.as_ref().map(|o| o.shown)),
+        Some(Shown::Kind(SyncActionKind::Remove))
+    );
+
+    // Writable session: Skip retags adds one tab stop and responds to click.
+    let (fake, link, devices, focus, vcx) = mount(true, cx);
+    let stops_with_skip = tab_stop_count(&focus, vcx);
+    let skip_bounds = vcx
+        .debug_bounds("skip-retags")
+        .unwrap_or_else(|| unreachable!("skip-retags"));
+    vcx.simulate_click(skip_bounds.center(), Modifiers::none());
+    assert!(vcx.refresh().is_ok());
+    assert!(devices.read_with(vcx, |d, _| {
+        d.open
+            .as_ref()
+            .is_some_and(super::model::Open::skips_retags)
+    }));
+    drop_retags(&fake, &link, vcx);
+    assert_eq!(
+        tab_stop_count(&focus, vcx) + 1,
+        stops_with_skip,
+        "writable Skip retags must occupy one tab stop"
+    );
+}
