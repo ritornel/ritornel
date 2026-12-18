@@ -251,6 +251,14 @@ impl Recorder {
         }
     }
 
+    /// Notes why `span`'s listen ends if it is replaced, leaving any other
+    /// span's noted reason untouched.
+    pub(crate) fn note_span(&mut self, span: u64, reason: EndReason) {
+        if let Some(spec) = self.spans.get_mut(&span) {
+            spec.end = Some(reason);
+        }
+    }
+
     /// The player leaves the library `library`: every listen not saved yet,
     /// and any a span handed down may still open, is marked as that
     /// library's as it is saved.
