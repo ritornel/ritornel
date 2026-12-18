@@ -431,7 +431,7 @@ impl Shell {
             },
         );
         let history = cx.new(|cx| HistoryPage::new_dormant(&link, cx));
-        let from_history = cx.subscribe(&history, Self::on_history);
+        let from_history = cx.subscribe_in(&history, window, Self::on_history);
         let followed = cx.observe(&link, |_, _, cx| cx.notify());
         // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
@@ -980,8 +980,9 @@ impl Shell {
 
     fn on_history(
         &mut self,
-        _history: Entity<HistoryPage>,
+        _history: &Entity<HistoryPage>,
         event: &HistoryEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -1006,6 +1007,13 @@ impl Shell {
                 let left = self.shown();
                 self.pages.go(Page::History(target));
                 self.moved(left, *prev_top, cx);
+            }
+            HistoryEvent::OpenArtist(artist, name) => {
+                self.open_artist(*artist, name.clone(), window, cx);
+            }
+            HistoryEvent::OpenAlbum(tile) => {
+                let row = Arc::new(TileRow::of_album(tile.clone()));
+                self.open_album(row, None, None, window, cx);
             }
         }
     }

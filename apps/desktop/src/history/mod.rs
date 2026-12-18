@@ -9,8 +9,10 @@
 pub(crate) mod flow;
 mod jump;
 mod river;
+mod views;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,13 +24,21 @@ use gpui::{
     Rgba, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window,
     div, linear_color_stop, linear_gradient, px,
 };
-use ritornel_contract::methods::{HistoryOnThisDay, HistoryStreamCall};
-use ritornel_contract::{Event, LibraryChange, NoParams, OnThisDayParams, Phrase};
+use ritornel_contract::methods::{
+    AlbumsGet, ArtistsGet, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay,
+    HistoryStreamCall,
+};
+use ritornel_contract::{
+    AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistId, Event, HeardAlbum, HeardArtist,
+    HeardListParams, HeardOrder, HistoryArtistParams, Id, LibraryChange, NoParams, OnThisDayParams,
+    Phrase, ReleaseGroupId, YearPlays,
+};
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use self::flow::{CalendarStream, Feel, RIVER_HUE, Spring, Stage, Waters, lerp, ramp};
 use self::jump::{JumpState, hover_readout, year_jump_popover};
 use self::river::{MONTHS_OPEN, MONTHS_STRIP, RiverHover, axis_height, river};
+use crate::covers::ImageCache;
 use crate::icons::icon;
 use crate::library_header::DISPLAY_FONT;
 use crate::link::{Link, LinkEvent};
@@ -50,6 +60,13 @@ const TITLE_YEAR: f32 = 124.;
 const TITLE_COMPACT: f32 = 46.;
 /// Folded strip height of the river body.
 const RIVER_STRIP: f32 = 44.;
+/// Top artist and album row limits for the lifetime overview.
+const TOP_ARTISTS: u32 = 10;
+const TOP_ALBUMS: u32 = 6;
+/// Pixel size requested for portrait and album thumbnails (2x Retina).
+pub(super) const THUMB_PX: u32 = 96;
+/// Maximum thumbnails cached on the History page.
+const MAX_THUMBS: usize = 64;
 
 /// Unfolded river height scaled to the available viewport so body rows show at minimum height.
 fn river_open_for(viewport: f32) -> f32 {
@@ -72,6 +89,10 @@ pub(crate) enum HistoryEvent {
     Visit { year: Option<i32>, prev_top: f32 },
     /// Synchronizes the current Shell visit when a reload invalidates the open year.
     SyncYear(Option<i32>),
+    /// Opened an owned artist's page.
+    OpenArtist(Id, SharedString),
+    /// Opened an owned album's page.
+    OpenAlbum(AlbumTile),
 }
 
 impl EventEmitter<HistoryEvent> for HistoryPage {}
@@ -140,26 +161,42 @@ pub(super) struct ViewFrame {
     pub pose: Pose,
 }
 
+/// Secondary artwork and per-artist yearly series loaded after the initial read.
+#[derive(Default)]
+pub(super) struct Extras {
+    pub artist_art: HashMap<ArtistId, Id>,
+    pub artist_years: HashMap<String, Vec<YearPlays>>,
+    pub album_tiles: HashMap<ReleaseGroupId, AlbumTile>,
+}
+
 /// Primary History snapshot read from the hub.
-struct Read {
-    calendar: Option<Arc<CalendarStream>>,
-    remembered: Vec<Remembered>,
+pub(super) struct Read {
+    pub calendar: Option<Arc<CalendarStream>>,
+    pub artists: Vec<HeardArtist>,
+    pub artists_total: u64,
+    pub albums: Vec<HeardAlbum>,
+    pub albums_total: u64,
+    pub remembered: Vec<Remembered>,
+    pub extras: Extras,
 }
 
 pub(crate) struct HistoryPage {
     net: Option<Arc<Net>>,
-    read: Option<Read>,
+    pub(super) read: Option<Read>,
     problem: Option<Problem>,
     unheld: bool,
     revision: u64,
+    enrich_epoch: u64,
     freshness: crate::stage::Freshness,
     reading: Option<Task<()>>,
+    enriching: Option<Task<()>>,
     quiet: Option<Task<()>>,
     selected_year: Option<i32>,
     column: Spring,
     lit: Spring,
     open: Spring,
-    hover: Option<RiverHover>,
+    pub(super) hover: Option<RiverHover>,
+    pub(super) row_hover_month: Option<usize>,
     jump_open: bool,
     jump_query: String,
     jump_scroll: gpui::ScrollHandle,
@@ -167,6 +204,7 @@ pub(crate) struct HistoryPage {
     scroll_unfold: Option<Spring>,
     river_bounds: Rc<Cell<Bounds<Pixels>>>,
     pending_top: Option<(f32, u8)>,
+    pub(super) thumbs: ImageCache,
     pub(crate) scroll: Entity<ScrollState>,
     link: Entity<Link>,
     _subs: [Subscription; 2],
@@ -178,10 +216,25 @@ impl HistoryPage {
         let followed = cx.subscribe(
             link,
             |page: &mut Self, _, event: &LinkEvent, cx| match event {
-                LinkEvent::Connected(net) | LinkEvent::Restated(net) => {
+                LinkEvent::Connected(net) => {
                     page.net = Some(Arc::clone(net));
                     page.revision = 0;
+                    page.enriching = None;
                     page.quiet = None;
+                    if let Some(read) = &mut page.read {
+                        read.extras = Extras::default();
+                    }
+                    page.thumbs.reset_session();
+                    if page.freshness.heard(false).is_some() {
+                        page.load(cx);
+                    }
+                }
+                LinkEvent::Restated(net) => {
+                    page.net = Some(Arc::clone(net));
+                    page.revision = 0;
+                    page.enriching = None;
+                    page.quiet = None;
+                    page.thumbs.reset_retries();
                     if page.freshness.heard(false).is_some() {
                         page.load(cx);
                     }
@@ -189,7 +242,9 @@ impl HistoryPage {
                 LinkEvent::Away => {
                     page.net = None;
                     page.reading = None;
+                    page.enriching = None;
                     page.quiet = None;
+                    page.thumbs.drain(None, cx);
                     if let Some(problem) = &mut page.problem {
                         problem.retrying = false;
                     }
@@ -227,14 +282,17 @@ impl HistoryPage {
             problem: None,
             unheld: false,
             revision: 0,
+            enrich_epoch: 0,
             freshness,
             reading: None,
+            enriching: None,
             quiet: None,
             selected_year: None,
             column: Spring::settled(0.),
             lit: Spring::settled(0.),
             open: Spring::settled(0.),
             hover: None,
+            row_hover_month: None,
             jump_open: false,
             jump_query: String::new(),
             jump_scroll: gpui::ScrollHandle::new(),
@@ -242,6 +300,7 @@ impl HistoryPage {
             scroll_unfold: None,
             river_bounds: Rc::new(Cell::new(Bounds::default())),
             pending_top: None,
+            thumbs: ImageCache::prune_over(MAX_THUMBS),
             scroll,
             link: link.clone(),
             _subs: [followed, scrolled],
@@ -253,6 +312,7 @@ impl HistoryPage {
             self.jump_open = false;
             self.jump_query.clear();
             self.hover = None;
+            self.row_hover_month = None;
         }
         if self.freshness.shown(seen).is_some() {
             self.load(cx);
@@ -274,6 +334,7 @@ impl HistoryPage {
         self.jump_query.clear();
         self.hover = None;
         self.scroll_unfold = None;
+        self.row_hover_month = None;
         self.apply_year(visit.year);
         if self.selected_year != visit.year {
             cx.emit(HistoryEvent::SyncYear(self.selected_year));
@@ -405,6 +466,7 @@ impl HistoryPage {
         self.jump_open = false;
         self.jump_query.clear();
         self.hover = None;
+        self.row_hover_month = None;
         if self.selected_year == year {
             cx.notify();
             return;
@@ -465,17 +527,29 @@ impl HistoryPage {
         }
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            let (stream, day) = tokio::join!(
+            let artists_p = HeardListParams {
+                order: Some(HeardOrder::Plays),
+                limit: Some(TOP_ARTISTS),
+                offset: None,
+            };
+            let albums_p = HeardListParams {
+                order: Some(HeardOrder::Plays),
+                limit: Some(TOP_ALBUMS),
+                offset: None,
+            };
+            let (stream, artists, albums, day) = tokio::join!(
                 client.call::<HistoryStreamCall>(&NoParams {}),
+                client.call::<HistoryArtists>(&artists_p),
+                client.call::<HistoryAlbums>(&albums_p),
                 client.call::<HistoryOnThisDay>(&OnThisDayParams { day: None }),
             );
-            (stream, day.ok())
+            (stream, artists.ok(), albums.ok(), day.ok())
         });
         self.reading = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
             this.update(cx, |page, cx| {
                 match answer {
-                    Ok((Ok(stream), day)) => {
+                    Ok((Ok(stream), artists, albums, day)) => {
                         page.revision = stream.library_revision;
                         let calendar = CalendarStream::from_stream(stream).map(Arc::new);
                         let this_year = calendar.as_ref().map(|cal| cal.last_year);
@@ -483,35 +557,138 @@ impl HistoryPage {
                             (Some(day), Some(year)) => thisday::remember(&day, year),
                             _ => Vec::new(),
                         };
+                        let (artists_list, artists_total) =
+                            artists.map_or_else(|| (Vec::new(), 0), |a| (a.artists, a.total));
+                        let (albums_list, albums_total) =
+                            albums.map_or_else(|| (Vec::new(), 0), |a| (a.albums, a.total));
                         let prev_selected = page.selected_year;
                         let selected = prev_selected.filter(|&y| {
                             calendar
                                 .as_ref()
                                 .is_some_and(|cal| cal.year_index(y).is_some())
                         });
+                        let prev_extras =
+                            page.read.take().map(|read| read.extras).unwrap_or_default();
                         page.read = Some(Read {
                             calendar,
+                            artists: artists_list,
+                            artists_total,
+                            albums: albums_list,
+                            albums_total,
                             remembered,
+                            extras: prev_extras,
                         });
                         page.hover = None;
+                        page.row_hover_month = None;
                         page.problem = None;
                         page.unheld = false;
                         page.apply_year(selected);
                         if selected != prev_selected {
                             cx.emit(HistoryEvent::SyncYear(selected));
                         }
+                        page.enrich(cx);
                     }
-                    Ok((Err(error), _)) if no_library(&error) => {
+                    Ok((Err(error), _, _, _)) if no_library(&error) => {
                         page.read = None;
                         page.problem = None;
                         page.unheld = true;
+                        page.enriching = None;
                     }
-                    Ok((Err(error), _)) => page.unreadable(error.to_string()),
+                    Ok((Err(error), _, _, _)) => page.unreadable(error.to_string()),
                     Err(error) => page.unreadable(error.to_string()),
                 }
                 cx.notify();
             })
             .ok();
+        }));
+    }
+
+    /// Loads portraits, covers, and per-artist yearly sparklines for the top lifetime rows.
+    fn enrich(&mut self, cx: &mut Context<Self>) {
+        let (Some(net), Some(read)) = (&self.net, &self.read) else {
+            return;
+        };
+        self.enrich_epoch = self.enrich_epoch.wrapping_add(1);
+        let epoch = self.enrich_epoch;
+        let artist_targets: Vec<(String, Option<ArtistId>)> = read
+            .artists
+            .iter()
+            .map(|a| (a.key.clone(), a.artist_id))
+            .collect();
+        let album_targets: Vec<ReleaseGroupId> = read
+            .albums
+            .iter()
+            .filter_map(|a| a.release_group_id)
+            .collect();
+        if artist_targets.is_empty() && album_targets.is_empty() {
+            return;
+        }
+        let client = Arc::clone(&net.client);
+        let handle = net.rt().spawn(async move {
+            let mut extras = Extras::default();
+            let artist_futs = artist_targets.into_iter().map(|(key, artist_id)| {
+                let c = Arc::clone(&client);
+                async move {
+                    let page = match artist_id {
+                        Some(id) => c
+                            .call::<ArtistsGet>(&ArtistGetParams { artist_id: id })
+                            .await
+                            .ok(),
+                        None => None,
+                    };
+                    let params = HistoryArtistParams {
+                        artist_id,
+                        key: artist_id.is_none().then(|| key.clone()),
+                    };
+                    let hist = c.call::<HistoryArtist>(&params).await.ok();
+                    (key, artist_id, page.and_then(|p| p.artist.image_id), hist)
+                }
+            });
+            let album_futs = album_targets.into_iter().map(|rg_id| {
+                let c = Arc::clone(&client);
+                async move {
+                    let page = c
+                        .call::<AlbumsGet>(&AlbumGetParams {
+                            album: AlbumRef::ReleaseGroup { id: rg_id },
+                        })
+                        .await
+                        .ok();
+                    (rg_id, page.map(|p| p.tile))
+                }
+            });
+            let (artist_res, album_res) = tokio::join!(
+                futures::future::join_all(artist_futs),
+                futures::future::join_all(album_futs),
+            );
+            for (key, artist_id, image_id, hist) in artist_res {
+                if let (Some(id), Some(img)) = (artist_id, image_id) {
+                    extras.artist_art.insert(id, img.into());
+                }
+                if let Some(hist) = hist
+                    && !hist.years.is_empty()
+                {
+                    extras.artist_years.insert(key, hist.years);
+                }
+            }
+            for (rg_id, tile) in album_res {
+                if let Some(tile) = tile {
+                    extras.album_tiles.insert(rg_id, tile);
+                }
+            }
+            extras
+        });
+        self.enriching = Some(cx.spawn(async move |this, cx| {
+            if let Ok(extras) = handle.await {
+                this.update(cx, |page, cx| {
+                    if page.enrich_epoch == epoch
+                        && let Some(read) = &mut page.read
+                    {
+                        read.extras = extras;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
         }));
     }
 
@@ -576,6 +753,7 @@ impl HistoryPage {
         cal: &Arc<CalendarStream>,
         waters: &Waters,
         view: ViewFrame,
+        active_hover_month: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let (pose, width, gutter) = (view.pose, view.width, view.gutter);
@@ -785,10 +963,7 @@ impl HistoryPage {
             .height(pose.river, pose.closed)
             .chosen(view.column, view.lit)
             .open(view.open, self.selected_year)
-            .hover_state(
-                self.hover.map(|h| h.year_idx),
-                self.hover.and_then(|h| h.month),
-            )
+            .hover_state(self.hover.map(|h| h.year_idx), active_hover_month)
             .report_bounds(Rc::clone(&self.river_bounds))
             .on_pick(cx.listener(|page, col: &usize, _, cx| {
                 page.pick_column(*col, cx);
@@ -1037,6 +1212,7 @@ impl Render for HistoryPage {
         let width = (window_width - crate::upnext::rail(cx)).max(320.);
         let gutter = gutter(width);
         let content = (width - 2. * gutter).max(200.);
+        self.thumbs.clear_protected();
 
         if let Some((target, tries)) = self.pending_top.take() {
             let max = self.scroll.read(cx).max();
@@ -1097,22 +1273,24 @@ impl Render for HistoryPage {
                 open: open_val,
                 pose,
             };
-            let header = self.render_header(&cal, &waters, view, cx);
-            let remembered = self
-                .read
-                .as_ref()
-                .map(|r| r.remembered.as_slice())
-                .unwrap_or_default();
-            let body = div().px(px(gutter)).pt(px(theme::space::XXL)).when(
-                self.selected_year.is_none() && !remembered.is_empty(),
-                |b| {
-                    b.child(div().max_w(px(680.)).child(this_day_block(
-                        remembered,
-                        content.min(680.),
-                        window,
-                    )))
-                },
-            );
+            let active_hover_month = self.row_hover_month.or_else(|| {
+                let hovered = self.hover?;
+                let sel_idx = self.selected_year.and_then(|y| cal.year_index(y))?;
+                (hovered.year_idx == sel_idx)
+                    .then_some(hovered.month)
+                    .flatten()
+            });
+            let header = self.render_header(&cal, &waters, view, active_hover_month, cx);
+            let body = match self.selected_year {
+                Some(year) => {
+                    views::render_year(active_hover_month, &cal, year, &waters, content, gutter, cx)
+                }
+                None => views::render_lifetime(self, &cal, &waters, content, gutter, window, cx),
+            };
+            if let Some(net) = self.net.clone() {
+                self.thumbs
+                    .fetch_protected(&net, THUMB_PX, cx, |page| &mut page.thumbs);
+            }
             let matched = self.matched_jump_year();
             let scroll_target = self.jump_scroll_target.take().map(|(target, tries)| {
                 if tries > 1 {
