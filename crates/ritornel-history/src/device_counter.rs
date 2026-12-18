@@ -311,34 +311,84 @@ fn previous_snapshot(
         .map_err(Error::from)
 }
 
-/// Whether `live_object_id`'s replacement chain within `epoch_id` reaches a
-/// predecessor that is still live (`ended_at_ms IS NULL`), as after a replace
-/// cut off before its old copy was deleted (`old_remains`), including across
-/// any intervening retags or replaces whose intermediate rows ended as
-/// `'replaced'`.
-fn has_live_predecessor(
+/// Whether `live_object_id`'s replacement lineage within `epoch_id` is already
+/// covered by another copy — either an ancestor that is still live or already
+/// has a `'read'` snapshot, or a sibling branch descending from a shared
+/// ancestor that takes priority over `live_object_id` (a same-key continuation
+/// of the shared ancestor beats a replacement key; ties break by lower
+/// `device_object.id`) and is still live or already has a `'read'` snapshot.
+///
+/// When true and this copy has no prior snapshot of its own, it baselines at
+/// its current counters without emitting plays or heart transitions so carried
+/// history is never counted twice.
+fn predecessor_already_covered(
     connection: &Connection,
+    endpoint_id: i64,
     epoch_id: i64,
     live_object_id: i64,
+    object_key: &str,
 ) -> Result<bool, Error> {
     connection
         .prepare_cached(
-            "WITH RECURSIVE chain(id) AS (
-               SELECT ?2
-               UNION ALL
-               SELECT prev.id FROM device_object cur
-               JOIN chain c ON cur.id = c.id
-               JOIN device_object prev ON prev.id = cur.replaces_object_id
-               WHERE prev.epoch_id = ?1 AND prev.end_reason = 'replaced' AND prev.id < cur.id
-             )
+            "WITH RECURSIVE
+               self_chain(id) AS (
+                 SELECT ?3
+                 UNION ALL
+                 SELECT prev.id FROM device_object cur
+                 JOIN self_chain c ON cur.id = c.id
+                 JOIN device_object prev ON prev.id = cur.replaces_object_id
+                 WHERE prev.epoch_id = ?2 AND prev.id < cur.id
+               ),
+               ancestors(id, object_key, ended_at_ms) AS (
+                 SELECT o.id, o.object_key, o.ended_at_ms
+                 FROM device_object o
+                 JOIN self_chain c ON o.id = c.id
+                 WHERE o.id <> ?3
+               ),
+               branches(id, root_key, object_key, ended_at_ms) AS (
+                 SELECT child.id, a.object_key, child.object_key, child.ended_at_ms
+                 FROM device_object child
+                 JOIN ancestors a ON child.replaces_object_id = a.id
+                 WHERE child.epoch_id = ?2
+                   AND child.id > a.id
+                   AND child.id NOT IN (SELECT id FROM self_chain)
+                 UNION ALL
+                 SELECT next.id, b.root_key, next.object_key, next.ended_at_ms
+                 FROM device_object next
+                 JOIN branches b ON next.replaces_object_id = b.id
+                 WHERE next.epoch_id = ?2
+                   AND next.id > b.id
+                   AND next.id NOT IN (SELECT id FROM self_chain)
+               )
              SELECT EXISTS (
-               SELECT 1 FROM chain c
-               JOIN device_object cur ON cur.id = c.id
-               JOIN device_object prev ON prev.id = cur.replaces_object_id
-               WHERE prev.epoch_id = ?1 AND prev.ended_at_ms IS NULL AND prev.id < cur.id
+               SELECT 1 FROM ancestors a
+               WHERE a.ended_at_ms IS NULL
+                  OR EXISTS (
+                    SELECT 1 FROM device_counter_snapshot s
+                    WHERE s.endpoint_id = ?1
+                      AND s.device_object_id = a.id
+                      AND s.kind = 'read'
+                  )
+             ) OR EXISTS (
+               SELECT 1 FROM branches b
+               WHERE (
+                 (b.object_key = b.root_key AND ?4 <> b.root_key)
+                 OR ((b.object_key = b.root_key) = (?4 = b.root_key) AND b.id < ?3)
+               )
+               AND (
+                 b.ended_at_ms IS NULL
+                 OR EXISTS (
+                   SELECT 1 FROM device_counter_snapshot s
+                   WHERE s.endpoint_id = ?1
+                     AND s.device_object_id = b.id
+                     AND s.kind = 'read'
+                 )
+               )
              )",
         )?
-        .query_row((epoch_id, live_object_id), |row| row.get(0))
+        .query_row((endpoint_id, epoch_id, live_object_id, object_key), |row| {
+            row.get(0)
+        })
         .map_err(Error::from)
 }
 
@@ -570,11 +620,18 @@ impl ToIngest {
             }
             let previous = match stored {
                 Some(prev) => Some(prev),
-                None if has_live_predecessor(connection, live.epoch_id, live.id)? => {
-                    // Conservative baseline: while a replaced predecessor is
-                    // still live, record this copy's current counters without
-                    // emitting plays or heart transitions so carried history is
-                    // never counted twice.
+                None if predecessor_already_covered(
+                    connection,
+                    endpoint,
+                    live.epoch_id,
+                    live.id,
+                    object_key,
+                )? =>
+                {
+                    // Conservative baseline: when an ancestor or higher-priority
+                    // sibling branch is still live or already read, record this
+                    // copy's current counters without emitting plays or heart
+                    // transitions so carried history is never counted twice.
                     Some(PreviousSnapshot {
                         play_count,
                         rating,
