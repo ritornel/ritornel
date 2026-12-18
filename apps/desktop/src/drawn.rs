@@ -893,4 +893,161 @@ mod tests {
         );
         press(cx, "escape");
     }
+
+    #[gpui::test]
+    fn select_return_on_open_closes_without_running_already_checked_callback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, VisualContext as _};
+
+        use crate::controls::{Select, menu_anchor};
+        use crate::menu::{Entry, prepare_select};
+
+        struct CheckedHost {
+            focus: FocusHandle,
+            open: bool,
+            checked_calls: Rc<Cell<usize>>,
+            other_calls: Rc<Cell<usize>>,
+        }
+
+        impl Render for CheckedHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let checked_calls = Rc::clone(&self.checked_calls);
+                let other_calls = Rc::clone(&self.other_calls);
+                let select = Select::new("when-full", "Ask first", 146.)
+                    .expanded(self.open)
+                    .on_open(
+                        cx.listener(move |host, bounds: &Bounds<Pixels>, window, cx| {
+                            let c0 = Rc::clone(&checked_calls);
+                            let c1 = Rc::clone(&other_calls);
+                            let entries = vec![
+                                Some(Entry::Action {
+                                    text: "Ask first".to_owned(),
+                                    enabled: true,
+                                    checked: true,
+                                    run: Box::new(move |_, _| c0.set(c0.get() + 1)),
+                                }),
+                                Some(Entry::Action {
+                                    text: "Fill".to_owned(),
+                                    enabled: true,
+                                    checked: false,
+                                    run: Box::new(move |_, _| c1.set(c1.get() + 1)),
+                                }),
+                            ];
+                            let Some(mut prepared) = prepare_select(entries) else {
+                                return;
+                            };
+                            host.open = true;
+                            cx.notify();
+                            let at = menu_anchor(
+                                *bounds,
+                                window.viewport_size(),
+                                prepared.checked.is_some(),
+                            );
+                            let min_width = f32::from(bounds.size.width);
+                            let handle = window.window_handle();
+                            cx.spawn(async move |host, cx| {
+                                let picked = pop_up(
+                                    handle,
+                                    prepared.items,
+                                    prepared.checked,
+                                    at,
+                                    min_width,
+                                    cx,
+                                )
+                                .await;
+                                let run = picked
+                                    .and_then(|index| prepared.runs.get_mut(index))
+                                    .and_then(Option::take);
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = host.update(cx, |host, cx| {
+                                        host.open = false;
+                                        cx.notify();
+                                    });
+                                    if let Some(run) = run {
+                                        run(window, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }),
+                    );
+
+                div()
+                    .id("drawn-checked-root")
+                    .track_focus(&self.focus)
+                    .relative()
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(div().absolute().left(px(100.)).top(px(80.)).child(select))
+                    .children(layer(window, cx))
+            }
+        }
+
+        let checked_calls = Rc::new(Cell::new(0));
+        let other_calls = Rc::new(Cell::new(0));
+        let (c0, c1) = (Rc::clone(&checked_calls), Rc::clone(&other_calls));
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            CheckedHost {
+                focus,
+                open: false,
+                checked_calls: c0,
+                other_calls: c1,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(420.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+        };
+
+        // Tab to Select, press Enter to open, then press Enter again without navigating.
+        press(cx, "tab");
+        let trigger_focus = cx.update(|w, cx| w.focused(cx));
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(cx.update(|w, cx| w.focused(cx)), trigger_focus);
+        assert_eq!(
+            checked_calls.get(),
+            0,
+            "pressing Enter on the already-checked Select item must not run its callback"
+        );
+        assert_eq!(other_calls.get(), 0);
+
+        // Re-open, navigate to the unchecked option, and press Enter: callback runs once.
+        press(cx, "enter");
+        assert!(host.read_with(cx, |h, _| h.open));
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(!host.read_with(cx, |h, _| h.open));
+        assert_eq!(checked_calls.get(), 0);
+        assert_eq!(other_calls.get(), 1);
+    }
 }

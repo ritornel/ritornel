@@ -339,9 +339,29 @@ pub(crate) fn popup(
     present_menu(key, items, runs, at, window, cx);
 }
 
+pub(crate) struct PreparedSelect {
+    pub items: Vec<MenuItem>,
+    pub runs: Vec<Option<Run>>,
+    pub checked: Option<usize>,
+}
+
+pub(crate) fn prepare_select(entries: Vec<Option<Entry>>) -> Option<PreparedSelect> {
+    let (items, mut runs) = prepare(entries)?;
+    let checked = checked_action(&items);
+    if let Some(slot) = checked.and_then(|index| runs.get_mut(index)) {
+        *slot = None;
+    }
+    Some(PreparedSelect {
+        items,
+        runs,
+        checked,
+    })
+}
+
 /// Pops up `entries` anchored to a `Select` control's measured `bounds`,
 /// aligning its checked item over the control, matching at least the control's
-/// width, and dismissing any active transient popover first.
+/// width, and dismissing any active transient popover first. Choosing the
+/// already-checked item closes the menu without running its callback.
 pub(crate) fn select(
     key: impl Into<String>,
     entries: Vec<Option<Entry>>,
@@ -350,16 +370,19 @@ pub(crate) fn select(
     cx: &mut App,
 ) {
     ritornel_ui::OverlayHost::dismiss(window, cx);
-    let Some((items, runs)) = prepare(entries) else {
+    let Some(prepared) = prepare_select(entries) else {
         return;
     };
-    let checked = checked_action(&items);
     let at = Placement {
-        under: checked,
-        at: crate::controls::menu_anchor(bounds, window.viewport_size(), checked.is_some()),
+        under: prepared.checked,
+        at: crate::controls::menu_anchor(
+            bounds,
+            window.viewport_size(),
+            prepared.checked.is_some(),
+        ),
         min_width: f32::from(bounds.size.width),
     };
-    present_menu(key.into(), items, runs, at, window, cx);
+    present_menu(key.into(), prepared.items, prepared.runs, at, window, cx);
 }
 
 fn present_menu(
@@ -854,5 +877,41 @@ mod tests {
         let items = native(tidy(menu), &mut runs);
         assert_eq!(runs.len(), 4);
         assert_eq!(described(&items), "Go to Album, Rating (★★ | None), After");
+    }
+
+    #[test]
+    fn prepare_select_drops_callback_only_for_already_checked_action() {
+        let entries = vec![
+            Some(Entry::Action {
+                text: "Note".to_owned(),
+                enabled: false,
+                checked: false,
+                run: Box::new(|_, _| {}),
+            }),
+            SEPARATOR,
+            Some(Entry::Action {
+                text: "Ask first".to_owned(),
+                enabled: true,
+                checked: true,
+                run: Box::new(|_, _| {}),
+            }),
+            Some(Entry::Action {
+                text: "Fill".to_owned(),
+                enabled: true,
+                checked: false,
+                run: Box::new(|_, _| {}),
+            }),
+        ];
+        let prepared = prepare_select(entries).unwrap_or_else(|| unreachable!("non-empty menu"));
+        assert_eq!(prepared.checked, Some(1));
+        assert_eq!(described(&prepared.items), "Note (off) | ✓Ask first, Fill");
+        assert!(
+            prepared.runs.get(1).is_some_and(Option::is_none),
+            "checked action callback must be cleared"
+        );
+        assert!(
+            prepared.runs.get(2).is_some_and(Option::is_some),
+            "unchecked action callback must remain"
+        );
     }
 }
