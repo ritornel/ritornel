@@ -2140,7 +2140,7 @@ fn unreadable_rule_shown_in_place_locks_only_the_rules(cx: &mut TestAppContext) 
     let offers = open.look(|devices| Some(devices.open.as_ref()?.formats()?.to_vec()));
     let offers = offers.unwrap_or_default();
     assert_eq!(offers.len(), 2);
-    let entries = super::rules::format_entries(&open.devices, &offers, now.as_ref());
+    let entries = super::rules::format_entries(id(1), &open.devices, &offers, now.as_ref());
     assert_eq!(entries.len(), 1);
     assert!(
         choose(&mut open, entries, "MP3 V0 · 40 GB"),
@@ -6785,4 +6785,53 @@ fn idle_tab_forward_and_shift_tab_backward_keep_every_rules_control_in_view(
             .read_with(open.cx, |p, _| p.revealed.borrow().is_none()),
         "Shift-Tab past first Rules control must leave device-body"
     );
+}
+
+#[gpui::test]
+fn rules_setting_menu_from_dropped_device_does_not_write_to_newly_selected_device(
+    cx: &mut TestAppContext,
+) {
+    let mut a = folder(1, "Device A");
+    let mut b = folder(2, "Device B");
+    a.settings.when_full = DeviceWhenFull::Ask;
+    b.settings.when_full = DeviceWhenFull::Ask;
+    let fake = Fake::with(vec![a, b.clone()]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.choose(1);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert_eq!(open.look(Devices::open_id), Some(id(1)));
+
+    // Open "When space runs out" on Device A before the list refreshes.
+    let stale_entries = super::rules::when_full_entries(&open.devices, id(1), DeviceWhenFull::Ask);
+
+    // A device-list refresh drops Device A and automatically opens Device B.
+    open.fake.there().devices = vec![b];
+    open.act(Devices::read_list);
+    assert_eq!(open.look(Devices::open_id), Some(id(2)));
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    // Choosing "Sync what fits" from Device A's stale menu must do nothing to Device B.
+    assert!(
+        choose(&mut open, stale_entries, "Sync what fits"),
+        "Sync what fits is offered"
+    );
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "stale menu from dropped Device A must not write to Device B"
+    );
+    assert_eq!(
+        open.look(|devices| Some(devices.settings()?.when_full)),
+        Some(DeviceWhenFull::Ask)
+    );
+
+    // Choosing the same option from a menu opened on Device B writes to Device B.
+    let current_entries =
+        super::rules::when_full_entries(&open.devices, id(2), DeviceWhenFull::Ask);
+    assert!(choose(&mut open, current_entries, "Sync what fits"));
+    open.settle();
+    let set = open.fake.last("devices.set");
+    assert_eq!(set["deviceId"], json!(DeviceId::from(id(2))));
+    assert_eq!(set["whenFull"], json!("fill"));
 }

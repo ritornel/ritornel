@@ -764,6 +764,7 @@ impl DevicesPage {
         let Some(settings) = model.settings() else {
             return div();
         };
+        let id = open.id;
         let format = settings.format.clone();
         let cover = settings.cover_px;
         let full = settings.when_full;
@@ -819,8 +820,9 @@ impl DevicesPage {
                     Some(cover),
                     true,
                     |size| words::cover(size, embedded_art),
-                    |d, v, cx| {
-                        d.set(
+                    move |d, v, cx| {
+                        d.set_on(
+                            id,
                             cx,
                             |s| s.cover_px = v,
                             |p| p.cover_px = Patch::from_option(v),
@@ -835,19 +837,11 @@ impl DevicesPage {
             words::when_full(full),
             146.,
             may_change,
-            move |page, _| {
-                setting_entries(
-                    &page.devices,
-                    &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
-                    Some(full),
-                    true,
-                    |one| words::when_full(one).to_owned(),
-                    |d, v, cx| d.set(cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
-                )
-            },
+            move |page, _| when_full_entries(&page.devices, id, full),
             cx,
         );
         let reserve = self.room_choice(
+            id,
             Typing::Reserve,
             settings.reserve_bytes,
             "1%, or 256 MB",
@@ -857,6 +851,7 @@ impl DevicesPage {
         );
         let limit = (!detail.capabilities.removable).then(|| {
             self.room_choice(
+                id,
                 Typing::Limit,
                 settings.limit_bytes,
                 "No limit",
@@ -879,8 +874,9 @@ impl DevicesPage {
                         Some(now),
                         true,
                         |one| words::on_library_change(one).to_owned(),
-                        |d, v, cx| {
-                            d.set(
+                        move |d, v, cx| {
+                            d.set_on(
+                                id,
                                 cx,
                                 |s| s.on_library_change = Some(v),
                                 |p| p.on_library_change = Some(v),
@@ -911,8 +907,9 @@ impl DevicesPage {
                         purpose,
                         true,
                         |one| words::purpose(one).to_owned(),
-                        |d, v, cx| {
-                            d.set(
+                        move |d, v, cx| {
+                            d.set_on(
+                                id,
                                 cx,
                                 |s| s.folder_purpose = Some(v),
                                 |p| p.folder_purpose = Some(v),
@@ -931,7 +928,9 @@ impl DevicesPage {
                 "ID3v1 tags too, for older players",
                 id3v1,
                 may_change,
-                move |d, cx| d.set(cx, |s| s.id3v1 = !id3v1, |p| p.id3v1 = Some(!id3v1)),
+                move |d, cx| {
+                    d.set_on(id, cx, |s| s.id3v1 = !id3v1, |p| p.id3v1 = Some(!id3v1));
+                },
                 cx,
             )
             .text_size(px(13.))
@@ -979,8 +978,10 @@ impl DevicesPage {
     }
 
     /// A size that is set from a few, or typed.
+    #[allow(clippy::too_many_arguments)]
     fn room_choice(
         &self,
+        id: Id,
         typing: Typing,
         now: Option<u64>,
         none: &'static str,
@@ -1002,13 +1003,13 @@ impl DevicesPage {
         if !offered.contains(&now) {
             offered.push(now);
         }
-        let id = if typing == Typing::Reserve {
+        let control_id = if typing == Typing::Reserve {
             "device-reserve"
         } else {
             "device-limit"
         };
         div().child(self.select_button(
-            id,
+            control_id,
             said(now),
             142.,
             may_change,
@@ -1019,7 +1020,7 @@ impl DevicesPage {
                     Some(now),
                     true,
                     said,
-                    move |d, v, cx| d.set_room_bound(typing == Typing::Reserve, v, cx),
+                    move |d, v, cx| d.set_room_bound(id, typing == Typing::Reserve, v, cx),
                 );
                 entries.push(Some(Entry::Separator));
                 let this = cx.entity().downgrade();
@@ -1027,7 +1028,9 @@ impl DevicesPage {
                     let text = now
                         .map_or_else(String::new, |bytes| (bytes as f64 / GB as f64).to_string());
                     let _ = this.update(cx, |page, cx| {
-                        page.type_into(typing, text, window, cx);
+                        if page.is_open(id, cx) {
+                            page.type_into(typing, text, window, cx);
+                        }
                     });
                 }));
                 entries
@@ -1044,14 +1047,20 @@ impl DevicesPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(id) = self.devices.read(cx).open_id() else {
+            return;
+        };
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
             model.with_formats(cx, move |offers, cx| {
-                let now = devices.read_with(cx, |model, _| {
-                    model.settings().map(|settings| settings.format.clone())
-                });
-                let entries = format_entries(&devices, &offers, now.as_ref());
+                let Some(now) = devices.read_with(cx, |model, _| {
+                    (model.open_id() == Some(id))
+                        .then(|| model.settings().map(|settings| settings.format.clone()))
+                }) else {
+                    return;
+                };
+                let entries = format_entries(id, &devices, &offers, now.as_ref());
                 let _ = handle.update(cx, |_, window, cx| {
                     menu::select("device-format", entries, bounds, window, cx);
                 });
@@ -1060,9 +1069,26 @@ impl DevicesPage {
     }
 }
 
-/// The menu of formats: each that this version reads, which sets it when
-/// chosen.
+/// The menu for "When space runs out", bound to `id`.
+pub(super) fn when_full_entries(
+    devices: &Entity<Devices>,
+    id: Id,
+    full: DeviceWhenFull,
+) -> Vec<Option<Entry>> {
+    setting_entries(
+        devices,
+        &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
+        Some(full),
+        true,
+        |one| words::when_full(one).to_owned(),
+        move |d, v, cx| d.set_on(id, cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
+    )
+}
+
+/// The menu of formats: each that this version reads, which sets it on `id`
+/// when chosen.
 pub(super) fn format_entries(
+    id: Id,
     devices: &Entity<Devices>,
     offers: &[DeviceFormatOffer],
     now: Option<&OpenValue<DeviceFormat>>,
@@ -1077,7 +1103,8 @@ pub(super) fn format_entries(
                 checked,
                 run: Box::new(move |_, cx| {
                     devices.update(cx, |devices, cx| {
-                        devices.set(
+                        devices.set_on(
+                            id,
                             cx,
                             |settings| settings.format = format.into(),
                             |params| params.format = Some(format),

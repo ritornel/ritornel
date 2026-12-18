@@ -334,7 +334,7 @@ impl DevicesPage {
                     return;
                 };
                 self.devices.update(cx, |devices, cx| {
-                    devices.set_room_bound(typing == Typing::Reserve, Some(bytes), cx);
+                    devices.set_room_bound(id, typing == Typing::Reserve, Some(bytes), cx);
                 });
             }
             Typing::Find(_) => return self.add_first_found(cx),
