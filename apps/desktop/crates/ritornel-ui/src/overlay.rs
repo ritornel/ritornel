@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, FocusHandle, Global, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Styled, Window, WindowId, anchored,
-    canvas, deferred, div, point, px,
+    MouseDownEvent, ParentElement, Pixels, Point, Styled, Window, WindowId, anchored, canvas,
+    deferred, div, point, px,
 };
 
 /// Minimum inset from any window edge when clamping anchored overlays.
@@ -193,13 +193,6 @@ impl OverlayHost {
         }
     }
 
-    /// Cleans up a registration when an overlay closed asynchronously without a
-    /// [`Window`] handle (for example on disconnect or server update). Restores
-    /// focus only if focus is still stranded inside the closed overlay's scope.
-    pub fn sync_closed(id: &'static str, window: &mut Window, cx: &mut App) {
-        Self::close(id, true, window, cx);
-    }
-
     /// Dismisses any active transient overlay in `window_id` (for tab switches,
     /// page navigation, or opening a modal) without restoring focus to an old
     /// page's opener. Returns whether an overlay was dismissed.
@@ -233,18 +226,22 @@ impl OverlayHost {
             .is_some_and(|host| host.active.iter().any(|(w, a)| *w == win_id && a.id == id))
     }
 
+    /// Returns the focus scope of the active transient overlay in `window`,
+    /// if it owns one (for trapping `Tab` navigation inside blocking popovers).
+    pub fn focus_scope(window: &Window, cx: &App) -> Option<FocusHandle> {
+        let win_id = window.window_handle().window_id();
+        cx.try_global::<Self>().and_then(|host| {
+            host.active
+                .iter()
+                .find(|(w, _)| *w == win_id)
+                .and_then(|(_, a)| a.focus_scope.clone())
+        })
+    }
+
     /// Returns whether `window`'s current keyboard focus lives inside an active
     /// transient overlay's focus scope.
     pub fn owns_focus(window: &Window, cx: &App) -> bool {
-        let win_id = window.window_handle().window_id();
-        cx.try_global::<Self>().is_some_and(|host| {
-            host.active.iter().any(|(w, a)| {
-                *w == win_id
-                    && a.focus_scope
-                        .as_ref()
-                        .is_some_and(|scope| scope.contains_focused(window, cx))
-            })
-        })
+        Self::focus_scope(window, cx).is_some_and(|scope| scope.contains_focused(window, cx))
     }
 }
 
@@ -265,13 +262,10 @@ pub fn popover(
     card: impl IntoElement,
     window: &Window,
 ) -> AnyElement {
-    let stop = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
     let card_box = div()
         .id((id, 1usize))
         .occlude()
-        .on_mouse_down(MouseButton::Left, stop)
-        .on_mouse_down(MouseButton::Right, stop)
-        .on_mouse_down(MouseButton::Middle, stop)
+        .on_any_mouse_down(|_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation())
         .child(card);
     let positioned = match anchor {
         OverlayAnchor::Bounds {
@@ -296,9 +290,6 @@ pub fn popover(
     let content: AnyElement = match dismiss {
         OutsideDismiss::Block(on_dismiss) => {
             let viewport = window.viewport_size();
-            let left = Rc::clone(&on_dismiss);
-            let right = Rc::clone(&on_dismiss);
-            let middle = on_dismiss;
             anchored()
                 .position(point(px(0.), px(0.)))
                 .child(
@@ -308,17 +299,9 @@ pub fn popover(
                         .w(viewport.width)
                         .h(viewport.height)
                         .occlude()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_any_mouse_down(move |_, window, cx| {
                             cx.stop_propagation();
-                            left(window, cx);
-                        })
-                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                            cx.stop_propagation();
-                            right(window, cx);
-                        })
-                        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-                            cx.stop_propagation();
-                            middle(window, cx);
+                            on_dismiss(window, cx);
                         })
                         .child(positioned),
                 )
@@ -341,8 +324,8 @@ pub fn capture_bounds(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElemen
 #[cfg(test)]
 mod tests {
     use gpui::{
-        Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, PlatformInput, Render,
-        StatefulInteractiveElement, TestAppContext, VisualContext, size,
+        Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PlatformInput,
+        Render, StatefulInteractiveElement, TestAppContext, VisualContext, size,
     };
 
     use super::*;

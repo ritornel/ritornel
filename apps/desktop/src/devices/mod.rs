@@ -32,7 +32,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
     Role as A11yRole, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, canvas, div, point, px,
+    Subscription, Task, Window, canvas, div, px,
 };
 use ritornel_contract::{
     Device, DeviceActivity, DeviceAttentionCode, DeviceDetail, DeviceKind, DeviceOnConnect,
@@ -58,6 +58,9 @@ use crate::menu::{Entry, item};
 use crate::settings::words::Clock;
 use crate::theme::{self, Status};
 use crate::wall::viewport_of;
+
+/// Transient overlay ID for Devices header cards (State, About, Icon).
+const DEVICE_CARD_ID: &str = "device-card";
 
 /// How wide the column of devices is, and the gap to the page.
 const COLUMN: f32 = 206.;
@@ -865,18 +868,23 @@ impl DevicesPage {
                                                             window,
                                                             cx,
                                                         )
-                                                    }),
+                                                    })
+                                                    .flatten(),
                                             )
-                                            .children((card == Some(Card::Icon)).then(|| {
-                                                self.card(
-                                                    "icon-card",
-                                                    ICON_CARD,
-                                                    self.title_row_bounds.get(),
-                                                    self.icons(detail, cx),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
+                                            .children(
+                                                (card == Some(Card::Icon))
+                                                    .then(|| {
+                                                        self.card(
+                                                            "icon-card",
+                                                            ICON_CARD,
+                                                            self.title_row_bounds.get(),
+                                                            self.icons(detail, cx),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .flatten(),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -908,17 +916,24 @@ impl DevicesPage {
                                                     ),
                                             )
                                             .child(about)
-                                            .children((card == Some(Card::About)).then(|| {
-                                                let host = devices.host_name(device);
-                                                self.card(
-                                                    "about-card",
-                                                    ABOUT_CARD,
-                                                    self.about_row_bounds.get(),
-                                                    facts(&words::about(detail, host.as_deref())),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
+                                            .children(
+                                                (card == Some(Card::About))
+                                                    .then(|| {
+                                                        let host = devices.host_name(device);
+                                                        self.card(
+                                                            "about-card",
+                                                            ABOUT_CARD,
+                                                            self.about_row_bounds.get(),
+                                                            facts(&words::about(
+                                                                detail,
+                                                                host.as_deref(),
+                                                            )),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .flatten(),
+                                            ),
                                     ),
                             ),
                     )
@@ -992,14 +1007,14 @@ impl DevicesPage {
 
     fn close_card_in(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_card();
-        OverlayHost::close("device-card", restore_focus, window, cx);
+        OverlayHost::close(DEVICE_CARD_ID, restore_focus, window, cx);
         cx.notify();
     }
 
     fn register_card_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         OverlayHost::open(
-            "device-card",
+            DEVICE_CARD_ID,
             Some(self.card_focus.clone()),
             move |cx| {
                 let _ = this.update(cx, |page, cx| {
@@ -1012,20 +1027,26 @@ impl DevicesPage {
         );
     }
 
-    /// Opens a card of the header, or puts it away.
-    fn toggle_card(&mut self, card: Card, window: &mut Window, cx: &mut Context<Self>) {
+    /// Toggles `card` state on the active device; callers with a [`Window`]
+    /// follow up through `toggle_card` so `OverlayHost` syncs synchronously.
+    fn toggle_card_state(&mut self, card: Card, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.devices.read(cx).open_id() else {
-            return;
+            return false;
         };
         let next = (self.card != Some((id, card))).then_some((id, card));
         self.close_card();
         self.card = next;
-        if self.card.is_some() {
+        cx.notify();
+        self.card.is_some()
+    }
+
+    /// Opens a card of the header, or puts it away.
+    fn toggle_card(&mut self, card: Card, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toggle_card_state(card, cx) {
             self.register_card_overlay(window, cx);
         } else {
-            OverlayHost::close("device-card", true, window, cx);
+            OverlayHost::close(DEVICE_CARD_ID, true, window, cx);
         }
-        cx.notify();
     }
 
     /// The drawing the device chosen has, while the card of drawings is
@@ -1229,7 +1250,8 @@ impl DevicesPage {
         content: Div,
         window: &Window,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        let bounds = anchor_bounds?;
         let card = theme::card(theme::radius::CARD_LG)
             .id(name)
             .role(A11yRole::Dialog)
@@ -1252,24 +1274,21 @@ impl DevicesPage {
             .font_weight(FontWeight::NORMAL)
             .text_color(theme::ink())
             .child(content);
-        let anchor = match anchor_bounds {
-            Some(bounds) => OverlayAnchor::Bounds {
-                bounds,
-                placement: AnchorPlacement::BelowStart,
-                gap: 8.,
-            },
-            None => OverlayAnchor::Point(point(px(24.), px(120.))),
+        let anchor = OverlayAnchor::Bounds {
+            bounds,
+            placement: AnchorPlacement::BelowStart,
+            gap: 8.,
         };
         let this = cx.entity().downgrade();
-        popover(
-            "device-card",
+        Some(popover(
+            DEVICE_CARD_ID,
             anchor,
             OutsideDismiss::Block(Rc::new(move |window, cx| {
                 let _ = this.update(cx, |page, cx| page.close_card_in(false, window, cx));
             })),
             card,
             window,
-        )
+        ))
     }
 
     /// What a device's state asks for or has to say, each with what to do
@@ -1577,12 +1596,7 @@ impl DevicesPage {
                 });
             }
             ["icons"] => {
-                if let Some(id) = self.devices.read(cx).open_id() {
-                    let next = (self.card != Some((id, Card::Icon))).then_some((id, Card::Icon));
-                    self.close_card();
-                    self.card = next;
-                    cx.notify();
-                }
+                self.toggle_card_state(Card::Icon, cx);
             }
             _ => {}
         }
@@ -1959,10 +1973,10 @@ impl Render for DevicesPage {
             (Some(open), None) => self.device(model, open, &clock, content, window, cx),
             (None, None) => (div(), None),
         };
-        if self.card.is_some() && !OverlayHost::is_active("device-card", window, cx) {
+        if self.card.is_some() && !OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
             self.register_card_overlay(window, cx);
-        } else if self.card.is_none() && OverlayHost::is_active("device-card", window, cx) {
-            OverlayHost::sync_closed("device-card", window, cx);
+        } else if self.card.is_none() && OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
+            OverlayHost::close(DEVICE_CARD_ID, true, window, cx);
         }
         self.want_thumbs(net.as_ref(), cx);
 

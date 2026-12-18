@@ -545,7 +545,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
+        let scope = self
+            .lean
+            .as_ref()
+            .map(|(l, _)| l.read(cx).focus.clone())
+            .or_else(|| ritornel_ui::OverlayHost::focus_scope(window, cx));
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
             return;
@@ -4177,13 +4181,43 @@ mod scrub_isolation_tests {
         );
 
         // OverlayHost mutual exclusion and navigation cleanup in Shell:
-        // 1. Cmd+F (Find) closes an open Wall letter index.
+        // 1. Tab stays trapped inside a blocking popover, and Escape still closes it.
         shell.update(cx, |s, cx| s.go(crate::stage::Tab::Library, cx));
         let wall = shell.read_with(cx, |s, _| s.wall.clone());
         wall.update(cx, |w, cx| {
             w.seed_for_overlay_test(cx);
         });
         assert!(cx.refresh().is_ok());
+        cx.update(|window, cx| {
+            wall.update(cx, |w, cx| {
+                w.open_index(
+                    ritornel_ui::OverlayAnchor::Point(gpui::point(px(100.), px(120.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("index-panel").is_some(),
+            "letter index panel must be rendered"
+        );
+        for _ in 0..3 {
+            press(cx, "tab");
+            assert!(
+                cx.update(|window, cx| ritornel_ui::OverlayHost::owns_focus(window, cx)),
+                "Tab must stay trapped inside blocking popover focus scope"
+            );
+        }
+        press(cx, "escape");
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "Escape after Tab inside blocking popover must still close it"
+        );
+        assert!(cx.debug_bounds("index-panel").is_none());
+
+        // 2. Cmd+F (Find) closes an open Wall letter index.
         cx.update(|window, cx| {
             wall.update(cx, |w, cx| {
                 w.open_index(
@@ -4215,7 +4249,7 @@ mod scrub_isolation_tests {
         press(cx, "escape");
         assert!(cx.refresh().is_ok());
 
-        // 2. Switching tabs dismisses an open Wall letter index without leaving
+        // 3. Switching tabs dismisses an open Wall letter index without leaving
         //    stale Escape interception behind.
         cx.update(|window, cx| {
             wall.update(cx, |w, cx| {

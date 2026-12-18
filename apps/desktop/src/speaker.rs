@@ -40,6 +40,8 @@ use crate::player::Player;
 use crate::theme;
 use crate::theme::Status;
 
+/// Transient overlay ID for the Play on output picker.
+const PICKER_ID: &str = "output-picker";
 /// The widget's width, in every state.
 pub(crate) const WIDTH: f32 = 164.;
 /// Its height: two lines, the name and the slider.
@@ -298,7 +300,6 @@ pub(crate) struct Speaker {
     name_hovered: bool,
     /// Focus scope owned by the output picker while open via `OverlayHost`.
     picker_focus: gpui::FocusHandle,
-    picker_registered: bool,
     /// When the picker opened, for its moving bars.
     picker_opened: Option<Instant>,
     /// The picker's list, scrolled to the row the keys are on.
@@ -342,7 +343,6 @@ impl Speaker {
             name_bounds: Rc::default(),
             name_hovered: false,
             picker_focus: cx.focus_handle(),
-            picker_registered: false,
             picker_opened: None,
             scroll: gpui::ScrollHandle::new(),
             scrolled_to: None,
@@ -353,24 +353,20 @@ impl Speaker {
 
     fn register_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let places = self.places.downgrade();
-        let this = cx.entity().downgrade();
         OverlayHost::open(
-            "output-picker",
+            PICKER_ID,
             Some(self.picker_focus.clone()),
             move |cx| {
                 let _ = places.update(cx, |places, cx| places.close_picker(cx));
-                let _ = this.update(cx, |speaker, _| speaker.picker_registered = false);
             },
             window,
             cx,
         );
-        self.picker_registered = true;
     }
 
     fn close_picker(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_registered = false;
         self.places.update(cx, |places, cx| places.close_picker(cx));
-        OverlayHost::close("output-picker", restore_focus, window, cx);
+        OverlayHost::close(PICKER_ID, restore_focus, window, cx);
     }
 
     /// Shows `volume` at once, and sends it now or as soon as the throttle
@@ -713,11 +709,10 @@ impl Speaker {
                                 }
                             }))
                             .on_click(cx.listener(move |speaker, _, window, cx| {
-                                speaker.picker_registered = false;
                                 speaker
                                     .places
                                     .update(cx, |places, cx| places.choose(id.into(), cx));
-                                OverlayHost::close("output-picker", false, window, cx);
+                                OverlayHost::close(PICKER_ID, false, window, cx);
                             }))
                     })
                     .child(faded(div().flex_none().child(icon(
@@ -785,8 +780,7 @@ impl Speaker {
                         .update(cx, |places, cx| places.picker_key(&event.keystroke, cx));
                     if took {
                         if speaker.places.read(cx).picker.is_none() {
-                            speaker.picker_registered = false;
-                            OverlayHost::close("output-picker", true, window, cx);
+                            OverlayHost::close(PICKER_ID, true, window, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -809,25 +803,17 @@ impl Speaker {
                     .track_scroll(&self.scroll)
                     .children(rows),
             );
-        let anchor = match self.icon_bounds.get() {
-            Some(bounds) => OverlayAnchor::Bounds {
-                bounds,
-                placement: AnchorPlacement::AboveEnd,
-                gap: 8.,
-            },
-            None => {
-                let vp = window.viewport_size();
-                OverlayAnchor::Point(gpui::point(
-                    vp.width - px(PICKER + 16.),
-                    vp.height - px(crate::wall::PLAYER_BAR + 200.),
-                ))
-            }
+        let bounds = self.icon_bounds.get()?;
+        let anchor = OverlayAnchor::Bounds {
+            bounds,
+            placement: AnchorPlacement::AboveEnd,
+            gap: 8.,
         };
         let this = cx.entity().downgrade();
         let dismiss = OutsideDismiss::Block(Rc::new(move |window, cx| {
             let _ = this.update(cx, |speaker, cx| speaker.close_picker(false, window, cx));
         }));
-        Some(popover("output-picker", anchor, dismiss, card, window))
+        Some(popover(PICKER_ID, anchor, dismiss, card, window))
     }
 }
 
@@ -854,11 +840,11 @@ impl Render for Speaker {
             (false, Some(_)) => self.picker_opened = None,
             _ => {}
         }
-        if open && !self.picker_registered {
+        let active = OverlayHost::is_active(PICKER_ID, window, cx);
+        if open && !active {
             self.register_picker(window, cx);
-        } else if !open && self.picker_registered {
-            self.picker_registered = false;
-            OverlayHost::sync_closed("output-picker", window, cx);
+        } else if !open && active {
+            OverlayHost::close(PICKER_ID, true, window, cx);
         }
         let now = Instant::now();
         let still = crate::platform::reduce_motion();
@@ -1021,6 +1007,9 @@ impl Render for Speaker {
                     }),
                 )
             });
+        if name.is_none() || hover.is_none() {
+            self.name_hovered = false;
+        }
         let hover_card = (self.name_hovered && hover.is_some())
             .then(|| {
                 let (name, more) = hover?;

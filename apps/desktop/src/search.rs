@@ -20,7 +20,7 @@ use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
     RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, canvas, div, point, prelude::FluentBuilder, px,
+    Task, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
@@ -36,6 +36,8 @@ use crate::link::{Link, LinkEvent};
 use crate::theme;
 use crate::wall::TileRow;
 
+/// Transient overlay ID for the Search results dropdown.
+const SEARCH_ID: &str = "search-results";
 /// How long typing pauses before the library is asked.
 const SETTLE: Duration = Duration::from_millis(60);
 /// How many results of each kind appear in the dropdown.
@@ -180,7 +182,7 @@ impl SearchBox {
             if search.view.open {
                 search.close(window, cx);
             } else {
-                OverlayHost::close("search-results", false, window, cx);
+                OverlayHost::close(SEARCH_ID, false, window, cx);
             }
         });
         let followed = cx.subscribe_in(
@@ -245,7 +247,7 @@ impl SearchBox {
         self.return_home = false;
         let this = cx.entity().downgrade();
         OverlayHost::open(
-            "search-results",
+            SEARCH_ID,
             None,
             move |cx| {
                 let _ = this.update(cx, |search, cx| search.dismiss_from_host(cx));
@@ -255,7 +257,7 @@ impl SearchBox {
         );
     }
 
-    fn dismiss_from_host(&mut self, cx: &mut Context<Self>) {
+    fn reset_view(&mut self) {
         self.asked += 1;
         self.hovered_song = None;
         self.asking = None;
@@ -266,8 +268,12 @@ impl SearchBox {
         };
         self.dropped = None;
         self.scroll_needed = false;
-        self.return_home = true;
         self.arts.borrow_mut().clear();
+    }
+
+    fn dismiss_from_host(&mut self, cx: &mut Context<Self>) {
+        self.reset_view();
+        self.return_home = true;
         self.field.update(cx, |field, cx| field.clear_quiet(cx));
         cx.notify();
     }
@@ -463,20 +469,10 @@ impl SearchBox {
     /// it pressed, so a control that takes the keys on a press still takes
     /// them after.
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.asked += 1;
-        self.hovered_song = None;
-        self.asking = None;
-        self.pictures.cancel();
-        self.view = View {
-            settled: true,
-            ..View::default()
-        };
-        self.dropped = None;
-        self.scroll_needed = false;
+        self.reset_view();
         self.return_home = false;
-        self.arts.borrow_mut().clear();
         self.field.update(cx, |field, cx| field.clear(window, cx));
-        OverlayHost::close("search-results", false, window, cx);
+        OverlayHost::close(SEARCH_ID, false, window, cx);
         if self.focused(window, cx) {
             window.focus(&self.home, cx);
         }
@@ -652,16 +648,14 @@ impl SearchBox {
         // Where the whole card is, for a press in it not to close it.
         let card = card.child(capture_bounds(Rc::clone(&self.drop_bounds)));
         let gap = 4. + 6. * (1. - risen);
-        let anchor = match self.box_bounds.get() {
-            Some(bounds) => OverlayAnchor::Bounds {
-                bounds,
-                placement: AnchorPlacement::BelowEnd,
-                gap,
-            },
-            None => OverlayAnchor::Point(point(size.width - px(wide + 16.), px(42. + gap))),
+        let bounds = self.box_bounds.get()?;
+        let anchor = OverlayAnchor::Bounds {
+            bounds,
+            placement: AnchorPlacement::BelowEnd,
+            gap,
         };
         Some(popover(
-            "search-results",
+            SEARCH_ID,
             anchor,
             OutsideDismiss::Passthrough,
             card,
@@ -810,6 +804,8 @@ impl Render for SearchBox {
             window.focus(&self.home, cx);
         }
         let focused = self.field.read(cx).focused(window);
+        // Close on the first rendered frame after focus leaves (including in
+        // inactive windows where GPUI skips `on_blur` focus-path listeners).
         if self.view.open && !focused {
             self.close(window, cx);
         }

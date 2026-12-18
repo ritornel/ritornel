@@ -6365,7 +6365,7 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
 }
 
 #[gpui::test]
-fn keyboard_icon_card_selects_on_return_without_reopening_and_closes_on_find(
+fn keyboard_icon_card_selects_on_return_without_reopening_and_closes_on_competing_overlay(
     cx: &mut TestAppContext,
 ) {
     use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};

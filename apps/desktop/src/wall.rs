@@ -50,6 +50,8 @@ use crate::net::Net;
 use crate::theme;
 use crate::words;
 
+/// Transient overlay ID for the Wall A–Z letter jump panel.
+const WALL_INDEX_ID: &str = "wall-index";
 const FOOT: f32 = 48.;
 const LIST_GAP: f32 = 12.;
 const NAME_SIZE: f32 = 16.;
@@ -1469,7 +1471,7 @@ impl Wall {
         self.index_anchor = Some(anchor);
         let this = cx.entity().downgrade();
         ritornel_ui::OverlayHost::open(
-            "wall-index",
+            WALL_INDEX_ID,
             Some(self.index_focus.clone()),
             move |cx| {
                 let _ = this.update(cx, |wall, cx| {
@@ -1490,7 +1492,7 @@ impl Wall {
         cx: &mut Context<Self>,
     ) {
         self.index_anchor = None;
-        ritornel_ui::OverlayHost::close("wall-index", restore_focus, window, cx);
+        ritornel_ui::OverlayHost::close(WALL_INDEX_ID, restore_focus, window, cx);
         cx.notify();
     }
 
@@ -1575,7 +1577,7 @@ impl Wall {
             .children(buttons);
         let this = cx.entity().downgrade();
         ritornel_ui::popover(
-            "wall-index",
+            WALL_INDEX_ID,
             anchor,
             ritornel_ui::OutsideDismiss::Block(Rc::new(move |window, cx| {
                 let _ = this.update(cx, |wall, cx| wall.close_index_overlay(false, window, cx));
@@ -2640,9 +2642,9 @@ impl Wall {
         // empty wall keeps its controls, so that the other can be chosen.
         if let Some(blank) = self.blank(cx) {
             if self.index_anchor.take().is_some()
-                || ritornel_ui::OverlayHost::is_active("wall-index", window, cx)
+                || ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
             {
-                ritornel_ui::OverlayHost::sync_closed("wall-index", window, cx);
+                ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
             }
             let header = header - self.scroll_start();
             return div()
@@ -3110,9 +3112,9 @@ impl Wall {
             children.push(lozenge);
         }
         if self.index_anchor.is_none()
-            && ritornel_ui::OverlayHost::is_active("wall-index", window, cx)
+            && ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
         {
-            ritornel_ui::OverlayHost::sync_closed("wall-index", window, cx);
+            ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
         }
         if let Some(anchor) = self.index_anchor {
             children.push(self.index(anchor, window, cx));
