@@ -129,7 +129,7 @@ impl Player {
                 HandoffResult::Released
             }
         };
-        events.append(&mut self.events);
+        events.extend(self.take_events());
         Ok(result)
     }
 
