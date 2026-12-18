@@ -306,6 +306,114 @@ fn a_key_tells_an_absent_album_from_an_empty_one() {
     assert_eq!(source_key(1, &with(None), 0).len(), 32);
 }
 
+#[test]
+fn source_key_separates_nul_bytes_and_normalizes_unicode_to_nfc() {
+    let nul_in_album = TrackText {
+        artist: "A".to_owned(),
+        album: Some("B\0C".to_owned()),
+        title: "D".to_owned(),
+    };
+    let nul_in_title = TrackText {
+        artist: "A".to_owned(),
+        album: Some("B".to_owned()),
+        title: "C\0D".to_owned(),
+    };
+    let k1 = source_key(1, &nul_in_album, 0);
+    let k2 = source_key(1, &nul_in_title, 0);
+    assert!(k1.starts_with(b"lfm2"));
+    assert_eq!(k1.len(), 32);
+    assert_ne!(
+        k1, k2,
+        "NUL bytes inside fields must not collide across field boundaries"
+    );
+
+    let nul_in_artist = TrackText {
+        artist: "A\0".to_owned(),
+        album: None,
+        title: "B".to_owned(),
+    };
+    let nul_in_title_no_album = TrackText {
+        artist: "A".to_owned(),
+        album: None,
+        title: "\0B".to_owned(),
+    };
+    assert_ne!(
+        source_key(1, &nul_in_artist, 0),
+        source_key(1, &nul_in_title_no_album, 0)
+    );
+
+    let nfc = TrackText {
+        artist: "Caf\u{00e9}".to_owned(),
+        album: Some("R\u{00e9}sum\u{00e9}".to_owned()),
+        title: "Na\u{00ef}ve".to_owned(),
+    };
+    let nfd = TrackText {
+        artist: "Cafe\u{0301}".to_owned(),
+        album: Some("Re\u{0301}sume\u{0301}".to_owned()),
+        title: "Nai\u{0308}ve".to_owned(),
+    };
+    assert_eq!(
+        source_key(1, &nfc, 0),
+        source_key(1, &nfd, 0),
+        "NFC and NFD spellings of the same track must share one source key"
+    );
+}
+
+#[tokio::test]
+async fn sync_preserves_nul_tracks_and_deduplicates_nfc_and_nfd_spellings() {
+    let at = NOW - 600;
+    // Two distinct tracks at the exact same second whose NUL bytes would have
+    // collided under lfm1, plus two plays in one second spelled NFC and NFD.
+    let fake = FakeLastfm::start(
+        "someone",
+        vec![
+            FakeScrobble::new(at, "A", "B\0C", "D"),
+            FakeScrobble::new(at, "A", "B", "C\0D"),
+            FakeScrobble::new(
+                at + 60,
+                "Caf\u{00e9}",
+                "R\u{00e9}sum\u{00e9}",
+                "Na\u{00ef}ve",
+            ),
+            FakeScrobble::new(
+                at + 60,
+                "Cafe\u{0301}",
+                "Re\u{0301}sume\u{0301}",
+                "Nai\u{0308}ve",
+            ),
+            FakeScrobble::new(at + 120, "Bj\u{00f6}rk", "Homogenic", "J\u{00f3}ga"),
+        ],
+    );
+    let client = lastfm(&fake, 50);
+    let mut sink = Memory::default();
+    let first = client
+        .source("someone")
+        .until(NOW)
+        .sync(&mut sink, false)
+        .await
+        .unwrap();
+    assert_eq!((first.read, first.new), (5, 5));
+    assert_eq!(sink.records.len(), 5);
+
+    // Re-sync when Last.fm returns the single Björk scrobble in NFD instead of
+    // NFC: its source key matches, so nothing new is stored.
+    fake.remove_at(at + 120);
+    fake.add([FakeScrobble::new(
+        at + 120,
+        "Bjo\u{0308}rk",
+        "Homogenic",
+        "Jo\u{0301}ga",
+    )]);
+    let second = client
+        .source("someone")
+        .until(NOW)
+        .sync(&mut sink, true)
+        .await
+        .unwrap();
+    assert_eq!((second.read, second.new, second.gone), (5, 0, 0));
+    assert_eq!(sink.records.len(), 5);
+}
+
 #[tokio::test]
 async fn a_stretch_emptied_at_last_fm_is_still_read_so_what_is_gone_is_seen() {
     // Twenty recent plays, and five in 2005, years before them.

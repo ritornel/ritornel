@@ -1315,6 +1315,137 @@ mod tests {
         assert_eq!(syncs(&core).len(), 2);
     }
 
+    #[tokio::test]
+    async fn lastfm_sync_preserves_nul_tracks_and_deduplicates_nfc_nfd_on_isolated_hub() {
+        use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let at = now_s - 3600;
+        let fake = FakeLastfm::start(
+            "someone",
+            vec![
+                FakeScrobble::new(at, "A", "B\0C", "D"),
+                FakeScrobble::new(at, "A", "B", "C\0D"),
+                FakeScrobble::new(
+                    at + 60,
+                    "Caf\u{00e9}",
+                    "R\u{00e9}sum\u{00e9}",
+                    "Na\u{00ef}ve",
+                ),
+                FakeScrobble::new(at + 120, "Bjo\u{0308}rk", "Homogenic", "Jo\u{0301}ga"),
+            ],
+        );
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server_at(&clock, fake.base_url());
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xd0)).unwrap();
+        sign_in(&core);
+        set_zone(&core, &cli);
+
+        // Seed one pre-upgrade lfm1 observation in NFC for the at + 120 Björk
+        // scrobble that FakeLastfm will return in NFD.
+        let mut legacy_key = Vec::with_capacity(32);
+        legacy_key.extend_from_slice(b"lfm1");
+        legacy_key.extend_from_slice(&(at + 120).to_be_bytes());
+        legacy_key.extend_from_slice(&[0x55; 16]);
+        legacy_key.extend_from_slice(&0u32.to_be_bytes());
+        core.with_library(|server, library| {
+            let account = server.service_session(SERVICE).unwrap().unwrap().account;
+            let at_ms = i64::try_from((at + 120) * 1000).unwrap();
+            let batch = ritornel_source::Batch {
+                records: vec![ritornel_source::ImportRecord {
+                    source_key: legacy_key,
+                    played_at_ms: at_ms,
+                    track: ritornel_source::TrackText {
+                        artist: "Bj\u{00f6}rk".to_owned(),
+                        album: Some("Homogenic".to_owned()),
+                        title: "J\u{00f3}ga".to_owned(),
+                    },
+                    ids: ritornel_source::Identifiers::default(),
+                    payload_json: "{}".to_owned(),
+                }],
+                span: ritornel_source::Span {
+                    from_ms: at_ms - 60_000,
+                    to_ms: at_ms + 60_000,
+                },
+                cursor: "{}".to_owned(),
+            };
+            library
+                .history()
+                .ingest(ritornel_engine::Observations::Imports {
+                    account,
+                    batch: &batch,
+                    full: false,
+                })
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            call(&core, &cli, "lastfm.status", json!({})).unwrap()["imported"],
+            1
+        );
+
+        let run_sync_once = |byte: u8, full: bool| {
+            let mut params = key(byte);
+            params["full"] = json!(full);
+            call(&core, &cli, "lastfm.sync", params).unwrap();
+            core.with_stores(|stores| {
+                stores
+                    .server()
+                    .claim_job(ritornel_contract::Id::from_bytes([0xb1; 16]))
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        };
+
+        // First sync imports the two distinct NUL-bearing tracks and the NFC
+        // Café scrobble while matching the existing lfm1 Björk row (1 -> 4).
+        let first = run_sync_once(0xd1, false);
+        let first_id = first.public_id;
+        crate::lastfm::run_sync(&core, first, &Arc::default()).await;
+        let status1 = call(&core, &cli, "lastfm.status", json!({})).unwrap();
+        assert_eq!(status1["imported"], 4);
+        let job1 = core
+            .with_stores(|stores| stores.server().job(first_id).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(job1.state, JobState::Succeeded);
+        let summary1: serde_json::Value =
+            serde_json::from_str(job1.checkpoint_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (summary1["new"].as_u64(), summary1["gone"].as_u64()),
+            (Some(3), Some(0))
+        );
+
+        // Replace the NFC Café scrobble on FakeLastfm with its NFD equivalent
+        // and run a full sync on the same hub: counts stay 4 with 0 new and 0 gone.
+        fake.remove_at(at + 60);
+        fake.add([FakeScrobble::new(
+            at + 60,
+            "Cafe\u{0301}",
+            "Re\u{0301}sume\u{0301}",
+            "Nai\u{0308}ve",
+        )]);
+        let second = run_sync_once(0xd2, true);
+        let second_id = second.public_id;
+        crate::lastfm::run_sync(&core, second, &Arc::default()).await;
+        let status2 = call(&core, &cli, "lastfm.status", json!({})).unwrap();
+        assert_eq!(status2["imported"], 4);
+        let job2 = core
+            .with_stores(|stores| stores.server().job(second_id).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(job2.state, JobState::Succeeded);
+        let summary2: serde_json::Value =
+            serde_json::from_str(job2.checkpoint_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (summary2["new"].as_u64(), summary2["gone"].as_u64()),
+            (Some(0), Some(0))
+        );
+        assert!(fake.scrobbled().is_empty());
+    }
+
     /// A session of `kind`'s own, holding every permission.
     fn caller(core: &Core, byte: u8, kind: SubjectKind) -> (Arc<Session>, Who) {
         let session = ritornel_contract::Id::from_bytes([byte; 16]);

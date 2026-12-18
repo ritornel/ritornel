@@ -2956,3 +2956,368 @@ fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
         0
     );
 }
+
+fn lfm_key(prefix: &[u8; 4], at_ms: i64, tag: u8, ordinal: u32) -> Vec<u8> {
+    let secs = u64::try_from(at_ms / 1000).unwrap();
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(&secs.to_be_bytes());
+    key.extend_from_slice(&[tag; 16]);
+    key.extend_from_slice(&ordinal.to_be_bytes());
+    key
+}
+
+fn lfm_record(
+    key: Vec<u8>,
+    at_ms: i64,
+    artist: &str,
+    album: Option<&str>,
+    title: &str,
+) -> ImportRecord {
+    ImportRecord {
+        source_key: key,
+        played_at_ms: at_ms,
+        track: TrackText {
+            artist: artist.to_owned(),
+            album: album.map(str::to_owned),
+            title: title.to_owned(),
+        },
+        ids: Identifiers::default(),
+        payload_json: format!(r#"{{"artist":"{artist}","name":"{title}"}}"#),
+    }
+}
+
+#[test]
+fn lfm2_matches_existing_lfm1_across_unicode_normalization_without_writes() {
+    let rig = rig();
+    let t1 = T0 - 3 * HOUR;
+    let t2 = T0 - 2 * HOUR;
+    let t3 = T0 - HOUR;
+    // Seed pre-upgrade lfm1 observations: ASCII, NFC, and NFD.
+    let old = batch(
+        vec![
+            lfm_record(
+                lfm_key(b"lfm1", t1, 1, 0),
+                t1,
+                "Moss Arcade",
+                Some("Tin Weather"),
+                "Paper Kites",
+            ),
+            lfm_record(
+                lfm_key(b"lfm1", t2, 2, 0),
+                t2,
+                "Caf\u{00e9}",
+                Some("R\u{00e9}sum\u{00e9}"),
+                "Na\u{00ef}ve",
+            ),
+            lfm_record(
+                lfm_key(b"lfm1", t3, 3, 0),
+                t3,
+                "Bjo\u{0308}rk",
+                None,
+                "Jo\u{0301}ga",
+            ),
+        ],
+        T0 - 4 * HOUR,
+        T0,
+    );
+    assert_eq!(rig.ingest(&old).new, 3);
+    let rev_before = rig.revision();
+
+    // Upgrade to lfm2, flipping NFC -> NFD on t2 and NFD -> NFC on t3.
+    let upgraded = batch(
+        vec![
+            lfm_record(
+                lfm_key(b"lfm2", t1, 11, 0),
+                t1,
+                "Moss Arcade",
+                Some("Tin Weather"),
+                "Paper Kites",
+            ),
+            lfm_record(
+                lfm_key(b"lfm2", t2, 12, 0),
+                t2,
+                "Cafe\u{0301}",
+                Some("Re\u{0301}sume\u{0301}"),
+                "Nai\u{0308}ve",
+            ),
+            lfm_record(
+                lfm_key(b"lfm2", t3, 13, 0),
+                t3,
+                "Bj\u{00f6}rk",
+                None,
+                "J\u{00f3}ga",
+            ),
+        ],
+        T0 - 4 * HOUR,
+        T0,
+    );
+    for full in [false, true] {
+        let stored = rig.read(&upgraded, full);
+        assert_eq!(
+            (stored.new, stored.gone, stored.set_aside),
+            (0, 0, 0),
+            "full={full}"
+        );
+        assert_eq!(rig.revision(), rev_before, "full={full}");
+    }
+    assert_eq!(rig.one("SELECT count(*) FROM history_observation"), "3");
+}
+
+#[test]
+fn lfm2_imports_previously_nul_collided_sibling_without_duplicating_stored_lfm1() {
+    let rig = rig();
+    let at = T0 - 2 * HOUR;
+    // Before upgrade, only one of two NUL-colliding tracks could be stored under lfm1.
+    let old = batch(
+        vec![lfm_record(
+            lfm_key(b"lfm1", at, 1, 0),
+            at,
+            "A",
+            Some("B\0C"),
+            "D",
+        )],
+        T0 - 4 * HOUR,
+        T0,
+    );
+    assert_eq!(rig.ingest(&old).new, 1);
+
+    // After upgrade, lfm2 gives both tracks distinct keys: the stored one matches
+    // its lfm1 row while the distinct sibling is imported once.
+    let upgraded = batch(
+        vec![
+            lfm_record(lfm_key(b"lfm2", at, 11, 0), at, "A", Some("B\0C"), "D"),
+            lfm_record(lfm_key(b"lfm2", at, 12, 0), at, "A", Some("B"), "C\0D"),
+        ],
+        T0 - 4 * HOUR,
+        T0,
+    );
+    let first = rig.ingest(&upgraded);
+    assert_eq!((first.new, first.gone), (1, 0));
+    assert_eq!(rig.one("SELECT count(*) FROM history_observation"), "2");
+
+    // Subsequent incremental and full syncs are completely idle.
+    let rev = rig.revision();
+    for full in [false, true] {
+        let again = rig.read(&upgraded, full);
+        assert_eq!((again.new, again.gone, again.set_aside), (0, 0, 0));
+        assert_eq!(rig.revision(), rev);
+    }
+}
+
+#[test]
+fn lfm2_handles_same_second_duplicates_relisted_manual_exclude_and_recheck_over_lfm1() {
+    // 1. Same-second duplicates: 1 lfm1 stored, 2 lfm2 returned -> imports 1, then idle.
+    {
+        let rig = rig();
+        let at = T0 - 2 * HOUR;
+        let old = batch(
+            vec![lfm_record(
+                lfm_key(b"lfm1", at, 1, 0),
+                at,
+                "Moss Arcade",
+                Some("Tin Weather"),
+                "Paper Kites",
+            )],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        assert_eq!(rig.ingest(&old).new, 1);
+
+        let two = batch(
+            vec![
+                lfm_record(
+                    lfm_key(b"lfm2", at, 11, 0),
+                    at,
+                    "Moss Arcade",
+                    Some("Tin Weather"),
+                    "Paper Kites",
+                ),
+                lfm_record(
+                    lfm_key(b"lfm2", at, 11, 1),
+                    at,
+                    "Moss Arcade",
+                    Some("Tin Weather"),
+                    "Paper Kites",
+                ),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        let stored = rig.ingest(&two);
+        assert_eq!((stored.new, stored.gone), (1, 0));
+        assert_eq!(rig.one("SELECT count(*) FROM history_observation"), "2");
+        let again = rig.read(&two, true);
+        assert_eq!((again.new, again.gone, again.set_aside), (0, 0, 0));
+    }
+
+    // 2. Full-sync recheck sets aside a pre-upgrade shifted-read lfm1 duplicate
+    // even under NFC/NFD shift, and revokes the exclusion if both are listed again.
+    {
+        let rig = rig();
+        let at = T0 - 2 * HOUR;
+        let shifted = batch(
+            vec![
+                lfm_record(
+                    lfm_key(b"lfm1", at, 1, 0),
+                    at,
+                    "Caf\u{00e9}",
+                    None,
+                    "Na\u{00ef}ve",
+                ),
+                lfm_record(
+                    lfm_key(b"lfm1", at, 1, 1),
+                    at,
+                    "Caf\u{00e9}",
+                    None,
+                    "Na\u{00ef}ve",
+                ),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        assert_eq!(rig.ingest(&shifted).new, 2);
+
+        let fixed = batch(
+            vec![
+                lfm_record(
+                    lfm_key(b"lfm2", at, 11, 0),
+                    at,
+                    "Cafe\u{0301}",
+                    None,
+                    "Nai\u{0308}ve",
+                ),
+                lfm_record(lfm_key(b"lfm2", at, 12, 0), at, "Other", None, "Track"),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        let checked = rig.read(&fixed, true);
+        assert_eq!((checked.new, checked.set_aside), (1, 1));
+        assert_eq!(
+            rig.one("SELECT count(*) FROM play_event WHERE excluded = 0"),
+            "2"
+        );
+
+        // If Last.fm later lists both Café plays again under lfm2, full sync
+        // revokes the shifted_read exclusion instead of inserting a 3rd row.
+        let both_back = batch(
+            vec![
+                lfm_record(
+                    lfm_key(b"lfm2", at, 11, 0),
+                    at,
+                    "Cafe\u{0301}",
+                    None,
+                    "Nai\u{0308}ve",
+                ),
+                lfm_record(
+                    lfm_key(b"lfm2", at, 11, 1),
+                    at,
+                    "Cafe\u{0301}",
+                    None,
+                    "Nai\u{0308}ve",
+                ),
+                lfm_record(lfm_key(b"lfm2", at, 12, 0), at, "Other", None, "Track"),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        let revoked = rig.read(&both_back, true);
+        assert_eq!((revoked.new, revoked.set_aside), (0, 0));
+        assert_eq!(
+            rig.one("SELECT count(*) FROM history_observation WHERE kind = 'scrobble_import'"),
+            "3"
+        );
+        assert_eq!(
+            rig.one("SELECT count(*) FROM play_event WHERE excluded = 0"),
+            "3"
+        );
+    }
+
+    // 3. Album fill-in (relisted) across lfm1 -> lfm2 and NFC/NFD shift, plus
+    // manually excluded lfm1 row is not re-imported.
+    {
+        let rig = rig();
+        let t1 = T0 - 3 * HOUR;
+        let t2 = T0 - 2 * HOUR;
+        let old = batch(
+            vec![
+                lfm_record(lfm_key(b"lfm1", t1, 1, 0), t1, "Caf\u{00e9}", None, "Song"),
+                lfm_record(
+                    lfm_key(b"lfm1", t2, 2, 0),
+                    t2,
+                    "Moss Arcade",
+                    None,
+                    "Lanternfish",
+                ),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        assert_eq!(rig.ingest(&old).new, 2);
+        let t2_obs_id: i64 = rig
+            .library
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT id FROM history_observation WHERE played_at_ms = ?1",
+                    [t2],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        rig.library
+            .write(
+                WriteRequest {
+                    method: "test.exclude",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::NonCatalog,
+                    ritornel_store::InvalidationSet::STATS,
+                ),
+                move |write| {
+                    ritornel_history::test_helpers::exclude(
+                        write,
+                        &[t2_obs_id],
+                        "manual exclude",
+                        None,
+                        ritornel_domain::history::PlayRule::CURRENT,
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let next = batch(
+            vec![
+                lfm_record(
+                    lfm_key(b"lfm2", t1, 11, 0),
+                    t1,
+                    "Cafe\u{0301}",
+                    Some("Filled Album"),
+                    "Song",
+                ),
+                lfm_record(
+                    lfm_key(b"lfm2", t2, 12, 0),
+                    t2,
+                    "Moss Arcade",
+                    None,
+                    "Lanternfish",
+                ),
+            ],
+            T0 - 4 * HOUR,
+            T0,
+        );
+        let stored = rig.ingest(&next);
+        assert_eq!((stored.new, stored.gone), (0, 0));
+        assert_eq!(
+            rig.one("SELECT count(*) FROM history_observation WHERE kind = 'scrobble_import'"),
+            "2"
+        );
+        assert_eq!(
+            rig.one("SELECT count(*) FROM play_event WHERE excluded = 0"),
+            "1"
+        );
+    }
+}

@@ -20,6 +20,9 @@ scrobl.workspace = true
 # The source key of a scrobble is its time and a hash of what it names.
 # The engine already builds this version.
 sha2 = "0.11.1"
+# Source keys normalize artist, album and title to NFC before hashing so
+# NFC and NFD spellings of the same scrobble produce one key.
+unicode-normalization = "=0.1.25"
 # A scrobble's row is stored as the JSON it came as.
 serde_json = "1.0.154"
 

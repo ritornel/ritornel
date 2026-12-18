@@ -28,6 +28,7 @@ use crate::library_store::Write;
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, pack_raw};
+use unicode_normalization::UnicodeNormalization;
 
 /// The services an account can be at.
 pub const SERVICES: &[&str] = &["lastfm"];
@@ -542,13 +543,150 @@ fn stored_keys(
     Ok(found)
 }
 
+/// Length in bytes of Last.fm observation source keys (`lfm1` and `lfm2`).
+const LFM_KEY_LEN: usize = 32;
+
+fn is_lfm1_key(key: &[u8]) -> bool {
+    key.len() == LFM_KEY_LEN && key.starts_with(b"lfm1")
+}
+
+fn is_lfm2_key(key: &[u8]) -> bool {
+    key.len() == LFM_KEY_LEN && key.starts_with(b"lfm2")
+}
+
+fn nfc(text: &str) -> String {
+    text.nfc().collect()
+}
+
+type NormalizedTrack = (String, Option<String>, String);
+
+fn normalized_track(artist: &str, album: Option<&str>, title: &str) -> NormalizedTrack {
+    (nfc(artist), album.map(nfc), nfc(title))
+}
+
+/// Legacy `lfm1` observations in a batch's span matched one-for-one to
+/// incoming `lfm2` records by exact `(played_at_ms, nfc(artist), nfc(album),
+/// nfc(title))`.
+#[derive(Debug, Default)]
+struct LegacyMatched {
+    /// Incoming `lfm2` record keys already represented by stored `lfm1` rows.
+    record_keys: HashSet<Vec<u8>>,
+    /// Stored `lfm1` keys matched by incoming `lfm2` records.
+    stored_keys: HashSet<Vec<u8>>,
+}
+
+/// Matches unmatched `lfm2` records in `batch` one-for-one against existing
+/// `lfm1` observations in `batch.span` so upgrades from `lfm1` to `lfm2` never
+/// double-count existing observations, mark them gone, or mask distinct tracks
+/// that previously collided under `lfm1`'s NUL-delimited hash.
+fn match_legacy_lfm1(
+    connection: &Connection,
+    endpoint: i64,
+    batch: &Batch,
+    held: &HashSet<Vec<u8>>,
+    set_aside: &[i64],
+    revoking: &[i64],
+) -> Result<LegacyMatched, Error> {
+    let has_unmatched_lfm2 = batch
+        .records
+        .iter()
+        .any(|record| !held.contains(&record.source_key) && is_lfm2_key(&record.source_key));
+    if !has_unmatched_lfm2 {
+        return Ok(LegacyMatched::default());
+    }
+    let exact_keys: HashSet<&[u8]> = batch
+        .records
+        .iter()
+        .map(|record| record.source_key.as_slice())
+        .collect();
+    struct Candidate {
+        observation: i64,
+        key: Vec<u8>,
+        played_at_ms: i64,
+        track: NormalizedTrack,
+        set_aside_by: Option<i64>,
+    }
+    let shifted = crate::history_store::excluded_for(connection, SHIFTED_READ)?;
+    let mut statement = connection.prepare_cached(IMPORTS_IN)?;
+    let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (observation, key): (i64, Vec<u8>) = (row.get("id")?, row.get("external_key")?);
+        if !is_lfm1_key(&key)
+            || exact_keys.contains(key.as_slice())
+            || set_aside.contains(&observation)
+        {
+            continue;
+        }
+        let record: ScrobbleRecord = record_of(row, 2)?;
+        candidates.push(Candidate {
+            observation,
+            key,
+            played_at_ms: record.played_at_ms,
+            track: normalized_track(&record.artist, record.album.as_deref(), &record.title),
+            set_aside_by: set_aside_by(connection, observation, &shifted)?,
+        });
+    }
+    drop(rows);
+    if candidates.is_empty() {
+        return Ok(LegacyMatched::default());
+    }
+    // Oldest stored observation first for deterministic one-for-one matching.
+    candidates.sort_unstable_by_key(|candidate| candidate.observation);
+    let active = if candidates.iter().any(|c| c.set_aside_by.is_some()) {
+        ritornel_domain::history::active_corrections(&crate::history_store::corrections(
+            connection,
+        )?)
+    } else {
+        Default::default()
+    };
+    let mut by_track: HashMap<(i64, NormalizedTrack), Vec<Vec<u8>>> = HashMap::new();
+    for candidate in candidates {
+        let excluded_shifted = candidate.set_aside_by.is_some_and(|correction| {
+            !revoking.contains(&correction)
+                && active.contains(&ObservationKey::from_raw(correction))
+        });
+        if !excluded_shifted {
+            by_track
+                .entry((candidate.played_at_ms, candidate.track))
+                .or_default()
+                .push(candidate.key);
+        }
+    }
+    let mut found = LegacyMatched::default();
+    for record in &batch.records {
+        if held.contains(&record.source_key) || !is_lfm2_key(&record.source_key) {
+            continue;
+        }
+        let track = normalized_track(
+            &record.track.artist,
+            record.track.album.as_deref(),
+            &record.track.title,
+        );
+        if let Some(left) = by_track.get_mut(&(record.played_at_ms, track))
+            && !left.is_empty()
+        {
+            let matched_key = left.remove(0);
+            found.stored_keys.insert(matched_key);
+            found.record_keys.insert(record.source_key.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// How many imports the endpoint holds in the batch's span that the batch
 /// does not have.
-fn gone(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<u64, Error> {
+fn gone(
+    connection: &Connection,
+    endpoint: i64,
+    batch: &Batch,
+    legacy_stored_keys: &HashSet<Vec<u8>>,
+) -> Result<u64, Error> {
     let keys: HashSet<&[u8]> = batch
         .records
         .iter()
         .map(|record| record.source_key.as_slice())
+        .chain(legacy_stored_keys.iter().map(Vec::as_slice))
         .collect();
     let mut statement = connection.prepare_cached(
         "SELECT external_key FROM history_observation
@@ -619,6 +757,7 @@ fn relisted(
     endpoint: i64,
     batch: &Batch,
     held: &HashSet<Vec<u8>>,
+    legacy_stored_keys: &HashSet<Vec<u8>>,
     set_aside: &[i64],
 ) -> Result<Relisted, Error> {
     type Named = (i64, String, String);
@@ -626,6 +765,7 @@ fn relisted(
         .records
         .iter()
         .map(|record| record.source_key.as_slice())
+        .chain(legacy_stored_keys.iter().map(Vec::as_slice))
         .collect();
     struct Unlisted {
         named: Named,
@@ -637,14 +777,14 @@ fn relisted(
     let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
     let mut unlisted = Vec::new();
     while let Some(row) = rows.next()? {
-        let (observation, key): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+        let (observation, key): (i64, Vec<u8>) = (row.get("id")?, row.get("external_key")?);
         if !keys.contains(key.as_slice()) && !set_aside.contains(&observation) {
             let record: ScrobbleRecord = record_of(row, 2)?;
             unlisted.push((
                 observation,
                 Unlisted {
-                    named: (record.played_at_ms, record.artist, record.title),
-                    album: record.album,
+                    named: (record.played_at_ms, nfc(&record.artist), nfc(&record.title)),
+                    album: record.album.as_deref().map(nfc),
                     set_aside_by: set_aside_by(connection, observation, &shifted)?,
                 },
             ));
@@ -682,15 +822,16 @@ fn relisted(
         }
         let named = (
             record.played_at_ms,
-            record.track.artist.clone(),
-            record.track.title.clone(),
+            nfc(&record.track.artist),
+            nfc(&record.track.title),
         );
+        let record_album = record.track.album.as_deref().map(nfc);
         // The same names and album under a new key is another scrobble of
         // that second, as its place among them says.
         let Some(left) = by_name.get_mut(&named) else {
             continue;
         };
-        if let Some(at) = left.iter().position(|album| *album != record.track.album) {
+        if let Some(at) = left.iter().position(|album| *album != record_album) {
             left.swap_remove(at);
             found.keys.insert(record.source_key.clone());
             found.replaced += 1;
@@ -743,30 +884,35 @@ fn recheck(
     endpoint: i64,
     batch: &Batch,
 ) -> Result<Recheck, Error> {
-    type Track = (String, Option<String>, String);
+    type Track = NormalizedTrack;
     let keys: HashSet<&[u8]> = batch
         .records
         .iter()
         .map(|record| record.source_key.as_slice())
         .collect();
     // Each second's scrobbles, as the source lists them and as the
-    // library holds them, by track.
+    // library holds them, by NFC-normalized track.
     let mut listed: HashMap<i64, HashMap<Track, usize>> = HashMap::new();
+    let mut lfm2_listed: HashMap<(i64, Track), usize> = HashMap::new();
     for record in &batch.records {
-        let track = &record.track;
+        let track = normalized_track(
+            &record.track.artist,
+            record.track.album.as_deref(),
+            &record.track.title,
+        );
         *listed
             .entry(record.played_at_ms)
             .or_default()
-            .entry((
-                track.artist.clone(),
-                track.album.clone(),
-                track.title.clone(),
-            ))
+            .entry(track.clone())
             .or_default() += 1;
+        if is_lfm2_key(&record.source_key) {
+            *lfm2_listed.entry((record.played_at_ms, track)).or_default() += 1;
+        }
     }
     struct Held {
         observation: i64,
         rev: i64,
+        is_lfm1: bool,
         listed: bool,
         track: Track,
         excluded: bool,
@@ -801,15 +947,24 @@ fn recheck(
     )?;
     let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
     let mut held: BTreeMap<i64, Vec<Held>> = BTreeMap::new();
+    let mut exact_lfm2_matched: HashMap<(i64, Track), usize> = HashMap::new();
     while let Some(row) = rows.next()? {
         let key: Vec<u8> = row.get(2)?;
         let record: ScrobbleRecord = record_of(row, 3)?;
         let observation = row.get(0)?;
+        let track = normalized_track(&record.artist, record.album.as_deref(), &record.title);
+        let exact = keys.contains(key.as_slice());
+        if exact && is_lfm2_key(&key) {
+            *exact_lfm2_matched
+                .entry((record.played_at_ms, track.clone()))
+                .or_default() += 1;
+        }
         held.entry(record.played_at_ms).or_default().push(Held {
             observation,
             rev: row.get(1)?,
-            listed: keys.contains(key.as_slice()),
-            track: (record.artist, record.album, record.title),
+            is_lfm1: is_lfm1_key(&key),
+            listed: exact,
+            track,
             excluded: row.get(4)?,
             takeable: row.get(5)?,
             set_aside_by: set_aside_by(connection, observation, &shifted)?,
@@ -821,6 +976,32 @@ fn recheck(
     let active = ritornel_domain::history::active_corrections(&crate::history_store::corrections(
         connection,
     )?);
+    // Match unmatched `lfm2` records in each second one-for-one against stored
+    // `lfm1` observations (active before set-aside, oldest first) so a full
+    // sync recognizes existing `lfm1` rows as listed without revoking a
+    // `shifted_read` exclusion unless the source actually lists it again.
+    for (&second, imports) in &mut held {
+        for pass_set_aside in [false, true] {
+            for import in imports.iter_mut() {
+                if import.listed || !import.is_lfm1 {
+                    continue;
+                }
+                let is_active_set_aside = import
+                    .set_aside_by
+                    .is_some_and(|c| active.contains(&ObservationKey::from_raw(c)));
+                if is_active_set_aside != pass_set_aside {
+                    continue;
+                }
+                let key = (second, import.track.clone());
+                let total_lfm2 = lfm2_listed.get(&key).copied().unwrap_or(0);
+                let used = exact_lfm2_matched.entry(key).or_default();
+                if *used < total_lfm2 {
+                    *used += 1;
+                    import.listed = true;
+                }
+            }
+        }
+    }
     let mut found = Recheck::default();
     for (second, imports) in &held {
         found.revoke.extend(
@@ -874,6 +1055,7 @@ pub(crate) fn ingest_imports(
     account: Id,
     batch: &Batch,
     set_aside: &[i64],
+    revoking: &[i64],
     rule: ritornel_domain::history::PlayRule,
 ) -> Result<u64, Error> {
     let connection = write.connection();
@@ -883,7 +1065,16 @@ pub(crate) fn ingest_imports(
         rows.endpoint,
         batch.records.iter().map(|record| &record.source_key),
     )?;
-    let relisted = relisted(connection, rows.endpoint, batch, &held, set_aside)?;
+    let legacy = match_legacy_lfm1(connection, rows.endpoint, batch, &held, set_aside, revoking)?;
+    held.extend(legacy.record_keys);
+    let relisted = relisted(
+        connection,
+        rows.endpoint,
+        batch,
+        &held,
+        &legacy.stored_keys,
+        set_aside,
+    )?;
     held.extend(relisted.keys);
     let mut observations = BTreeSet::new();
     let mut new_items = Vec::new();
@@ -1206,7 +1397,7 @@ impl crate::History<'_> {
             let batch = batch.clone();
             self.read_snapshot(move |connection| {
                 let rows = rows_of(connection, account)?;
-                let held = stored_keys(
+                let mut held = stored_keys(
                     connection,
                     rows.endpoint,
                     batch.records.iter().map(|record| &record.source_key),
@@ -1217,8 +1408,23 @@ impl crate::History<'_> {
                 } else {
                     Recheck::default()
                 };
-                let relisted =
-                    relisted(connection, rows.endpoint, &batch, &held, &found.set_aside)?;
+                let legacy = match_legacy_lfm1(
+                    connection,
+                    rows.endpoint,
+                    &batch,
+                    &held,
+                    &found.set_aside,
+                    &found.revoke,
+                )?;
+                held.extend(legacy.record_keys);
+                let relisted = relisted(
+                    connection,
+                    rows.endpoint,
+                    &batch,
+                    &held,
+                    &legacy.stored_keys,
+                    &found.set_aside,
+                )?;
                 let new = batch
                     .records
                     .iter()
@@ -1229,8 +1435,8 @@ impl crate::History<'_> {
                     .count();
                 // An import the batch lists again under another key is not
                 // gone.
-                let gone =
-                    gone(connection, rows.endpoint, &batch)?.saturating_sub(relisted.replaced);
+                let gone = gone(connection, rows.endpoint, &batch, &legacy.stored_keys)?
+                    .saturating_sub(relisted.replaced);
                 Ok((new, gone, found.set_aside.len() + found.revoke.len()))
             })?
         };
@@ -1260,7 +1466,14 @@ impl crate::History<'_> {
                 } else {
                     Recheck::default()
                 };
-                let new = ingest_imports(write, account, &batch, &found.set_aside, rule)?;
+                let new = ingest_imports(
+                    write,
+                    account,
+                    &batch,
+                    &found.set_aside,
+                    &found.revoke,
+                    rule,
+                )?;
                 crate::history_store::exclude(
                     write,
                     &found.set_aside,
