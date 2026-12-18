@@ -34,6 +34,7 @@ tempfile = "3.27.0"
 # The fake Last.fm the test of the `lastfm` commands runs the server
 # against. A dev-dependency: the program itself links nothing of Last.fm.
 ritornel-lastfm = { workspace = true, features = ["fake"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true

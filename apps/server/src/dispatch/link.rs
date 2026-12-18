@@ -1051,7 +1051,8 @@ impl Core {
             info!(hub = %uplink.hub(), "the link's token was replaced");
             // The hub has closed what the old token had open.
             uplink.reconnect(&self.open_sessions());
-            uplink.restore();
+            let restored = uplink.restore();
+            self.reconcile_sessions(&uplink, &restored);
         }
         self.link_status(stores)
     }

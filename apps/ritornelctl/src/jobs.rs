@@ -4,6 +4,7 @@
 //! docs/internals/contract.md.
 
 use std::io::Write;
+use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{JobsCancel, JobsGet, JobsList as JobsListCall};
@@ -35,6 +36,11 @@ pub(crate) fn progress<T>(
     }
 }
 
+/// How long [`wait`] goes without an update for the watched job before
+/// polling `jobs.get` as a fallback (for example, after a satellite upstream
+/// event stream drops and misses the final event).
+const RECONCILE_EVERY: Duration = Duration::from_secs(5);
+
 /// Subscribe before reading the job so even a job that has already ended is observed.
 pub(crate) async fn wait(
     client: &mut Client,
@@ -48,32 +54,42 @@ pub(crate) async fn wait(
         .await?
         .job;
     progress(&job);
+    let mut reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
     while !job.state.ended() {
-        job = match server::next_event(client).await? {
-            Some(Event::Jobs(event)) if event.job.job_id == id.into() => event.job,
+        let next = tokio::time::timeout_at(reconcile_at, server::next_event(client)).await;
+        let refreshed = match next {
+            Ok(Ok(Some(Event::Jobs(event)))) if event.job.job_id == id.into() => Some(event.job),
             // A satellite can lose its uplink while our local connection
-            // stays open. Reconcile when it reports a change in reachability.
-            Some(Event::Servers(event))
+            // stays open. Reconcile when it reports a change in reachability
+            // or restored upstream subscriptions.
+            Ok(Ok(Some(Event::Servers(event))))
                 if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
             {
-                client
-                    .call::<JobsGet>(&JobGetParams { job_id: id.into() })
-                    .await?
-                    .job
+                Some(
+                    client
+                        .call::<JobsGet>(&JobGetParams { job_id: id.into() })
+                        .await?
+                        .job,
+                )
             }
-            Some(Event::Devices(event)) => {
+            Ok(Ok(Some(Event::Devices(event)))) => {
                 device_changed(&event);
-                continue;
+                None
             }
-            Some(_) => continue,
-            None => {
+            Ok(Ok(Some(_))) => None,
+            Ok(Ok(None)) | Err(_) => Some(
                 client
                     .call::<JobsGet>(&JobGetParams { job_id: id.into() })
                     .await?
-                    .job
-            }
+                    .job,
+            ),
+            Ok(Err(error)) => return Err(error),
         };
-        progress(&job);
+        if let Some(updated) = refreshed {
+            job = updated;
+            progress(&job);
+            reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
+        }
     }
     Ok(job)
 }
@@ -326,6 +342,73 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(result.unwrap(), job());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_reconciles_completion_with_no_events() {
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                Frame::Snapshot(JobState::Succeeded),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_events_do_not_starve_timeout_reconcile() {
+        let id = job().job_id;
+        let unrelated = Job {
+            job_id: Id::from_bytes([42; 16]).into(),
+            ..job()
+        };
+        let (outgoing, mut requests) = mpsc::channel::<String>(4);
+        let (replies, incoming) = mpsc::channel(4);
+        let mut client = Client::over_memory(outgoing, incoming);
+        let serve = async move {
+            let mut answer = async |method: &str, params: Value, result: Value| {
+                let call: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+                assert_eq!(call["method"], method);
+                assert_eq!(call["params"], params);
+                let reply = json!({"jsonrpc": "2.0", "id": call["id"], "result": result});
+                replies.send(reply.to_string()).await.unwrap();
+            };
+            let topics = json!({"topics": ["jobs", "servers"]});
+            answer("events.subscribe", topics.clone(), topics).await;
+            let running =
+                json!({"job": Job { state: JobState::Running, ..job() }, "failedItems": []});
+            answer("jobs.get", json!({"jobId": JobId::from(id)}), running).await;
+            // Stream unrelated job events faster than `RECONCILE_EVERY` under the
+            // paused clock; the deadline must still fire and poll `jobs.get`.
+            for _ in 0..3 {
+                // sleep: advances the paused tokio clock to emit events inside `RECONCILE_EVERY`.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"topic": "jobs", "job": unrelated},
+                });
+                if replies.send(frame.to_string()).await.is_err() {
+                    break;
+                }
+            }
+            let done = json!({"job": job(), "failedItems": []});
+            answer("jobs.get", json!({"jobId": JobId::from(id)}), done).await;
+        };
+        let mut states = Vec::new();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                wait(&mut client, id.into(), |j| states.push(j.state), |_| {}),
+                serve
+            )
+        })
+        .await
+        .expect("unrelated events must not starve job reconciliation");
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
     }
 
     #[test]
