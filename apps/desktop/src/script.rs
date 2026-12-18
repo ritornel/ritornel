@@ -21,8 +21,9 @@
 //!   `album next <n>` (its +) or `album rate <n> <stars>`: on the album page open
 //! - `point <across> <down>`: hold the pointer over History's picture there,
 //!   as shares of the window; `hold <n>`: open History's nth year from the end;
-//!   `history <year>|life|all|jump|leave`: open a year, return to lifetime,
-//!   toggle the year-jump popover, or clear river hover
+//!   `history <date>|life|all|jump|jump-month|jump-day|session <n>|expand-all|leave`:
+//!   open a year/month/day, return to lifetime, control the date-jump popover or Day sessions,
+//!   or clear river hover
 //! - `size <w>x<h>`: resize the window
 //! - `menu <index>`: open that tile's context menu; `dismiss` puts it away;
 //!   `do <index> <item>`: what an item of it does, as `do 3 Play Next`

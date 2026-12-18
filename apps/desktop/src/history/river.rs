@@ -64,7 +64,15 @@ pub(crate) struct RiverHover {
     pub month: Option<usize>,
 }
 
-type OnPick = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
+/// What the user clicked on the river or its axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RiverPick {
+    pub year_idx: usize,
+    /// Calendar month `0..12` when clicking inside an opened year.
+    pub month: Option<usize>,
+}
+
+type OnPick = Rc<dyn Fn(&RiverPick, &mut Window, &mut App)>;
 type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
 
 /// Builds a [`River`] element for `calendar` with `waters` palette.
@@ -146,7 +154,10 @@ impl River {
         self
     }
 
-    pub(crate) fn on_pick(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+    pub(crate) fn on_pick(
+        mut self,
+        f: impl Fn(&RiverPick, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_pick = Some(Rc::new(f));
         self
     }
@@ -313,8 +324,16 @@ impl River {
                     .aria_label(year.to_string())
                     .aria_selected(light > 0.5)
                     .when_some(on_pick, |el, on_pick| {
-                        el.cursor_pointer()
-                            .on_click(move |_, window, cx| on_pick(&at, window, cx))
+                        el.cursor_pointer().on_click(move |_, window, cx| {
+                            on_pick(
+                                &RiverPick {
+                                    year_idx: at,
+                                    month: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
                     })
                     .child(
                         div()
@@ -740,15 +759,28 @@ impl Element for River {
 
         if let Some(on_pick) = self.on_pick.clone() {
             window.set_cursor_style(CursorStyle::PointingHand, &laid.hitbox);
-            let (hitbox, spread) = (laid.hitbox.clone(), laid.spread);
+            let (hitbox, axis_hitbox, spread) =
+                (laid.hitbox.clone(), laid.axis_hitbox.clone(), laid.spread);
+            let open_col = (self.open > 0.85).then_some(self.column.round() as usize);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
-                    && hitbox.is_hovered(window)
+                    && (hitbox.is_hovered(window)
+                        || (open_col.is_some() && axis_hitbox.is_hovered(window)))
                 {
-                    let x = f32::from(event.position.x - hitbox.bounds.left());
+                    let x = f32::from(event.position.x - axis_hitbox.bounds.left());
                     let col = spread.column_at(x);
-                    on_pick(&col, window, cx);
+                    let month = open_col
+                        .filter(|&open| open == col)
+                        .and_then(|open| spread.step_in_column(open, x));
+                    on_pick(
+                        &RiverPick {
+                            year_idx: col,
+                            month,
+                        },
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                 }
             });

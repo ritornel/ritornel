@@ -1,4 +1,6 @@
-//! Quick year-jump popover and river hover readout for History.
+//! Quick date-jump popover (Year / Month / Day) and river hover readout for History.
+
+use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -6,11 +8,22 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::flow::{CalendarStream, FULL_MONTHS, Shape, Stage, Waters, lerp};
+use super::flow::{CalendarStream, FULL_MONTHS, SHORT_MONTHS, Shape, Stage, Waters, lerp};
 use super::river::RiverHover;
+use super::route::{HistoryPeriod, days_in_month, full_month, weekday_index};
 use super::{HistoryPage, ViewFrame};
+use crate::icons::icon;
 use crate::theme;
 use crate::words::{plural, thousands};
+
+/// Which granularity the quick date-jump popover is currently browsing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum JumpMode {
+    #[default]
+    Year,
+    Month,
+    Day,
+}
 
 /// Floating readout pill anchored above the hovered year or month on the river.
 pub(super) fn hover_readout(
@@ -99,51 +112,66 @@ pub(super) fn hover_readout(
     )
 }
 
-/// State for rendering the year-jump popover grid and keeping the active row visible.
+/// State for rendering the quick date-jump popover.
 pub(super) struct JumpState<'a> {
-    pub selected_year: Option<i32>,
+    pub current: HistoryPeriod,
+    pub v20: bool,
+    pub mode: JumpMode,
+    pub browse_year: i32,
+    pub browse_month: u8,
+    pub day_counts: Option<&'a HashMap<u8, u64>>,
+    pub day_loading: bool,
     pub query: &'a str,
-    pub matched: Option<i32>,
+    pub matched: Option<HistoryPeriod>,
     pub scroll: &'a gpui::ScrollHandle,
     pub scroll_target: Option<i32>,
+    pub anchor_left: bool,
+    pub anchor_top: f32,
 }
 
-/// Compact multi-column popover to jump straight to any year in the history.
-pub(super) fn year_jump_popover(
+/// Compact popover to jump straight to any year, month, or day in the history.
+pub(super) fn date_jump_popover(
     cal: &CalendarStream,
     state: JumpState<'_>,
     waters: &Waters,
-    view: ViewFrame,
+    width: f32,
+    viewport: f32,
+    gutter: f32,
     cx: &mut Context<HistoryPage>,
 ) -> AnyElement {
     let JumpState {
-        selected_year,
+        current,
+        v20,
+        mode,
+        browse_year,
+        browse_month,
+        day_counts,
+        day_loading,
         query,
         matched,
         scroll,
         scroll_target,
+        anchor_left,
+        anchor_top,
     } = state;
-    let card_w = 320f32.min((view.width - 2. * view.gutter).max(220.));
-    let top_y = if selected_year.is_some() {
-        (view.pose.title - 6.).max(50.)
+    let effective_mode = if v20 { mode } else { JumpMode::Year };
+    let card_w = 336f32.min((width - 2. * gutter).max(240.));
+    let top_y = anchor_top.clamp(50., (viewport - 220.).max(50.));
+    let card_left = if anchor_left {
+        gutter
     } else {
-        (view.pose.title - 10.).max(50.)
+        (width - gutter - card_w).max(gutter)
     };
-    let card_left = if selected_year.is_some() {
-        view.gutter
-    } else {
-        (view.width - view.gutter - card_w).max(view.gutter)
-    };
-    let chrome_h = if selected_year.is_some() { 112. } else { 70. };
-    let grid_max_h = (view.viewport - top_y - chrome_h - 16.).max(88.);
-    let years: Vec<i32> = (cal.first_year..=cal.last_year).rev().collect();
-    let cols = if card_w >= 296. { 4 } else { 3 };
-    if let Some(target) = scroll_target
-        && target >= cal.first_year
-        && target <= cal.last_year
-    {
-        scroll.scroll_to_item(((cal.last_year - target) as usize) / cols);
-    }
+    let has_all_btn = !current.is_lifetime();
+    let chrome_h = 72.
+        + if v20 { 36. } else { 0. }
+        + if has_all_btn { 40. } else { 0. }
+        + if matched.is_some() && !query.is_empty() {
+            40.
+        } else {
+            0.
+        };
+    let grid_max_h = (viewport - top_y - chrome_h - 16.).max(88.);
     let lit_bg = Rgba {
         a: if theme::dark() { 0.18 } else { 0.13 },
         ..waters.lit
@@ -152,6 +180,235 @@ pub(super) fn year_jump_popover(
         a: if theme::dark() { 0.04 } else { 0.035 },
         ..theme::ink()
     };
+
+    let mode_strip = v20.then(|| {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::SM))
+            .p(px(3.))
+            .rounded(px(theme::radius::SM))
+            .bg(cell_rest)
+            .border_1()
+            .border_color(theme::line());
+        for (m, label, id) in [
+            (JumpMode::Year, "Year", "jump-mode-year"),
+            (JumpMode::Month, "Month", "jump-mode-month"),
+            (JumpMode::Day, "Day", "jump-mode-day"),
+        ] {
+            let active = effective_mode == m;
+            bar = bar.child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .flex_1()
+                    .h(px(26.))
+                    .rounded(px(theme::radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(lit_bg))
+                    .when(!active, |el| el.hover(theme::hovered_on_fill))
+                    .on_click(cx.listener(move |page, _, _, cx| page.set_jump_mode(m, cx)))
+                    .child(
+                        div()
+                            .text_size(px(theme::text::LABEL))
+                            .font_weight(if active {
+                                theme::text::WEIGHT_SEMIBOLD
+                            } else {
+                                theme::text::WEIGHT_MEDIUM
+                            })
+                            .text_color(if active { waters.lit } else { theme::dim() })
+                            .child(label),
+                    ),
+            );
+        }
+        bar
+    });
+
+    let matched_banner = (!query.is_empty())
+        .then_some(matched)
+        .flatten()
+        .map(|period| {
+            let label = format!("Open {}", period.short_label());
+            div()
+                .id("jump-matched-period")
+                .debug_selector(|| "jump-matched-period".into())
+                .h(px(theme::control::REGULAR))
+                .px(px(theme::space::LG))
+                .rounded(px(theme::radius::SM))
+                .bg(lit_bg)
+                .border_1()
+                .border_color(waters.lit)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |page, _, _, cx| page.choose_period(period, cx)))
+                .child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                        .text_color(waters.lit)
+                        .child(label),
+                )
+                .child(div().text_size(px(11.5)).text_color(waters.lit).child("↵"))
+        });
+
+    let pal = GridPalette {
+        lit_bg,
+        cell_rest,
+        waters,
+    };
+    let body: AnyElement = match effective_mode {
+        JumpMode::Year => render_year_grid(
+            cal,
+            (current, matched),
+            (scroll, scroll_target),
+            (card_w, grid_max_h),
+            &pal,
+            cx,
+        ),
+        JumpMode::Month => render_month_grid(cal, current, browse_year, &pal, cx),
+        JumpMode::Day => render_day_grid(
+            cal,
+            current,
+            (browse_year, browse_month),
+            day_counts,
+            day_loading,
+            &pal,
+            cx,
+        ),
+    };
+
+    let heading_label = if !query.is_empty() {
+        format!("Date: {query}")
+    } else if v20 {
+        "Jump to date".to_owned()
+    } else {
+        "Jump to year".to_owned()
+    };
+
+    let card = theme::card(theme::radius::CARD)
+        .id("year-jump-popover")
+        .role(gpui::Role::Dialog)
+        .aria_label(if v20 { "Jump to date" } else { "Jump to year" })
+        .debug_selector(|| "year-jump-popover".into())
+        .absolute()
+        .top(px(top_y))
+        .left(px(card_left))
+        .w(px(card_w))
+        .p(px(theme::space::LG))
+        .occlude()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::MD))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(theme::text::LABEL))
+                        .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                        .text_color(theme::dim())
+                        .child(heading_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme::faint())
+                        .font_features(crate::bar::tabular())
+                        .child(format!("{}–{}", cal.first_year, cal.last_year)),
+                ),
+        )
+        .children(mode_strip)
+        .children(matched_banner)
+        .when(has_all_btn, |card| {
+            card.child(
+                div()
+                    .id("jump-all-years")
+                    .h(px(theme::control::REGULAR))
+                    .px(px(theme::space::LG))
+                    .rounded(px(theme::radius::SM))
+                    .bg(cell_rest)
+                    .border_1()
+                    .border_color(theme::line())
+                    .hover(theme::hovered_on_fill)
+                    .active(theme::pressed)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.choose_period(HistoryPeriod::Lifetime, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme::text::CONTROL))
+                            .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child("All years"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text::LABEL))
+                            .text_color(theme::dim())
+                            .font_features(crate::bar::tabular())
+                            .child(plural(cal.total_plays, "play")),
+                    ),
+            )
+        })
+        .child(body);
+
+    let veil = div()
+        .id("year-jump-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|page, _, _, cx| {
+                page.close_jump(cx);
+            }),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .child(veil)
+        .child(card)
+        .into_any_element()
+}
+
+struct GridPalette<'a> {
+    lit_bg: Rgba,
+    cell_rest: Rgba,
+    waters: &'a Waters,
+}
+
+fn render_year_grid(
+    cal: &CalendarStream,
+    (current, matched): (HistoryPeriod, Option<HistoryPeriod>),
+    (scroll, scroll_target): (&gpui::ScrollHandle, Option<i32>),
+    (card_w, grid_max_h): (f32, f32),
+    pal: &GridPalette<'_>,
+    cx: &mut Context<HistoryPage>,
+) -> AnyElement {
+    let (lit_bg, cell_rest, waters) = (pal.lit_bg, pal.cell_rest, pal.waters);
+    let years: Vec<i32> = (cal.first_year..=cal.last_year).rev().collect();
+    let cols = if card_w >= 296. { 4 } else { 3 };
+    if let Some(target) = scroll_target
+        && target >= cal.first_year
+        && target <= cal.last_year
+    {
+        scroll.scroll_to_item(((cal.last_year - target) as usize) / cols);
+    }
+    let active_year = current.year();
+    let matched_year = matched.and_then(HistoryPeriod::year);
     let mut grid = div()
         .id("year-jump-grid")
         .track_scroll(scroll)
@@ -164,8 +421,8 @@ pub(super) fn year_jump_popover(
         let mut row = div().flex().gap(px(theme::space::SM));
         for &year in chunk {
             let plays = cal.year_plays(year);
-            let active = selected_year == Some(year);
-            let highlighted = matched == Some(year);
+            let active = active_year == Some(year);
+            let highlighted = matched_year == Some(year);
             let muted = plays == 0 && !active;
             row = row.child(
                 div()
@@ -192,7 +449,7 @@ pub(super) fn year_jump_popover(
                     })
                     .active(theme::pressed)
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.choose_year(Some(year), cx);
+                        page.choose_period(HistoryPeriod::Year(year), cx);
                     }))
                     .child(
                         div()
@@ -230,97 +487,279 @@ pub(super) fn year_jump_popover(
         }
         grid = grid.child(row);
     }
+    grid.into_any_element()
+}
 
-    let card = theme::card(theme::radius::CARD)
-        .id("year-jump-popover")
-        .role(gpui::Role::Dialog)
-        .aria_label("Jump to year")
-        .debug_selector(|| "year-jump-popover".into())
-        .absolute()
-        .top(px(top_y))
-        .left(px(card_left))
-        .w(px(card_w))
-        .p(px(theme::space::LG))
-        .occlude()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .flex()
-        .flex_col()
-        .gap(px(theme::space::MD))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(theme::text::LABEL))
-                        .font_weight(theme::text::WEIGHT_SEMIBOLD)
-                        .text_color(theme::dim())
-                        .child(if query.is_empty() {
-                            "Jump to year".to_owned()
-                        } else {
-                            format!("Year: {query}")
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme::faint())
-                        .font_features(crate::bar::tabular())
-                        .child(format!("{}–{}", cal.first_year, cal.last_year)),
-                ),
-        )
-        .when(selected_year.is_some(), |card| {
-            card.child(
+fn render_month_grid(
+    cal: &CalendarStream,
+    current: HistoryPeriod,
+    year: i32,
+    pal: &GridPalette<'_>,
+    cx: &mut Context<HistoryPage>,
+) -> AnyElement {
+    let (lit_bg, cell_rest, waters) = (pal.lit_bg, pal.cell_rest, pal.waters);
+    let can_prev = year > cal.first_year;
+    let can_next = year < cal.last_year;
+    let nav = stepper_row(
+        "jump-month-prev",
+        "jump-month-next",
+        year.to_string(),
+        can_prev,
+        can_next,
+        cx.listener(|page, _, _, cx| page.step_jump_year(-1, cx)),
+        cx.listener(|page, _, _, cx| page.step_jump_year(1, cx)),
+    );
+    let mut grid = div().flex().flex_col().gap(px(theme::space::SM));
+    for row_idx in 0..3 {
+        let mut row = div().flex().gap(px(theme::space::SM));
+        for col_idx in 0..4 {
+            let m0 = row_idx * 4 + col_idx;
+            let month = (m0 + 1) as u8;
+            let plays = cal.month_plays(year, m0);
+            let active = matches!(
+                current,
+                HistoryPeriod::Month(y, m) | HistoryPeriod::Day(y, m, _) if y == year && m == month
+            );
+            let enabled = plays > 0 || active;
+            row = row.child(
                 div()
-                    .id("jump-all-years")
-                    .h(px(theme::control::REGULAR))
-                    .px(px(theme::space::LG))
+                    .id(("jump-month", m0))
+                    .debug_selector(move || format!("jump-month-{year}-{month:02}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(40.))
+                    .px(px(theme::space::SM))
                     .rounded(px(theme::radius::SM))
-                    .bg(cell_rest)
-                    .border_1()
-                    .border_color(theme::line())
-                    .hover(theme::hovered_on_fill)
-                    .active(theme::pressed)
-                    .cursor_pointer()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(|page, _, _, cx| page.choose_year(None, cx)))
+                    .justify_center()
+                    .when(enabled, |el| el.cursor_pointer())
+                    .when(active, |el| {
+                        el.bg(lit_bg).border_1().border_color(waters.lit)
+                    })
+                    .when(!active && enabled, |el| {
+                        el.bg(cell_rest)
+                            .border_1()
+                            .border_color(theme::line())
+                            .hover(theme::hovered_on_fill)
+                            .active(theme::pressed)
+                    })
+                    .when(!enabled, |el| {
+                        el.border_1().border_color(theme::line()).opacity(0.45)
+                    })
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |page, _, _, cx| {
+                            page.choose_period(HistoryPeriod::Month(year, month), cx);
+                        }))
+                    })
                     .child(
                         div()
                             .text_size(px(theme::text::CONTROL))
-                            .font_weight(theme::text::WEIGHT_SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child("All years"),
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                theme::text::WEIGHT_SEMIBOLD
+                            })
+                            .text_color(if active {
+                                waters.lit
+                            } else if enabled {
+                                theme::ink()
+                            } else {
+                                theme::faint()
+                            })
+                            .child(SHORT_MONTHS.get(m0).copied().unwrap_or_default()),
                     )
                     .child(
                         div()
-                            .text_size(px(theme::text::LABEL))
-                            .text_color(theme::dim())
+                            .text_size(px(11.))
                             .font_features(crate::bar::tabular())
-                            .child(plural(cal.total_plays, "play")),
+                            .text_color(if active { waters.lit } else { theme::faint() })
+                            .child(if plays > 0 {
+                                thousands(plays)
+                            } else {
+                                "–".to_owned()
+                            }),
                     ),
-            )
-        })
-        .child(grid);
+            );
+        }
+        grid = grid.child(row);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::MD))
+        .child(nav)
+        .child(grid)
+        .into_any_element()
+}
 
-    let veil = div()
-        .id("year-jump-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(|page, _, _, cx| {
-                page.close_jump(cx);
-            }),
+fn render_day_grid(
+    cal: &CalendarStream,
+    current: HistoryPeriod,
+    (year, month): (i32, u8),
+    day_counts: Option<&HashMap<u8, u64>>,
+    day_loading: bool,
+    pal: &GridPalette<'_>,
+    cx: &mut Context<HistoryPage>,
+) -> AnyElement {
+    let (lit_bg, cell_rest, waters) = (pal.lit_bg, pal.cell_rest, pal.waters);
+    let can_prev = year > cal.first_year || month > 1;
+    let can_next = year < cal.last_year || month < 12;
+    let nav = stepper_row(
+        "jump-day-prev",
+        "jump-day-next",
+        format!("{} {year}", full_month(month)),
+        can_prev,
+        can_next,
+        cx.listener(|page, _, _, cx| page.step_jump_month(-1, cx)),
+        cx.listener(|page, _, _, cx| page.step_jump_month(1, cx)),
+    );
+    let mut dow_row = div().flex().gap(px(4.));
+    for label in ["S", "M", "T", "W", "T", "F", "S"] {
+        dow_row = dow_row.child(
+            div()
+                .flex_1()
+                .text_center()
+                .text_size(px(10.5))
+                .font_weight(theme::text::WEIGHT_MEDIUM)
+                .text_color(theme::faint())
+                .child(label),
         );
+    }
+    let first_dow = weekday_index(year, month, 1);
+    let total_days = days_in_month(year, month);
+    let peak = day_counts
+        .and_then(|map| map.values().copied().max())
+        .unwrap_or(0);
+
+    let mut weeks = div().flex().flex_col().gap(px(4.));
+    let mut day_num: u8 = 1;
+    let mut slot: usize = 0;
+    while day_num <= total_days {
+        let mut week = div().flex().gap(px(4.));
+        for col in 0..7 {
+            if (slot == 0 && col < first_dow) || day_num > total_days {
+                week = week.child(div().flex_1().h(px(30.)));
+            } else {
+                let d = day_num;
+                day_num += 1;
+                let plays = day_counts.and_then(|m| m.get(&d).copied()).unwrap_or(0);
+                let active = current == HistoryPeriod::Day(year, month, d);
+                let enabled = plays > 0 || active || day_loading;
+                let fill_alpha = if peak > 0 && plays > 0 {
+                    let frac = (plays as f32 / peak as f32).sqrt();
+                    if theme::dark() {
+                        0.08 + frac * 0.24
+                    } else {
+                        0.06 + frac * 0.20
+                    }
+                } else {
+                    0.
+                };
+                week = week.child(
+                    div()
+                        .id(("jump-day", usize::from(d)))
+                        .debug_selector(move || format!("jump-day-{year}-{month:02}-{d:02}"))
+                        .flex_1()
+                        .h(px(30.))
+                        .rounded(px(theme::radius::SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(enabled, |el| el.cursor_pointer())
+                        .when(active, |el| {
+                            el.bg(lit_bg).border_1().border_color(waters.lit)
+                        })
+                        .when(!active && plays > 0, |el| {
+                            el.bg(Rgba {
+                                a: fill_alpha,
+                                ..waters.lit
+                            })
+                            .hover(theme::hovered_on_fill)
+                            .active(theme::pressed)
+                        })
+                        .when(!active && plays == 0, |el| el.bg(cell_rest).opacity(0.45))
+                        .when(enabled, |el| {
+                            el.on_click(cx.listener(move |page, _, _, cx| {
+                                page.choose_period(HistoryPeriod::Day(year, month, d), cx);
+                            }))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(if active || plays > 0 {
+                                    theme::text::WEIGHT_SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .font_features(crate::bar::tabular())
+                                .text_color(if active {
+                                    waters.lit
+                                } else if plays > 0 {
+                                    theme::ink()
+                                } else {
+                                    theme::faint()
+                                })
+                                .child(d.to_string()),
+                        ),
+                );
+            }
+        }
+        slot += 1;
+        weeks = weeks.child(week);
+    }
 
     div()
-        .absolute()
-        .inset_0()
-        .child(veil)
-        .child(card)
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::SM))
+        .child(nav)
+        .child(dow_row)
+        .child(weeks)
         .into_any_element()
+}
+
+type ClickCb = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>;
+
+fn stepper_row(
+    prev_id: &'static str,
+    next_id: &'static str,
+    title: String,
+    can_prev: bool,
+    can_next: bool,
+    on_prev: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_next: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let nav_btn = |id: &'static str, ic_name: &'static str, enabled: bool, handler: ClickCb| {
+        div()
+            .id(id)
+            .size(px(26.))
+            .rounded(px(theme::radius::SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(theme::hovered_on_fill)
+                    .active(theme::pressed)
+                    .on_click(move |ev, w, cx| handler(ev, w, cx))
+            })
+            .when(!enabled, |el| el.opacity(0.3))
+            .child(icon(ic_name, 12., theme::ink()))
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(nav_btn(prev_id, "back", can_prev, Box::new(on_prev)))
+        .child(
+            div()
+                .text_size(px(theme::text::CONTROL))
+                .font_weight(theme::text::WEIGHT_SEMIBOLD)
+                .font_features(crate::bar::tabular())
+                .text_color(theme::ink())
+                .child(title),
+        )
+        .child(nav_btn(next_id, "forward", can_next, Box::new(on_next)))
 }

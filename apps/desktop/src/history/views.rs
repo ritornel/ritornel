@@ -14,6 +14,8 @@ use super::flow::{
     CalendarStream, CohortShare, FULL_MONTHS, MonthSummary, SHORT_MONTHS, Waters, YearSummary,
     mix_rgba,
 };
+use super::periods::{render_period_albums, render_period_artists, render_songs_section};
+use super::route::HistoryPeriod;
 use super::{HistoryEvent, HistoryPage, THUMB_PX, this_day_block};
 use crate::covers::ImageCache;
 use crate::icons::icon;
@@ -39,6 +41,7 @@ pub(super) fn render_lifetime(
 ) -> Div {
     let HistoryPage {
         read: Some(read),
+        songs_read,
         thumbs,
         hover,
         ..
@@ -212,7 +215,14 @@ pub(super) fn render_lifetime(
         album_rows = album_rows.child(lined_row(inner));
     }
 
-    let has_right = !read.albums.is_empty() || !read.remembered.is_empty();
+    let songs_block = render_songs_section(
+        songs_read,
+        HistoryPeriod::Lifetime,
+        heading_size,
+        false,
+        Some(5),
+    );
+    let has_right = !read.albums.is_empty() || songs_block.is_some() || !read.remembered.is_empty();
     let right_col = has_right.then(|| {
         let day_room = if two { right_w } else { right_w.min(680.) };
         div()
@@ -233,6 +243,7 @@ pub(super) fn render_lifetime(
                         .child(album_rows),
                 )
             })
+            .children(songs_block)
             .when(!read.remembered.is_empty(), |col| {
                 col.child(
                     div()
@@ -267,14 +278,15 @@ pub(super) fn render_lifetime(
         .child(year_table)
 }
 
-/// Renders the Year body below the opened river: Month by month and Where `<year>` came from.
+/// Renders the Year body below the opened river: Month by month, Where `<year>` came from,
+/// and (on Contract 20) the year's top artists, albums, and tracks.
 pub(super) fn render_year(
+    page: &mut HistoryPage,
     active_hover_month: Option<usize>,
     cal: &Arc<CalendarStream>,
     year: i32,
     waters: &Waters,
-    content: f32,
-    gutter: f32,
+    (content, gutter): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let months = cal.year_months(year);
@@ -291,12 +303,71 @@ pub(super) fn render_year(
 
     let (two, left_w, right_w) = split_columns(content, 0.58);
     let heading_size = if two { 23. } else { 20. };
+    let v20 = page.v20;
+
+    let rankings = if v20
+        && let HistoryPage {
+            period_read: Some(read),
+            songs_read,
+            thumbs,
+            ..
+        } = page
+        && read.period == HistoryPeriod::Year(year)
+        && !read.loading
+    {
+        let artists_col = (!read.artists.is_empty()).then(|| {
+            render_period_artists(
+                (&read.artists, read.artists_total),
+                (&read.artist_art, &read.artist_series),
+                thumbs,
+                waters,
+                (left_w, two, heading_size, 12),
+                active_hover_month,
+                cx,
+            )
+        });
+        let albums_block = (!read.albums.is_empty()).then(|| {
+            render_period_albums(
+                &read.albums,
+                read.albums_total,
+                &read.album_tiles,
+                thumbs,
+                (right_w, two, heading_size),
+                cx,
+            )
+        });
+        let songs_block = render_songs_section(
+            songs_read,
+            HistoryPeriod::Year(year),
+            heading_size,
+            false,
+            Some(5),
+        );
+        let right_col = (albums_block.is_some() || songs_block.is_some()).then(|| {
+            div()
+                .w(px(right_w))
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::XXL))
+                .children(albums_block)
+                .children(songs_block)
+        });
+        match (artists_col, right_col) {
+            (Some(left), Some(right)) => Some(two_columns(two, left, right)),
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+
     let months_col = render_month_rows(
+        year,
+        v20,
         active_hover_month,
         &months,
         waters,
-        left_w,
-        heading_size,
+        (left_w, heading_size),
         cx,
     );
     let cohorts_col = render_cohort_rows(year, &cohorts, waters, right_w, heading_size, cx);
@@ -304,10 +375,14 @@ pub(super) fn render_year(
     div()
         .px(px(gutter))
         .pt(px(theme::space::XXL))
+        .flex()
+        .flex_col()
+        .gap(px(36.))
+        .children(rankings)
         .child(two_columns(two, months_col, cohorts_col))
 }
 
-fn split_columns(content: f32, left_share: f32) -> (bool, f32, f32) {
+pub(super) fn split_columns(content: f32, left_share: f32) -> (bool, f32, f32) {
     let two = content >= TWO_COLUMNS;
     if two {
         let left_w = ((content - COLUMN_GAP) * left_share).floor();
@@ -318,7 +393,7 @@ fn split_columns(content: f32, left_share: f32) -> (bool, f32, f32) {
     }
 }
 
-fn two_columns(two: bool, left: Div, right: Div) -> Div {
+pub(super) fn two_columns(two: bool, left: Div, right: Div) -> Div {
     if two {
         div()
             .flex()
@@ -388,7 +463,7 @@ fn render_year_table(
         let inner = row_inner(("year-row", year as usize), 50., theme::space::SM, true)
             .gap(px(theme::space::XL))
             .on_click(cx.listener(move |page, _, _, cx| {
-                page.choose_year(Some(year), cx);
+                page.choose_period(HistoryPeriod::Year(year), cx);
             }))
             .child(
                 div()
@@ -456,11 +531,12 @@ fn render_year_table(
 }
 
 fn render_month_rows(
+    year: i32,
+    v20: bool,
     active_hover_month: Option<usize>,
     months: &[MonthSummary],
     waters: &Waters,
-    width: f32,
-    heading_size: f32,
+    (width, heading_size): (f32, f32),
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let peak = months.iter().map(|m| m.plays).max().unwrap_or(0);
@@ -495,14 +571,24 @@ fn render_month_rows(
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
+        let clickable = v20 && active;
+        let month_num = (month_idx + 1) as u8;
         let inner = div()
             .id(("month-row", month_idx))
+            .debug_selector(move || format!("month-row-{year}-{month_num:02}"))
             .min_h(px(48.))
             .px(px(theme::space::SM))
             .mx(px(-theme::space::SM))
             .py(px(theme::space::SM))
             .rounded(px(theme::radius::SM))
             .when(hovered, |row| row.bg(lit_bg))
+            .when(clickable, |row| {
+                row.cursor_pointer()
+                    .active(theme::pressed)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose_period(HistoryPeriod::Month(year, month_num), cx);
+                    }))
+            })
             .flex()
             .items_center()
             .gap(px(theme::space::LG))
@@ -578,7 +664,8 @@ fn render_month_rows(
                     } else {
                         "–".to_owned()
                     }),
-            );
+            )
+            .when(v20, |row| row.child(trailing_chevron(clickable)));
         rows = rows.child(lined_row(inner));
     }
     div()
@@ -610,7 +697,7 @@ fn render_cohort_rows(
         )
         .when_some(jump_target, |row, target| {
             row.on_click(cx.listener(move |page, _, _, cx| {
-                page.choose_year(Some(target), cx);
+                page.choose_period(HistoryPeriod::Year(target), cx);
             }))
         })
         .child(
@@ -685,11 +772,11 @@ fn render_cohort_rows(
 }
 
 /// Wraps a row in an unrounded hairline container so hover rounding never curls separator ends.
-fn lined_row(inner: impl IntoElement) -> Div {
+pub(super) fn lined_row(inner: impl IntoElement) -> Div {
     div().border_b_1().border_color(theme::line()).child(inner)
 }
 
-fn row_inner(
+pub(super) fn row_inner(
     id: impl Into<gpui::ElementId>,
     min_h: f32,
     pad_y: f32,
@@ -712,7 +799,7 @@ fn row_inner(
         })
 }
 
-fn play_count_column(plays: u64, size: f32, min_w: f32) -> Div {
+pub(super) fn play_count_column(plays: u64, size: f32, min_w: f32) -> Div {
     div()
         .flex_none()
         .min_w(px(min_w))
@@ -736,7 +823,7 @@ fn play_count_column(plays: u64, size: f32, min_w: f32) -> Div {
         )
 }
 
-fn trailing_chevron(clickable: bool) -> AnyElement {
+pub(super) fn trailing_chevron(clickable: bool) -> AnyElement {
     if clickable {
         icon("chevronRight", 13., theme::faint()).into_any_element()
     } else {
@@ -744,7 +831,11 @@ fn trailing_chevron(clickable: bool) -> AnyElement {
     }
 }
 
-fn section_heading(title: impl Into<SharedString>, size: f32, right: Option<String>) -> Div {
+pub(super) fn section_heading(
+    title: impl Into<SharedString>,
+    size: f32,
+    right: Option<String>,
+) -> Div {
     div()
         .flex()
         .items_baseline()
@@ -772,7 +863,7 @@ fn section_heading(title: impl Into<SharedString>, size: f32, right: Option<Stri
         })
 }
 
-fn thumb(
+pub(super) fn thumb(
     thumbs: &mut ImageCache,
     art: Option<Id>,
     size: f32,
@@ -818,7 +909,7 @@ fn thumb(
         })
 }
 
-fn mini_sparkline(
+pub(super) fn mini_sparkline(
     counts: &[u64],
     waters: &Waters,
     linked_index: Option<usize>,

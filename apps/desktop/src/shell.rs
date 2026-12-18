@@ -150,7 +150,7 @@ impl Place for Page {
             ) => visit.same_view(other) && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(visit), Self::History(other)) => visit.year == other.year,
+            (Self::History(visit), Self::History(other)) => visit.same_view(other),
             (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
@@ -950,7 +950,7 @@ impl Shell {
                 }
             }
             Page::History(visit) => {
-                visit.top = self.history.read(cx).scroll.read(cx).top();
+                *visit = self.history.read(cx).snapshot_visit(cx);
             }
             _ => {}
         }
@@ -963,8 +963,9 @@ impl Shell {
                 self.wall.update(cx, |wall, cx| wall.restore(visit, cx));
             }
             Page::History(visit) => {
+                let visit = visit.clone();
                 self.history
-                    .update(cx, |history, cx| history.restore(*visit, cx));
+                    .update(cx, |history, cx| history.restore(visit, cx));
             }
             _ => {}
         }
@@ -978,27 +979,23 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
-            HistoryEvent::SyncYear(year) => {
+            HistoryEvent::SyncPeriod(period) => {
                 if let Page::History(visit) = self.pages.current_mut() {
-                    visit.year = *year;
+                    visit.period = *period;
                 }
                 cx.notify();
             }
-            HistoryEvent::Visit { year, prev_top } => {
-                let target = HistoryVisit {
-                    year: *year,
-                    top: 0.,
-                };
+            HistoryEvent::Visit { target, prev } => {
                 if let Page::History(visit) = self.pages.current_mut() {
-                    if visit.year == target.year {
+                    if visit.same_view(target) {
                         return;
                     }
-                    visit.top = *prev_top;
+                    *visit = prev.clone();
                 }
                 self.finish_carry(cx);
                 let left = self.shown();
-                self.pages.go(Page::History(target));
-                self.moved(left, *prev_top, cx);
+                self.pages.go(Page::History(target.clone()));
+                self.moved(left, prev.top, cx);
             }
             HistoryEvent::OpenArtist(artist, name) => {
                 self.open_artist(*artist, name.clone(), window, cx);
@@ -1015,8 +1012,8 @@ impl Shell {
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let open = match (tab, self.pages.current()) {
             (Tab::Library, Page::Library { detour: false, .. })
-            | (Tab::History, Page::History(HistoryVisit { year: None, .. }))
             | (Tab::Devices, Page::Devices(_)) => true,
+            (Tab::History, Page::History(visit)) if visit.is_lifetime() => true,
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         };
@@ -1650,8 +1647,8 @@ impl Shell {
             Page::Library { .. } => format!("the {} wall", self.wall.read(cx).kind.name()),
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
-            Page::History(visit) => match visit.year {
-                Some(year) => format!("History ({year})"),
+            Page::History(visit) => match visit.period.iso_key() {
+                Some(key) => format!("History ({key})"),
                 None => "History".to_owned(),
             },
             Page::Devices(_) => "Devices".to_owned(),
@@ -4361,78 +4358,79 @@ mod scrub_isolation_tests {
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         let visit = |cx: &mut gpui::VisualTestContext| {
             shell.read_with(cx, |s, _| match s.pages.current() {
-                Page::History(v) => Some(*v),
+                Page::History(v) => Some(v.clone()),
                 _ => None,
             })
         };
-        assert_eq!(
-            visit(cx),
-            Some(HistoryVisit {
-                year: None,
-                top: 0.
-            })
-        );
+        assert_eq!(visit(cx), Some(HistoryVisit::default()));
 
         history.update(cx, |_, cx| {
             cx.emit(HistoryEvent::Visit {
-                year: Some(2017),
-                prev_top: 180.,
+                target: HistoryVisit::of_period(crate::history::HistoryPeriod::Year(2017)),
+                prev: HistoryVisit {
+                    period: crate::history::HistoryPeriod::Lifetime,
+                    top: 180.,
+                    ..HistoryVisit::default()
+                },
             });
         });
         assert_eq!(
             visit(cx),
-            Some(HistoryVisit {
-                year: Some(2017),
-                top: 0.
-            })
+            Some(HistoryVisit::of_period(
+                crate::history::HistoryPeriod::Year(2017)
+            ))
         );
 
         history.update(cx, |_, cx| {
             cx.emit(HistoryEvent::Visit {
-                year: Some(2019),
-                prev_top: 40.,
+                target: HistoryVisit::of_period(crate::history::HistoryPeriod::Month(2017, 2)),
+                prev: HistoryVisit {
+                    period: crate::history::HistoryPeriod::Year(2017),
+                    top: 40.,
+                    ..HistoryVisit::default()
+                },
             });
         });
         assert_eq!(
             visit(cx),
-            Some(HistoryVisit {
-                year: Some(2019),
-                top: 0.
-            })
+            Some(HistoryVisit::of_period(
+                crate::history::HistoryPeriod::Month(2017, 2)
+            ))
         );
 
-        // SyncYear updates the current visit in place without pushing a Back entry.
-        history.update(cx, |_, cx| cx.emit(HistoryEvent::SyncYear(None)));
-        assert_eq!(
-            visit(cx),
-            Some(HistoryVisit {
-                year: None,
-                top: 0.
-            })
-        );
+        // SyncPeriod updates the current visit in place without pushing a Back entry.
+        history.update(cx, |_, cx| {
+            cx.emit(HistoryEvent::SyncPeriod(
+                crate::history::HistoryPeriod::Lifetime,
+            ))
+        });
+        assert_eq!(visit(cx), Some(HistoryVisit::default()));
 
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
         assert_eq!(
             visit(cx),
             Some(HistoryVisit {
-                year: Some(2017),
-                top: 40.
+                period: crate::history::HistoryPeriod::Year(2017),
+                top: 40.,
+                ..HistoryVisit::default()
             })
         );
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
         assert_eq!(
             visit(cx),
             Some(HistoryVisit {
-                year: None,
-                top: 180.
+                period: crate::history::HistoryPeriod::Lifetime,
+                top: 180.,
+                ..HistoryVisit::default()
             })
         );
         shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
         assert_eq!(
             visit(cx),
             Some(HistoryVisit {
-                year: Some(2017),
-                top: 0.
+                period: crate::history::HistoryPeriod::Year(2017),
+                top: 0.,
+                ..HistoryVisit::default()
             })
         );
     }
