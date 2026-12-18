@@ -38,10 +38,13 @@ pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 /// milliseconds.
 pub const HEADER_WAIT: Duration = Duration::from_secs(10);
 
-/// How long a stop waits for requests in flight and for transports to end
-/// before it ends them itself. A program that owns the server kills it 15
-/// seconds after asking it to stop (docs/internals/server.md, "Shutdown and
-/// bounds"), and a stop spends this at most twice.
+/// How long each bounded step of a stop waits before it ends what is left
+/// (external player actors, HTTP listener drain, transport/media-target drain,
+/// and phase-2 background/local actor teardown). A stop runs up to four of
+/// these windows in sequence (20 seconds worst case, while owned-stop callers
+/// kill after 15 seconds; docs/internals/server.md, "Shutdown and bounds");
+/// calls already started and poisoned-player disposals are waited for without
+/// a bound so nothing holding a store handle outlives `close_store`.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a socket ticket works for, counted from when it was made. A

@@ -620,11 +620,12 @@ impl Server {
     /// closes its databases, which empties their logs, then removes
     /// `server.json`.
     ///
-    /// When this returns nothing of the server is running. A connection or
-    /// a transport that has not ended by itself within the stop grace is
-    /// ended, and waited for until it is gone. The one thing waited for
-    /// without a bound is a call that has started: closing the database
-    /// waits for it to finish.
+    /// When this returns nothing of the server is running. A connection,
+    /// transport, or background loop that has not ended by itself within its
+    /// phase's stop grace is ended, and waited for until it is gone; a player
+    /// actor that outlives its grace is aborted. Already-started calls and
+    /// poisoned-slot disposals are waited for without a bound so a writer
+    /// holding a store handle never outlives `close_store` and `HeldDir`.
     pub async fn stop(mut self) -> Result<(), Error> {
         // Phase 1 — Ingress: stop accepting new connections and close client
         // sessions before tearing down external renderers, keeping active
@@ -650,21 +651,24 @@ impl Server {
         self.core.wait_disposals().await;
         self.core.close_sessions();
         self.listening.stop().await;
-        // Share one remaining stop-grace budget across transports, media
-        // followers, and background loops so total grace stays at most twice
-        // `STOP_GRACE`.
+        // Bound phase-1 ingress drain (transports and media followers) to one
+        // `stop_grace` window; phase 2 gets its own fresh budget below.
         let drain_by = tokio::time::Instant::now() + self.bounds.stop_grace;
         let remaining = || drain_by.saturating_duration_since(tokio::time::Instant::now());
         self.core.end_transports(remaining()).await;
         #[cfg(feature = "media-session")]
         self.core.stop_media_target(remaining()).await;
 
-        // Phase 2 — Control & background work: join server-owned async loops,
-        // stop media controls before pausing playback so no OS key press can
-        // restart audio during teardown, finish external stops, then stop the
-        // watcher, job worker, portable sync, scrobbler, and any detached
-        // in-flight calls.
-        if !crate::transport::end_within(&mut self.background, remaining()).await {
+        // Phase 2 — Control & background work: give background loops and local
+        // player actor teardown their own fresh `stop_grace` window independent
+        // of phase 1, stop media controls before pausing playback so no OS key
+        // press can restart audio during teardown, wait for any active
+        // poisoned-slot disposals (which may hold a cloned `ServerStore` inside
+        // `drain_slot`), finish external stops, then stop the watcher, job
+        // worker, portable sync, scrobbler, and any detached in-flight calls.
+        let phase2_by = tokio::time::Instant::now() + self.bounds.stop_grace;
+        let phase2_remaining = || phase2_by.saturating_duration_since(tokio::time::Instant::now());
+        if !crate::transport::end_within(&mut self.background, phase2_remaining()).await {
             warn!("a background server task did not end in time and was aborted");
         }
         // Cancel any in-flight local audio open before joining the media-key
@@ -695,7 +699,7 @@ impl Server {
         let (run_id, local_actor) = run_blocking(move || self.playback.stop()).await?;
         drop(_local_cancel);
         if let Some(mut task) = local_actor
-            && tokio::time::timeout_at(stop_by, &mut task).await.is_err()
+            && tokio::time::timeout_at(phase2_by, &mut task).await.is_err()
         {
             warn!("the local player actor did not exit in time and was aborted");
             task.abort();
@@ -1994,6 +1998,41 @@ mod tests {
             assert!(
                 cancelled.load(Ordering::SeqCst),
                 "Server::stop must cancel the in-flight audio open before joining media keys"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stop_gives_phase2_a_fresh_grace_budget_after_phase1_exhausts_its_window() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let bounds = Bounds {
+                stop_grace: Duration::from_millis(120),
+                ..Bounds::default()
+            };
+            let mut server = start_with(&scratch, bounds).await;
+            let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<()>();
+            // Stall phase-1 transport drain until `drain_by` expires and aborts it.
+            server.core.spawn_transport_for_test(async move {
+                let _tx = aborted_tx;
+                std::future::pending::<()>().await;
+            });
+            // A phase-2 background task that finishes shortly after phase 1
+            // exhausts `drain_by` must still get a fresh `stop_grace` window
+            // rather than being aborted immediately with 0ms remaining.
+            let background_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = Arc::clone(&background_finished);
+            server.background.spawn(async move {
+                let _ = aborted_rx.await;
+                // sleep: verify phase 2 gives a fresh grace window after phase 1 exhausts drain_by.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+
+            server.stop().await.unwrap();
+            assert!(
+                background_finished.load(std::sync::atomic::Ordering::SeqCst),
+                "phase-2 background task should finish within its own fresh stop_grace window"
             );
         });
     }
