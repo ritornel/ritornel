@@ -11,7 +11,8 @@
 # for a measurement: what crossed, by how much, and why. The fix is then
 # either a real deletion elsewhere or an exact measured raise, reviewed like
 # any change to this file, with its reason recorded beside the cap. Test code
-# is unbudgeted so caps never reward deleting tests.
+# is unbudgeted so caps never reward deleting tests. The line caps currently
+# carry temporary headroom (see the note above `max_shipped_loc`).
 #
 # "Code lines" are lines holding code or part of a literal, outside test files,
 # `#[cfg(test)]` modules (inline or in their own files) and `#[cfg(test)]`
@@ -42,7 +43,12 @@
 # Artist filters, navigation and list alignment add 47 desktop lines.
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
-max_shipped_loc = 185729
+# On 17 December 2026 the owner raised `max_shipped_loc` (from 185,729 to
+# 205,000) and every per-crate `max_loc` by about 10% for a period of feature
+# building, so that feature pull requests do not each edit this file. When
+# that period ends, re-measure and set every line cap tight again; the rule
+# against shaping code to fit a cap still holds.
+max_shipped_loc = 205000
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -121,13 +127,13 @@ shipped = true
 # Artist filters, navigation and list alignment add 47 desktop lines.
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
-max_loc = 43185
+max_loc = 47550
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
 shipped = true
 # The shared controls take 1,750 lines of the desktop allowance.
-max_loc = 3050
+max_loc = 3400
 
 [crates."apps/desktop/crates/ritornel-ui-gallery"]
 shipped = false
@@ -135,27 +141,27 @@ shipped = false
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
-max_loc = 7650
+max_loc = 8450
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
-max_loc = 42150
+max_loc = 46400
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
 shipped = true
-max_loc = 2000
+max_loc = 2200
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
 shipped = true
-max_loc = 200
+max_loc = 250
 
 [crates."crates/ritornel-client"]
 baseline_loc = 1701
 shipped = true
-max_loc = 2300
+max_loc = 2550
 
 [crates."crates/ritornel-conformance-server"]
 baseline_loc = 0
@@ -164,57 +170,57 @@ shipped = false
 [crates."crates/ritornel-contract"]
 baseline_loc = 7641
 shipped = true
-max_loc = 9250
+max_loc = 10200
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
 shipped = true
-max_loc = 1900
+max_loc = 2100
 
 [crates."crates/ritornel-device-rockbox"]
 baseline_loc = 235
 shipped = true
-max_loc = 300
+max_loc = 350
 
 [crates."crates/ritornel-device-zune"]
 baseline_loc = 3437
 shipped = true
-max_loc = 3800
+max_loc = 4200
 
 [crates."crates/ritornel-domain"]
 baseline_loc = 9709
 shipped = true
-max_loc = 11050
+max_loc = 12200
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
-max_loc = 13850
+max_loc = 15250
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
-max_loc = 11150
+max_loc = 12300
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
-max_loc = 14100
+max_loc = 15550
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
 shipped = true
-max_loc = 950
+max_loc = 1050
 
 [crates."crates/ritornel-musicbrainz"]
 baseline_loc = 207
 shipped = true
-max_loc = 250
+max_loc = 300
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
 shipped = true
-max_loc = 10300
+max_loc = 11350
 
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
@@ -223,27 +229,27 @@ shipped = false
 [crates."crates/ritornel-source"]
 baseline_loc = 126
 shipped = true
-max_loc = 200
+max_loc = 250
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
 shipped = true
-max_loc = 6750
+max_loc = 7450
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0
 shipped = true
-max_loc = 100
+max_loc = 150
 
 [crates."crates/ritornel-transcode"]
 baseline_loc = 0
 shipped = true
-max_loc = 3050
+max_loc = 3400
 
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207
 shipped = true
-max_loc = 1450
+max_loc = 1600
 
 [crates."crates/ritornel-diff"]
 baseline_loc = 0
