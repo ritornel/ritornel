@@ -738,28 +738,26 @@ async fn a_song_nobody_has_played_has_no_facts(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     let ensemble = artist(&client, "Søren Dunmore Ensemble").await;
-    let records = discography(
-        &client,
-        Predicate::ByArtist {
-            artist_id: ensemble.artist_id,
-        },
-    )
-    .await
-    .tiles();
-    let page = client
-        .call::<AlbumsGet>(&AlbumGetParams {
-            album: records[0].album,
-        })
+    // Read tracks directly rather than via `albums.get`: opening an album
+    // page whose cover colour is unmeasured queues a background `image.color`
+    // write that legitimately advances `library_revision`.
+    let tracks = client
+        .call::<TracksList>(&list_params(
+            Predicate::ByArtist {
+                artist_id: ensemble.artist_id,
+            },
+            None,
+        ))
         .await
         .unwrap();
     let history = client
         .call::<HistoryRecording>(&RecordingHistoryParams {
-            track_id: page.tracks[0].track_id,
+            track_id: tracks.items[0].track_id,
         })
         .await
         .unwrap();
     assert!(history.facts.is_empty(), "{history:?}");
-    assert_eq!(history.library_revision, page.library_revision);
+    assert_eq!(history.library_revision, tracks.library_revision);
 }
 
 async fn search(client: &Client, text: &str) -> SearchResults {
