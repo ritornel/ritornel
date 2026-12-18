@@ -787,6 +787,7 @@ pub fn icon_button(
         expanded: None,
         disabled: false,
         busy: false,
+        tooltip: None,
         shortcut: None,
         tooltip_above: false,
         icon_color: None,
@@ -811,6 +812,7 @@ pub struct IconButton {
     expanded: Option<bool>,
     disabled: bool,
     busy: bool,
+    tooltip: Option<SharedString>,
     shortcut: Option<SharedString>,
     tooltip_above: bool,
     icon_color: Option<Rgba>,
@@ -894,6 +896,13 @@ impl IconButton {
     /// Whether its work is under way: replaces the icon with a working arc and blocks input.
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
+        self
+    }
+
+    /// Overrides the visible hover tooltip text while keeping the required
+    /// accessible label passed to [`icon_button`] for screen readers.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -984,7 +993,7 @@ impl IconButton {
         } else {
             None
         };
-        let tip_label = self.aria_label.clone();
+        let tip_label = self.tooltip.unwrap_or_else(|| self.aria_label.clone());
         let tip_key = self.shortcut;
         let arc_color = if is_solid { color } else { theme::working() };
         let glyph = if self.busy {
@@ -1912,6 +1921,59 @@ mod tests {
         assert!(
             (f32::from(next_tip.center().x) - f32::from(next.center().x)).abs() <= 2.,
             "warm tooltip must anchor over Next: tip={next_tip:?} next={next:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn icon_button_tooltip_override_preserves_accessible_label(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, VisualContext as _, size};
+
+        struct TipHost;
+        impl Render for TipHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p(px(20.)).child(
+                    icon_button("chip-remove", "close", "Remove Artist: Amber Quartet")
+                        .tooltip("Remove filter"),
+                )
+            }
+        }
+
+        // Verify the accessible name stays specific when `.tooltip(...)` overrides the hover text.
+        let div_el = icon_button("chip-remove", "close", "Remove Artist: Amber Quartet")
+            .tooltip("Remove filter")
+            .into_div();
+        let mut node = Default::default();
+        div_el.write_a11y_info(&mut node);
+        assert_eq!(div_el.a11y_role(), Some(A11yRole::Button));
+        assert_eq!(node.label(), Some("Remove Artist: Amber Quartet"));
+
+        // Hovering shows the shorter tooltip text rather than the long accessible name.
+        let (_host, cx) = cx.add_window_view(|_, _| TipHost);
+        cx.simulate_window_resize(cx.window_handle(), size(px(360.), px(160.)));
+        assert!(cx.refresh().is_ok());
+
+        let btn = cx
+            .debug_bounds("chip-remove")
+            .unwrap_or_else(|| unreachable!("chip-remove"));
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: btn.center(),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::none(),
+                }),
+                cx,
+            );
+        });
+        cx.background_executor.advance_clock(TOOLTIP_DELAY);
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        let short_tip = cx
+            .debug_bounds("icon-tooltip")
+            .unwrap_or_else(|| unreachable!("icon-tooltip shown"));
+        assert!(
+            f32::from(short_tip.size.width) < 120.,
+            "short tooltip override 'Remove filter' must render compactly (got {short_tip:?})"
         );
     }
 }
