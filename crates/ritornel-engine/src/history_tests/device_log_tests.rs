@@ -573,6 +573,7 @@ fn a_rotated_log_drops_a_dated_copy_even_if_the_file_has_changed() {
             &RockboxDriver::default(),
             &DeviceLogInventory {
                 changed_objects: BTreeSet::from([changed]),
+                ambiguous_paths: BTreeSet::new(),
                 run: None,
             },
         )
@@ -3102,4 +3103,59 @@ fn rockbox_log_folds_case_across_full_relative_path_and_preserves_ambiguity() {
         done2.matched, 0,
         "multiple overlapping case-folded lifetimes must stay unmatched"
     );
+
+    // When live inventory sees distinct paths sharing a folded key (e.g.,
+    // managed `Music/Maße.mp3` and unmanaged `Music/Masse.mp3`), a logged play
+    // of the unmanaged path must stay unmatched rather than crediting the
+    // managed recording.
+    let at3 = rig();
+    at3.write_file(1, 1, "Music/Ma\u{00df}e.mp3", T0 - DAY);
+    let seen = crate::sync::Seen {
+        objects: vec![
+            ritornel_device::Object {
+                key: ritornel_device::ObjectKey::Path(
+                    ritornel_device::ObjectPath::new("Music/Ma\u{00df}e.mp3").unwrap(),
+                ),
+                path: "Music/Ma\u{00df}e.mp3".to_owned(),
+                bytes: 100,
+                modified_ms: None,
+            },
+            ritornel_device::Object {
+                key: ritornel_device::ObjectKey::Path(
+                    ritornel_device::ObjectPath::new("Music/Masse.mp3").unwrap(),
+                ),
+                path: "Music/Masse.mp3".to_owned(),
+                bytes: 200,
+                modified_ms: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let ambiguous_paths = seen.ambiguous_folded_paths();
+    assert!(ambiguous_paths.contains(&ritornel_device::mounted::folded("Music/Masse.mp3")));
+    let log = line(T0 - HOUR, 240_000, "Music/Masse.mp3");
+    let done3 = at3
+        .library
+        .history()
+        .ingest_device_log(
+            &DeviceLogRead {
+                target: at3.target,
+                log: ".rockbox/playback.log",
+                bytes: log.as_bytes(),
+                host: at3.server,
+                clock: None,
+                host_zone: Some("Etc/UTC"),
+            },
+            &RockboxDriver::default(),
+            &DeviceLogInventory {
+                ambiguous_paths,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        done3.matched, 0,
+        "unmanaged file sharing a folded key with a managed file must stay unmatched"
+    );
+    assert!(at3.plays().is_empty());
 }

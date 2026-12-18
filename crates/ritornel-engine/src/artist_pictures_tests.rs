@@ -586,10 +586,10 @@ fn case_folding_collisions_require_exact_manifest_artist_name() {
             },
         )
         .unwrap();
-    // Neither directory's manifest names the artist whose folder it sits in
-    // (mirroring a case-insensitive host resolving both keys to one directory).
+    // Write an unrelated manifest to both spellings so this assertion holds on
+    // both case-sensitive (Linux) and case-insensitive (macOS/Windows) volumes.
     named_portrait(folder.path(), "by-name/Борис", Some("Somebody Else"));
-    named_portrait(folder.path(), "by-name/БОРИС", Some("Борис"));
+    named_portrait(folder.path(), "by-name/БОРИС", Some("Somebody Else"));
     let counts = import(&rig, folder.path(), 0xa4).unwrap();
     assert_eq!((counts.by_name, counts.ambiguous), (0, 2));
 
@@ -597,6 +597,114 @@ fn case_folding_collisions_require_exact_manifest_artist_name() {
     named_portrait(folder.path(), "by-name/Борис", Some("Борис"));
     let counts = import(&rig, folder.path(), 0xa5).unwrap();
     assert_eq!((counts.by_name, counts.ambiguous), (1, 1));
+    let rows = artists(&rig);
+    assert!(named(&rows, "Борис").portrait);
+    assert!(!named(&rows, "БОРИС").portrait);
+}
+
+#[test]
+fn nfd_fallback_does_not_override_explicit_nfc_removal() {
+    let (rig, folder) = rig();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE artist SET display_name = 'Caf\u{00e9}' \
+                     WHERE display_name = 'Various Artists'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Write a portrait in the NFD directory, then explicitly choose no
+    // portrait in the NFC directory. On normalization-sensitive Linux both
+    // directories coexist and the NFC removal must win; on normalization-
+    // insensitive volumes the NFC write overwrites the same directory.
+    portrait(
+        folder.path(),
+        "by-name/Cafe\u{0301}",
+        "old.jpg",
+        &jpeg(8, 8, [4, 5, 6]),
+    );
+    let nfc_dir = folder.path().join("by-name/Caf\u{00e9}");
+    std::fs::create_dir_all(&nfc_dir).unwrap();
+    std::fs::write(
+        nfc_dir.join("manifest.json"),
+        serde_json::json!({ "format": 1, "chosen": {} }).to_string(),
+    )
+    .unwrap();
+    let counts = import(&rig, folder.path(), 0xa6).unwrap();
+    assert_eq!(counts.by_name, 0);
+    assert!(!named(&artists(&rig), "Caf\u{00e9}").portrait);
+}
+
+#[test]
+fn ambiguous_collision_refresh_preserves_existing_portrait_mapping() {
+    let (rig, folder) = rig();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE artist SET display_name = 'Борис' \
+                     WHERE display_name = 'Various Artists'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Import a portrait for `"Борис"` before any colliding artist exists.
+    named_portrait(folder.path(), "by-name/Борис", None);
+    let first = import(&rig, folder.path(), 0xa7).unwrap();
+    assert_eq!(first.by_name, 1);
+    assert!(named(&artists(&rig), "Борис").portrait);
+
+    // Add `"БОРИС"` and refresh with an unverified manifest: `"Борис"` keeps
+    // its existing portrait and `"БОРИС"` receives none.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute_batch(
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (902, 'artist', X'92009200920092009200920092009200', 1);
+                     INSERT INTO artist (id, public_uuid, display_name, listed, rev)
+                     VALUES (902, X'92009200920092009200920092009200', 'БОРИС', 1, 1);
+                     INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     SELECT display_artist_credit_id, 1, 902, 'БОРИС', 1
+                     FROM release WHERE display_title = 'Night Drives';",
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Also write the uppercase spelling with no artist name so both spellings
+    // exist on case-sensitive volumes (matching case-insensitive behavior).
+    named_portrait(folder.path(), "by-name/БОРИС", None);
+    let refreshed = import(&rig, folder.path(), 0xa8).unwrap();
+    assert_eq!(
+        (refreshed.by_name, refreshed.ambiguous, refreshed.dropped),
+        (0, 2, 0)
+    );
     let rows = artists(&rig);
     assert!(named(&rows, "Борис").portrait);
     assert!(!named(&rows, "БОРИС").portrait);

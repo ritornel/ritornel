@@ -198,6 +198,7 @@ fn safe_name(name: &str) -> String {
 
 /// Case- and normalization-folded key for detecting `by-name/` folder
 /// collisions across case-insensitive and normalization-insensitive filesystems.
+/// Mirrors `ritornel_device::mounted::folded` (catalog has no device dependency).
 fn fold_name(name: &str) -> String {
     name.nfc()
         .flat_map(char::to_lowercase)
@@ -210,16 +211,26 @@ fn nfc_eq(a: &str, b: &str) -> bool {
     a.nfc().eq(b.nfc())
 }
 
+/// Outcome of reading an artist's `manifest.json` and chosen portrait.
+enum LookedUp {
+    Found(Read),
+    /// A manifest exists and explicitly chooses no portrait.
+    Unchosen,
+    /// No `manifest.json` exists under this directory.
+    Absent,
+}
+
 /// Looks up a `by-name/` portrait under its NFC folder name first, falling
-/// back to NFD on normalization-sensitive hosts when the NFD form fits.
-fn portrait_by_name(folder: &Path, dir: &str) -> Result<Option<Read>, Unread> {
+/// back to NFD on normalization-sensitive hosts only when no NFC manifest
+/// exists and the NFD spelling fits within the component byte limit.
+fn portrait_by_name(folder: &Path, dir: &str) -> Result<LookedUp, Unread> {
     match portrait(folder, &format!("by-name/{dir}")) {
-        Ok(None) => {
+        Ok(LookedUp::Absent) => {
             let nfd: String = dir.nfd().collect();
             if nfd != dir && nfd.len() <= MAX_SAFE_NAME_BYTES {
                 portrait(folder, &format!("by-name/{nfd}"))
             } else {
-                Ok(None)
+                Ok(LookedUp::Absent)
             }
         }
         other => other,
@@ -260,12 +271,12 @@ fn unread(error: &std::io::Error) -> Unread {
     }
 }
 
-fn portrait(folder: &Path, dir: &str) -> Result<Option<Read>, Unread> {
+fn portrait(folder: &Path, dir: &str) -> Result<LookedUp, Unread> {
     let text = match read_inside(folder, &format!("{dir}/manifest.json"), MANIFEST_CAP) {
         Ok(text) => text,
         // No manifest: the artist has no portrait chosen. Whether the
         // folder itself is still there is checked once every read is done.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(LookedUp::Absent),
         Err(error) => return Err(unread(&error)),
     };
     let Ok(manifest) = serde_json::from_slice::<Manifest>(&text) else {
@@ -276,7 +287,7 @@ fn portrait(folder: &Path, dir: &str) -> Result<Option<Read>, Unread> {
     }
     let mut chosen = manifest.chosen;
     let Some(choice) = chosen.remove("portrait") else {
-        return Ok(None);
+        return Ok(LookedUp::Unchosen);
     };
     // A plain name beside the manifest, never a path out of the folder.
     let file = &choice.file;
@@ -291,7 +302,7 @@ fn portrait(folder: &Path, dir: &str) -> Result<Option<Read>, Unread> {
         .into_iter()
         .find(|record| record.file == *file)
         .and_then(|record| record.source);
-    Ok(Some(Read {
+    Ok(LookedUp::Found(Read {
         path,
         bytes,
         source,
@@ -509,44 +520,46 @@ impl Catalog {
             ..ImagesImported::default()
         };
         let mut found = Vec::new();
-        // Artists whose portrait could not be reached: what the library has
-        // of them is kept.
+        // Artists whose portrait could not be reached or whose colliding
+        // folder did not verify ownership: what the library already has of
+        // them is kept rather than deleted.
         let mut held = HashSet::new();
         for artist in artists {
-            let (dir, by_mbid) = match (&artist.mbid, &artist.name) {
-                (Some(mbid), _) if is_mbid(mbid) => (mbid.clone(), true),
-                (None, Some(name)) => (safe_name(name), false),
+            let (dir, by_name) = match (&artist.mbid, &artist.name) {
+                (Some(mbid), _) if is_mbid(mbid) => (mbid.clone(), None),
+                (None, Some(name)) => (safe_name(name), Some(name.as_str())),
                 _ => {
                     counts.without += 1;
                     continue;
                 }
             };
-            let shared = (!by_mbid)
-                .then(|| sharing.get(&fold_name(&dir)))
-                .flatten()
-                .filter(|names| names.len() > 1);
+            let by_mbid = by_name.is_none();
+            let shared = by_name.and_then(|artist_name| {
+                sharing
+                    .get(&fold_name(&dir))
+                    .filter(|names| names.len() > 1)
+                    .map(|names| (artist_name, names))
+            });
             let result = if by_mbid {
                 portrait(folder, &dir)
             } else {
                 portrait_by_name(folder, &dir)
             };
             match result {
-                Ok(Some(read))
-                    if shared.is_some_and(|names| {
+                Ok(LookedUp::Found(read))
+                    if shared.is_some_and(|(artist_name, names)| {
                         let Some(named) = read.named.as_deref() else {
-                            return true;
-                        };
-                        let Some(artist_name) = artist.name.as_deref() else {
                             return true;
                         };
                         !nfc_eq(named, artist_name)
                             || names.iter().filter(|name| nfc_eq(name, named)).count() != 1
                     }) =>
                 {
+                    held.insert(artist.id);
                     counts.ambiguous += 1;
                     counts.without += 1;
                 }
-                Ok(Some(read)) => {
+                Ok(LookedUp::Found(read)) => {
                     let mime = mime_of(&read.bytes);
                     if !matches!(mime, "image/jpeg" | "image/png") {
                         counts.unreadable += 1;
@@ -570,7 +583,7 @@ impl Catalog {
                         chosen_by: read.chosen_by,
                     });
                 }
-                Ok(None) => counts.without += 1,
+                Ok(LookedUp::Unchosen | LookedUp::Absent) => counts.without += 1,
                 Err(why) => {
                     if why == Unread::Unreachable {
                         held.insert(artist.id);
@@ -764,5 +777,13 @@ mod tests {
         let cjk = safe_name(&"\u{66f2}".repeat(120));
         assert!(cjk.len() <= 255, "byte len was {}", cjk.len());
         assert_eq!(cjk.chars().count(), 85);
+        // 4-byte scalar boundary: 63 * 4 = 252 bytes; 64th does not fit in 255.
+        let emoji = safe_name(&"\u{1f3b5}".repeat(80));
+        assert_eq!(emoji.len(), 252);
+        assert_eq!(emoji.chars().count(), 63);
+        // Exact 255-byte boundary: 84 CJK (252 B) + 3 ASCII = 255 B, kept whole.
+        let exact = format!("{}abc", "\u{66f2}".repeat(84));
+        assert_eq!(safe_name(&exact).len(), 255);
+        assert_eq!(safe_name(&exact), exact);
     }
 }

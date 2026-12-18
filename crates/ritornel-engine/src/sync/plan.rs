@@ -139,6 +139,34 @@ impl Seen {
             .collect()
     }
 
+    /// Folded relative paths (`mounted::folded`) shared by more than one
+    /// distinct live path in this inventory. A play log entry matching one of
+    /// these keys cannot safely be credited to a managed file because a
+    /// distinct file (such as an unmanaged `Masse.mp3` beside `Maße.mp3`)
+    /// folds to the same key.
+    pub fn ambiguous_folded_paths(&self) -> BTreeSet<String> {
+        let mut by_folded: HashMap<String, Option<String>> = HashMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for object in self.objects.iter().chain(self.asked.values().flatten()) {
+            let ObjectKey::Path(path) = &object.key else {
+                continue;
+            };
+            let nfc: String = path.as_str().nfc().collect();
+            let key = ritornel_device::mounted::folded(&nfc);
+            match by_folded.get(&key) {
+                None => {
+                    by_folded.insert(key, Some(nfc));
+                }
+                Some(Some(first)) if *first == nfc => {}
+                Some(_) => {
+                    by_folded.insert(key.clone(), None);
+                    ambiguous.insert(key);
+                }
+            }
+        }
+        ambiguous
+    }
+
     /// Keys of present baselines verified unchanged by this inventory and its
     /// signatures. A doubted key is verified only when its signature matched.
     pub fn verified_keys<'a>(

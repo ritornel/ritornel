@@ -150,7 +150,7 @@ impl Files {
     }
 
     /// The UTF-8 names of all that is in a folder, in no order. Entries whose
-    /// names are not valid UTF-8 are omitted. None where there is no such
+    /// names are not valid UTF-8 are omitted. Empty where there is no such
     /// folder.
     pub fn names(&self, folder: &str) -> Result<Vec<String>> {
         let folders: Vec<&str> = folder.split('/').collect();
@@ -679,6 +679,8 @@ impl<F: Family> MountedSession<F> {
                     error.into()
                 }
             })? {
+                // Refuse non-UTF-8 entries explicitly instead of fabricating
+                // lossy U+FFFD paths that can collide in unmanaged inventory.
                 let Some(name) = name.to_str().map(str::to_owned) else {
                     let parent = if at.is_empty() {
                         ".".to_owned()
@@ -687,7 +689,7 @@ impl<F: Family> MountedSession<F> {
                     };
                     return Err(DeviceError::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("non-UTF-8 entry name in {parent}"),
+                        format!("non-UTF-8 entry name {name:?} in {parent}"),
                     )));
                 };
                 if at.is_empty() && name.eq_ignore_ascii_case(OWN) {

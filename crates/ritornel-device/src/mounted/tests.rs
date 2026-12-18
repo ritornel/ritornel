@@ -1225,7 +1225,7 @@ fn a_name_no_host_can_be_trusted_with_is_listed_and_never_opened() {
     assert_eq!(inventory(&mut session, INVENTORY).len(), 3);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_entry_in_inventory_is_rejected_and_omitted_from_names() {
     use std::ffi::OsStr;
@@ -1252,6 +1252,10 @@ fn non_utf8_entry_in_inventory_is_rejected_and_omitted_from_names() {
         matches!(err, DeviceError::Io(ref io) if io.kind() == io::ErrorKind::InvalidData),
         "expected InvalidData IO error, got {err:?}"
     );
+    assert!(
+        err.to_string().contains("bad"),
+        "error should name the escaped entry: {err}"
+    );
 
     // Non-UTF-8 subfolders must also fail rather than getting lossy names.
     let sub_dir = scratch();
@@ -1265,6 +1269,10 @@ fn non_utf8_entry_in_inventory_is_rejected_and_omitted_from_names() {
     assert!(
         matches!(sub_err, DeviceError::Io(ref io) if io.kind() == io::ErrorKind::InvalidData),
         "expected InvalidData IO error for subfolder, got {sub_err:?}"
+    );
+    assert!(
+        sub_err.to_string().contains("album"),
+        "error should name the escaped subfolder: {sub_err}"
     );
 }
 

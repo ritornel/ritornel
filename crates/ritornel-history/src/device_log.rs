@@ -53,6 +53,11 @@ pub struct DeviceLogRead<'a> {
 pub struct DeviceLogInventory {
     /// Open device_object rows whose file has changed on the player.
     pub changed_objects: BTreeSet<i64>,
+    /// Case- and normalization-folded relative paths (`mounted::folded`) shared
+    /// by more than one distinct live path on the player (such as a managed
+    /// file and a separately copied unmanaged file whose folded keys collide).
+    /// Log lines whose folded path is in this set stay unmatched.
+    pub ambiguous_paths: BTreeSet<String>,
     /// The sync run that read this log, when its preflight triggered the read.
     pub run: Option<Id>,
 }
@@ -273,8 +278,10 @@ struct Lifetime {
 }
 
 /// Loads every valid `device_object` lifetime in `epoch_id`, indexed by the
-/// case- and normalization-folded relative path so Rockbox play-log paths
-/// resolve regardless of case differences anywhere under the storage root.
+/// case- and normalization-folded relative path (`mounted::folded`). Rockbox
+/// logs come from FAT/exFAT storage that ignores case across every segment,
+/// and live folded-key collisions (including unmanaged files) are excluded via
+/// `DeviceLogInventory::ambiguous_paths`.
 fn load_lifetimes(
     connection: &Connection,
     epoch_id: i64,
@@ -353,6 +360,7 @@ struct Reading<'a> {
     epoch_id: Option<i64>,
     lifetimes_by_path: OnceCell<HashMap<String, Vec<Lifetime>>>,
     changed_objects: &'a BTreeSet<i64>,
+    ambiguous_paths: &'a BTreeSet<String>,
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
@@ -374,6 +382,10 @@ impl Reading<'_> {
         let Some(epoch_id) = self.epoch_id else {
             return Ok(&[]);
         };
+        let key = folded(path);
+        if self.ambiguous_paths.contains(&key) {
+            return Ok(&[]);
+        }
         let by_path = match self.lifetimes_by_path.get() {
             Some(by_path) => by_path,
             None => {
@@ -381,7 +393,7 @@ impl Reading<'_> {
                 self.lifetimes_by_path.get_or_init(|| loaded)
             }
         };
-        Ok(by_path.get(&folded(path)).map_or(&[], Vec::as_slice))
+        Ok(by_path.get(&key).map_or(&[], Vec::as_slice))
     }
 
     /// Resolves one log line to a `device_object` lifetime in the open epoch.
@@ -772,6 +784,7 @@ impl ToIngest {
             epoch_id,
             lifetimes_by_path: OnceCell::new(),
             changed_objects: &self.inventory.changed_objects,
+            ambiguous_paths: &self.inventory.ambiguous_paths,
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
