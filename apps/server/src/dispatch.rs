@@ -165,7 +165,10 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
+            | methods::LastfmSignInFinish::NAME
+            | methods::LinkManage::NAME
             | PlaybackMove::NAME
+            | methods::PlayersListCall::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
             | HistoryRebuild::NAME
@@ -3200,6 +3203,13 @@ mod tests {
     #[test]
     fn history_rebuild_is_a_slow_call() {
         assert!(is_slow_call(HistoryRebuild::NAME));
+    }
+
+    #[test]
+    fn slow_calls_include_lastfm_finish_link_manage_and_players_list() {
+        assert!(is_slow_call(methods::LastfmSignInFinish::NAME));
+        assert!(is_slow_call(methods::LinkManage::NAME));
+        assert!(is_slow_call(methods::PlayersListCall::NAME));
     }
 
     #[test]
