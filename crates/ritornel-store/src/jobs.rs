@@ -512,10 +512,11 @@ impl ServerStore {
         self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms).map(|_| ()))
     }
 
-    /// Records where a named library root is on this machine. Naming the same path
-    /// again changes nothing, and a name that is at another path is
-    /// refused: a root is re-pointed by a call of its own.
-    pub fn add_root(&self, name: &str, abs_path: &str) -> Result<(), Error> {
+    /// Records where a named library root is on this machine. Returns `true`
+    /// when a new row was inserted and `false` when the name already pointed
+    /// at the same path. A name that is at another path is refused: a root is
+    /// re-pointed by a call of its own.
+    pub fn add_root(&self, name: &str, abs_path: &str) -> Result<bool, Error> {
         let (name, abs_path) = (name.to_owned(), abs_path.to_owned());
         self.transact(move |transaction, now_ms, _| {
             let existing: Option<String> = transaction
@@ -526,7 +527,7 @@ impl ServerStore {
                 )
                 .optional()?;
             match existing {
-                Some(path) if path == abs_path => Ok(()),
+                Some(path) if path == abs_path => Ok(false),
                 Some(_) => Err(Error::RootTaken { name }),
                 None => {
                     transaction.execute(
@@ -534,9 +535,23 @@ impl ServerStore {
                          VALUES ('library', ?1, ?2, ?3, ?3)",
                         (&name, &abs_path, now_ms),
                     )?;
-                    Ok(())
+                    Ok(true)
                 }
             }
+        })
+    }
+
+    /// Removes a named library root only when it still points at `abs_path`,
+    /// returning `true` when a row was deleted. Used to roll back a newly
+    /// inserted root if its paired `library.db` write fails.
+    pub fn remove_root(&self, name: &str, abs_path: &str) -> Result<bool, Error> {
+        let (name, abs_path) = (name.to_owned(), abs_path.to_owned());
+        self.transact(move |transaction, _, _| {
+            let removed = transaction.execute(
+                "DELETE FROM root WHERE kind = 'library' AND name = ?1 AND abs_path = ?2",
+                (&name, &abs_path),
+            )?;
+            Ok(removed > 0)
         })
     }
 
@@ -1096,14 +1111,17 @@ mod tests {
     #[test]
     fn a_root_is_a_name_and_a_path_and_a_name_keeps_its_path() {
         let store = store(&Arc::new(FixedClock::at(T0)));
-        store.add_root("main", "/srv/invented").unwrap();
-        store.add_root("main", "/srv/invented").unwrap();
+        assert!(store.add_root("main", "/srv/invented").unwrap());
+        assert!(!store.add_root("main", "/srv/invented").unwrap());
         let refused = store.add_root("main", "/srv/elsewhere");
         assert!(
             matches!(&refused, Err(Error::RootTaken { name }) if name == "main"),
             "{refused:?}"
         );
-        store.add_root("other", "/srv/elsewhere").unwrap();
+        assert!(store.add_root("other", "/srv/elsewhere").unwrap());
+        assert!(!store.remove_root("other", "/srv/wrong").unwrap());
+        assert!(store.remove_root("other", "/srv/elsewhere").unwrap());
+        assert!(store.add_root("other", "/srv/elsewhere").unwrap());
         assert_eq!(
             store.roots().unwrap(),
             [

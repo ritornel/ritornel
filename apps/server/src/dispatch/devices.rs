@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{MutexGuard, RwLockReadGuard};
+use std::sync::MutexGuard;
 
 use ritornel_contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
@@ -41,7 +41,6 @@ use tracing::warn;
 
 use super::{Core, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
-use crate::backup::Backups;
 use crate::devices::{
     Device, DiskHeld, Here, Logs, RunParams, SettledLive, Summary, description, steps,
 };
@@ -1194,9 +1193,10 @@ impl Core {
                 // source, and what it is checked against stays so until it
                 // is recorded.
                 let registering = lock(&stores.registering);
-                let _both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
-                    self.devices_add_folder(at, &registering, session, &p)
+                self.writing_both_stores(|| {
+                    self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
+                        self.devices_add_folder(at, &registering, session, &p)
+                    })
                 })
             }
             DeviceMethod::Resolve => self.on_the_hub::<DevicesResolve>(stores, params, |at, p| {
@@ -1206,12 +1206,9 @@ impl Core {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
             DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(stores, p)),
-            DeviceMethod::Forget => {
-                let both = self.backups().map(Backups::writing_both);
-                self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
-                    self.devices_forget(at, both, session, p)
-                })
-            }
+            DeviceMethod::Forget => self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
+                self.devices_forget(at, session, p)
+            }),
         }
     }
 
@@ -2207,22 +2204,25 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        // Hold `Backups::writing_both` (and the cloned library handle) only
+        // Hold the paired-write guard (and the cloned library handle) only
         // around the paired `Done` + `ejected_at_ms` write, never across the
         // slow OS eject call (`eject_claimed`), preserving
         // `writing_both` -> topology lock ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
-                let _both = if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
-                    self.backups().map(Backups::writing_both)
+                if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
+                    self.writing_both_in(stores, |server, library| {
+                        server
+                            .end_eject(library, command, came_to, stamp_at)
+                            .map_err(stored)
+                    })
                 } else {
-                    None
-                };
-                self.library(stores, |library| {
-                    server
-                        .end_eject(library, command, came_to, stamp_at)
-                        .map_err(stored)
-                })
+                    self.library(stores, |library| {
+                        server
+                            .end_eject(library, command, came_to, stamp_at)
+                            .map_err(stored)
+                    })
+                }
             };
         let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {
             let held = end_eject_guarded(Some(Eject::Refused), None)?;
@@ -2385,7 +2385,6 @@ impl Core {
     fn devices_forget(
         &self,
         at: &Shown<'_>,
-        both: Option<RwLockReadGuard<'_, ()>>,
         session: &Session,
         params: DeviceCommandParams,
     ) -> Result<Receipt, RpcError> {
@@ -2407,42 +2406,46 @@ impl Core {
             self.device_idle(&device);
             return Err(no_device());
         };
-        let written = at.library.forget_sync_target(
-            WriteRequest {
-                method: DevicesForget::NAME,
-                command: Some(command),
-                client: session.client(),
-            },
-            target.id,
-        );
-        let written = match written {
-            Ok(written) => written,
-            Err(error) => {
-                // Defensive guard: if the row is already absent from the
-                // library, keep the tombstone rather than clearing `gone`.
-                if matches!(error, ritornel_engine::Error::NotFound(_)) {
-                    self.synced().forget(&device);
-                } else {
-                    self.synced().not_forgotten(&target, forgotten);
-                    self.device_idle(&device);
+        // Both databases are written under the paired-write guard so no backup
+        // holds one half of the forget; the guard drops before touching the
+        // attached device marker.
+        let written = self.writing_both_stores(|| {
+            let written = at.library.forget_sync_target(
+                WriteRequest {
+                    method: DevicesForget::NAME,
+                    command: Some(command),
+                    client: session.client(),
+                },
+                target.id,
+            );
+            let written = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    // Defensive guard: if the row is already absent from the
+                    // library, keep the tombstone rather than clearing `gone`.
+                    if matches!(error, ritornel_engine::Error::NotFound(_)) {
+                        self.synced().forget(&device);
+                    } else {
+                        self.synced().not_forgotten(&target, forgotten);
+                        self.device_idle(&device);
+                    }
+                    return Err(in_library(error));
                 }
-                return Err(in_library(error));
+            };
+            // Forgotten already: what is left of it here says nothing.
+            let roots = target
+                .identities
+                .iter()
+                .filter_map(|identity| identity.root);
+            let left = roots
+                .map(|root| at.server.unbind_sync_root(root))
+                .chain([at.server.delete_sync_plan(target.id)])
+                .find_map(Result::err);
+            if let Some(failed) = left {
+                warn!(device = %target.id, error = %failed, "some of a forgotten device is left");
             }
-        };
-        // Forgotten already: what is left of it here says nothing.
-        let roots = target
-            .identities
-            .iter()
-            .filter_map(|identity| identity.root);
-        let left = roots
-            .map(|root| at.server.unbind_sync_root(root))
-            .chain([at.server.delete_sync_plan(target.id)])
-            .find_map(Result::err);
-        if let Some(failed) = left {
-            warn!(device = %target.id, error = %failed, "some of a forgotten device is left");
-        }
-        // Both are written: a backup need not wait for the device.
-        drop(both);
+            Ok(written)
+        })?;
         if let Err(failed) = self.remove_marker(&target, &device) {
             // The device is another time's to clear: its marker names a
             // target that is forgotten.

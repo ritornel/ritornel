@@ -1,11 +1,13 @@
 //! `server.backup`, and what `server.status` says about backups. See
 //! `crate::backup`.
 
+use std::sync::{Arc, RwLockReadGuard};
+
 use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
     ErrorReason, Receipt, RpcError,
 };
-use ritornel_engine::{BackupFailed, BackupTaken, ServerStore};
+use ritornel_engine::{BackupFailed, BackupTaken, LibraryStore, ServerStore};
 use tracing::{info, warn};
 
 use super::{Core, Stores};
@@ -65,13 +67,54 @@ fn backup_status(store: &ServerStore, place: Option<String>, show_paths: bool) -
 }
 
 impl Core {
+    #[cfg(test)]
     pub(crate) fn backups(&self) -> Option<&Backups> {
         self.services.backups.as_ref()
     }
 
+    fn enter_paired_write(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        self.services.backups.as_ref().map(Backups::writing_both)
+    }
+
+    /// Runs `work` under the paired-database backup guard so no online backup
+    /// captures one database's half of a paired `server.db` + `library.db`
+    /// mutation. Every paired write in `apps/server/` routes through this
+    /// entry point (`writing_both*`).
+    pub(super) fn writing_both_stores<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _both = self.enter_paired_write();
+        work()
+    }
+
+    /// Runs `work` on `stores.server()` and the hub's `LibraryStore` under the
+    /// paired-database backup guard, returning `no_library` when this server
+    /// holds no library.
+    pub(super) fn writing_both_in<T>(
+        &self,
+        stores: &Stores,
+        work: impl FnOnce(&ServerStore, &Arc<LibraryStore>) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        self.writing_both_stores(|| self.library(stores, |library| work(stores.server(), library)))
+    }
+
+    /// As [`Self::with_library`], for background work that writes both
+    /// databases: a backup waits for it. The backup guard is taken before the
+    /// library lookup, keeping one lock order across every paired writer.
+    pub(crate) fn writing_both<T>(
+        &self,
+        work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
+    ) -> Option<T> {
+        self.with_stores(|stores| {
+            self.writing_both_stores(|| {
+                let library = self.library_in(stores)?;
+                Some(work(stores.server(), &library))
+            })
+        })
+        .flatten()
+    }
+
     pub(super) fn backup_place(&self, show_paths: bool) -> Option<String> {
         show_paths
-            .then(|| self.backups()?.place())
+            .then(|| self.services.backups.as_ref()?.place())
             .flatten()
             .map(|place| place.to_string_lossy().into_owned())
     }
@@ -92,7 +135,9 @@ impl Core {
         show_paths: bool,
     ) -> Result<BackedUp, RpcError> {
         let backups = self
-            .backups()
+            .services
+            .backups
+            .as_ref()
             .ok_or_else(|| refused(&BackupError::NoPlace))?;
         let library = self
             .library_in(stores)

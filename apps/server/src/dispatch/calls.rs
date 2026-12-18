@@ -17,7 +17,6 @@ use ritornel_engine::{
 
 use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
-use crate::backup::Backups;
 use crate::session::Session;
 
 /// How many jobs `jobs.list` returns, and how many failed items `jobs.get`.
@@ -250,21 +249,6 @@ impl Core {
         .flatten()
     }
 
-    /// As [`Self::with_library`], for work that writes both files: a backup
-    /// waits for it. That is taken before the library, as every call that
-    /// does so takes the two.
-    pub(crate) fn writing_both<T>(
-        &self,
-        work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
-    ) -> Option<T> {
-        self.with_stores(|stores| {
-            let _both = self.backups().map(Backups::writing_both);
-            let library = self.library_in(stores)?;
-            Some(work(stores.server(), &library))
-        })
-        .flatten()
-    }
-
     pub(crate) fn publish(&self, event: &Event) {
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
@@ -438,9 +422,9 @@ impl Core {
             client: session.client(),
         };
         let (command_id, name, path) = (params.command_id, name, params.path.clone());
-        let _both = self.backups().map(Backups::writing_both);
-        let written = self.library(stores, |library| {
-            stores.server.add_root(&name, &path).map_err(stored)?;
+        let written = self.writing_both_in(stores, |server, library| {
+            let inserted = server.add_root(&name, &path).map_err(stored)?;
+            let receipt_path = path.clone();
             let receipt = move |source: &ritornel_engine::Source, rev: i64| {
                 let added = SourceAdded {
                     receipt: Receipt::done(command_id, Some(revision(rev))),
@@ -448,16 +432,26 @@ impl Core {
                         source_id: source.public_id.into(),
                         name: source.name.clone(),
                         kind: SourceKind::Folder,
-                        path: Some(path),
+                        path: Some(receipt_path),
                     },
                 };
                 // Writing these few fields cannot fail. If it did, the
                 // result would not read back, and the call would say so.
                 serde_json::to_string(&added).unwrap_or_default()
             };
-            library
-                .add_source(request, &name, receipt)
-                .map_err(in_library)
+            match library.add_source(request, &name, receipt) {
+                Ok(written) => Ok(written),
+                Err(error) => {
+                    if inserted && let Err(rollback) = server.remove_root(&name, &path) {
+                        tracing::warn!(
+                            %rollback,
+                            root = %name,
+                            "could not roll back newly added root after sources.add failed"
+                        );
+                    }
+                    Err(in_library(error))
+                }
+            }
         })?;
         // The library tells subscribers of the write itself, after it
         // commits (`lists::hook`).
@@ -505,6 +499,7 @@ impl Core {
         session: &Session,
         params: &ImportImagesParams,
     ) -> Result<ImagesImported, RpcError> {
+        let _registering = lock(&stores.registering);
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<ImagesImport>(params)?,
@@ -532,12 +527,8 @@ impl Core {
         };
         let command_id = params.command_id;
         // As `sources.add` does, so that no backup holds one half of it.
-        let _both = self.backups().map(Backups::writing_both);
-        let written = self.library(stores, |library| {
-            stores
-                .server
-                .add_root(&name, &params.path)
-                .map_err(stored)?;
+        let written = self.writing_both_in(stores, |server, library| {
+            let inserted = server.add_root(&name, &params.path).map_err(stored)?;
             let receipt = move |counts: &ritornel_engine::ImagesImported, rev: i64| {
                 let imported = ImagesImported {
                     receipt: Receipt::done(command_id, Some(revision(rev))),
@@ -551,9 +542,19 @@ impl Core {
                 };
                 serde_json::to_string(&imported).unwrap_or_default()
             };
-            library
-                .import_artist_pictures(request, &name, &folder, receipt)
-                .map_err(in_library)
+            match library.import_artist_pictures(request, &name, &folder, receipt) {
+                Ok(written) => Ok(written),
+                Err(error) => {
+                    if inserted && let Err(rollback) = server.remove_root(&name, &params.path) {
+                        tracing::warn!(
+                            %rollback,
+                            root = %name,
+                            "could not roll back newly added root after images.import failed"
+                        );
+                    }
+                    Err(in_library(error))
+                }
+            }
         })?;
         stored_result(ImagesImport::NAME, &written)
     }

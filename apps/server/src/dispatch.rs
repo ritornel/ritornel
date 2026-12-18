@@ -2832,40 +2832,47 @@ impl Core {
         // A new library is written to `library.db` and then claimed in
         // `server.db`: a backup waits for both. Acquire `writing_both` before
         // `role_transition` so every paired writer keeps one lock order.
-        let _both = self.backups().map(crate::backup::Backups::writing_both);
-        let _transition = self.lock_role_transition();
-        match self.topology_in(stores) {
-            // Another concurrent `library.create` won while waiting on locks.
-            Topology::Hub(existing) => {
-                drop(_transition);
-                drop(_both);
+        enum CreateOutcome {
+            Existing(Arc<LibraryStore>, WriteRequest),
+            Created(LibraryCreated),
+        }
+        let outcome = self.writing_both_stores(|| {
+            let _transition = self.lock_role_transition();
+            match self.topology_in(stores) {
+                // Another concurrent `library.create` won while waiting on locks.
+                Topology::Hub(existing) => Ok(CreateOutcome::Existing(existing, request)),
+                // A join committed after routing: refuse before touching `library.db`.
+                Topology::Satellite(_) => Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "this server joined a hub before it could create a library",
+                )
+                .with_reason(ErrorReason::LinkChanged)),
+                Topology::Unassigned => {
+                    let (created_store, created) =
+                        self.new_library(stores, request, params.command_id.into())?;
+                    info!(
+                        library_id = %created_store.library_id(),
+                        "created a library: this server is its hub"
+                    );
+                    lists::hook(&created_store, &self.fanout);
+                    {
+                        let mut state = lock(&self.topology);
+                        state.topology = Topology::Hub(Arc::new(created_store));
+                        state.generation += 1;
+                        self.changed(&mut state);
+                    }
+                    Ok(CreateOutcome::Created(created))
+                }
+            }
+        })?;
+        match outcome {
+            CreateOutcome::Existing(existing, request) => {
                 let written = existing
                     .created_by(request)
                     .map_err(|error| creation_refused(error, existing.library_id()))?;
                 decode_library_created(&written.result_json)
             }
-            // A join committed after routing: refuse before touching `library.db`.
-            Topology::Satellite(_) => Err(RpcError::new(
-                ErrorCode::Conflict,
-                "this server joined a hub before it could create a library",
-            )
-            .with_reason(ErrorReason::LinkChanged)),
-            Topology::Unassigned => {
-                let (created_store, created) =
-                    self.new_library(stores, request, params.command_id.into())?;
-                info!(
-                    library_id = %created_store.library_id(),
-                    "created a library: this server is its hub"
-                );
-                lists::hook(&created_store, &self.fanout);
-                {
-                    let mut state = lock(&self.topology);
-                    state.topology = Topology::Hub(Arc::new(created_store));
-                    state.generation += 1;
-                    self.changed(&mut state);
-                }
-                drop(_transition);
-                drop(_both);
+            CreateOutcome::Created(created) => {
                 self.start_discovery();
                 Ok(created)
             }
@@ -3431,6 +3438,134 @@ mod tests {
         });
         let named = core.with_library(|_, library| library.server_name(peer).unwrap());
         assert_eq!(named.flatten().as_deref(), Some("den"));
+    }
+
+    #[test]
+    fn failed_source_and_image_root_registration_rolls_back_server_root() {
+        let (core, scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+
+        let music = scratch.path().join("jazz");
+        let pictures = scratch.path().join("portraits");
+        let existing_pictures = scratch.path().join("existing-portraits");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(pictures.join("by-name")).unwrap();
+        std::fs::write(pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+        std::fs::create_dir_all(existing_pictures.join("by-name")).unwrap();
+        std::fs::write(existing_pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+
+        // Register one picture root cleanly first to prove rollback never drops
+        // a pre-existing root when a later import fails.
+        let keep_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x60; 16])),
+            "name": "kept",
+            "path": existing_pictures.to_str().unwrap(),
+        });
+        call(&core, &session, "images.import", Some(keep_params)).unwrap();
+
+        // Fail `library.db` source inserts after `server.db` records the root.
+        let lib_db = rusqlite::Connection::open(core.dir.library_db()).unwrap();
+        lib_db
+            .execute_batch(
+                "CREATE TRIGGER fail_source_insert BEFORE INSERT ON source \
+                 BEGIN SELECT RAISE(ABORT, 'injected source failure'); END;",
+            )
+            .unwrap();
+
+        let add_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x61; 16])),
+            "name": "jazz",
+            "path": music.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "sources.add", Some(add_params)).is_err());
+
+        let import_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x62; 16])),
+            "name": "portraits",
+            "path": pictures.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "images.import", Some(import_params)).is_err());
+
+        let roots = core
+            .with_stores(|stores| stores.server().roots().unwrap())
+            .unwrap();
+        assert_eq!(
+            roots,
+            vec![(
+                "kept".to_owned(),
+                existing_pictures.to_str().unwrap().to_owned()
+            )],
+            "failed sources.add/images.import must roll back only newly inserted server roots"
+        );
+
+        // Failing a refresh on a pre-existing root must leave that root intact.
+        lib_db
+            .execute_batch(
+                "DROP TRIGGER fail_source_insert;
+                 CREATE TRIGGER fail_revision_insert BEFORE INSERT ON library_revision \
+                 BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;",
+            )
+            .unwrap();
+        let refresh_params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x64; 16])),
+            "name": "kept",
+            "path": existing_pictures.to_str().unwrap(),
+        });
+        assert!(call(&core, &session, "images.import", Some(refresh_params)).is_err());
+        let roots_after = core
+            .with_stores(|stores| stores.server().roots().unwrap())
+            .unwrap();
+        assert_eq!(roots_after, roots);
+        lib_db
+            .execute_batch("DROP TRIGGER fail_revision_insert;")
+            .unwrap();
+    }
+
+    #[test]
+    fn images_import_waits_for_stores_registering_lock() {
+        let (core, scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        let pictures = scratch.path().join("portraits");
+        std::fs::create_dir_all(pictures.join("by-name")).unwrap();
+        std::fs::write(pictures.join("index.json"), r#"{"format":1}"#).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let holder_core = Arc::clone(&core);
+        let holder = std::thread::spawn(move || {
+            holder_core.with_stores(|stores| {
+                let _registering = lock(&stores.registering);
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+        });
+        entered_rx.recv().unwrap();
+
+        let caller_core = Arc::clone(&core);
+        let caller_session = Arc::clone(&session);
+        let params = json!({
+            "commandId": CommandId::from(Id::from_bytes([0x63; 16])),
+            "name": "portraits",
+            "path": pictures.to_str().unwrap(),
+        });
+        let caller = std::thread::spawn(move || {
+            let res = call(&caller_core, &caller_session, "images.import", Some(params));
+            done_tx.send(res).unwrap();
+        });
+
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(120));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        caller.join().unwrap();
+        assert!(
+            early.is_err(),
+            "images.import must wait for stores.registering lock: {early:?}"
+        );
+        done_rx.recv().unwrap().unwrap();
     }
 
     #[test]

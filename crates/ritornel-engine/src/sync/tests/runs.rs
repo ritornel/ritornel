@@ -2470,4 +2470,79 @@ mod sync_preview {
             .unwrap();
         assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), None);
     }
+
+    #[test]
+    fn begin_eject_serializes_with_eject_transition_and_end_eject_orders_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = rig_at(Some(dir.path()));
+        let cmd = Command {
+            id: Id::from_bytes([0x46; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject-order"),
+        };
+        let boot = Id::from_bytes([0x47; 16]);
+        at.servers
+            .begin_eject(cmd, "devices.eject", boot, 1, vec![at.target])
+            .unwrap();
+
+        // While `eject_transition` is held (as during `end_eject` or
+        // `clear_eject_on_attach`), `begin_eject` must wait so it cannot flip
+        // `Begun` to `Refused` between `library.db` and `server.db` writes.
+        let held = at.servers.eject_transition.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let servers = &at.servers;
+        let target = at.target;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let res = servers
+                    .begin_eject(cmd, "devices.eject", boot, 2, vec![target])
+                    .unwrap();
+                done_tx.send(res).unwrap();
+            });
+            let early = done_rx.recv_timeout(std::time::Duration::from_millis(80));
+            drop(held);
+            assert!(
+                early.is_err(),
+                "begin_eject bypassed eject_transition while held: {early:?}"
+            );
+            assert_eq!(done_rx.recv().unwrap(), Eject::Refused);
+        });
+
+        // A failing `library.db` stamp during `end_eject` must leave `server.db`
+        // at `Begun` so a retry finishes both databases consistently.
+        let cmd2 = Command {
+            id: Id::from_bytes([0x48; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject-retry"),
+        };
+        at.servers
+            .begin_eject(cmd2, "devices.eject", boot, 2, vec![at.target])
+            .unwrap();
+        let lib_db = rusqlite::Connection::open(dir.path().join("library.db")).unwrap();
+        lib_db
+            .execute_batch(
+                "CREATE TRIGGER fail_device_eject BEFORE UPDATE OF ejected_at_ms ON device \
+                 BEGIN SELECT RAISE(ABORT, 'injected eject failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            at.servers
+                .end_eject(&at.library, cmd2, Some(Eject::Done), Some(12_345))
+                .is_err()
+        );
+        assert!(matches!(
+            at.servers.eject(&cmd2).unwrap(),
+            Some(Eject::Begun { .. })
+        ));
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), None);
+
+        lib_db
+            .execute_batch("DROP TRIGGER fail_device_eject;")
+            .unwrap();
+        assert_eq!(
+            at.servers
+                .end_eject(&at.library, cmd2, Some(Eject::Done), Some(12_345))
+                .unwrap(),
+            Some(Eject::Done)
+        );
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(12_345));
+    }
 }
