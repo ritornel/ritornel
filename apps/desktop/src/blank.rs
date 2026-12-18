@@ -70,9 +70,9 @@ impl Blank {
                     .child(
                         div()
                             .mb(px(10.))
-                            .text_size(px(theme::text::PAGE_TITLE.size))
+                            .text_size(px(30.))
                             .line_height(px(36.))
-                            .font_weight(theme::text::PAGE_TITLE.weight)
+                            .font_weight(FontWeight::BOLD)
                             .when(self.failed, |title| title.text_color(theme::fail_text()))
                             .child(self.title),
                     )

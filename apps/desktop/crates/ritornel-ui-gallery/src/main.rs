@@ -138,8 +138,8 @@ fn section(title: &'static str) -> Div {
         .pb(px(theme::space::XXL))
         .child(
             div()
-                .text_size(px(theme::text::SUB_HEADING.size))
-                .font_weight(theme::text::SUB_HEADING.weight)
+                .text_size(px(theme::text::SUB_HEADING))
+                .font_weight(theme::text::WEIGHT_DEMI)
                 .child(title),
         )
 }

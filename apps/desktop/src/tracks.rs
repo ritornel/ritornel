@@ -385,7 +385,7 @@ impl Tracks {
             .focus_visible(|s| {
                 focus_ring(theme::focus_ring(), s)
                     .rounded(px(theme::radius::ROW))
-                    .border_color(theme::clear_white())
+                    .border_color(gpui::transparent_white())
             })
             .keyboard_activate(move |_, cx| {
                 let _ = activate_list
@@ -401,11 +401,15 @@ impl Tracks {
             .text_size(px(theme::text::ROW_TITLE))
             .font_weight(theme::text::WEIGHT_MEDIUM)
             .border_b_1()
-            .border_color(theme::mix(theme::line(), theme::clear_white(), 0.3))
+            .border_color(theme::mix(
+                theme::line(),
+                gpui::Rgba::from(gpui::transparent_white()),
+                0.3,
+            ))
             .hover(|style| {
                 theme::hovered(style)
                     .rounded(px(theme::radius::ROW))
-                    .border_color(theme::clear_white())
+                    .border_color(gpui::transparent_white())
             })
             // A double-click plays from this row, and the rest of the list follows.
             .on_mouse_down(
@@ -427,7 +431,7 @@ impl Tracks {
             row = row
                 .bg(theme::fill())
                 .rounded(px(theme::radius::ROW))
-                .border_color(theme::clear_white());
+                .border_color(gpui::transparent_white());
         }
         // The row can be carried to Up next.
         row = row.on_drag(
@@ -444,7 +448,7 @@ impl Tracks {
             row = row
                 .bg(crate::menu::fill(*shown))
                 .rounded(px(theme::radius::ROW))
-                .border_color(theme::clear_white());
+                .border_color(gpui::transparent_white());
         }
         if self.mark == Some(song.track_id.into()) {
             let marked = std::rc::Rc::clone(&self.marked);
@@ -452,7 +456,7 @@ impl Tracks {
                 .relative()
                 .bg(theme::fill2())
                 .rounded(px(theme::radius::ROW))
-                .border_color(theme::clear_white())
+                .border_color(gpui::transparent_white())
                 .child(
                     gpui::canvas(
                         move |bounds, _, _| marked.set(Some(bounds)),

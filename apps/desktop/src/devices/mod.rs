@@ -1593,7 +1593,7 @@ impl DevicesPage {
                             .truncate()
                             .text_size(px(19.))
                             .line_height(px(26.))
-                            .font_weight(FontWeight(650.))
+                            .font_weight(theme::text::WEIGHT_DEMI)
                             .when(quiet, |value| value.text_color(theme::dim()))
                             .child(tile.value),
                     )
@@ -2078,9 +2078,9 @@ fn label(text: impl Into<SharedString>) -> Div {
 /// A heading within a view.
 fn heading(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(theme::text::SECTION_HEADING.size))
-        .line_height(px(theme::text::SECTION_HEADING.line_height))
-        .font_weight(theme::text::SECTION_HEADING.weight)
+        .text_size(px(theme::text::SECTION_HEADING))
+        .line_height(px(theme::text::SECTION_HEADING_LINE))
+        .font_weight(theme::text::WEIGHT_DEMI)
         .child(text.into())
 }
 

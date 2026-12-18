@@ -32,7 +32,7 @@ pub(crate) const TINT_MS: f32 = 900.;
 /// A cover with nowhere to land fades where it stands.
 pub(crate) const DROP_MS: f32 = motion::FAST_MS;
 /// How long a page may take to be ready before it is shown as it is.
-pub(crate) const READY_WITHIN: Duration = motion::SETTLE;
+pub(crate) const READY_WITHIN: Duration = Duration::from_millis(250);
 /// The hop a page arrives with.
 pub(crate) const HOP: f32 = 8.;
 

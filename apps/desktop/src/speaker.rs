@@ -62,11 +62,11 @@ const REST: Duration = Duration::from_millis(250);
 const GESTURE_GAP: Duration = Duration::from_millis(200);
 
 /// Lighting up, going out, and turning to the warning colour.
-const LIGHT_UP: Duration = theme::motion::EMPHASIS;
-const GO_OUT: Duration = theme::motion::EXIT;
+const LIGHT_UP: Duration = theme::motion::dur(theme::motion::EMPHASIS_MS);
+const GO_OUT: Duration = theme::motion::dur(theme::motion::EXIT_MS);
 const NAME_AFTER: Duration = Duration::from_millis(60);
 const NAME_OUT: Duration = Duration::from_millis(80);
-const WARN: Duration = theme::motion::SLOW;
+const WARN: Duration = Duration::from_millis(300);
 /// How far the name rises as it comes.
 const NAME_RISE: f32 = 3.;
 

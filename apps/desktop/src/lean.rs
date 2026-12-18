@@ -92,12 +92,12 @@ const RISE_DELAY_MS: f32 = 80.;
 /// A new record's cover comes up over the last (`comeUp(…, 400)`).
 const FACE_MS: f32 = 400.;
 /// The dot of the fact shown changes colour (`transition: background-color 0.3s`).
-const DOT_MS: f32 = theme::motion::SLOW_MS;
+const DOT_MS: f32 = 300.;
 /// The blur behind drifts one way and back (`animation: drift 44s ease-in-out infinite alternate`).
 const DRIFT_MS: f32 = 44_000.;
 /// How long the view waits, unseen, for the large cover, and for the words
 /// to be measured, so that what travels is sharp and lands where it stays.
-const WAIT_COVER: Duration = theme::motion::SETTLE;
+const WAIT_COVER: Duration = Duration::from_millis(250);
 const WAIT_FIT: Duration = Duration::from_millis(400);
 /// How long a new record's pictures are waited for, so that they come up whole.
 const WAIT_PICTURE: Duration = Duration::from_millis(1500);
@@ -1249,11 +1249,6 @@ fn face(
         .into_any_element()
 }
 
-/// The large cover's shadow, in each palette.
-fn cover_shadow(opacity: f32, scale: f32) -> BoxShadow {
-    theme::elevation::stage_cover(opacity, scale)
-}
-
 /// The player bar cover's ring: `0 0 0 1px var(--line)`.
 fn ring_shadow(opacity: f32, scale: f32) -> BoxShadow {
     let line = theme::line();
@@ -1452,7 +1447,7 @@ impl Render for LeanBack {
                             cover_bounds,
                             t,
                             (8., 16.),
-                            (ring_shadow, cover_shadow),
+                            (ring_shadow, theme::elevation::stage_cover),
                             top.soft,
                             top.fill.as_ref(),
                             top.large.as_ref(),
@@ -1476,7 +1471,7 @@ impl Render for LeanBack {
                         bar_cover,
                         t,
                         (16., 8.),
-                        (cover_shadow, ring_shadow),
+                        (theme::elevation::stage_cover, ring_shadow),
                         top.soft,
                         top.fill.as_ref(),
                         top.large.as_ref(),
@@ -1672,7 +1667,7 @@ impl Render for LeanBack {
                     .size(px(sizes.cover))
                     .rounded(px(16.))
                     .bg(theme::fill())
-                    .shadow(vec![cover_shadow(1., 1.)])
+                    .shadow(vec![theme::elevation::stage_cover(1., 1.)])
                     .children(faces)
                     .when(cover_hidden, |cover| cover.invisible())
                     .into_any_element(),
@@ -1859,17 +1854,15 @@ impl Render for LeanBack {
             let row = |text: SharedString, strong: bool| {
                 let row = div().truncate();
                 if strong {
-                    row.text_size(px(theme::text::SUB_HEADING.size))
+                    row.text_size(px(theme::text::SUB_HEADING))
                         .line_height(px(line(
-                            theme::text::SUB_HEADING.size * theme::text::BODY_LINE_HEIGHT,
+                            theme::text::SUB_HEADING * theme::text::BODY_LINE_HEIGHT,
                         )))
-                        .font_weight(theme::text::SUB_HEADING.weight)
+                        .font_weight(theme::text::WEIGHT_DEMI)
                         .child(text)
                 } else {
-                    row.text_size(px(theme::text::NOTICE))
-                        .line_height(px(line(
-                            theme::text::NOTICE * theme::text::BODY_LINE_HEIGHT,
-                        )))
+                    row.text_size(px(13.5))
+                        .line_height(px(line(13.5 * theme::text::BODY_LINE_HEIGHT)))
                         .text_color(theme::dim())
                         .font_features(tabular())
                         .child(text)

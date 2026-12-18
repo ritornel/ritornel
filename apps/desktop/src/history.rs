@@ -703,24 +703,21 @@ fn this_day(remembered: &[Remembered], room: f32, window: &Window) -> gpui::Div 
                 .when(at > 0, |one| one.mt(px(16.)))
                 .child(
                     div()
-                        .text_size(px(theme::text::SUB_HEADING.size))
-                        .line_height(line(
-                            theme::text::SUB_HEADING.size,
-                            theme::text::BODY_LINE_HEIGHT,
-                        ))
+                        .text_size(px(17.))
+                        .line_height(line(17., theme::text::BODY_LINE_HEIGHT))
                         .text_color(quiet_ink())
                         .child(rich(
                             &thisday::say_remembered(one),
                             None,
-                            Some((theme::text::SUB_HEADING.size, room)),
+                            Some((17., room)),
                             window,
                         )),
                 )
                 .child(
                     div()
                         .mt(px(theme::space::XXS))
-                        .text_size(px(theme::text::NOTICE))
-                        .line_height(line(theme::text::NOTICE, theme::text::BODY_LINE_HEIGHT))
+                        .text_size(px(13.5))
+                        .line_height(line(13.5, theme::text::BODY_LINE_HEIGHT))
                         .text_color(theme::faint())
                         .child(rich(std::slice::from_ref(&said), italic, None, window)),
                 ),
@@ -847,15 +844,10 @@ impl Render for HistoryPage {
             let say = div().min_h(px(54.)).child(
                 div()
                     .max_w(px(680.))
-                    .text_size(px(theme::text::PANEL_TITLE.size))
-                    .line_height(line(theme::text::PANEL_TITLE.size, 1.45))
+                    .text_size(px(18.))
+                    .line_height(line(18., 1.45))
                     .text_color(quiet_ink())
-                    .child(rich(
-                        &said,
-                        None,
-                        Some((theme::text::PANEL_TITLE.size, room.min(680.))),
-                        window,
-                    )),
+                    .child(rich(&said, None, Some((18., room.min(680.))), window)),
             );
             let day = read
                 .filter(|read| !read.remembered.is_empty())

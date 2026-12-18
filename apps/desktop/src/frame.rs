@@ -409,7 +409,7 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
                     .w(px(300.))
                     .p(px(theme::space::LG))
                     .whitespace_normal()
-                    .text_size(px(theme::text::CONTROL))
+                    .text_size(px(13.))
                     .line_height(px(18.))
                     .child(
                         div()

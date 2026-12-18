@@ -9,9 +9,9 @@
 //! contrast over darkened artwork.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
+    Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::InteractiveExt as _;
@@ -226,7 +226,7 @@ impl RenderOnce for Button {
                 self.label.clone(),
                 text,
                 text,
-                FontWeight(600.),
+                theme::text::WEIGHT_SEMIBOLD,
                 words,
                 0.,
             )
@@ -289,7 +289,7 @@ impl RenderOnce for Button {
             .gap(px(7.))
             .whitespace_nowrap()
             .text_size(px(text))
-            .font_weight(FontWeight(600.))
+            .font_weight(theme::text::WEIGHT_SEMIBOLD)
             .text_color(words)
             .when_some(ground, |button, ground| {
                 // Fade the fill outside the trailing curve with the adjoining

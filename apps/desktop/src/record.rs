@@ -328,7 +328,7 @@ pub(crate) fn balanced(
 /// A shelf's or a section's heading: 18 points, a little drawn in.
 pub(crate) fn heading(text: impl Into<SharedString>, window: &gpui::Window) -> impl IntoElement {
     let _ = window;
-    theme::text::PANEL_TITLE.tracked(text, theme::ink())
+    heading_sized(text, theme::text::PANEL_TITLE.size)
 }
 
 /// A heading of `size` points, at 650 and drawn in by a hundredth.

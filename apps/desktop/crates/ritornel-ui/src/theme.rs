@@ -570,12 +570,6 @@ pub fn card(radius: f32) -> Div {
     div().rounded(px(radius)).bg(raised()).shadow(shadow())
 }
 
-/// Transparent white, used where an invisible border or `mix` target keeps
-/// RGB channels bright while fading alpha to zero.
-pub fn clear_white() -> Rgba {
-    rgba(0xffffff00)
-}
-
 /// Named typography scale ("Visual scales" in docs/internals/desktop.md).
 /// Preserves weight 650 alongside 500, 600, and bold without collapsing it.
 pub mod text {
@@ -587,8 +581,10 @@ pub mod text {
     pub const WEIGHT_DEMI: FontWeight = FontWeight(650.);
     pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight(600.);
     pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500.);
+    const _: () = assert!(WEIGHT_DEMI.0 > FontWeight::SEMIBOLD.0);
+    const _: () = assert!(WEIGHT_DEMI.0 < FontWeight::BOLD.0);
 
-    /// A named heading role: point size, fixed line height, weight, and tracking in ems.
+    /// A tracked heading role: point size, fixed line height, weight, and tracking in ems.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Role {
         pub size: f32,
@@ -632,40 +628,27 @@ pub mod text {
         weight: WEIGHT_DEMI,
         tracking: -0.01,
     };
-    /// Sub-heading (gallery sections, banners, history callouts): 17 pt on 22 pt, weight 650.
-    pub const SUB_HEADING: Role = Role {
-        size: 17.,
-        line_height: 22.,
-        weight: WEIGHT_DEMI,
-        tracking: 0.,
-    };
-    /// Section heading (Devices sections, wall letter headings): 16 pt on 22 pt, weight 650.
-    pub const SECTION_HEADING: Role = Role {
-        size: 16.,
-        line_height: 22.,
-        weight: WEIGHT_DEMI,
-        tracking: -0.01,
-    };
 
+    /// Sub-heading point size (gallery sections, Lean back track title): 17 pt at weight 650.
+    pub const SUB_HEADING: f32 = 17.;
+    /// Devices section heading: 16 pt on 22 pt at weight 650.
+    pub const SECTION_HEADING: f32 = 16.;
+    pub const SECTION_HEADING_LINE: f32 = 22.;
     /// Base body text size (14 pt) and relative line-height multiplier (1.4).
     pub const BODY: f32 = 14.;
     pub const BODY_LINE_HEIGHT: f32 = 1.4;
     /// Track and song row title: 14 pt, weight 500.
     pub const ROW_TITLE: f32 = 14.;
-    /// Notice and toast copy: 13.5 pt.
+    /// Notice box and toast copy: 13.5 pt.
     pub const NOTICE: f32 = 13.5;
-    /// Compact control, chip, and menu text: 13 pt.
+    /// Compact control and chip text: 13 pt.
     pub const CONTROL: f32 = 13.;
     /// Secondary line and quiet label: 12.5 pt.
-    pub const SECOND_LINE: f32 = 12.5;
     pub const LABEL: f32 = 12.5;
-    /// Dense metadata and caption copy: 12 pt.
-    pub const CAPTION: f32 = 12.;
 }
 
 /// Corner radii in points ("Visual scales" in docs/internals/desktop.md).
 pub mod radius {
-    pub const XS: f32 = 4.;
     pub const SM: f32 = 6.;
     pub const MD: f32 = 8.;
     pub const ROW: f32 = 9.;
@@ -678,7 +661,6 @@ pub mod radius {
 /// Spacing scale in points ("Visual scales" in docs/internals/desktop.md).
 pub mod space {
     pub const XXS: f32 = 2.;
-    pub const XS: f32 = 4.;
     pub const SM: f32 = 6.;
     pub const MD: f32 = 8.;
     pub const LG: f32 = 12.;
@@ -812,32 +794,31 @@ pub mod elevation {
     }
 }
 
-/// Named UI transition durations in milliseconds. Deliberate choreography and
-/// debounce timers (`TINT_MS`, `EQ_PERIOD`, `FACT_MS`, `DRIFT_MS`, etc.) stay
-/// local to their subsystems.
+/// Named UI transition durations in milliseconds. Readiness waits, choreography,
+/// and debounce timers (`TINT_MS`, `EQ_PERIOD`, `FACT_MS`, `DRIFT_MS`, etc.)
+/// stay local to their subsystems.
 pub mod motion {
     use std::time::Duration;
 
     /// Fast fade or drop (120 ms): cover reveal, dropped cover flight.
     pub const FAST_MS: f32 = 120.;
-    pub const FAST: Duration = Duration::from_millis(120);
-    /// Popover and inline-panel entrance (140 ms): Search results, filter panel.
+    /// Popover entrance (140 ms): Search results rise.
     pub const POPOVER_MS: f32 = 140.;
-    pub const POPOVER: Duration = Duration::from_millis(140);
     /// Crisp exit (160 ms): Up next slide-out, Play on dim-out.
     pub const EXIT_MS: f32 = 160.;
-    pub const EXIT: Duration = Duration::from_millis(160);
     /// Standard UI transition (200 ms): cover flight, banner hold, menu mark-in.
     pub const MEDIUM_MS: f32 = 200.;
     /// Emphasized entrance (240 ms): Play on light-up, Lean back fade.
     pub const EMPHASIS_MS: f32 = 240.;
-    pub const EMPHASIS: Duration = Duration::from_millis(240);
-    /// Settle and mark-out (250 ms): menu mark-out, arrival readiness wait.
+    /// Mark-out settle (250 ms): menu mark-out.
     pub const SETTLE_MS: f32 = 250.;
-    pub const SETTLE: Duration = Duration::from_millis(250);
     /// Deliberate UI transition (300 ms): page arrival, backdrop fade, scrollbar fade.
     pub const SLOW_MS: f32 = 300.;
-    pub const SLOW: Duration = Duration::from_millis(300);
+
+    /// Converts a millisecond token into a [`Duration`].
+    pub const fn dur(ms: f32) -> Duration {
+        Duration::from_millis(ms as u64)
+    }
 }
 
 #[cfg(test)]
@@ -1121,62 +1102,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn named_type_and_scale_tokens_preserve_established_values() {
-        assert_eq!(text::WEIGHT_DEMI, gpui::FontWeight(650.));
-        assert_ne!(text::WEIGHT_DEMI, gpui::FontWeight::SEMIBOLD);
-        assert_ne!(text::WEIGHT_DEMI, gpui::FontWeight::BOLD);
-        assert_eq!(text::PAGE_TITLE.size, 30.);
-        assert_eq!(text::PAGE_TITLE.line_height, 42.);
-        assert_eq!(text::GROUP_HEADING.size, 24.);
-        assert_eq!(text::GROUP_HEADING.line_height, 30.);
-        assert_eq!(text::PANEL_TITLE.size, 18.);
-        assert_eq!(text::PANEL_TITLE.weight, text::WEIGHT_DEMI);
-        assert_eq!(text::SUB_HEADING.size, 17.);
-        assert_eq!(text::SUB_HEADING.line_height, 22.);
-        assert_eq!(text::SUB_HEADING.weight, text::WEIGHT_DEMI);
-        assert_eq!(text::SECTION_HEADING.size, 16.);
-        assert_eq!(text::SECTION_HEADING.line_height, 22.);
-        assert_eq!(text::BODY, 14.);
-        assert_eq!(text::BODY_LINE_HEIGHT, 1.4);
-        assert_eq!(text::ROW_TITLE, 14.);
-        assert_eq!(text::SECOND_LINE, 12.5);
-        assert_eq!(text::LABEL, 12.5);
-        assert_eq!(
-            (
-                radius::XS,
-                radius::SM,
-                radius::MD,
-                radius::ROW,
-                radius::CARD_SM,
-                radius::CARD,
-                radius::CARD_LG,
-                radius::SHEET,
-            ),
-            (4., 6., 8., 9., 10., 12., 14., 16.)
-        );
-        assert_eq!(
-            (
-                control::COMPACT,
-                control::POP_UP,
-                control::INPUT,
-                control::REGULAR
-            ),
-            (28., 30., 32., 36.)
-        );
-        assert_eq!(
-            (
-                motion::FAST_MS,
-                motion::POPOVER_MS,
-                motion::EXIT_MS,
-                motion::MEDIUM_MS,
-                motion::EMPHASIS_MS,
-                motion::SETTLE_MS,
-                motion::SLOW_MS,
-            ),
-            (120., 140., 160., 200., 240., 250., 300.)
-        );
     }
 }
