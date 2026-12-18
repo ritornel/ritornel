@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use ritornel_contract::methods::{
-    self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport, ImportsStage,
-    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
+    self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
+    HistoryRebuild, ImportsStage, LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime,
+    PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
     CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
@@ -167,6 +168,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | PlaybackMove::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
+            | HistoryRebuild::NAME
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
@@ -3192,6 +3194,11 @@ mod tests {
     #[test]
     fn playback_move_is_a_slow_call() {
         assert!(is_slow_call(PlaybackMove::NAME));
+    }
+
+    #[test]
+    fn history_rebuild_is_a_slow_call() {
+        assert!(is_slow_call(HistoryRebuild::NAME));
     }
 
     #[test]

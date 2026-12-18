@@ -19,11 +19,13 @@ use crate::cli::{Error, ServerArgs};
 const FIND_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a whole command may take. Most calls are answered in
-/// milliseconds, but one that writes, such as creating the library or
-/// rebuilding history, does real work, and a slow machine such as a
-/// Raspberry Pi, or a busy one, can take many seconds over it. The bound is
-/// there so that a server that never answers cannot hold the command for
-/// ever, not to give up on one that is working.
+/// milliseconds, but one that writes, such as creating the library, does real
+/// work, and a slow machine such as a Raspberry Pi, or a busy one, can take
+/// many seconds over it. The bound is there so that a server that never
+/// answers cannot hold the command for ever, not to give up on one that is
+/// working. Commands whose work scales with library size (such as `backup`,
+/// `export`, and `history rebuild`) pass `None` to [`ask_for`] instead and
+/// rely on the WebSocket heartbeat.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
 /// `ritornelctl server stop`: asks the server on the data directory to
