@@ -1316,7 +1316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lastfm_sync_preserves_nul_tracks_and_deduplicates_nfc_nfd() {
+    async fn lastfm_sync_separates_nul_keys_across_nfc_nfd() {
         use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -550,6 +550,17 @@ fn is_lfm1_key(key: &[u8]) -> bool {
     key.len() == LFM_KEY_LEN && key.starts_with(b"lfm1")
 }
 
+/// Splits a legacy `lfm1` key into its 28-byte subject prefix (`"lfm1"`,
+/// timestamp, 16-byte raw-metadata hash) and its 4-byte same-second ordinal.
+fn lfm1_parts(key: &[u8]) -> Option<([u8; 28], u32)> {
+    if !is_lfm1_key(key) {
+        return None;
+    }
+    let prefix: [u8; 28] = key.get(..28)?.try_into().ok()?;
+    let ordinal = u32::from_be_bytes(key.get(28..32)?.try_into().ok()?);
+    Some((prefix, ordinal))
+}
+
 fn nfc(text: &str) -> String {
     text.nfc().collect()
 }
@@ -655,9 +666,7 @@ fn relisted(
         observation: i64,
         is_lfm1: bool,
         played_at_ms: i64,
-        artist: String,
-        album: Option<String>,
-        title: String,
+        track: NormalizedTrack,
         set_aside_by: Option<i64>,
     }
     let shifted = crate::history_store::excluded_for(connection, SHIFTED_READ)?;
@@ -672,9 +681,7 @@ fn relisted(
                 observation,
                 is_lfm1: is_lfm1_key(&key),
                 played_at_ms: record.played_at_ms,
-                artist: nfc(&record.artist),
-                album: record.album.as_deref().map(nfc),
-                title: nfc(&record.title),
+                track: normalized_track(&record.artist, record.album.as_deref(), &record.title),
                 set_aside_by: set_aside_by(connection, observation, &shifted)?,
             });
         }
@@ -706,14 +713,7 @@ fn relisted(
         if !import.is_lfm1 {
             continue;
         }
-        let key = (
-            import.played_at_ms,
-            (
-                import.artist.clone(),
-                import.album.clone(),
-                import.title.clone(),
-            ),
-        );
+        let key = (import.played_at_ms, import.track.clone());
         if is_active_shifted(import) {
             lfm1_shifted
                 .entry(key)
@@ -727,14 +727,8 @@ fn relisted(
     let mut found = Relisted::default();
     let mut matched_obs = HashSet::new();
     for mut pool in [lfm1_active, lfm1_shifted] {
-        if pool.is_empty() {
-            continue;
-        }
         for record in batch.records.iter().rev() {
-            if held.contains(&record.source_key)
-                || found.keys.contains(&record.source_key)
-                || is_lfm1_key(&record.source_key)
-            {
+            if held.contains(&record.source_key) || found.keys.contains(&record.source_key) {
                 continue;
             }
             let track = normalized_track(
@@ -757,10 +751,11 @@ fn relisted(
     let mut by_name: HashMap<Named, Vec<Option<String>>> = HashMap::new();
     for import in unlisted.into_iter().rev() {
         if !matched_obs.contains(&import.observation) && !is_active_shifted(&import) {
+            let (artist, album, title) = import.track;
             by_name
-                .entry((import.played_at_ms, import.artist, import.title))
+                .entry((import.played_at_ms, artist, title))
                 .or_default()
-                .push(import.album);
+                .push(album);
         }
     }
     if by_name.is_empty() {
@@ -827,14 +822,19 @@ struct Recheck {
 /// echo joined is never left out; one a stream joined may be, as a scrobble
 /// set aside is offered to no stream. One set aside before, even if that was revoked since, is
 /// not set aside again. An import set aside so whose key the source lists
-/// again has its correction revoked, if it stands.
+/// again (or, for legacy `lfm1` rows, whose normalized track the source lists
+/// again in that second) has its correction revoked, if it stands. Legacy
+/// `lfm1` rows only qualify for shifted-read repair when they belong to a
+/// same-hash `lfm1` duplicate group (`ordinal > 0` alongside at least one
+/// sibling with the same `lfm1` prefix and normalized track in the first read),
+/// so distinct NFC/NFD ordinal-0 plays are never mistaken for a paging
+/// duplicate.
 fn recheck(
     connection: &Connection,
     _whole: &HistorySnapshotToken,
     endpoint: i64,
     batch: &Batch,
 ) -> Result<Recheck, Error> {
-    type Track = NormalizedTrack;
     let keys: HashSet<&[u8]> = batch
         .records
         .iter()
@@ -842,7 +842,7 @@ fn recheck(
         .collect();
     // Each second's scrobbles, as the source lists them and as the
     // library holds them, by NFC-normalized track.
-    let mut listed: HashMap<i64, HashMap<Track, usize>> = HashMap::new();
+    let mut listed: HashMap<i64, HashMap<NormalizedTrack, usize>> = HashMap::new();
     for record in &batch.records {
         let track = normalized_track(
             &record.track.artist,
@@ -858,9 +858,9 @@ fn recheck(
     struct Held {
         observation: i64,
         rev: i64,
-        is_lfm1: bool,
+        lfm1: Option<([u8; 28], u32)>,
         listed: bool,
-        track: Track,
+        track: NormalizedTrack,
         excluded: bool,
         takeable: bool,
         set_aside_by: Option<i64>,
@@ -893,7 +893,7 @@ fn recheck(
     )?;
     let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
     let mut held: BTreeMap<i64, Vec<Held>> = BTreeMap::new();
-    let mut exact_matched: HashMap<(i64, Track), usize> = HashMap::new();
+    let mut exact_matched: HashMap<(i64, NormalizedTrack), usize> = HashMap::new();
     while let Some(row) = rows.next()? {
         let key: Vec<u8> = row.get(2)?;
         let record: ScrobbleRecord = record_of(row, 3)?;
@@ -908,7 +908,7 @@ fn recheck(
         held.entry(record.played_at_ms).or_default().push(Held {
             observation,
             rev: row.get(1)?,
-            is_lfm1: is_lfm1_key(&key),
+            lfm1: lfm1_parts(&key),
             listed: exact,
             track,
             excluded: row.get(4)?,
@@ -929,7 +929,7 @@ fn recheck(
     for (&second, imports) in &mut held {
         for pass_set_aside in [false, true] {
             for import in imports.iter_mut() {
-                if import.listed || !import.is_lfm1 {
+                if import.listed || import.lfm1.is_none() {
                     continue;
                 }
                 let is_active_set_aside = import
@@ -975,24 +975,46 @@ fn recheck(
         }
         // How many of each track the first read stored, and how many of
         // those still count.
-        let mut stored: BTreeMap<&Track, (usize, usize)> = BTreeMap::new();
+        let mut stored: BTreeMap<&NormalizedTrack, (usize, usize)> = BTreeMap::new();
+        let mut lfm1_groups: HashMap<(&NormalizedTrack, [u8; 28]), usize> = HashMap::new();
         for import in &first {
             let (all, counting) = stored.entry(&import.track).or_default();
             *all += 1;
             *counting += usize::from(!import.excluded);
+            if let Some((prefix, _)) = import.lfm1 {
+                *lfm1_groups.entry((&import.track, prefix)).or_default() += 1;
+            }
         }
         for (track, (stored, counting)) in stored {
             let lists = listed.get(track).copied().unwrap_or(0);
             if lists == 0 || stored <= lists || counting <= lists {
                 continue;
             }
-            found.set_aside.extend(
-                first
-                    .iter()
-                    .filter(|import| &import.track == track && !import.listed && import.takeable)
-                    .map(|import| import.observation)
-                    .take(counting - lists),
-            );
+            let mut lfm1_excess: HashMap<[u8; 28], usize> = lfm1_groups
+                .iter()
+                .filter(|((group_track, _), count)| *group_track == track && **count > 1)
+                .map(|((_, prefix), count)| (*prefix, count - 1))
+                .collect();
+            let mut remaining = counting - lists;
+            for import in &first {
+                if remaining == 0 {
+                    break;
+                }
+                if &import.track != track || import.listed || !import.takeable {
+                    continue;
+                }
+                if let Some((prefix, ordinal)) = import.lfm1 {
+                    let Some(left) = lfm1_excess.get_mut(&prefix) else {
+                        continue;
+                    };
+                    if ordinal == 0 || *left == 0 {
+                        continue;
+                    }
+                    *left -= 1;
+                }
+                found.set_aside.push(import.observation);
+                remaining -= 1;
+            }
         }
     }
     Ok(found)
