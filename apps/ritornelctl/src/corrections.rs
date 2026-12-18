@@ -563,10 +563,12 @@ fn render_answer(got: &AnswerGot) -> String {
             "\nSaid {said} to: {} by {} ({})\n",
             server::safe_or(candidate.title.as_deref(), "an untitled album"),
             server::safe_or(candidate.artist.as_deref(), "?"),
-            candidate
-                .mb_release_id
-                .as_deref()
-                .unwrap_or(&candidate.mb_release_group_id)
+            server::safe_text(
+                candidate
+                    .mb_release_id
+                    .as_deref()
+                    .unwrap_or(&candidate.mb_release_group_id)
+            )
         ));
     }
     if evidence.candidates.len() > 1 {
@@ -575,10 +577,12 @@ fn render_answer(got: &AnswerGot) -> String {
             text.push_str(&format!(
                 "  {} ({})\n",
                 server::safe_or(shown.title.as_deref(), "an untitled album"),
-                shown
-                    .mb_release_id
-                    .as_deref()
-                    .unwrap_or(&shown.mb_release_group_id)
+                server::safe_text(
+                    shown
+                        .mb_release_id
+                        .as_deref()
+                        .unwrap_or(&shown.mb_release_group_id)
+                )
             ));
         }
     }
@@ -628,25 +632,28 @@ fn answer_line(answer: &Answer) -> String {
     let said = match &answer.verb {
         AnswerVerb::Confirm => match &answer.mb_release_id {
             Some(release) => format!(
-                "yes: edition {} (release {release}), {}",
+                "yes: edition {} (release {}), {}",
                 server::safe_or(answer.title.as_deref(), "an untitled release"),
+                server::safe_text(release),
                 plural(answer.files, "file", "files")
             ),
             None => format!(
                 "yes: {} ({}), {}",
                 server::safe_or(answer.title.as_deref(), "an album"),
-                answer.mb_release_group_id.as_deref().unwrap_or("?"),
+                server::safe_or(answer.mb_release_group_id.as_deref(), "?"),
                 plural(answer.files, "file", "files")
             ),
         },
         AnswerVerb::Decline => format!(
             "no: not {} ({}), {}",
             server::safe_or(answer.title.as_deref(), "that album"),
-            answer
-                .mb_release_id
-                .as_deref()
-                .or(answer.mb_release_group_id.as_deref())
-                .unwrap_or("?"),
+            server::safe_or(
+                answer
+                    .mb_release_id
+                    .as_deref()
+                    .or(answer.mb_release_group_id.as_deref()),
+                "?"
+            ),
             plural(answer.files, "file", "files")
         ),
         AnswerVerb::StopAsking => "no: ask no more about these files".to_owned(),

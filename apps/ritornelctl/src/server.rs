@@ -153,7 +153,7 @@ pub(crate) fn safe_or(text: Option<&str>, fallback: &str) -> String {
     text.map_or_else(|| fallback.to_owned(), safe_text)
 }
 
-/// Terminal column width of `text` per Unicode East Asian Width / UAX #11.
+/// Terminal column width of `text`, as computed by `unicode-width`.
 pub(crate) fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
 }
