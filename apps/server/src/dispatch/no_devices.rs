@@ -42,7 +42,7 @@ impl Core {
         method: super::DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        if self.store_handles().is_none() {
+        if self.with_stores(|_| ()).is_none() {
             return Err(RpcError::new(
                 ritornel_contract::ErrorCode::Unavailable,
                 "the server is stopping",

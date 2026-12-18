@@ -1055,9 +1055,19 @@ impl Core {
         self.dispose_poisoned_slot(&self.own);
     }
 
+    /// Signals the local player actor to exit and returns its join handle.
+    pub(crate) fn stop_local_actor(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.own.stop_actor()
+    }
+
     #[cfg(test)]
     pub(crate) fn stop_local_actor_for_test(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.own.stop_actor()
+        self.stop_local_actor()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_local_dispose_gate_for_test(&self) -> MutexGuard<'_, ()> {
+        lock(&self.own.dispose_gate)
     }
 
     /// The routes an invite offers when it is not told which, found as it

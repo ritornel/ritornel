@@ -489,11 +489,10 @@ impl Workers {
         })
     }
 
-    /// Stops the threads and waits for them, then shuts the local player down
-    /// cleanly and returns the run ID and local player actor handle so the
-    /// caller can await the actor and flush final listens once external players
-    /// have also finished closing theirs.
-    pub(crate) fn stop(mut self) -> (Id, Option<tokio::task::JoinHandle<()>>) {
+    /// Stops the puller and deliverer threads and waits for them, returning
+    /// the run ID so the caller can shut down the local player under the
+    /// shutdown grace budget and flush final listens.
+    pub(crate) fn stop(mut self) -> Id {
         self.signal();
         let _cancel = self.core.begin_local_cancel();
         for thread in [self.puller.take(), self.deliverer.take()]
@@ -508,8 +507,7 @@ impl Workers {
                 );
             }
         }
-        let actor = self.core.shutdown_player();
-        (self.run_id, actor)
+        self.run_id
     }
 
     fn signal(&self) {

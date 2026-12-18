@@ -1234,7 +1234,9 @@ impl Core {
                 DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(&handles, params, |at, p| {
                     self.devices_sync(at, stores, session, p, show_paths)
                 }),
-                DeviceMethod::Eject | DeviceMethod::Forget => unreachable!(),
+                DeviceMethod::Eject | DeviceMethod::Forget => {
+                    unreachable!("handled above without holding Core.stores")
+                }
             }
         })
         .ok_or_else(stopping)?

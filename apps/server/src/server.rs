@@ -485,10 +485,24 @@ impl Server {
         }
         // Before a move left unfinished is taken up again: it may be theirs.
         core.start_external_players()?;
-        let mut background = JoinSet::new();
-        background.spawn(Arc::clone(&core).run_moves());
         let listening = Listening::start(Arc::clone(&core), tickets, listener, listen, bounds)?;
         info!(endpoint = %listening.endpoint(), "listening");
+        // The server answers, so a client may be told where it is. Publish
+        // before starting background workers so cancelling `start_run` here
+        // cannot drop `HeldDir` while a resumed worker still writes to the
+        // stores.
+        let (server_json, held) = {
+            let local_endpoint = listening.local_endpoint();
+            let server_id = core.server_id();
+            run_blocking(move || {
+                let published =
+                    ServerJson::publish(&held.dir().server_json(), local_endpoint, server_id)?;
+                Ok::<_, Error>((published, held))
+            })
+            .await??
+        };
+        let mut background = JoinSet::new();
+        background.spawn(Arc::clone(&core).run_moves());
         core.start_discovery();
         if listen.is_private() {
             warn!(
@@ -513,17 +527,6 @@ impl Server {
         background.spawn(crate::awake::check(Arc::clone(&core)));
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
 
-        // The server answers, so a client may be told where it is.
-        let (server_json, held) = {
-            let local_endpoint = listening.local_endpoint();
-            let server_id = core.server_id();
-            run_blocking(move || {
-                let published =
-                    ServerJson::publish(&held.dir().server_json(), local_endpoint, server_id)?;
-                Ok::<_, Error>((published, held))
-            })
-            .await??
-        };
         drop(steps);
         Ok(Self {
             #[cfg(feature = "transcode")]
@@ -704,12 +707,12 @@ impl Server {
     /// `server.json`.
     ///
     /// When this returns nothing of the server is running. Connections,
-    /// transports, background tasks, player actors, and player disposals that
-    /// have not ended by themselves within their phase's stop grace are
-    /// bounded so shutdown proceeds. The one thing waited for without a bound
-    /// is an in-flight call that has started: closing the databases waits for
-    /// it to finish so active backups, exports, or writes complete cleanly and
-    /// `HeldDir` never releases `server.lock` while a writer holds handles.
+    /// transports, background tasks, local player shutdown, player actors,
+    /// and player disposals that have not ended by themselves within their
+    /// phase's stop grace are bounded so shutdown proceeds. Background worker
+    /// stops and started in-flight calls finish before closing the databases
+    /// so active backups, exports, or writes complete cleanly and `HeldDir`
+    /// never releases `server.lock` while a writer holds handles.
     pub async fn stop(mut self) -> Result<(), Error> {
         // Phase 1 — Ingress: stop accepting new connections and close client
         // sessions before tearing down external renderers, keeping active
@@ -774,12 +777,30 @@ impl Server {
         }
         // The player pauses, saves where it is, and closes its listen as a
         // shutdown. It goes before the jobs so a quit silences the music at once.
-        let (run_id, local_actor) = run_blocking(move || self.playback.stop()).await?;
-        if let Some(mut task) = local_actor
-            && tokio::time::timeout_at(phase2_by, &mut task).await.is_err()
+        // Bound `shutdown_player` under the phase-2 budget so a stalled
+        // `dispose_poisoned_slot` holding `dispose_gate` cannot hang shutdown.
+        let run_id = run_blocking(move || self.playback.stop()).await?;
+        let core = Arc::clone(&self.core);
+        match tokio::time::timeout_at(
+            phase2_by,
+            tokio::task::spawn_blocking(move || core.shutdown_player()),
+        )
+        .await
         {
-            warn!("the local player actor did not exit in time and was aborted");
-            task.abort();
+            Ok(Ok(Some(mut task))) => {
+                if tokio::time::timeout_at(phase2_by, &mut task).await.is_err() {
+                    warn!("the local player actor did not exit in time and was aborted");
+                    task.abort();
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => return Err(Error::Runtime(std::io::Error::other(error))),
+            Err(_) => {
+                warn!("local player shutdown did not finish within stop grace");
+                if let Some(task) = self.core.stop_local_actor() {
+                    task.abort();
+                }
+            }
         }
         if tokio::time::timeout_at(phase2_by, self.core.wait_disposals())
             .await
@@ -1886,11 +1907,26 @@ mod tests {
             };
             let server = start_with(&scratch, bounds).await;
             let core = Arc::clone(server.core());
-            let _disposal = core.enter_disposal();
+            // Hold both the disposal counter and `dispose_gate` on a separate
+            // thread, matching a stalled `dispose_poisoned_slot`, so shutdown
+            // must bound both `shutdown_player` and `wait_disposals` without
+            // re-blocking when `Transports` drops.
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let hold_core = Arc::clone(&core);
+            let holder = std::thread::spawn(move || {
+                let _disposal = hold_core.enter_disposal();
+                let _gate = hold_core.hold_local_dispose_gate_for_test();
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            entered_rx.recv().unwrap();
 
             let started = std::time::Instant::now();
             let stopped = tokio::time::timeout(Duration::from_millis(800), server.stop()).await;
             let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            holder.join().unwrap();
             let result = stopped.unwrap_or_else(|_| {
                 panic!("Server::stop hung past 800ms with stuck disposal (elapsed {elapsed:?})")
             });
