@@ -8573,4 +8573,41 @@ mod failed_call_says {
             );
         }
     }
+
+    #[test]
+    fn state_after_track_began_during_handoff_probe() {
+        use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1]);
+        rig.pass(1_000);
+        // Cross the gapless boundary before the handoff probe calls `sync`.
+        rig.fake.advance(239_050);
+        rig.between_ticks(239_050);
+
+        let movement = PlaybackMoveParams {
+            command_id: id(0xe1).into(),
+            from_player_id: id(0xa0).into(),
+            to_player_id: id(0xa2).into(),
+            entry_id: rig.entry().into(),
+        };
+        let probe = LinkHandoffParams::Load {
+            movement,
+            handoff_id: id(0xe2).into(),
+            snapshot: None,
+        };
+        let mut events = Vec::new();
+        assert_eq!(
+            rig.player.handoff(probe, &rig.server, &mut events).unwrap(),
+            HandoffResult::NotLoaded
+        );
+
+        let (began, state) = began_then_state(&events);
+        assert!(began < state, "{events:?}");
+        let progress = events
+            .iter()
+            .position(|event| matches!(event, PlayerEvent::Progress { .. }))
+            .unwrap();
+        assert!(began < progress, "{events:?}");
+    }
 }
