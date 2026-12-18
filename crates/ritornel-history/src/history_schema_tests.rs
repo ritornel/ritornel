@@ -379,3 +379,83 @@ fn device_log_plays_uses_history_delivery_unique_index() {
         );
     }
 }
+
+#[test]
+fn history_foundation_reads_use_indexes_without_temp_trees() {
+    let connection = library();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO heard_artist (id, name_key, name, rev)
+             SELECT n, printf('artist-%d', n), printf('Artist %d', n), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO heard_album (id, heard_artist_id, name_key, name, rev)
+             SELECT n, n, printf('album-%d', n), printf('Album %d', n), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, local_date_ymd,
+                local_hour, local_dow, time_anchor, clock_basis, zone_basis, calendar_basis,
+                evidence_class, outcome, counts, count_basis, play_rule_version, grouper_version,
+                excluded, is_ours, heard_album_id, rev)
+             SELECT n, randomblob(16), 1, 10000 + n, 1_700_000_000_000 + n * 60000,
+                    20240101 + (n % 28), n % 24, n % 7, 'start', 'source_utc', 'assumed', 'zone',
+                    'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 0, n, 1
+             FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO play_event_artist
+               (id, play_event_id, heard_artist_id, listener_id, counted, local_date_ymd,
+                event_at_ms, rev)
+             SELECT n, n, n, 1, 1, 20240101 + (n % 28), 1_700_000_000_000 + n * 60000, 1
+             FROM seq;",
+        )
+        .unwrap();
+    let checks: [(&str, &str, &str); 5] = [
+        (
+            "ARTIST_TALLIES_ALL",
+            crate::history_heard::ARTIST_TALLIES_ALL,
+            "play_event_artist_listed",
+        ),
+        (
+            "ALBUM_TALLIES_ALL",
+            crate::history_heard::ALBUM_TALLIES_ALL,
+            "play_event_album_listed",
+        ),
+        (
+            "STREAM_PLAYS_SQL",
+            crate::history_stream::STREAM_PLAYS_SQL,
+            "counted_date",
+        ),
+        (
+            "STREAM_ARTISTS_SQL",
+            crate::history_stream::STREAM_ARTISTS_SQL,
+            "play_event_artist_listed",
+        ),
+        (
+            "UNBOUND_CAPTURE_PLAYS_SQL",
+            crate::history_heard::UNBOUND_CAPTURE_PLAYS_SQL,
+            "play_event_counted",
+        ),
+    ];
+    for analyzed in [false, true] {
+        if analyzed {
+            connection.execute_batch("ANALYZE").unwrap();
+        }
+        for (name, sql, expected_index) in checks {
+            let steps = plan(&connection, sql);
+            for step in &steps {
+                assert!(
+                    !step.contains("TEMP B-TREE"),
+                    "{name} used TEMP B-TREE (analyzed={analyzed}): {steps:?}\n{sql}"
+                );
+                assert!(
+                    !step.starts_with("SCAN "),
+                    "{name} did full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
+                );
+            }
+            assert!(
+                steps.iter().any(|step| step.contains(expected_index)),
+                "{name} did not use {expected_index} (analyzed={analyzed}): {steps:?}\n{sql}"
+            );
+        }
+    }
+}

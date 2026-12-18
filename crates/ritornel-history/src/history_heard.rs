@@ -8,14 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{
-    DEFAULT_HEARD, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists, HeardListParams,
-    HeardOrder, MAX_HEARD,
+    ArtistId, DEFAULT_HEARD, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
+    HeardListParams, HeardOrder, MAX_HEARD, TrackId,
 };
+use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Error, Id, Today};
-use ritornel_store::HistoryInputs;
+use ritornel_store::{HistoryInputs, HistorySnapshotToken};
 
 const REACHED_RELEASE_SQL: &str = "EXISTS (
   SELECT 1 FROM track y
@@ -31,6 +32,35 @@ const REACHED_RELEASE_SQL: &str = "EXISTS (
 struct Spelled {
     artist: String,
     album: Option<String>,
+}
+
+/// The queued track an unbound capture's record names.
+#[derive(serde::Deserialize)]
+pub(crate) struct QueuedCapture {
+    #[serde(default, rename = "trackId")]
+    pub(crate) track_id: Option<TrackId>,
+}
+
+/// Resolves a queued track UUID to its canonical `(track_id, recording_id)`,
+/// following `entity_successor` redirects.
+pub(crate) fn resolve_queued_track(
+    connection: &Connection,
+    track_id: TrackId,
+) -> Result<Option<(i64, i64)>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT cta.id AS track_id,
+                    coalesce(sr.successor_id, cta.recording_id) AS rec_id
+             FROM track ta
+             LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+             JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
+             LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
+             WHERE ta.public_uuid = ?1",
+        )?
+        .query_row([track_id.as_bytes()], |row| {
+            Ok((row.get("track_id")?, row.get("rec_id")?))
+        })
+        .optional()?)
 }
 
 /// What a play's links are worked out from.
@@ -356,21 +386,76 @@ impl<'c> Linker<'c> {
         Ok(artists)
     }
 
-    /// The artists a bound play's song is credited to: as the appearance
-    /// it was heard from credits it, or else as the recording is.
-    fn artists_of(&mut self, recording: i64, appearance: Option<i64>) -> Result<Vec<i64>, Error> {
+    /// The credit ID of a bound play's song: the appearance's credit when set,
+    /// falling back to the recording's credit.
+    fn credit_id_of(
+        &mut self,
+        recording: i64,
+        appearance: Option<i64>,
+    ) -> Result<Option<i64>, Error> {
         let credit = match appearance.map(|appearance| self.appearance(appearance)) {
             Some(found) => found?.0,
             None => None,
         };
-        let credit = match credit {
-            Some(credit) => Some(credit),
-            None => self.recording_credit(recording)?,
-        };
         match credit {
-            Some(credit) => self.credited(credit),
-            None => Ok(Vec::new()),
+            Some(credit) => Ok(Some(credit)),
+            None => self.recording_credit(recording),
         }
+    }
+
+    /// Display text of an `artist_credit`, used only when a credit has no
+    /// `artist_credit_name` rows.
+    fn credit_display_text(&self, credit: i64) -> Result<Option<String>, Error> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT display_text FROM artist_credit WHERE id = ?1")?
+            .query_row([credit], |row| row.get("display_text"))
+            .optional()?
+            .flatten())
+    }
+
+    /// Resolves `credit` to `heard_artist` row(s): canonical library artists
+    /// from `artist_credit_name`, or a name row from `display_text` when the
+    /// credit has no artist links.
+    fn link_credit(&mut self, credit: i64) -> Result<Vec<(i64, Option<String>)>, Error> {
+        let mut out = Vec::new();
+        for artist in self.credited(credit)? {
+            out.push((self.artist_row(artist)?, None));
+        }
+        if out.is_empty()
+            && let Some(text) = self.credit_display_text(credit)?
+        {
+            let key = artist_key(&text);
+            let spelling = artist_spelling(&text);
+            if !key.is_empty() {
+                out.push((self.name_row(&key, &spelling)?, Some(spelling)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The expected artist links of a play's song in credit order: canonical
+    /// library artists from `artist_credit_name`, or a single `Named`
+    /// `(key, spelling)` from `display_text` when the credit has no artist links.
+    fn expected_artists_of(
+        &mut self,
+        recording: i64,
+        appearance: Option<i64>,
+    ) -> Result<Vec<LinkedArtist>, Error> {
+        let Some(credit) = self.credit_id_of(recording, appearance)? else {
+            return Ok(Vec::new());
+        };
+        let artists = self.credited(credit)?;
+        if !artists.is_empty() {
+            return Ok(artists.into_iter().map(LinkedArtist::Library).collect());
+        }
+        if let Some(text) = self.credit_display_text(credit)? {
+            let key = artist_key(&text);
+            if !key.is_empty() {
+                return Ok(vec![LinkedArtist::Named(key, artist_spelling(&text))]);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// An appearance's credit and the record it is on.
@@ -511,8 +596,8 @@ impl<'c> Linker<'c> {
         let mut artists: Vec<(i64, Option<String>)> = Vec::new();
         let mut album: Option<(i64, Option<String>)> = None;
         if let Some(recording) = play.recording {
-            for artist in self.artists_of(recording, play.appearance)? {
-                artists.push((self.artist_row(artist)?, None));
+            if let Some(credit) = self.credit_id_of(recording, play.appearance)? {
+                artists = self.link_credit(credit)?;
             }
             if let Some(appearance) = play.appearance
                 && let Some(group) = self.appearance(appearance)?.1
@@ -521,44 +606,66 @@ impl<'c> Linker<'c> {
             }
         }
 
-        // What it was not bound to, it has by its names: its artist's when
-        // its song credits no one, and its album's, under its artist's
-        // name, when it was heard from no record.
+        // What it was not bound to, it has by its queued track (for an unbound
+        // capture) or by its names (for an import).
         if artists.is_empty() || album.is_none() {
-            // Each import is read as it spelled them, in its own record.
-            let names: Option<Spelled> = self
+            let obs: Option<(String, String)> = self
                 .connection
                 .prepare_cached(
-                    "SELECT record FROM history_observation
-                     WHERE id = ?1 AND kind IN ('scrobble_import', 'stream_import')",
+                    "SELECT kind, record FROM history_observation
+                     WHERE id = ?1 AND kind IN ('capture', 'scrobble_import', 'stream_import')",
                 )?
                 .query_row([play.primary], |row| {
-                    crate::history_store::record_of(row, 0)
+                    Ok((row.get("kind")?, row.get("record")?))
                 })
                 .optional()?;
-            if let Some(Spelled {
-                artist: artist_name,
-                album: album_name,
-            }) = names
+            match obs
+                .as_ref()
+                .map(|(kind, rec)| (kind.as_str(), rec.as_str()))
             {
-                let key = artist_key(&artist_name);
-                let artist_name = artist_spelling(&artist_name);
-                let album_name = album_name
-                    .filter(|_| album.is_none())
-                    .map(|name| (album_key(&name), name))
-                    .filter(|(key, _)| !key.is_empty());
-                if !key.is_empty() && (artists.is_empty() || album_name.is_some()) {
-                    let named = self.name_row(&key, &artist_name)?;
-                    if let Some((album_key, album_name)) = album_name {
-                        album = Some((
-                            self.album_row(named, &album_key, &album_name)?,
-                            Some(album_name),
-                        ));
-                    }
-                    if artists.is_empty() {
-                        artists.push((named, Some(artist_name)));
+                Some(("capture", raw)) if play.recording.is_none() && play.counted => {
+                    let QueuedCapture { track_id } = serde_json::from_str(raw)?;
+                    if let Some(track_id) = track_id
+                        && let Some((track_id, rec_id)) =
+                            resolve_queued_track(self.connection, track_id)?
+                    {
+                        if artists.is_empty()
+                            && let Some(credit) = self.credit_id_of(rec_id, Some(track_id))?
+                        {
+                            artists = self.link_credit(credit)?;
+                        }
+                        if album.is_none()
+                            && let Some(group) = self.appearance(track_id)?.1
+                        {
+                            album = Some((self.record_row(group)?, None));
+                        }
                     }
                 }
+                Some(("scrobble_import" | "stream_import", raw)) => {
+                    let Spelled {
+                        artist: artist_name,
+                        album: album_name,
+                    } = serde_json::from_str(raw)?;
+                    let key = artist_key(&artist_name);
+                    let artist_name = artist_spelling(&artist_name);
+                    let album_name = album_name
+                        .filter(|_| album.is_none())
+                        .map(|name| (album_key(&name), name))
+                        .filter(|(key, _)| !key.is_empty());
+                    if !key.is_empty() && (artists.is_empty() || album_name.is_some()) {
+                        let named = self.name_row(&key, &artist_name)?;
+                        if let Some((album_key, album_name)) = album_name {
+                            album = Some((
+                                self.album_row(named, &album_key, &album_name)?,
+                                Some(album_name),
+                            ));
+                        }
+                        if artists.is_empty() {
+                            artists.push((named, Some(artist_name)));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -754,11 +861,13 @@ const PLAYS_OF: &str = "AND pe.id IN (
 
 /// What a change to the catalog moves of what plays were heard as, in its
 /// write: a bound play whose song's credit or record is no longer what it
-/// is linked to is linked again, and names are found again. With `inputs`,
-/// only the plays of the entities they name are looked at, and only the
-/// names with the keys of the artists they touch; without, every one. A
-/// play whose binding moved is derived again before this, and linked with
-/// it.
+/// is linked to is linked again, counted unbound captures are checked via
+/// `play_event_counted` (`recording_id IS NULL`) against their queued track's
+/// current credit and record, and names are found again. With `inputs`, bound
+/// plays are scoped to the entities they name and only the names with the keys
+/// of the artists they touch are re-matched; without, every play and name is
+/// checked. A play whose binding moved is derived again before this, and
+/// linked with it; un-excluding a play re-derives and relinks it too.
 pub(crate) fn catalog_changed(
     connection: &Connection,
     rev: i64,
@@ -784,15 +893,11 @@ pub(crate) fn catalog_changed(
         let Some(recording) = play.recording else {
             continue;
         };
-        let linked: BTreeSet<i64> = artists
-            .iter()
-            .flat_map(|artists| artists.split(','))
-            .filter_map(|artist| artist.parse().ok())
-            .collect();
-        let credited: BTreeSet<i64> = linker
-            .artists_of(recording, play.appearance)?
-            .into_iter()
-            .collect();
+        let linked = parse_linked_artists(artists.as_deref());
+        let mut credited = linker.expected_artists_of(recording, play.appearance)?;
+        if credited.is_empty() && !linked.is_empty() {
+            credited = import_fallback_artists(connection, play.primary)?;
+        }
         let heard_from = match play.appearance {
             Some(appearance) => linker.appearance(appearance)?.1,
             None => None,
@@ -800,6 +905,30 @@ pub(crate) fn catalog_changed(
         if linked != credited || record != heard_from {
             stale.insert(play.event);
             moved.push(play);
+        }
+    }
+    // Counted unbound captures also link via their queued track; keep them in
+    // sync with catalog credit, release-group, and successor changes without
+    // scanning bound captures.
+    if inputs.is_none_or(|i| !i.entities.is_empty()) {
+        for (play, artists, record, raw) in unbound_capture_plays(connection)? {
+            let QueuedCapture { track_id } = serde_json::from_str(&raw)?;
+            let (credited, heard_from) = match track_id
+                .map(|tid| resolve_queued_track(connection, tid))
+                .transpose()?
+                .flatten()
+            {
+                Some((track_id, rec_id)) => (
+                    linker.expected_artists_of(rec_id, Some(track_id))?,
+                    linker.appearance(track_id)?.1,
+                ),
+                None => (Vec::new(), None),
+            };
+            let linked = parse_linked_artists(artists.as_deref());
+            if linked != credited || record != heard_from {
+                stale.insert(play.event);
+                moved.push(play);
+            }
         }
     }
     linker.unlink(&stale)?;
@@ -821,8 +950,125 @@ pub(crate) fn catalog_changed(
     Ok(connection.total_changes() > before)
 }
 
-/// A bound play, with the library's artists and record it is linked to.
+/// An artist linked to a play in `play_event_artist`, either canonical by
+/// `artist_id` or display-text/import-only by `(name_key, artist_spelling)`.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkedArtist {
+    Library(i64),
+    Named(String, String),
+}
+
+/// For a bound import whose song credit yielded no artists, mirrors
+/// [`Linker::link`]'s fallback to the import's spelled artist so
+/// `catalog_changed` does not churn on settled fallback links.
+fn import_fallback_artists(
+    connection: &Connection,
+    observation_id: i64,
+) -> Result<Vec<LinkedArtist>, Error> {
+    let raw: Option<String> = connection
+        .prepare_cached(
+            "SELECT record FROM history_observation
+             WHERE id = ?1 AND kind IN ('scrobble_import', 'stream_import')",
+        )?
+        .query_row([observation_id], |row| row.get("record"))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Spelled { artist, .. } = serde_json::from_str(&raw)?;
+    let key = artist_key(&artist);
+    if key.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![LinkedArtist::Named(key, artist_spelling(&artist))])
+}
+
+/// Parses `\x1f`-separated `"link_id\x1e('a'<artist_id>|'n'<key>\x1d<spelling>)"`
+/// rows and returns linked artists ordered by `play_event_artist.id` without a
+/// SQL temp B-tree.
+fn parse_linked_artists(artists: Option<&str>) -> Vec<LinkedArtist> {
+    let mut pairs: Vec<(i64, LinkedArtist)> = artists
+        .into_iter()
+        .flat_map(|s| s.split('\x1f'))
+        .filter_map(|pair| {
+            let (link_id, rest) = pair.split_once('\x1e')?;
+            let link_id = link_id.parse().ok()?;
+            let linked = if let Some(id) = rest.strip_prefix('a') {
+                LinkedArtist::Library(id.parse().ok()?)
+            } else {
+                let (key, spelling) = rest.strip_prefix('n')?.split_once('\x1d')?;
+                LinkedArtist::Named(key.to_owned(), spelling.to_owned())
+            };
+            Some((link_id, linked))
+        })
+        .collect();
+    pairs.sort_unstable_by_key(|(link_id, _)| *link_id);
+    pairs.into_iter().map(|(_, linked)| linked).collect()
+}
+
+/// A bound play, with the artists it is linked to (in credit order) and record.
 type BoundPlay = (ToLink, Option<String>, Option<i64>);
+
+/// An unbound capture play with its stored artist links, album link, and raw JSON record.
+type UnboundCapturePlay = (ToLink, Option<String>, Option<i64>, String);
+
+/// Indexed lookup of counted unbound capture plays for listener `?1` in
+/// `catalog_changed`, seeking `play_event_counted` on `recording_id IS NULL`
+/// so bound captures are skipped completely.
+pub(crate) const UNBOUND_CAPTURE_PLAYS_SQL: &str = "
+SELECT pe.id, pe.listener_id, pe.recording_id, pe.track_id, peo.observation_id,
+       pe.counts = 1 AND pe.excluded = 0, pe.local_date_ymd, pe.event_at_ms,
+       (SELECT group_concat(
+            pa.id || char(30)
+            || coalesce(
+                'a' || h.artist_id,
+                'n' || coalesce(h.name_key, '') || char(29) || coalesce(pa.spelling, '')
+            ),
+            char(31)
+        ) FROM play_event_artist pa
+        JOIN heard_artist h ON h.id = pa.heard_artist_id
+        WHERE pa.play_event_id = pe.id),
+       (SELECT h.release_group_id FROM heard_album h WHERE h.id = pe.heard_album_id),
+       o.record
+FROM play_event pe INDEXED BY play_event_counted
+CROSS JOIN play_event_observation peo
+  ON peo.play_event_id = pe.id AND peo.role = 'primary'
+CROSS JOIN history_observation o
+  ON o.id = peo.observation_id AND o.kind = 'capture'
+WHERE pe.listener_id = ?1 AND pe.recording_id IS NULL
+  AND pe.counts = 1 AND pe.excluded = 0";
+
+fn unbound_capture_plays(connection: &Connection) -> Result<Vec<UnboundCapturePlay>, Error> {
+    let listeners: Vec<i64> = connection
+        .prepare_cached("SELECT id FROM listener")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut statement = connection.prepare_cached(UNBOUND_CAPTURE_PLAYS_SQL)?;
+    let mut out = Vec::new();
+    for listener in listeners {
+        let rows = statement.query_map([listener], |row| {
+            Ok((
+                ToLink {
+                    event: row.get(0)?,
+                    listener: row.get(1)?,
+                    recording: row.get(2)?,
+                    appearance: row.get(3)?,
+                    primary: row.get(4)?,
+                    counted: row.get(5)?,
+                    local_date: row.get(6)?,
+                    at_ms: row.get(7)?,
+                },
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+            ))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
 
 /// Each bound play, or those `only` keeps of [`PLAYS_OF`].
 fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundPlay>, Error> {
@@ -854,9 +1100,17 @@ pub(crate) fn bound_plays_sql(scoped: bool) -> String {
     format!(
         "SELECT pe.id, pe.listener_id, pe.recording_id, pe.track_id, peo.observation_id,
                 pe.counts = 1 AND pe.excluded = 0, pe.local_date_ymd, pe.event_at_ms,
-                (SELECT group_concat(h.artist_id) FROM play_event_artist pa
+                (SELECT group_concat(
+                     pa.id || char(30)
+                     || coalesce(
+                         'a' || h.artist_id,
+                         'n' || coalesce(h.name_key, '')
+                             || char(29) || coalesce(pa.spelling, '')
+                     ),
+                     char(31)
+                 ) FROM play_event_artist pa
                  JOIN heard_artist h ON h.id = pa.heard_artist_id
-                 WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
+                 WHERE pa.play_event_id = pe.id),
                 (SELECT h.release_group_id FROM heard_album h WHERE h.id = pe.heard_album_id)
          FROM play_event pe
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
@@ -927,40 +1181,138 @@ pub fn find_names_again(connection: &Connection, rev: i64) -> Result<bool, Error
 /// How often a row was heard, and its first and last local dates.
 type Tally = (u64, Option<i64>, Option<i64>);
 
-/// How often and when each row was heard by the listener: their plays
-/// that count, and their first and last local dates. A play stamped after
-/// now, by a wrong clock, or with no instant counts and is never first or
-/// last, as on a page. Read from the index on the links alone.
-fn tallies(
+/// Covering-index scan of all counted artist links for one listener.
+pub(crate) const ARTIST_TALLIES_ALL: &str = concat!(
+    "SELECT heard_artist_id AS key_id, local_date_ymd AS local_date, event_at_ms AS at_ms ",
+    "FROM play_event_artist WHERE listener_id = ?1 AND counted = 1"
+);
+
+/// Covering-index scan of all counted album links for one listener.
+pub(crate) const ALBUM_TALLIES_ALL: &str = concat!(
+    "SELECT heard_album_id AS key_id, local_date_ymd AS local_date, event_at_ms AS at_ms ",
+    "FROM play_event WHERE listener_id = ?1 AND counts = 1 AND excluded = 0 ",
+    "AND heard_album_id IS NOT NULL"
+);
+
+/// Canonical identity of one `heard_artist` row, shared by `history.stream`
+/// and `history.artists`.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedHeardArtist {
+    pub(crate) canonical_artist: Option<i64>,
+    pub(crate) artist_id: Option<ArtistId>,
+    pub(crate) key: String,
+    pub(crate) name: String,
+}
+
+/// Loads every `heard_artist` row mapped to its canonical library artist (if
+/// any) or unbound name identity.
+pub(crate) fn load_heard_artists(
     connection: &Connection,
+) -> Result<HashMap<i64, ResolvedHeardArtist>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT h.id AS hid, ca.id AS cid, ca.public_uuid AS cuuid,
+                ca.display_name AS cname, h.name_key AS nkey, h.name AS nname
+         FROM heard_artist h
+         LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id)
+         LEFT JOIN artist ca
+           ON ca.id = coalesce(sa.successor_id, h.artist_id, h.library_artist_id)",
+    )?;
+    let mut out = HashMap::new();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let hid: i64 = row.get("hid")?;
+        let cid: Option<i64> = row.get("cid")?;
+        let resolved = match cid {
+            Some(cid) => {
+                let name = row.get::<_, Option<String>>("cname")?.unwrap_or_default();
+                let key = artist_key(&name);
+                ResolvedHeardArtist {
+                    canonical_artist: Some(cid),
+                    artist_id: Some(Id::from_bytes(row.get("cuuid")?).into()),
+                    key,
+                    name,
+                }
+            }
+            None => ResolvedHeardArtist {
+                canonical_artist: None,
+                artist_id: None,
+                key: row.get("nkey")?,
+                name: row.get("nname")?,
+            },
+        };
+        out.insert(hid, resolved);
+    }
+    Ok(out)
+}
+
+/// Resolves a library artist UUID to its canonical `artist.id`.
+pub(crate) fn canonical_artist_by_uuid(
+    connection: &Connection,
+    artist: Id,
+) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT coalesce(s.successor_id, a.id) AS cid FROM artist a
+             LEFT JOIN entity_successor s ON s.entity_id = a.id
+             WHERE a.public_uuid = ?1",
+        )?
+        .query_row([artist.as_bytes()], |row| row.get("cid"))
+        .optional()?)
+}
+
+/// Resolves a library album ref to its canonical `release_group.id`.
+pub(crate) fn canonical_group_by_ref(
+    connection: &Connection,
+    album: ritornel_contract::AlbumRef,
+) -> Result<Option<i64>, Error> {
+    let (sql, bytes) = match album {
+        ritornel_contract::AlbumRef::ReleaseGroup { id } => (
+            "SELECT coalesce(s.successor_id, g.id) AS gid FROM release_group g
+             LEFT JOIN entity_successor s ON s.entity_id = g.id WHERE g.public_uuid = ?1",
+            *id.as_bytes(),
+        ),
+        ritornel_contract::AlbumRef::Release { id } => (
+            "SELECT coalesce(sg.successor_id, c.release_group_id) AS gid FROM release r
+             LEFT JOIN entity_successor s ON s.entity_id = r.id
+             JOIN release c ON c.id = coalesce(s.successor_id, r.id)
+             LEFT JOIN entity_successor sg ON sg.entity_id = c.release_group_id
+             WHERE r.public_uuid = ?1",
+            *id.as_bytes(),
+        ),
+    };
+    Ok(connection
+        .prepare_cached(sql)?
+        .query_row([bytes.as_slice()], |row| row.get("gid"))
+        .optional()?)
+}
+
+/// Reads lifetime tallies from a covering index (`ARTIST_TALLIES_ALL` or
+/// `ALBUM_TALLIES_ALL`) using `classify_play`, with no SQL `TEMP B-TREE`.
+fn lifetime_tallies(
+    connection: &Connection,
+    sql: &str,
     listener: i64,
-    table: &str,
-    column: &str,
     today: Today,
 ) -> Result<HashMap<i64, Tally>, Error> {
-    let filter = if table == "play_event" {
-        "counts = 1 AND excluded = 0 AND heard_album_id IS NOT NULL"
-    } else {
-        "counted = 1"
-    };
-    let mut statement = connection.prepare(&format!(
-        "SELECT {column}, count(*),
-                min(CASE WHEN event_at_ms <= ?2 THEN local_date_ymd END),
-                max(CASE WHEN event_at_ms <= ?2 THEN local_date_ymd END)
-         FROM {table}
-         WHERE listener_id = ?1 AND {filter} GROUP BY {column}"
-    ))?;
-    let rows = statement.query_map((listener, today.now_ms), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            (
-                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                row.get(2)?,
-                row.get(3)?,
-            ),
-        ))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut statement = connection.prepare_cached(sql)?;
+    let mut rows = statement.query([listener])?;
+    let mut out: HashMap<i64, Tally> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let key: i64 = row.get("key_id")?;
+        let local_date: Option<i64> = row.get("local_date")?;
+        let at_ms: Option<i64> = row.get("at_ms")?;
+        let entry = out.entry(key).or_default();
+        match classify_play(true, false, at_ms, local_date, today.now_ms) {
+            PlayDisposition::Dated { local_date, .. } => {
+                entry.0 += 1;
+                entry.1 = Some(entry.1.map_or(local_date, |f| f.min(local_date)));
+                entry.2 = Some(entry.2.map_or(local_date, |l| l.max(local_date)));
+            }
+            PlayDisposition::Undated => entry.0 += 1,
+            PlayDisposition::Uncounted => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Adds one tally to another, as rows that are one artist or one record.
@@ -1020,10 +1372,10 @@ fn heard((plays, first, last): Tally) -> Heard {
 }
 
 /// The library revision.
-fn revision(connection: &Connection) -> Result<u64, Error> {
+pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
     let rev: i64 =
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
-            row.get(0)
+            row.get("rev")
         })?;
     Ok(u64::try_from(rev).unwrap_or(0))
 }
@@ -1036,64 +1388,36 @@ fn artists(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardArtists, Error> {
-    let tallies = tallies(
-        connection,
-        listener,
-        "play_event_artist",
-        "heard_artist_id",
-        today,
-    )?;
-    let mut statement = connection.prepare(
-        "SELECT h.id, ca.id, ca.public_uuid, ca.display_name, h.name_key, h.name
-         FROM heard_artist h
-         LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id)
-         LEFT JOIN artist ca
-           ON ca.id = coalesce(sa.successor_id, h.artist_id, h.library_artist_id)",
-    )?;
-    let mut rows = statement.query([])?;
+    let tallies = lifetime_tallies(connection, ARTIST_TALLIES_ALL, listener, today)?;
+    let resolved = load_heard_artists(connection)?;
     let mut library: BTreeMap<i64, Listed<HeardArtist>> = BTreeMap::new();
     let mut named = Vec::new();
-    while let Some(row) = rows.next()? {
-        let (id, canonical): (i64, Option<i64>) = (row.get(0)?, row.get(1)?);
-        let Some(&tally) = tallies.get(&id) else {
+    for (id, tally) in tallies {
+        let Some(info) = resolved.get(&id) else {
             continue;
         };
-        match canonical {
+        let item = HeardArtist {
+            key: info.key.clone(),
+            name: info.name.clone(),
+            artist_id: info.artist_id,
+            heard: Heard::default(),
+        };
+        match info.canonical_artist {
             Some(canonical) => {
-                let entry = match library.get_mut(&canonical) {
-                    Some(entry) => entry,
-                    None => {
-                        let name: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-                        let key = artist_key(&name);
-                        library.entry(canonical).or_insert(Listed {
-                            item: HeardArtist {
-                                key: key.clone(),
-                                name,
-                                artist_id: Some((Id::from_bytes(row.get(2)?)).into()),
-                                heard: Heard::default(),
-                            },
-                            key,
-                            tie: canonical,
-                            tally: (0, None, None),
-                        })
-                    }
-                };
+                let entry = library.entry(canonical).or_insert_with(|| Listed {
+                    item,
+                    key: info.key.clone(),
+                    tie: canonical,
+                    tally: (0, None, None),
+                });
                 add(&mut entry.tally, tally);
             }
-            None => {
-                let (key, name): (String, String) = (row.get(4)?, row.get(5)?);
-                named.push(Listed {
-                    item: HeardArtist {
-                        key: key.clone(),
-                        name,
-                        artist_id: None,
-                        heard: Heard::default(),
-                    },
-                    key,
-                    tie: -id,
-                    tally,
-                });
-            }
+            None => named.push(Listed {
+                item,
+                key: info.key.clone(),
+                tie: -id,
+                tally,
+            }),
         }
     }
     let (listed, total) = page(library.into_values().chain(named).collect(), params);
@@ -1118,7 +1442,7 @@ fn albums(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardAlbums, Error> {
-    let tallies = tallies(connection, listener, "play_event", "heard_album_id", today)?;
+    let tallies = lifetime_tallies(connection, ALBUM_TALLIES_ALL, listener, today)?;
     let mut statement = connection.prepare_cached(
         "SELECT h.id, coalesce(h.release_group_id, h.library_group_id), h.name_key, h.name,
                 ha.name_key, ha.name, ca.display_name
@@ -1230,6 +1554,7 @@ impl crate::History<'_> {
         today: Today,
     ) -> Result<HeardArtists, Error> {
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
             artists(connection, listener, &params, today)
         })
@@ -1244,6 +1569,7 @@ impl crate::History<'_> {
         today: Today,
     ) -> Result<HeardAlbums, Error> {
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
             albums(connection, listener, &params, today)
         })
