@@ -797,11 +797,7 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                     ),
                 )?;
                 let id = conn.last_insert_rowid();
-                conn.execute(
-                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-                     VALUES (?1, 'artist', ?2, ?3)",
-                    (row_b, row_a, write.rev()),
-                )?;
+                write.advance_catalog_revision();
                 Ok(id.to_string())
             },
         )
@@ -809,6 +805,16 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
         .result_json
         .parse()
         .unwrap();
+    assert!(
+        rig.library
+            .resolve(WriteRequest {
+                method: "test.projectMerge",
+                command: None,
+                client: None,
+            })
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(rig.library.stats().unwrap().artists, 1);
 
     // Rescan / re-resolve changes nothing and keeps the merge intact.
@@ -875,14 +881,21 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                         write.rev(),
                     ),
                 )?;
-                conn.execute(
-                    "DELETE FROM entity_successor WHERE entity_id = ?1 AND kind = 'artist'",
-                    [row_b],
-                )?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
         .unwrap();
+    assert!(
+        rig.library
+            .resolve(WriteRequest {
+                method: "test.projectUnmerge",
+                command: None,
+                client: None,
+            })
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(rig.library.stats().unwrap().artists, 2);
     assert!(rig.library.plan().unwrap().is_none());
 }

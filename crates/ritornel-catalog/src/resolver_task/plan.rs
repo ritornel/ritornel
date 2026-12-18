@@ -1457,3 +1457,25 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
     conn.execute("DELETE FROM search_text", [])?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::contains_whole;
+
+    #[test]
+    fn contains_whole_respects_word_and_punctuation_boundaries() {
+        assert!(contains_whole("moss arcade", "moss arcade"));
+        assert!(contains_whole("orla finch; harbour strings", "orla finch"));
+        assert!(contains_whole(
+            "orla finch; harbour strings",
+            "harbour strings"
+        ));
+        assert!(contains_whole("elair lair", "lair"));
+        assert!(contains_whole("x!!!", "!!!"));
+        assert!(!contains_whole("eclair", "lair"));
+        assert!(!contains_whole("eclair", "ec"));
+        assert!(!contains_whole("aé", "é"));
+        assert!(contains_whole("é; b", "é"));
+        assert!(!contains_whole("日本語と英語", "英語"));
+    }
+}
