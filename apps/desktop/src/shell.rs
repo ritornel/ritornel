@@ -619,6 +619,8 @@ impl Shell {
             let scroll = |s: &Entity<ritornel_ui::ScrollState>, cx: &mut Context<Self>| {
                 s.update(cx, |s, cx| s.scroll_key(keys, cx))
             };
+            let was_jump = matches!(self.pages.current(), Page::History(_))
+                && self.history.read(cx).jump_open();
             let handled = match self.pages.current() {
                 Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
                 Page::Library { .. } if at_root => {
@@ -628,12 +630,15 @@ impl Shell {
                 Page::Artist { artist, .. } if at_root => {
                     scroll(&artist.read(cx).scroll.clone(), cx)
                 }
-                Page::History(_) if at_root || self.history.read(cx).jump_open() => {
+                Page::History(_) if at_root || was_jump => {
                     self.history.update(cx, |h, cx| h.key(keys, cx))
                 }
                 _ => false,
             };
             if handled {
+                if was_jump && keys.key == "enter" && !at_root {
+                    window.focus(&root, cx);
+                }
                 cx.stop_propagation();
                 return;
             }

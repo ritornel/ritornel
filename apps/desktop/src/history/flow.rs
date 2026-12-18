@@ -119,11 +119,6 @@ pub(crate) struct Feel {
 }
 
 impl Feel {
-    /// Tight pointer column tracking during Lifetime hover.
-    pub(crate) const SNAP: Self = Self {
-        response: 0.14,
-        damping: 1.,
-    };
     /// Crisp pointer hover fade response.
     pub(crate) const QUICK: Self = Self {
         response: 0.20,

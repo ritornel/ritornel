@@ -51,6 +51,7 @@ const TITLE_COMPACT: f32 = 46.;
 /// Folded strip height of the river body.
 const RIVER_STRIP: f32 = 44.;
 
+/// Unfolded river height scaled to the available viewport so body rows show at minimum height.
 fn river_open_for(viewport: f32) -> f32 {
     (viewport * 0.26).clamp(136., 204.)
 }
@@ -162,7 +163,8 @@ pub(crate) struct HistoryPage {
     jump_open: bool,
     jump_query: String,
     jump_scroll: gpui::ScrollHandle,
-    jump_scroll_target: Option<i32>,
+    jump_scroll_target: Option<(i32, u8)>,
+    scroll_unfold: Option<Spring>,
     river_bounds: Rc<Cell<Bounds<Pixels>>>,
     pending_top: Option<(f32, u8)>,
     pub(crate) scroll: Entity<ScrollState>,
@@ -237,6 +239,7 @@ impl HistoryPage {
             jump_query: String::new(),
             jump_scroll: gpui::ScrollHandle::new(),
             jump_scroll_target: None,
+            scroll_unfold: None,
             river_bounds: Rc::new(Cell::new(Bounds::default())),
             pending_top: None,
             scroll,
@@ -270,7 +273,11 @@ impl HistoryPage {
         self.jump_open = false;
         self.jump_query.clear();
         self.hover = None;
+        self.scroll_unfold = None;
         self.apply_year(visit.year);
+        if self.selected_year != visit.year {
+            cx.emit(HistoryEvent::SyncYear(self.selected_year));
+        }
         let top = visit.top.max(0.);
         if top <= 0. {
             self.pending_top = None;
@@ -297,7 +304,7 @@ impl HistoryPage {
             }
             if keys.key == "backspace" {
                 self.jump_query.pop();
-                self.jump_scroll_target = self.matched_jump_year();
+                self.jump_scroll_target = self.matched_jump_year().map(|y| (y, 2));
                 cx.notify();
                 return true;
             }
@@ -325,7 +332,7 @@ impl HistoryPage {
                     self.choose_year(Some(year), cx);
                     return true;
                 }
-                self.jump_scroll_target = matched;
+                self.jump_scroll_target = matched.map(|y| (y, 2));
                 cx.notify();
                 return true;
             }
@@ -338,7 +345,7 @@ impl HistoryPage {
         self.jump_open = !self.jump_open;
         self.jump_query.clear();
         self.jump_scroll_target = if self.jump_open {
-            self.selected_year
+            self.selected_year.map(|y| (y, 2))
         } else {
             None
         };
@@ -406,6 +413,13 @@ impl HistoryPage {
         self.apply_year(year);
         self.pending_top = None;
         self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        if prev_top > 1. && !crate::platform::reduce_motion() {
+            let mut unfold = Spring::settled(prev_top.min(240.));
+            unfold.aim(0., false, Instant::now());
+            self.scroll_unfold = Some(unfold);
+        } else {
+            self.scroll_unfold = None;
+        }
         cx.emit(HistoryEvent::Visit {
             year: self.selected_year,
             prev_top,
@@ -434,12 +448,7 @@ impl HistoryPage {
         if self.selected_year.is_none() {
             match hover {
                 Some(h) => {
-                    let target = h.year_idx as f32;
-                    if self.lit.value() <= 0.05 || (self.column.value() - target).abs() > 3. {
-                        self.column.snap(target);
-                    } else {
-                        self.column.aim(target, still, now);
-                    }
+                    self.column.snap(h.year_idx as f32);
                     self.lit.aim(1., still, now);
                 }
                 None => self.lit.aim(0., still, now),
@@ -628,15 +637,17 @@ impl HistoryPage {
             36.
         };
         let open_eased = Stage::at(view.open).eased().value();
+        let title_size = lerp(display_size, 20., compact);
+        let title_h = lerp(display_size + 4., 26., compact);
+        let title_track = lerp(-0.036, -0.02, compact);
         let heading = crate::tracked::tracked(
             title_text,
-            display_size,
-            display_size + 4.,
+            title_size,
+            title_h,
             FontWeight::BOLD,
             theme::ink(),
-            -0.036,
-        )
-        .toward(20., -0.02, compact);
+            title_track,
+        );
 
         let (primary_stat, secondary_stat) = match self.selected_year {
             Some(year) => {
@@ -707,9 +718,8 @@ impl HistoryPage {
 
         // Explicit continuous vertical coordinates keep title and controls smooth through fold.
         let expanded_row_top = lerp(12., 34., open_eased);
-        let compact_row_top = (TITLE_COMPACT - 24.) / 2.;
+        let compact_row_top = (TITLE_COMPACT - 30.) / 2.;
         let row_top = lerp(expanded_row_top, compact_row_top, compact);
-        let title_h = lerp(display_size + 4., 24., compact);
         let sub_top = row_top + title_h + 2.;
         let back_top = lerp(10., (TITLE_COMPACT - 22.) / 2., compact);
         let back_shift = if self.selected_year.is_some() {
@@ -1037,19 +1047,30 @@ impl Render for HistoryPage {
             }
         }
 
+        let now = Instant::now();
+        let still = crate::platform::reduce_motion();
+        let mut animating = false;
+        let unfold_top = if let Some(mut unfold) = self.scroll_unfold.take() {
+            let (next, moving) = unfold.step_to(Feel::SMOOTH, still, now);
+            let clamped = next.max(0.);
+            if moving && clamped > 0.5 {
+                self.scroll_unfold = Some(unfold);
+                animating = true;
+                clamped
+            } else {
+                0.
+            }
+        } else {
+            0.
+        };
+
         let frame = self
             .scroll
             .update(cx, |scroll, cx| scroll.frame(viewport, window, cx));
-        let mut animating = frame.animating;
+        animating |= frame.animating;
+        let fold_top = frame.top.max(unfold_top);
 
-        let now = Instant::now();
-        let still = crate::platform::reduce_motion();
-        let col_feel = if self.selected_year.is_some() {
-            Feel::SMOOTH
-        } else {
-            Feel::SNAP
-        };
-        let (col_val, m_col) = self.column.step_to(col_feel, still, now);
+        let (col_val, m_col) = self.column.step_to(Feel::SMOOTH, still, now);
         let (lit_val, m_lit) = self.lit.step_to(Feel::QUICK, still, now);
         let (open_val, m_open) = self.open.step_to(Feel::SMOOTH, still, now);
         animating |= m_col || m_lit || m_open;
@@ -1062,7 +1083,7 @@ impl Render for HistoryPage {
 
         if let Some(cal) = self.calendar().cloned() {
             let waters = Waters::new(RIVER_HUE, cal.flow.bands().max(1), theme::dark());
-            let pose = Pose::at(frame.top, open_val, river_open_for(viewport));
+            let pose = Pose::at(fold_top, open_val, river_open_for(viewport));
             let view = ViewFrame {
                 width,
                 viewport,
@@ -1089,7 +1110,13 @@ impl Render for HistoryPage {
                 },
             );
             let matched = self.matched_jump_year();
-            let scroll_target = self.jump_scroll_target.take();
+            let scroll_target = self.jump_scroll_target.take().map(|(target, tries)| {
+                if tries > 1 {
+                    self.jump_scroll_target = Some((target, tries - 1));
+                    animating = true;
+                }
+                target
+            });
             let popover = self.jump_open.then(|| {
                 year_jump_popover(
                     &cal,

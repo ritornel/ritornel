@@ -365,7 +365,7 @@ impl River {
             let (from, to) = (spread.x(step), spread.x(step + 1.));
             let col_w = to - from;
             let mid = (from + to) / 2.;
-            let inside = ramp((mid - clip_from).min(clip_to - mid), 14., 30.);
+            let inside = ramp((mid - clip_from).min(clip_to - mid), 4., 12.);
             let shown = ramp(col_w, MONTH_NAMED.0, MONTH_NAMED.1) * year_light * inside;
             if shown <= 0.01 {
                 continue;
