@@ -29,6 +29,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          disable-tools: conda:ffmpeg,aqua:nextest-rs/nextest/cargo-nextest,python
+          disable-tools: conda:ffmpeg,aqua:nextest-rs/nextest/cargo-nextest,github:linebender/resvg,python
           rust-cache: none
       - run: mise run advisories

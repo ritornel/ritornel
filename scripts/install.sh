@@ -2,7 +2,7 @@
 # Installs this checkout's release build for everyday use: ritornel-server and
 # ritornelctl in ~/.local/bin, and the desktop app with its own server: on a
 # Mac Ritornel.app in /Applications, and on Linux the folder `ritornel` in
-# ~/.local/lib, with a launcher entry and an icon in $XDG_DATA_HOME. The app
+# ~/.local/lib, with a launcher entry and its icons in $XDG_DATA_HOME. The app
 # starts its own ritornel-server when none is running; the one in
 # ~/.local/bin is for the background service (`ritornel-server service
 # install`) and a headless hub.
@@ -78,6 +78,36 @@ exec_quoted() {
     printf '"%s"' "$path"
 }
 
+# install_linux_icons SRC ICONS: installs every icon file under SRC (a hicolor
+# tree) into ICONS, replacing any earlier files at those paths (including the
+# old single-file 512x512 layout), and refreshes an existing icon-theme.cache.
+install_linux_icons() {
+    local src=$1 icons=$2
+    local rel dst installed=0
+    if [ ! -d "$src" ]; then
+        echo "Missing Linux icon tree at $src" >&2
+        return 1
+    fi
+    mkdir -p "$icons"
+    while IFS= read -r -d '' rel; do
+        rel=${rel#./}
+        dst="$icons/$rel"
+        mkdir -p "$(dirname "$dst")"
+        install -m 644 "$src/$rel" "$dst"
+        installed=$((installed + 1))
+    done < <(cd "$src" && find . -type f -print0)
+    if [ "$installed" -eq 0 ]; then
+        echo "No Linux icons found in $src" >&2
+        return 1
+    fi
+
+    # A cache that is there and stale would hide the icon; a user hicolor
+    # folder often has no index.theme of its own.
+    if [ -f "$icons/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null; then
+        gtk-update-icon-cache --force --ignore-theme-index --quiet "$icons" || true
+    fi
+}
+
 # A newer client can refuse the old server's contract. Ask the OS first.
 server_running() {
     if command -v pgrep >/dev/null; then
@@ -135,13 +165,8 @@ main() (
         local id=dev.ritornel.desktop
         local share=$HOME/.local/share
         [[ ${XDG_DATA_HOME:-} != /* ]] || share=$XDG_DATA_HOME
-        local icons=$share/icons/hicolor
-        mkdir -p "$share/applications" "$icons/512x512/apps"
-        install -m 644 "$app_dir/ritornel/icon.png" "$icons/512x512/apps/$id.png"
-        # A cache that is there and stale would hide the icon.
-        if [ -f "$icons/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null; then
-            gtk-update-icon-cache --force --quiet "$icons" || true
-        fi
+        mkdir -p "$share/applications"
+        install_linux_icons "$app_dir/ritornel/hicolor" "$share/icons/hicolor"
         local entry entry_stage
         entry=$(<"apps/desktop/bundle/$id.desktop")
         entry_stage=$(mktemp "$share/applications/.$id.desktop.XXXXXX")

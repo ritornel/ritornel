@@ -89,7 +89,7 @@ class Publication(unittest.TestCase):
             self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
             self.env["PKG_CONFIG_STATUS"] = "0"
             self.env.pop("CI", None)
-            icon = self.root / "apps/desktop/bundle/icon.png"
+            icon = self.root / "apps/desktop/bundle/hicolor/scalable/apps/dev.ritornel.desktop.svg"
             icon.parent.mkdir(parents=True)
             icon.touch()
 

@@ -76,3 +76,38 @@ make_bundle "$built_v2" v2
     chmod +x "$bin_dir/ritornelctl"
     PATH=$bin_dir server_running
 )
+
+# 3. Linux icon install populates hicolor, upgrades cleanly from the old
+# single-file layout, keeps other apps' icons, and refreshes an existing
+# icon-theme.cache.
+(
+    id=dev.ritornel.desktop
+    src=$tmp/hicolor-src
+    dst=$tmp/hicolor-dst
+    cache_log=$tmp/cache.log
+    fake_bin=$tmp/fake-bin
+    mkdir -p "$src/scalable/apps" "$src/symbolic/apps" "$src/48x48/apps" "$src/512x512/apps" "$fake_bin"
+    printf 'scalable-new\n' >"$src/scalable/apps/$id.svg"
+    printf 'symbolic-new\n' >"$src/symbolic/apps/$id-symbolic.svg"
+    printf 'png48-new\n' >"$src/48x48/apps/$id.png"
+    printf 'png512-new\n' >"$src/512x512/apps/$id.png"
+
+    # Seed an old single-file 512px icon, an unrelated app's icon, and an
+    # existing icon-theme.cache.
+    mkdir -p "$dst/512x512/apps"
+    printf 'png512-old\n' >"$dst/512x512/apps/$id.png"
+    printf 'other-512\n' >"$dst/512x512/apps/other.app.png"
+    : >"$dst/icon-theme.cache"
+
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >"%s"\n' "$cache_log" >"$fake_bin/gtk-update-icon-cache"
+    chmod +x "$fake_bin/gtk-update-icon-cache"
+
+    PATH="$fake_bin:$PATH" install_linux_icons "$src" "$dst"
+
+    [[ $(<"$dst/scalable/apps/$id.svg") == scalable-new ]]
+    [[ $(<"$dst/symbolic/apps/$id-symbolic.svg") == symbolic-new ]]
+    [[ $(<"$dst/48x48/apps/$id.png") == png48-new ]]
+    [[ $(<"$dst/512x512/apps/$id.png") == png512-new ]]
+    [[ $(<"$dst/512x512/apps/other.app.png") == other-512 ]]
+    [[ $(<"$cache_log") == "--force --ignore-theme-index --quiet $dst" ]]
+)
