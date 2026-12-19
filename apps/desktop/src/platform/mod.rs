@@ -49,6 +49,25 @@ pub(crate) use system::{
     started_here, stop_server, swiped,
 };
 
+#[cfg(not(test))]
+pub(crate) use system::discard_marked_text;
+
+#[cfg(test)]
+thread_local! {
+    static DISCARD_MARKED_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn discard_marked_text(window: &gpui::Window) {
+    DISCARD_MARKED_COUNT.with(|count| count.set(count.get() + 1));
+    system::discard_marked_text(window);
+}
+
+#[cfg(test)]
+pub(crate) fn take_discard_marked_text_count() -> usize {
+    DISCARD_MARKED_COUNT.with(|count| count.replace(0))
+}
+
 /// Asks for a folder with the system's picker, refusing paths that are not
 /// valid UTF-8 instead of turning invalid bytes into replacement characters.
 pub(crate) async fn choose_folder(
@@ -472,6 +491,9 @@ mod fallback {
 
     /// The window in front without taking the keyboard from whoever is at the machine.
     pub(crate) fn bring_forward_quietly(_window: &gpui::Window) {}
+
+    /// Ends any OS-level IME composition session when a field gives up marked text.
+    pub(crate) fn discard_marked_text(_window: &gpui::Window) {}
 
     /// The process's memory as the system's own monitor counts it, in bytes.
     pub(crate) fn footprint() -> Option<u64> {

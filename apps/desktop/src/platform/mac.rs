@@ -415,6 +415,15 @@ pub(crate) fn hold_appearance(window: &gpui::Window, dark: bool) {
     }
 }
 
+/// Ends any active macOS IME composition session on `window`'s text input
+/// context so its candidate window closes and its marked text does not outlive
+/// the field that gave it up.
+pub(crate) fn discard_marked_text(window: &gpui::Window) {
+    if let Some(view) = view(window) {
+        super::mac_window::discard_marked_text(view);
+    }
+}
+
 /// GPUI's own `NSView` for a window.
 pub(crate) fn view(window: &gpui::Window) -> Option<Retained<NSView>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;

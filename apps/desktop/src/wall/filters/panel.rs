@@ -137,7 +137,7 @@ impl Wall {
         let needle = self
             .filter_search
             .as_ref()
-            .map(|(f, _)| f.read(cx).text().trim().to_lowercase())
+            .map(|(f, _)| f.read(cx).committed_text().trim().to_lowercase())
             .unwrap_or_default();
         self.groups()
             .filter_map(|g| {
@@ -192,12 +192,21 @@ impl Wall {
         if self.is_stale() {
             return;
         }
-        self.filter_search = None;
+        self.drop_filter_search(cx);
         self.panel.artist_request = None;
         self.panel.mode_at = Some(Instant::now());
         self.count_options(cx);
         cx.emit(Choice::Focus);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_filter_search_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_group(Group::Listening, true, window, cx);
     }
 
     fn reveal_group(
@@ -268,7 +277,7 @@ impl Wall {
             return;
         };
         let Some(net) = &self.net else { return };
-        let needle = field.read(cx).text().trim().to_owned();
+        let needle = field.read(cx).committed_text().trim().to_owned();
         self.panel.artists.clear();
         self.panel.artist_request = None;
         self.panel.failed = false;
@@ -385,7 +394,7 @@ impl Wall {
                                     return;
                                 }
                                 // An edited chip takes precedence over the previous search.
-                                wall.filter_search = None;
+                                wall.close_filter_search(window, cx);
                                 wall.reveal_group(Group::of(rule), false, window, cx);
                                 if let Artist(id) = rule
                                     && let Some(name) = wall.panel.names.get(&id)
@@ -689,7 +698,10 @@ impl Wall {
             .when(live, |el| el.hover(theme::hovered).active(theme::pressed))
             .child(icon("back", 13., theme::dim()))
             .child("Back")
-            .on_click(cx.listener(|wall, _, _, cx| wall.quick(cx)));
+            .on_click(cx.listener(|wall, _, window, cx| {
+                wall.close_filter_search(window, cx);
+                wall.quick(cx);
+            }));
         let search_body = if live {
             div().flex_1().h_full().child(field.clone())
         } else {
@@ -903,5 +915,37 @@ impl Wall {
             .border_color(theme::line())
             .child(body.opacity(self.panel.opacity))
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn ime_preedit_does_not_empty_filter_groups(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (wall, cx) = cx.add_window_view(|_, cx| {
+            let link = crate::link::unlinked(cx);
+            let notices = cx.new(|_| crate::notices::Notices::default());
+            let player = cx.new(|cx| crate::player::Player::new(&link, notices, cx));
+            Wall::new(link, player, cx)
+        });
+        wall.update_in(cx, |w, window, cx| {
+            w.reveal_group(Group::Listening, true, window, cx);
+            let before = w.matches(cx).len();
+            assert!(before > 0);
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "やまだ", None, window, cx);
+            });
+            assert_eq!(
+                w.matches(cx).len(),
+                before,
+                "uncommitted IME preedit must not empty the filter groups"
+            );
+            assert!(!w.shown_groups(cx).is_empty());
+        });
     }
 }

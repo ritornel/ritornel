@@ -31,6 +31,8 @@ use ritornel_contract::{
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
+use unicode_normalization::char::is_combining_mark;
+use unicode_segmentation::UnicodeSegmentation;
 
 mod filters;
 mod songs;
@@ -50,6 +52,19 @@ use crate::motion::Motion;
 use crate::net::Net;
 use crate::theme;
 use crate::words;
+
+/// Whether `key_char` text can start or extend the wall's type-to-jump prefix.
+fn accepts_typed_text(typed: &str, text: &str) -> bool {
+    if text == " " {
+        return !typed.is_empty();
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_first = first.is_alphanumeric() || (!typed.is_empty() && is_combining_mark(first));
+    valid_first && chars.all(|c| c.is_alphanumeric() || is_combining_mark(c) || c == ' ')
+}
 
 /// Transient overlay ID for the Wall A–Z letter jump panel.
 const WALL_INDEX_ID: &str = "wall-index";
@@ -1540,12 +1555,12 @@ impl Wall {
         })
     }
 
-    pub(crate) fn leave(&mut self) -> Rc<Visit> {
+    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) -> Rc<Visit> {
         self.clear_typed();
         self.index_anchor = None;
         self.menu_open = None;
         self.header_menu = None;
-        self.filter_search = None;
+        self.drop_filter_search(cx);
         self.panel.artist_request = None;
         self.here = None;
         self.settling = None;
@@ -1905,7 +1920,9 @@ impl Wall {
                 return true;
             }
             "backspace" if plain && !self.typed.is_empty() => {
-                self.typed.pop();
+                if let Some((at, _)) = self.typed.grapheme_indices(true).next_back() {
+                    self.typed.truncate(at);
+                }
                 if self.typed.trim().is_empty() {
                     self.clear_typed();
                 } else {
@@ -1931,13 +1948,11 @@ impl Wall {
             }
             _ => {}
         }
-        // A character of a name: letters and digits, and a space within one.
+        // Characters of a name: letters, digits, combining marks, and a space within one.
         let Some(character) = keys.key_char.as_deref().filter(|_| plain) else {
             return false;
         };
-        let starts = character.chars().next().is_some_and(char::is_alphanumeric);
-        let continues = !self.typed.is_empty() && character == " ";
-        if !(starts || continues) || character.chars().count() != 1 {
+        if !accepts_typed_text(&self.typed, character) {
             return false;
         }
         // A track carries its own credit, not the album artist the server files it under.
@@ -2549,7 +2564,7 @@ impl Wall {
         {
             self.order = BY_NAME;
             self.filters_open = false;
-            self.filter_search = None;
+            self.drop_filter_search(cx);
         }
         if !self.listening_supported()
             && self.rules.needs_listening()
@@ -4326,6 +4341,23 @@ mod tests {
             cx.notify();
             net
         }
+
+        pub(crate) fn compose_filter_search_for_test(
+            &mut self,
+            preedit: &str,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            use gpui::EntityInputHandler as _;
+            self.open_filter_search_for_test(window, cx);
+            let (field, _) = self
+                .filter_search
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("filter search field open"));
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+            });
+        }
     }
 
     type LocateGate = Arc<Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>>;
@@ -4824,7 +4856,7 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         let visit = wall.update(cx, |w, cx| {
             w.jump(500);
-            let visit = w.leave();
+            let visit = w.leave(cx);
             w.collection(WallKind::Albums, cx);
             visit
         });
@@ -5236,7 +5268,7 @@ mod tests {
         });
         assert_eq!(opened.get(), Some(Id::from_bytes(502_u128.to_be_bytes())));
         let visit = wall.update(cx, |w, cx| {
-            let v = w.leave();
+            let v = w.leave(cx);
             w.collection(WallKind::Artists, cx);
             v
         });
@@ -5392,7 +5424,7 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         let original = wall.update(cx, |w, cx| {
             w.jump(503);
-            let saved = w.leave();
+            let saved = w.leave(cx);
             w.edit(&Choice::Display(Style::CompactGrid), cx);
             saved
         });
@@ -5518,7 +5550,7 @@ mod tests {
         });
         until(&wall, &fake, cx, |w| w.open);
         let visit = wall.update(cx, |w, cx| {
-            let visit = w.leave();
+            let visit = w.leave(cx);
             w.collection(WallKind::Albums, cx);
             visit
         });
@@ -5648,7 +5680,7 @@ mod tests {
             w.jump(200);
             w.step(layout::Step::Right, window, cx);
             w.step(layout::Step::Right, window, cx);
-            let visit = w.leave();
+            let visit = w.leave(cx);
             w.collection(WallKind::Artists, cx);
             visit
         });
@@ -5930,7 +5962,7 @@ mod tests {
         assert!(cx.debug_bounds("library-count").is_some());
 
         let visit = wall.update(cx, |w, cx| {
-            let visit = w.leave();
+            let visit = w.leave(cx);
             w.edit(&Choice::Display(Style::List), cx);
             visit
         });
@@ -6488,7 +6520,7 @@ mod tests {
         let mut id = [0; 16];
         id[..8].copy_from_slice(&200u64.to_be_bytes());
         let anchor = ritornel_contract::ArtistId::from(Id::from_bytes(id)).to_string();
-        let visit = wall.update(cx, |w, _| w.leave());
+        let visit = wall.update(cx, |w, cx| w.leave(cx));
         host.update(cx, |host, cx| {
             host.1 = false;
             cx.notify();
@@ -7862,5 +7894,141 @@ mod tests {
             );
             assert!(w.reconnecting_name(link.read(cx)).is_none());
         });
+    }
+
+    #[test]
+    fn wall_type_to_jump_accepts_combining_and_multichar_text() {
+        assert!(!accepts_typed_text("", " "));
+        assert!(accepts_typed_text("a", " "));
+        assert!(accepts_typed_text("", "e\u{0301}"));
+        assert!(accepts_typed_text("e", "\u{0301}"));
+        assert!(!accepts_typed_text("", "\u{0301}"));
+        assert!(accepts_typed_text("", "க்"));
+        assert!(accepts_typed_text("", "க் க"));
+        assert!(!accepts_typed_text("", "/"));
+        assert!(!accepts_typed_text("a", "\n"));
+    }
+
+    #[gpui::test]
+    fn wall_type_to_jump_handles_combining_input_and_grapheme_backspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+
+        let key_down = |key: &str, key_char: Option<&str>| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+
+        wall.update_in(cx, |wall, window, cx| {
+            assert!(wall.key(&key_down("c", Some("C")), window, cx));
+            assert!(wall.key(&key_down("e", Some("e\u{0301}")), window, cx));
+            assert_eq!(wall.typed, "Ce\u{0301}");
+            assert!(wall.key(&key_down("backspace", None), window, cx));
+            assert_eq!(wall.typed, "C");
+            assert!(wall.key(&key_down("k", Some("க்")), window, cx));
+            assert_eq!(wall.typed, "Cக்");
+            assert!(wall.key(&key_down("backspace", None), window, cx));
+            assert_eq!(wall.typed, "C");
+        });
+    }
+
+    #[gpui::test]
+    fn filter_panel_keeps_groups_while_composing_ime_preedit(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let search = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(search.center(), gpui::Modifiers::none());
+        let before = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+
+        wall.update_in(cx, |w, window, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "やまだ", None, window, cx);
+                assert_eq!(f.committed_text().as_ref(), "");
+            });
+        });
+        draw(&wall, &fake, 1, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(
+            fake.queries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(before..)
+                .unwrap_or_default()
+                .iter()
+                .all(|(method, _)| method != "artists.list"),
+            "composing preedit must not query artists.list"
+        );
+
+        // Committing the preedit triggers the artist query.
+        wall.update_in(cx, |w, window, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_text_in_range(None, "山田", window, cx);
+            });
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        until(&wall, &fake, cx, |w| w.panel.artist_request.is_none());
+        let queries = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(queries.iter().any(|(method, params)| {
+            method == "artists.list" && params.get("text").and_then(Value::as_str) == Some("山田")
+        }));
+    }
+
+    #[gpui::test]
+    fn wall_leave_while_composing_in_filter_search_discards_ime(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let search = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(search.center(), gpui::Modifiers::none());
+        draw(&wall, &fake, 1, cx);
+
+        wall.update_in(cx, |w, window, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "やまだ", None, window, cx);
+            });
+        });
+        draw(&wall, &fake, 1, cx);
+        let _ = crate::platform::take_discard_marked_text_count();
+
+        wall.update(cx, |w, cx| {
+            let _ = w.leave(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            crate::platform::take_discard_marked_text_count(),
+            1,
+            "Wall::leave while composing must discard the OS IME session even without &Window"
+        );
     }
 }

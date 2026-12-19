@@ -86,6 +86,23 @@ pub(super) fn pin_top(view: &NSView) {
     view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
 }
 
+/// Cancels any active AppKit IME composition on `view`'s `NSTextInputContext`
+/// (dismissing its candidate window and clearing its marked-text session).
+/// Queued on the main run loop so AppKit never re-enters GPUI while borrowed.
+pub(super) fn discard_marked_text(view: Retained<NSView>) {
+    soon(move || {
+        let Some(window) = view.window() else {
+            return;
+        };
+        if !alive(&window) {
+            return;
+        }
+        if let Some(context) = view.inputContext() {
+            context.discardMarkedText();
+        }
+    });
+}
+
 fn resize(window: &NSWindow, height: f64) {
     let frame = window.frame();
     let content = window.contentRectForFrameRect(frame);

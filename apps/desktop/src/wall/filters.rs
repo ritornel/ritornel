@@ -309,7 +309,12 @@ impl Wall {
         )
     }
 
-    pub(super) fn animate_panel(&mut self, now: Instant, window: &mut Window, cx: &Context<Self>) {
+    pub(super) fn animate_panel(
+        &mut self,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let terms = self.rules.active().next().is_some();
         let target = if !self.filters_open {
             0.
@@ -342,7 +347,7 @@ impl Wall {
             self.top = self.scroll_start();
         }
         if !self.filters_open && self.panel.body.value == 0. {
-            self.filter_search = None;
+            self.close_filter_search(window, cx);
         }
         let dim = self.panel.veil.dim(self.panel.pending, now, instant);
         self.panel.opacity = 1.;
@@ -364,13 +369,31 @@ impl Wall {
         self.panel.body.value
     }
 
+    /// Clears and drops the inline filter search field, discarding any active
+    /// OS IME composition session before the field disappears.
+    pub(crate) fn close_filter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((field, sub)) = self.filter_search.take() {
+            drop(sub);
+            field.update(cx, |f, cx| f.clear(window, cx));
+        }
+    }
+
+    /// Drops the inline filter search field when no `&Window` is in scope,
+    /// still discarding any active OS IME composition through the field's window.
+    pub(super) fn drop_filter_search(&mut self, cx: &mut Context<Self>) {
+        if let Some((field, sub)) = self.filter_search.take() {
+            drop(sub);
+            field.update(cx, |f, cx| f.clear_quiet(cx));
+        }
+    }
+
     pub(crate) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
         if self.is_stale() {
             return;
         }
         self.filters_open = !self.filters_open;
         if self.filters_open {
-            self.filter_search = None;
+            self.drop_filter_search(cx);
             self.prepare_filters();
             self.panel_time = self.rules.at.unwrap_or_else(crate::away::now_ms);
             if self.heard_library_revision > self.library_revision {
