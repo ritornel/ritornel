@@ -859,6 +859,16 @@ pub trait Renderer: Debug + Send {
         false
     }
 
+    /// Whether a host-side hold may have suspended callbacks on this output
+    /// (held now, or paused after a release before an unheld callback runs).
+    fn host_suspended(&self) -> bool {
+        self.host_held()
+    }
+
+    /// Notifies the renderer after a host-side audio hold has been released so
+    /// any deactivation deferred while held can run once no output is open.
+    fn host_released(&mut self) {}
+
     /// Whether the output's stream is stale, as one is that a sound server
     /// restarted under: not told to play, it has stopped asking for frames,
     /// or told to play, it has not asked once since. Playing on through it

@@ -1255,8 +1255,9 @@ impl Renderer for AudioRenderer {
     fn unload(&mut self) {
         self.collect();
         // Read before the output is told it plays no more, which a stall
-        // is measured against. A stale output would never take the change.
-        let lost = self.lost().is_some() || self.stale();
+        // is measured against. A stale or host-suspended output would never
+        // take the change.
+        let lost = self.lost().is_some() || self.stale() || self.host_suspended();
         // With nothing loaded, nothing plays, so nothing can stall.
         self.playing = false;
         let Some(old) = self.decoding.take() else {
@@ -1302,6 +1303,10 @@ impl Renderer for AudioRenderer {
 
     fn host_held(&self) -> bool {
         self.shared.host.is_held()
+    }
+
+    fn host_suspended(&self) -> bool {
+        self.shared.host.is_held() || (!self.playing && self.shared.host.may_be_suspended())
     }
 
     fn stale(&self) -> bool {
@@ -1486,7 +1491,7 @@ impl Drop for AudioRenderer {
         }
         self.running = None;
         self.report_glitches(Instant::now(), true);
-        self.shared.host.deactivate();
+        self.shared.host.deactivate_on_close();
     }
 }
 
@@ -1683,17 +1688,19 @@ impl LocalAudioBackend {
             None => {
                 let scope = self.cancel.enter()?;
                 self.host.clear_lost();
+                let hold_gen = self.host.generation();
                 self.host.activate()?;
                 let mut opened = match self.open_output(&scope) {
                     Ok(opened) => opened,
                     Err(error) => {
-                        self.host.deactivate();
+                        self.host.deactivate_now();
                         return Err(error);
                     }
                 };
-                if let Err(error) = self.host.check_allowed() {
+                if self.host.generation() != hold_gen {
                     drop(opened);
-                    return Err(error);
+                    self.host.deactivate_now();
+                    return Err(HostAudio::held_error());
                 }
                 opened.report = self.report.clone();
                 opened.set_volume(self.volume);
@@ -1809,12 +1816,25 @@ impl Renderer for LocalAudioBackend {
             opened.unload();
             self.said.extend(opened.drain());
         }
+        if !self.host.is_held() || self.host.is_lost() {
+            self.host.deactivate_now();
+        }
         self.host.clear_lost();
         true
     }
 
     fn host_held(&self) -> bool {
         self.host.is_held()
+    }
+
+    fn host_suspended(&self) -> bool {
+        self.opened.as_ref().is_some_and(Renderer::host_suspended)
+    }
+
+    fn host_released(&mut self) {
+        if self.opened.is_none() && !self.host.is_held() {
+            self.host.deactivate_now();
+        }
     }
 
     fn stale(&self) -> bool {
@@ -1892,6 +1912,13 @@ impl Renderer for LocalAudioBackend {
         self.opened
             .as_ref()
             .map_or_else(PendingAudioGlitches::default, Renderer::pending_glitches)
+    }
+}
+
+impl Drop for LocalAudioBackend {
+    fn drop(&mut self) {
+        self.opened = None;
+        self.host.deactivate_now();
     }
 }
 

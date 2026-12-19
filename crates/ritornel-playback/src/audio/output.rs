@@ -187,8 +187,17 @@ struct HostAudioInner {
     /// callback running under an earlier held generation cannot swallow a
     /// `Message::Play` issued after release.
     hold_state: AtomicU64,
+    /// Latest even `hold_state` observed by an unheld callback; when behind
+    /// `hold_state`, callbacks may still be suspended after a hold.
+    confirmed_gen: AtomicU64,
     hard_cut: AtomicBool,
-    active: AtomicBool,
+    /// Two separate session facts: `activated` (cleared by a hold or
+    /// deactivation, set by a successful activation) says whether the next
+    /// start must activate again; `deactivate_owed` (set by a successful
+    /// activation, cleared only when the deactivate hook actually runs) keeps
+    /// every active period paired with one deactivation even after a hold.
+    activated: AtomicBool,
+    deactivate_owed: AtomicBool,
     lost: AtomicBool,
     activate: Option<Arc<ActivateFn>>,
     deactivate: Option<Arc<DeactivateFn>>,
@@ -209,32 +218,35 @@ impl HostAudio {
         Self::default()
     }
 
+    fn copy_inner(&self) -> HostAudioInner {
+        HostAudioInner {
+            hold_state: AtomicU64::new(self.generation()),
+            confirmed_gen: AtomicU64::new(self.0.confirmed_gen.load(Ordering::SeqCst)),
+            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
+            activated: AtomicBool::new(self.0.activated.load(Ordering::SeqCst)),
+            deactivate_owed: AtomicBool::new(self.0.deactivate_owed.load(Ordering::SeqCst)),
+            lost: AtomicBool::new(self.is_lost()),
+            activate: self.0.activate.clone(),
+            deactivate: self.0.deactivate.clone(),
+        }
+    }
+
     /// Installs a hook called before opening or resuming the output. Returning
     /// `Err` refuses the start with [`OutputProblemReason::TakenOver`].
     pub fn with_activate(
         self,
         activate: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(HostAudioInner {
-            hold_state: AtomicU64::new(self.generation()),
-            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
-            active: AtomicBool::new(self.0.active.load(Ordering::SeqCst)),
-            lost: AtomicBool::new(self.is_lost()),
-            activate: Some(Arc::new(activate)),
-            deactivate: self.0.deactivate.clone(),
-        }))
+        let mut inner = self.copy_inner();
+        inner.activate = Some(Arc::new(activate));
+        Self(Arc::new(inner))
     }
 
     /// Installs a hook called after the backend closes an open output.
     pub fn with_deactivate(self, deactivate: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(HostAudioInner {
-            hold_state: AtomicU64::new(self.generation()),
-            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
-            active: AtomicBool::new(self.0.active.load(Ordering::SeqCst)),
-            lost: AtomicBool::new(self.is_lost()),
-            activate: self.0.activate.clone(),
-            deactivate: Some(Arc::new(deactivate)),
-        }))
+        let mut inner = self.copy_inner();
+        inner.deactivate = Some(Arc::new(deactivate));
+        Self(Arc::new(inner))
     }
 
     /// Engages the hold immediately. Lock-free and safe to call from any thread.
@@ -246,7 +258,7 @@ impl HostAudio {
                 (state & 1 == 0).then_some(state + 1)
             });
         self.0.hard_cut.store(true, Ordering::SeqCst);
-        self.0.active.store(false, Ordering::SeqCst);
+        self.0.activated.store(false, Ordering::SeqCst);
     }
 
     /// Clears the hold.
@@ -287,20 +299,38 @@ impl HostAudio {
         self.0.hard_cut.swap(false, Ordering::SeqCst)
     }
 
+    pub(crate) fn may_be_suspended(&self) -> bool {
+        let hold_gen = self.generation();
+        hold_gen & 1 == 1 || self.0.confirmed_gen.load(Ordering::SeqCst) != hold_gen
+    }
+
+    pub(crate) fn confirm_callback(&self, hold_gen: u64) {
+        if self.0.confirmed_gen.load(Ordering::Relaxed) != hold_gen {
+            self.0.confirmed_gen.store(hold_gen, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn held_error() -> RenderError {
+        RenderError::output(
+            OutputProblemReason::TakenOver,
+            None,
+            "audio output is held by the system",
+        )
+    }
+
     pub(crate) fn check_allowed(&self) -> Result<(), RenderError> {
         if self.is_held() {
-            return Err(RenderError::output(
-                OutputProblemReason::TakenOver,
-                None,
-                "audio output is held by the system",
-            ));
+            return Err(Self::held_error());
         }
         Ok(())
     }
 
     pub(crate) fn activate(&self) -> Result<(), RenderError> {
-        self.check_allowed()?;
-        if self.0.active.load(Ordering::SeqCst) {
+        let hold_gen = self.generation();
+        if hold_gen & 1 == 1 {
+            return Err(Self::held_error());
+        }
+        if self.0.activated.load(Ordering::SeqCst) {
             return Ok(());
         }
         if let Some(activate) = &self.0.activate {
@@ -308,24 +338,28 @@ impl HostAudio {
                 RenderError::output(OutputProblemReason::TakenOver, None, detail)
             })?;
         }
-        self.0.active.store(true, Ordering::SeqCst);
-        if let Err(error) = self.check_allowed() {
-            if self.0.activate.is_some() {
-                self.deactivate();
-            } else {
-                self.0.active.store(false, Ordering::SeqCst);
-            }
-            return Err(error);
+        self.0.deactivate_owed.store(true, Ordering::SeqCst);
+        self.0.activated.store(true, Ordering::SeqCst);
+        if self.generation() != hold_gen {
+            self.deactivate_now();
+            return Err(Self::held_error());
         }
         Ok(())
     }
 
-    pub(crate) fn deactivate(&self) {
-        let was_active = self.0.active.swap(false, Ordering::SeqCst);
-        if (was_active || self.is_lost())
+    pub(crate) fn deactivate_now(&self) {
+        self.0.activated.store(false, Ordering::SeqCst);
+        if self.0.deactivate_owed.swap(false, Ordering::SeqCst)
             && let Some(deactivate) = &self.0.deactivate
         {
             deactivate();
+        }
+    }
+
+    pub(crate) fn deactivate_on_close(&self) {
+        self.0.activated.store(false, Ordering::SeqCst);
+        if !self.is_held() || self.is_lost() {
+            self.deactivate_now();
         }
     }
 }
@@ -826,6 +860,7 @@ impl Callback {
         if hold_gen & 1 == 1 {
             return self.render_held(hold_gen, out);
         }
+        self.shared.host.confirm_callback(hold_gen);
         let now = (self.clock)();
         if self.shared.host.take_hard_cut() {
             self.outgoing = 0;

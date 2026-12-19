@@ -1798,6 +1798,7 @@ impl Player {
                     return self.lose_output(server, &failure);
                 }
                 Opened::Failed(failure) if failure.is_output() => {
+                    let _ = self.renderer.close();
                     self.output_failed(&failure);
                     // Where it waits, should it go down before it plays.
                     return save_player_place(server, self.setup.player_id, self.place());
@@ -2180,9 +2181,13 @@ impl Player {
     ) -> Result<Vec<PlayerEvent>, Error> {
         self.sync(server);
         let resume = std::mem::take(&mut self.host_resume) && may_resume;
-        if resume {
-            self.resume_playback(server, library)?;
-        }
+        let result = if resume {
+            self.resume_playback(server, library)
+        } else {
+            Ok(())
+        };
+        self.renderer.host_released();
+        result?;
         Ok(self.take_events())
     }
 
@@ -2394,9 +2399,11 @@ impl Player {
     ) -> Result<(), Error> {
         self.taken_at = None;
         self.seeks += 1;
-        // A stale output, paused, would never take the seek: close it so the
-        // held arm below moves its place.
-        if matches!(self.phase, Phase::PausedLoaded(..)) && self.renderer.stale() {
+        // A stale or host-suspended output, paused, would never take the seek:
+        // close it so the held arm below moves its place.
+        if matches!(self.phase, Phase::PausedLoaded(..))
+            && (self.renderer.stale() || self.renderer.host_suspended())
+        {
             self.close_output();
         }
         let Some(loaded) = self.phase.loaded().cloned() else {
