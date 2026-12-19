@@ -16,6 +16,7 @@ macro_rules! test_helper {
 
 pub mod artist_pictures;
 pub mod covers;
+pub mod credits_target;
 pub mod curation_store;
 pub mod list;
 pub mod lookup_store;

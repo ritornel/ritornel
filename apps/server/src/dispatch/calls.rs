@@ -155,6 +155,7 @@ fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
         }
         crate::lastfm::SYNC_JOB => LastfmSync::NEEDS,
         ENCODE_JOB | PRUNE_JOB => TranscodeRun::NEEDS,
+        crate::credits::CREDITS_JOB => &[ritornel_contract::Permission::ServerManage],
         DevicesSync::NAME => DevicesSync::NEEDS,
         _ => ritornel_contract::Permission::ALL,
     }

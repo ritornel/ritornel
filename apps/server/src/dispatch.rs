@@ -100,12 +100,15 @@ mod transcode;
 mod watch;
 #[cfg(not(feature = "transcode"))]
 pub(crate) use calls::DISABLED_TRANSCODE_REASON;
-pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
+pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB, job_for};
 #[cfg(feature = "transcode")]
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
+#[cfg(not(feature = "musicbrainz"))]
 pub(crate) use corrections::catalogue;
+#[cfg(feature = "musicbrainz")]
+pub(crate) use corrections::musicbrainz_client;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
 pub(crate) use external::Slot;
@@ -237,6 +240,9 @@ pub(crate) struct CoreServices {
     pub(crate) fail_after_ingest: bool,
     pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
+    #[cfg(feature = "musicbrainz")]
+    pub(crate) musicbrainz: Option<Arc<ritornel_musicbrainz::MusicBrainz>>,
+    pub(crate) musicbrainz_credits: bool,
     pub(crate) watch: Option<crate::watch::Watching>,
     pub(crate) backups: Option<crate::backup::Backups>,
     #[cfg(feature = "transcode")]
@@ -486,6 +492,8 @@ pub(crate) struct Core {
     /// Internal playback and player-list feed for the media-target follower.
     #[cfg(feature = "media-session")]
     media_events: tokio::sync::broadcast::Sender<Event>,
+    /// Provisional on-disk album credits cache (`<data-dir>/cache/credits.json`).
+    credits: Arc<crate::credits::CreditsStore>,
     /// The other player it shows and controls, if any.
     #[cfg(feature = "media-session")]
     media_target: media_target::MediaTargets,
@@ -584,6 +592,7 @@ impl Core {
         let hub_cache = Arc::new(crate::hub_catalog::HubCache::open(Some(
             cache.join("audio-index.json"),
         )));
+        let credits = Arc::new(crate::credits::CreditsStore::open(dir));
         let covers = ritornel_engine::covers::Covers::new(&cache).map_err(|error| Error::Io {
             doing: "prepare",
             path: cache.clone(),
@@ -615,6 +624,7 @@ impl Core {
             link_sessions,
             runtime,
             hub_cache,
+            credits,
             awake: Mutex::default(),
             services,
             naming: Mutex::default(),
@@ -760,9 +770,13 @@ impl Core {
     }
 
     /// The runtime the server runs on.
-    #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
+    #[cfg(any(feature = "portable-sync", feature = "lastfm", feature = "musicbrainz"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
+    }
+
+    pub(crate) fn credits_store(&self) -> &crate::credits::CreditsStore {
+        &self.credits
     }
 
     /// This server's public key, as 64 hex digits.
@@ -1618,6 +1632,17 @@ impl Core {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
+        if matches!(
+            method,
+            crate::credits::METHOD_REFRESH
+                | crate::credits::METHOD_ALBUM
+                | crate::credits::METHOD_CONTRIBUTOR
+        ) {
+            let (core, session, method) =
+                (Arc::clone(self), Arc::clone(session), method.to_owned());
+            return Self::blocking_rpc(move || core.dispatch_credits(&session, &method, params))
+                .await;
+        }
         // For linked callers, authorize, record activity, and run blocking
         // local handlers in the same blocking closure so a link revoked while
         // queued cannot record activity or proceed, and ordinary hub calls
@@ -1907,6 +1932,14 @@ impl Core {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
+        if matches!(
+            method,
+            crate::credits::METHOD_REFRESH
+                | crate::credits::METHOD_ALBUM
+                | crate::credits::METHOD_CONTRIBUTOR
+        ) {
+            return self.dispatch_credits(session, method, params);
+        }
         let rt = || {
             self.runtime
                 .as_ref()

@@ -372,6 +372,14 @@ impl Server {
         let musicbrainz_url = run.musicbrainz_url.as_deref();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let musicbrainz_url = None;
+        #[cfg(feature = "musicbrainz")]
+        let musicbrainz = crate::dispatch::musicbrainz_client(musicbrainz_url);
+        #[cfg(feature = "musicbrainz")]
+        let catalogue = musicbrainz
+            .as_ref()
+            .map(|mb| Arc::clone(mb) as Arc<dyn ritornel_source::Catalogue>);
+        #[cfg(not(feature = "musicbrainz"))]
+        let catalogue = crate::dispatch::catalogue(musicbrainz_url);
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -389,7 +397,10 @@ impl Server {
                 #[cfg(any(test, feature = "test-hooks"))]
                 audio_pace: run.audio_pace,
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
-                catalogue: crate::dispatch::catalogue(musicbrainz_url),
+                catalogue,
+                #[cfg(feature = "musicbrainz")]
+                musicbrainz,
+                musicbrainz_credits: run.musicbrainz_credits,
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]

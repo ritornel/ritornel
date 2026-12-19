@@ -57,6 +57,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         no_watch: args.no_watch,
         no_volumes: args.no_volumes,
         no_media_session: args.no_media_session,
+        musicbrainz_credits: args.musicbrainz_credits,
     };
     let settings = config::load(held.dir().root(), &flags, env)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -85,6 +86,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         },
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
+        musicbrainz_credits: settings.musicbrainz_credits,
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
         cache_bytes: settings.cache_bytes,

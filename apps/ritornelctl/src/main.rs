@@ -18,6 +18,7 @@ mod artists;
 mod backup;
 mod cli;
 mod corrections;
+mod credits;
 mod devices;
 mod export;
 mod history;

@@ -6,10 +6,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// One request the fake answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,12 +21,21 @@ pub struct Seen {
     pub user_agent: String,
 }
 
+type FakeReply = (u16, String, String);
+type EntityKey = (String, String);
+
 #[derive(Debug, Default)]
 struct State {
     /// Each disc's default status, content type and body.
-    replies: HashMap<String, (u16, String, String)>,
+    replies: HashMap<String, FakeReply>,
     /// Offset-specific replies, consulted before `replies`.
-    pages: HashMap<(String, usize), (u16, String, String)>,
+    pages: HashMap<(String, usize), FakeReply>,
+    /// Entity replies keyed by `(kind, id)` such as `("release", mbid)`.
+    entities: HashMap<EntityKey, FakeReply>,
+    /// One-shot queued replies for `(kind, id)`, consumed before `entities`.
+    entity_queue: HashMap<EntityKey, VecDeque<FakeReply>>,
+    /// Optional per-entity delay before answering, for cancellation/priority tests.
+    entity_delays: HashMap<EntityKey, Duration>,
     seen: Vec<Seen>,
 }
 
@@ -89,6 +99,32 @@ impl FakeMusicBrainz {
         );
     }
 
+    /// Answers a lookup of `/ws/2/{kind}/{id}` with this status and JSON body.
+    pub fn reply_entity(&self, kind: &str, id: &str, status: u16, body: &str) {
+        lock(&self.state).entities.insert(
+            (kind.to_owned(), id.to_owned()),
+            (status, "application/json".to_owned(), body.to_owned()),
+        );
+    }
+
+    /// Queues a sequence of one-shot replies for `/ws/2/{kind}/{id}`.
+    pub fn reply_entity_sequence(&self, kind: &str, id: &str, replies: Vec<(u16, String)>) {
+        let queue = replies
+            .into_iter()
+            .map(|(status, body)| (status, "application/json".to_owned(), body))
+            .collect();
+        lock(&self.state)
+            .entity_queue
+            .insert((kind.to_owned(), id.to_owned()), queue);
+    }
+
+    /// Sets an artificial delay before answering `/ws/2/{kind}/{id}`.
+    pub fn delay_entity(&self, kind: &str, id: &str, delay: Duration) {
+        lock(&self.state)
+            .entity_delays
+            .insert((kind.to_owned(), id.to_owned()), delay);
+    }
+
     /// Every request answered so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         lock(&self.state).seen.clone()
@@ -118,36 +154,45 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
             user_agent = value.trim().to_owned();
         }
     }
-    let (disc, offset) = match path.strip_prefix("/ws/2/discid/") {
-        Some(rest) => match rest.split_once('?') {
-            Some((disc, query)) => {
-                let offset = query
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("offset="))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(0);
-                (disc, offset)
-            }
-            None => (rest, 0),
-        },
-        None => ("", 0),
-    };
-    let (status, content_type, body) = {
+    let route = path.strip_prefix("/ws/2/").unwrap_or_default();
+    let (route_path, query) = route.split_once('?').unwrap_or((route, ""));
+    let (kind, id) = route_path.split_once('/').unwrap_or(("", ""));
+    let offset = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("offset="))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let (delay, (status, content_type, body)) = {
         let mut state = lock(state);
         state.seen.push(Seen {
             path: path.clone(),
             user_agent,
         });
-        state
-            .pages
-            .get(&(disc.to_owned(), offset))
-            .or_else(|| state.replies.get(disc))
-            .cloned()
-            .unwrap_or_else(|| {
-                let not_found = r#"{"error":"Not Found"}"#.to_owned();
-                (404, "application/json".to_owned(), not_found)
-            })
+        let key = (kind.to_owned(), id.to_owned());
+        let delay = state.entity_delays.get(&key).copied();
+        let reply = if kind == "discid" {
+            state
+                .pages
+                .get(&(id.to_owned(), offset))
+                .or_else(|| state.replies.get(id))
+                .cloned()
+        } else {
+            state
+                .entity_queue
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| state.entities.get(&key).cloned())
+        };
+        let reply = reply.unwrap_or_else(|| {
+            let not_found = r#"{"error":"Not Found"}"#.to_owned();
+            (404, "application/json".to_owned(), not_found)
+        });
+        (delay, reply)
     };
+    if let Some(delay) = delay {
+        // sleep: simulates slow MusicBrainz response in fake server for cancellation/priority tests
+        std::thread::sleep(delay);
+    }
     let mut stream = stream;
     let _ = write!(
         stream,

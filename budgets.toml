@@ -220,7 +220,10 @@ shipped = true
 # Disc ID lookup pagination past MusicBrainz's 25-release page cap (paced
 # follow-up fetches, off-worker JSON merge, repeated-release check, and
 # combined size cap) adds 132 lines (194 -> 326).
-max_loc = 326
+# Provisional album credits relationship lookups, typed release/recording/work
+# decoders, interactive-priority pacing, and 503/429 backoff add 410 lines
+# (326 -> 736).
+max_loc = 736
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

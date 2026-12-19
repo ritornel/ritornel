@@ -21,7 +21,7 @@ pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONSISTENCY_ATTEMPTS: usize = 4;
 
 /// Snapshot phase result for [`ResolverHandle::with_consistent_resident`].
-pub(super) enum SnapState<S, T> {
+pub(crate) enum SnapState<S, T> {
     /// Snapshot alone answered the query; no resident lock needed.
     Done(T),
     /// Snapshot must be paired with a resident catalog matching these revisions.
@@ -217,7 +217,7 @@ impl ResolverHandle {
     /// [`CONSISTENCY_ATTEMPTS`] times when concurrent catalog or curation writes
     /// land in between. Never falls through mismatched; returns
     /// [`Error::PlanStale`] if consistency is not reached.
-    pub(super) fn with_consistent_resident<S, T>(
+    pub(crate) fn with_consistent_resident<S, T>(
         &self,
         mut read_snap: impl FnMut() -> Result<SnapState<S, T>, Error>,
         mut compute: impl FnMut(S, &ResidentCatalog) -> Result<T, Error>,

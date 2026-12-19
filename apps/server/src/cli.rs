@@ -35,6 +35,7 @@ Usage:
                         [--log-level <level>] [--output <output>]
                         [--backup-dir <dir>] [--name <name>]
                         [--cache-budget <size>] [--volume-curve <curve>]
+                        [--musicbrainz-credits]
                         [--no-volumes] [--no-media-session] [--no-watch]
   ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
@@ -109,6 +110,9 @@ Options:
   --volume-curve <curve>
                         How player volume maps to output gain: cubic or
                         log. The default is cubic
+  --musicbrainz-credits Allow background album credits lookups at
+                        https://musicbrainz.org/ws/2/ (off by default; sends
+                        MusicBrainz release, recording and work IDs)
   --no-watch            Skip automatic folder watching and rescans for this run
   --no-volumes          Leave this machine's mounted players, cards and
                         USB players alone: none is watched, listed or
@@ -136,6 +140,8 @@ Environment:
   RITORNEL_TRANSCODE_PROFILES    Named profiles when --transcode-profiles is not given
   RITORNEL_CACHE_BUDGET The cache budget, when --cache-budget is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
+  RITORNEL_MUSICBRAINZ_CREDITS
+                        1 or true for --musicbrainz-credits (https://musicbrainz.org/ws/2/)
   RITORNEL_NO_WATCH     1 or true for --no-watch, when it is not given
   RITORNEL_NO_VOLUMES   1 or true for --no-volumes, when it is not given
   RITORNEL_NO_MEDIA_SESSION
@@ -231,6 +237,8 @@ pub(crate) struct ServeArgs {
     pub(crate) no_media_session: bool,
     #[arg(long)]
     pub(crate) no_watch: bool,
+    #[arg(long)]
+    pub(crate) musicbrainz_credits: bool,
 }
 
 /// What a wrong command line is answered with. The messages are fixed and
@@ -396,6 +404,7 @@ mod tests {
             no_volumes: true,
             no_media_session: true,
             no_watch: true,
+            musicbrainz_credits: false,
         }));
         for line in [
             &[

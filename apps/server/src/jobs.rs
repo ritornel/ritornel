@@ -80,6 +80,9 @@ pub struct Run {
     /// a helper process, which holds a copy of every open file for an
     /// instant, another server's lock among them.
     pub keep_awake: bool,
+    /// Whether background album credits lookups against
+    /// `https://musicbrainz.org/ws/2/` are enabled (off by default).
+    pub musicbrainz_credits: bool,
     /// How this run reaches the players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     pub devices: crate::devices::DevicesRun,
@@ -237,6 +240,9 @@ fn run(
     }
     if job.kind == crate::imports::UNDO_JOB {
         return crate::imports::run_undo(core, job, shutdown);
+    }
+    if job.kind == crate::credits::CREDITS_JOB {
+        return crate::credits::run_job(core, job, shutdown);
     }
     scan(core, job, settings, shutdown);
 }

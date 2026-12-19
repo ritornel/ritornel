@@ -31,6 +31,7 @@ mod bounds;
 mod cli;
 mod config;
 mod credential;
+pub(crate) mod credits;
 mod data_dir;
 #[cfg(feature = "portable-sync")]
 pub(crate) mod devices;

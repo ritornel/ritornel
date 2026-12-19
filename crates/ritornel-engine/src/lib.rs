@@ -117,6 +117,13 @@ pub use resolver_task::{CATALOG_PROJECT_METHOD, ProjectedWrite, ProjectionWait, 
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;
+pub use ritornel_domain::credits::{
+    AlbumCredits, AlbumLookupTarget, CREDITS_PROJECTION_VERSION, ContributorAlbumMatch,
+    CreditProjectionError, CreditScope, CreditSource, LocalTrackTarget, ProjectedCredit, RoleCode,
+    RoleFilter, RoleGroup, TrackCreditRef, albums_for_contributor, classify_mb_role,
+    missing_work_mbids_in_recording, missing_work_mbids_in_release, normalize_contributor_mbid,
+    project_recording_credits, project_release_credits,
+};
 pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};

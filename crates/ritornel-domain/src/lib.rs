@@ -22,6 +22,7 @@
 //! See docs/internals/identity.md.
 
 pub mod catalog;
+pub mod credits;
 mod discs;
 pub mod extract;
 pub mod history;

@@ -21,16 +21,23 @@
     )
 )]
 
+pub mod credits;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
+
+pub use credits::{
+    RECORDING_CREDITS_INCLUDES, RELEASE_CREDITS_INCLUDES, WORK_CREDITS_INCLUDES, decode_recording,
+    decode_release, decode_work, is_mbid, normalize_mbid,
+};
 
 /// The User-Agent every request carries, as MusicBrainz asks: the program,
 /// its version and where to learn about it.
@@ -65,6 +72,12 @@ const PAGE_LIMIT: usize = 25;
 /// The most pages one disc lookup may fetch before giving up.
 const MAX_PAGES: usize = 100;
 
+/// The most retries a background credits lookup makes on HTTP 503 / 429.
+const MAX_BUSY_RETRIES: u32 = 3;
+
+/// Maximum `Retry-After` delay honoured on HTTP 503 / 429.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
 /// MusicBrainz's async HTTP client, driven on the caller's Tokio runtime.
 #[derive(Debug)]
 pub struct MusicBrainz {
@@ -74,7 +87,29 @@ pub struct MusicBrainz {
     pace: Duration,
     /// When the last request was sent.
     last: Mutex<Option<Instant>>,
+    /// Number of interactive requests (disc corrections) waiting or in flight.
+    interactive_waiting: AtomicUsize,
+    /// Notified whenever `interactive_waiting` drops to zero.
+    interactive_done: Notify,
     stopped: tokio::sync::watch::Sender<bool>,
+}
+
+struct InteractiveGuard<'a>(&'a MusicBrainz);
+
+impl Drop for InteractiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.interactive_waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.interactive_done.notify_waiters();
+        }
+    }
+}
+
+enum FetchOutcome {
+    Reply(Reply),
+    Busy {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
 }
 
 impl MusicBrainz {
@@ -105,6 +140,8 @@ impl MusicBrainz {
             base_url,
             pace,
             last: Mutex::new(None),
+            interactive_waiting: AtomicUsize::new(0),
+            interactive_done: Notify::new(),
             stopped: tokio::sync::watch::Sender::new(false),
         })
     }
@@ -228,7 +265,68 @@ impl MusicBrainz {
         Err(Error::source("MusicBrainz returned too many pages"))
     }
 
+    /// Builds the `/ws/2/release/{mbid}` URL for a release credits lookup.
+    pub fn release_credits_url(&self, release_mbid: &str) -> Result<String, Error> {
+        let id = normalize_mbid(release_mbid)
+            .ok_or_else(|| Error::source("invalid MusicBrainz release ID"))?;
+        Ok(format!(
+            "{}release/{id}?inc={RELEASE_CREDITS_INCLUDES}&fmt=json",
+            self.base_url
+        ))
+    }
+
+    /// Builds the `/ws/2/recording/{mbid}` URL for a recording credits lookup.
+    pub fn recording_credits_url(&self, recording_mbid: &str) -> Result<String, Error> {
+        let id = normalize_mbid(recording_mbid)
+            .ok_or_else(|| Error::source("invalid MusicBrainz recording ID"))?;
+        Ok(format!(
+            "{}recording/{id}?inc={RECORDING_CREDITS_INCLUDES}&fmt=json",
+            self.base_url
+        ))
+    }
+
+    /// Builds the `/ws/2/work/{mbid}` URL for a work credits lookup.
+    pub fn work_credits_url(&self, work_mbid: &str) -> Result<String, Error> {
+        let id = normalize_mbid(work_mbid)
+            .ok_or_else(|| Error::source("invalid MusicBrainz work ID"))?;
+        Ok(format!(
+            "{}work/{id}?inc={WORK_CREDITS_INCLUDES}&fmt=json",
+            self.base_url
+        ))
+    }
+
+    /// Fetches a release with its release-, recording-, and work-level
+    /// relationships at background priority (yielding to interactive disc
+    /// corrections on the same client).
+    pub async fn release_credits(
+        &self,
+        release_mbid: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Reply, Error> {
+        let url = self.release_credits_url(release_mbid)?;
+        self.fetch_background(&url, MAX_REPLY_BYTES, cancel).await
+    }
+
+    /// Fetches a recording with its artist and performed-work relationships at
+    /// background priority.
+    pub async fn recording_credits(
+        &self,
+        recording_mbid: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Reply, Error> {
+        let url = self.recording_credits_url(recording_mbid)?;
+        self.fetch_background(&url, MAX_REPLY_BYTES, cancel).await
+    }
+
+    /// Fetches a work with its artist relationships at background priority.
+    pub async fn work_credits(&self, work_mbid: &str, cancel: &AtomicBool) -> Result<Reply, Error> {
+        let url = self.work_credits_url(work_mbid)?;
+        self.fetch_background(&url, MAX_REPLY_BYTES, cancel).await
+    }
+
     async fn fetch_paced(&self, url: &str, max_bytes: usize) -> Result<Reply, Error> {
+        self.interactive_waiting.fetch_add(1, Ordering::AcqRel);
+        let _guard = InteractiveGuard(self);
         let mut stopped = self.stopped.subscribe();
         tokio::select! {
             biased;
@@ -246,12 +344,124 @@ impl MusicBrainz {
                     }
                 }
                 *last = Some(Instant::now());
-                self.fetch(url, max_bytes).await
+                match self.fetch(url, max_bytes).await? {
+                    FetchOutcome::Reply(reply) => Ok(reply),
+                    FetchOutcome::Busy { status, .. } => Err(Error::source(format!(
+                        "MusicBrainz is busy ({status}): ask again later"
+                    ))),
+                }
             } => result,
         }
     }
 
-    async fn fetch(&self, url: &str, max_bytes: usize) -> Result<Reply, Error> {
+    async fn fetch_background(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Reply, Error> {
+        let mut attempt: u32 = 0;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Error::source("MusicBrainz lookup canceled"));
+            }
+            let outcome = self.fetch_background_once(url, max_bytes, cancel).await?;
+            match outcome {
+                FetchOutcome::Reply(reply) => return Ok(reply),
+                FetchOutcome::Busy {
+                    status,
+                    retry_after,
+                } => {
+                    if attempt >= MAX_BUSY_RETRIES {
+                        return Err(Error::source(format!(
+                            "MusicBrainz is busy ({status}): ask again later"
+                        )));
+                    }
+                    let delay = if self.pace.is_zero() {
+                        Duration::from_millis(10)
+                    } else {
+                        let exp = Duration::from_secs(2u64.saturating_pow(attempt + 1));
+                        retry_after.unwrap_or(exp).min(MAX_RETRY_AFTER)
+                    };
+                    attempt += 1;
+                    self.sleep_cancelable(delay, cancel).await?;
+                }
+            }
+        }
+    }
+
+    async fn fetch_background_once(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<FetchOutcome, Error> {
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                Err(Error::source("MusicBrainz lookup stopped"))
+            }
+            result = async {
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(Error::source("MusicBrainz lookup canceled"));
+                    }
+                    while self.interactive_waiting.load(Ordering::Acquire) > 0 {
+                        let notified = self.interactive_done.notified();
+                        if self.interactive_waiting.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(Error::source("MusicBrainz lookup canceled"));
+                        }
+                        notified.await;
+                    }
+                    let mut last = self.last.lock().await;
+                    if self.interactive_waiting.load(Ordering::Acquire) > 0 {
+                        drop(last);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(Error::source("MusicBrainz lookup canceled"));
+                    }
+                    if let Some(sent) = *last {
+                        let wait = self.pace.saturating_sub(sent.elapsed());
+                        if !wait.is_zero() {
+                            drop(last);
+                            self.sleep_cancelable(wait, cancel).await?;
+                            continue;
+                        }
+                    }
+                    *last = Some(Instant::now());
+                    return tokio::select! {
+                        biased;
+                        () = wait_canceled(cancel) => {
+                            Err(Error::source("MusicBrainz lookup canceled"))
+                        }
+                        res = self.fetch(url, max_bytes) => res,
+                    };
+                }
+            } => result,
+        }
+    }
+
+    async fn sleep_cancelable(&self, duration: Duration, cancel: &AtomicBool) -> Result<(), Error> {
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                Err(Error::source("MusicBrainz lookup stopped"))
+            }
+            () = wait_canceled(cancel) => {
+                Err(Error::source("MusicBrainz lookup canceled"))
+            }
+            () = tokio::time::sleep(duration) => Ok(()),
+        }
+    }
+
+    async fn fetch(&self, url: &str, max_bytes: usize) -> Result<FetchOutcome, Error> {
         let mut response = self
             .client
             .get(url)
@@ -270,9 +480,16 @@ impl MusicBrainz {
         match status {
             200 | 404 => {}
             503 | 429 => {
-                return Err(Error::source(format!(
-                    "MusicBrainz is busy ({status}): ask again later"
-                )));
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                return Ok(FetchOutcome::Busy {
+                    status,
+                    retry_after,
+                });
             }
             400..=499 => {
                 return Err(Error::source(format!(
@@ -308,7 +525,13 @@ impl MusicBrainz {
         }
         let body = String::from_utf8(bytes)
             .map_err(|_| Error::source("MusicBrainz's reply was not UTF-8"))?;
-        Ok(Reply { status, body })
+        Ok(FetchOutcome::Reply(Reply { status, body }))
+    }
+}
+
+async fn wait_canceled(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -711,5 +934,181 @@ mod tests {
         }
         assert!(started.elapsed() >= Duration::from_millis(400));
         assert_eq!(MusicBrainz::new(None).unwrap().pace, PACE);
+    }
+
+    #[tokio::test]
+    async fn release_recording_and_work_credits_fetch_and_decode_invented_replies() {
+        let fake = FakeMusicBrainz::start();
+        let release_id = "11111111-2222-4333-8444-555555555555";
+        let recording_id = "22222222-3333-4444-8555-666666666666";
+        let work_id = "33333333-4444-4555-8666-777777777777";
+        let producer_id = "44444444-5555-4666-8777-888888888888";
+        let writer_id = "55555555-6666-4777-8888-999999999999";
+
+        let release_body = serde_json::json!({
+            "id": release_id,
+            "title": "Harbor Lights",
+            "status": "Official",
+            "date": "2024-03-01",
+            "relations": [{
+                "type": "producer",
+                "type-id": "8bf377ba-8d71-4ecc-97f2-7bb2d8a2a75f",
+                "target-type": "artist",
+                "direction": "backward",
+                "target-credit": "A. Producer",
+                "attributes": ["co"],
+                "artist": { "id": producer_id, "name": "Alice Producer", "type": "Person" }
+            }],
+            "media": [{
+                "position": 1,
+                "track-count": 1,
+                "tracks": [{
+                    "id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+                    "position": 1,
+                    "title": "Opening Wave",
+                    "recording": {
+                        "id": recording_id,
+                        "title": "Opening Wave",
+                        "relations": [{
+                            "type": "performance",
+                            "type-id": "a3005666-a872-32c3-ad06-98af558e99b0",
+                            "target-type": "work",
+                            "direction": "forward",
+                            "work": {
+                                "id": work_id,
+                                "title": "Opening Wave",
+                                "relations": [{
+                                    "type": "composer",
+                                    "type-id": "d59d99ea-23d4-4a80-b066-edca32ee158f",
+                                    "target-type": "artist",
+                                    "direction": "backward",
+                                    "artist": { "id": writer_id, "name": "B. Writer", "type": "Person" }
+                                }]
+                            }
+                        }]
+                    }
+                }]
+            }]
+        })
+        .to_string();
+
+        fake.reply_entity("release", release_id, 200, &release_body);
+        fake.reply_entity(
+            "recording",
+            recording_id,
+            200,
+            &serde_json::json!({ "id": recording_id, "title": "Opening Wave", "relations": [] })
+                .to_string(),
+        );
+        fake.reply_entity(
+            "work",
+            work_id,
+            200,
+            &serde_json::json!({ "id": work_id, "title": "Opening Wave", "relations": [] })
+                .to_string(),
+        );
+
+        let mb = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let rel_reply = mb.release_credits(release_id, &cancel).await.unwrap();
+        assert_eq!(rel_reply.status, 200);
+        let decoded = decode_release(&rel_reply.body).unwrap();
+        assert_eq!(decoded.id, release_id);
+        assert_eq!(decoded.relations.len(), 1);
+        assert_eq!(decoded.relations[0].attributes, vec!["co"]);
+        let work = decoded.media[0].tracks[0]
+            .recording
+            .relations
+            .as_ref()
+            .unwrap()[0]
+            .work
+            .as_ref()
+            .unwrap();
+        assert_eq!(work.id, work_id);
+        assert_eq!(work.relations.as_ref().unwrap().len(), 1);
+
+        let rec_reply = mb.recording_credits(recording_id, &cancel).await.unwrap();
+        assert_eq!(decode_recording(&rec_reply.body).unwrap().id, recording_id);
+
+        let work_reply = mb.work_credits(work_id, &cancel).await.unwrap();
+        assert_eq!(decode_work(&work_reply.body).unwrap().id, work_id);
+
+        assert!(mb.release_credits("../bad", &cancel).await.is_err());
+
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[0].path,
+            format!("/ws/2/release/{release_id}?inc={RELEASE_CREDITS_INCLUDES}&fmt=json")
+        );
+        assert_eq!(seen[0].user_agent, USER_AGENT);
+    }
+
+    #[tokio::test]
+    async fn background_credits_backs_off_on_503_and_yields_to_interactive_disc_lookup() {
+        let fake = FakeMusicBrainz::start();
+        let release_id = "11111111-2222-4333-8444-555555555555";
+        let ok_body = serde_json::json!({ "id": release_id, "title": "After Busy" }).to_string();
+        fake.reply_entity_sequence(
+            "release",
+            release_id,
+            vec![(503, "busy".to_owned()), (200, ok_body)],
+        );
+        let mb = std::sync::Arc::new(MusicBrainz::new(Some(&fake.base_url())).unwrap());
+        let cancel = AtomicBool::new(false);
+        let reply = mb.release_credits(release_id, &cancel).await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(fake.seen().len(), 2);
+
+        // Interactive disc lookup preempts queued background credits lookup on the same client.
+        let fake2 = FakeMusicBrainz::start();
+        let rel_a = "aaaaaaaa-0000-4000-8000-000000000001";
+        let rel_b = "aaaaaaaa-0000-4000-8000-000000000002";
+        fake2.reply_entity(
+            "release",
+            rel_a,
+            200,
+            &serde_json::json!({ "id": rel_a, "title": "A" }).to_string(),
+        );
+        fake2.reply_entity(
+            "release",
+            rel_b,
+            200,
+            &serde_json::json!({ "id": rel_b, "title": "B" }).to_string(),
+        );
+        fake2.delay_entity("release", rel_a, Duration::from_millis(80));
+        fake2.reply(DISC, 200, &format!(r#"{{"id":"{DISC}","releases":[]}}"#));
+
+        let mb2 = std::sync::Arc::new(MusicBrainz::new(Some(&fake2.base_url())).unwrap());
+        let mb_a = std::sync::Arc::clone(&mb2);
+        let mb_b = std::sync::Arc::clone(&mb2);
+        let mb_disc = std::sync::Arc::clone(&mb2);
+
+        let first =
+            tokio::spawn(async move { mb_a.release_credits(rel_a, &AtomicBool::new(false)).await });
+        // Wait until rel_a is in-flight at fake2.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake2.seen().is_empty() {
+            assert!(Instant::now() < deadline, "rel_a never started");
+            // sleep: polling fake server's seen list until the in-flight request arrives
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let disc = tokio::spawn(async move { mb_disc.ask(&mb_disc.disc(DISC)).await });
+        let second =
+            tokio::spawn(async move { mb_b.release_credits(rel_b, &AtomicBool::new(false)).await });
+        let (r1, rd, r2) = tokio::join!(first, disc, second);
+        r1.unwrap().unwrap();
+        rd.unwrap().unwrap();
+        r2.unwrap().unwrap();
+
+        let paths: Vec<String> = fake2.seen().into_iter().map(|s| s.path).collect();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].starts_with(&format!("/ws/2/release/{rel_a}")));
+        assert!(
+            paths[1].starts_with(&format!("/ws/2/discid/{DISC}")),
+            "interactive disc lookup should run before queued background credits: {paths:?}"
+        );
+        assert!(paths[2].starts_with(&format!("/ws/2/release/{rel_b}")));
     }
 }

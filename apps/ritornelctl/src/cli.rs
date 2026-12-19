@@ -228,6 +228,9 @@ enum Command {
     /// Review and correct album matches.
     #[command(subcommand)]
     Curation(CurationCommand),
+    /// Fetch and inspect MusicBrainz album and contributor credits.
+    #[command(subcommand)]
+    Credits(crate::credits::CreditsCommand),
     /// Replace the queue and play tracks, a folder or an album.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
@@ -1049,6 +1052,7 @@ fn try_run(
         Command::Images(ImagesCommand::Import(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
         Command::Curation(command) => curation(command, env, out),
+        Command::Credits(command) => crate::credits::run(command, env, out),
         Command::History(args) => history::history(&args, env, out),
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),

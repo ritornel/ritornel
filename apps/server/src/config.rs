@@ -51,6 +51,10 @@ pub(crate) const NO_MEDIA_SESSION_VAR: &str = "RITORNEL_NO_MEDIA_SESSION";
 /// The environment variable that disables automatic folder scans for a run.
 const NO_WATCH_VAR: &str = "RITORNEL_NO_WATCH";
 
+/// The environment variable that enables album credits lookups against
+/// `https://musicbrainz.org/ws/2/` (off by default).
+pub(crate) const MUSICBRAINZ_CREDITS_VAR: &str = "RITORNEL_MUSICBRAINZ_CREDITS";
+
 /// The port a server listens on when nobody has said and it is free.
 pub(crate) const DEFAULT_PORT: u16 = 4747;
 
@@ -262,6 +266,9 @@ pub(crate) struct Settings {
     /// media transport controls on Windows.
     pub(crate) no_media_session: bool,
     pub(crate) no_watch: bool,
+    /// Whether background album credits lookups against
+    /// `https://musicbrainz.org/ws/2/` are enabled (off by default).
+    pub(crate) musicbrainz_credits: bool,
     /// Where each was given.
     pub(crate) origins: Origins,
 }
@@ -300,6 +307,7 @@ pub(crate) struct Flags {
     pub(crate) no_volumes: bool,
     pub(crate) no_media_session: bool,
     pub(crate) no_watch: bool,
+    pub(crate) musicbrainz_credits: bool,
 }
 
 /// `config.toml`. A key it does not know is refused, so a misspelt setting
@@ -321,6 +329,7 @@ struct File {
     name: Option<String>,
     cache_budget: Option<String>,
     volume_curve: Option<String>,
+    musicbrainz_credits: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -637,6 +646,13 @@ fn resolve(
         env(NO_MEDIA_SESSION_VAR),
         NO_MEDIA_SESSION_VAR,
     )?;
+    let musicbrainz_credits = if flags.musicbrainz_credits {
+        true
+    } else if let Some(var) = env(MUSICBRAINZ_CREDITS_VAR) {
+        switch(false, Some(var), MUSICBRAINZ_CREDITS_VAR)?
+    } else {
+        file.musicbrainz_credits.unwrap_or(false)
+    };
     Ok(Settings {
         external_players: file
             .external_players
@@ -653,6 +669,7 @@ fn resolve(
         no_volumes,
         no_media_session,
         no_watch: switch(flags.no_watch, env(NO_WATCH_VAR), NO_WATCH_VAR)?,
+        musicbrainz_credits,
         origins,
     })
 }
@@ -1384,6 +1401,7 @@ mod tests {
                 no_volumes: false,
                 no_media_session: false,
                 no_watch: false,
+                musicbrainz_credits: false,
                 origins: Origins::default(),
             }
         );

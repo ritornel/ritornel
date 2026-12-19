@@ -18,6 +18,7 @@ use ritornel_contract::{
     SetLibrarySettingsParams, Setting, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
+#[cfg(any(test, not(feature = "musicbrainz")))]
 use ritornel_source::Catalogue;
 
 use super::playback::refused;
@@ -38,10 +39,12 @@ fn settings(lookups: Option<bool>) -> LibrarySettings {
     }
 }
 
-/// The catalogue this build asks: MusicBrainz, when it is built in.
-/// `test_url` sends every request to a loopback address, for the tests.
+/// The shared MusicBrainz client this build constructs, used by both disc
+/// corrections and background credits lookups.
 #[cfg(feature = "musicbrainz")]
-pub(crate) fn catalogue(test_url: Option<&str>) -> Option<Arc<dyn Catalogue>> {
+pub(crate) fn musicbrainz_client(
+    test_url: Option<&str>,
+) -> Option<Arc<ritornel_musicbrainz::MusicBrainz>> {
     match ritornel_musicbrainz::MusicBrainz::new(test_url) {
         Ok(musicbrainz) => Some(Arc::new(musicbrainz)),
         Err(error) => {
@@ -49,6 +52,13 @@ pub(crate) fn catalogue(test_url: Option<&str>) -> Option<Arc<dyn Catalogue>> {
             None
         }
     }
+}
+
+/// The catalogue this build asks: MusicBrainz, when it is built in.
+/// `test_url` sends every request to a loopback address, for the tests.
+#[cfg(all(test, feature = "musicbrainz"))]
+pub(crate) fn catalogue(test_url: Option<&str>) -> Option<Arc<dyn Catalogue>> {
+    musicbrainz_client(test_url).map(|mb| mb as Arc<dyn Catalogue>)
 }
 
 /// The catalogue this build asks: none, in a build without MusicBrainz.
