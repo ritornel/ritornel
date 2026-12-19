@@ -93,6 +93,19 @@ impl Tracks {
         cx.notify();
     }
 
+    /// Drops all shown tracks and transient row state (for example when the
+    /// owning album or artist no longer exists).
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.songs.clear();
+        self.credit = None;
+        self.context = None;
+        self.star = None;
+        self.added.clear();
+        self.mark = None;
+        self.art = None;
+        cx.notify();
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.songs.is_empty()
     }

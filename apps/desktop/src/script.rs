@@ -73,6 +73,17 @@ fn shell_of(root: gpui::AnyView, cx: &gpui::App) -> Option<gpui::Entity<Shell>> 
         .map(|window| window.read(cx).shell.clone())
 }
 
+/// Returns the current main window, falling back to any reopened `MainWindow`
+/// after a `close` step.
+fn live_main(current: AnyWindowHandle, cx: &mut AsyncApp) -> AnyWindowHandle {
+    cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .find(|window| window.downcast::<MainWindow>().is_some())
+            .unwrap_or(current)
+    })
+}
+
 thread_local! {
     /// Frames drawn so far, for `count`.
     static FRAMES: Cell<u64> = const { Cell::new(0) };
@@ -83,7 +94,11 @@ pub(crate) fn frame() {
     FRAMES.with(|frames| frames.set(frames.get() + 1));
 }
 
-pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) -> gpui::Task<()> {
+pub(crate) fn run(
+    script: String,
+    mut window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> gpui::Task<()> {
     cx.spawn(async move |cx| {
         // Where the pointer is, for a drag by hand.
         let mut pointer = gpui::point(px(0.), px(0.));
@@ -94,6 +109,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
             .map(str::trim)
             .filter(|step| !step.is_empty())
         {
+            window = live_main(window, cx);
             let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
             match verb {
                 "wait" => {

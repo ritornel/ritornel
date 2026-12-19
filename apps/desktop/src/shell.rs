@@ -107,19 +107,19 @@ pub(crate) struct Takeoff {
 
 /// A page of the window, kept whole in the way back.
 pub(crate) enum Page {
-    /// The Library: its wall is one entity for the app's life.
+    /// The Library: its wall is one entity per main window; visits restore it.
     Library { visit: Rc<Visit>, detour: bool },
     /// An album's page.
     Album {
         album: Entity<Album>,
-        _events: Subscription,
+        events: Option<Subscription>,
     },
     /// An artist's page, and whether it was opened from their tile on the
     /// wall, for their picture to travel back to.
     Artist {
         artist: Entity<Artist>,
         from_wall: bool,
-        _events: Subscription,
+        events: Option<Subscription>,
     },
     /// History: the picture of your listening life.
     History(Entity<HistoryPage>),
@@ -127,6 +127,96 @@ pub(crate) enum Page {
     Devices(Entity<DevicesPage>),
     /// A tab whose page is not built yet.
     NotBuilt(Tab),
+}
+
+impl Page {
+    fn is_gone(&self, cx: &gpui::App) -> bool {
+        match self {
+            Self::Album { album, .. } => album.read(cx).is_gone(),
+            Self::Artist { artist, .. } => artist.read(cx).is_gone(),
+            _ => false,
+        }
+    }
+
+    fn detach_events(&mut self) {
+        match self {
+            Self::Album { events, .. } | Self::Artist { events, .. } => *events = None,
+            _ => {}
+        }
+    }
+}
+
+/// Notification that the server switched to a different library or hub so an
+/// open shell drops navigation state from the previous library.
+pub(crate) enum NavigationEvent {
+    Reset,
+}
+
+struct SavedNavigation {
+    pages: History<Page>,
+    library: Rc<Visit>,
+    collections: std::collections::HashMap<WallKind, Rc<Visit>>,
+}
+
+/// App-lifetime holder for the main window's navigation state (current page,
+/// Back/Forward visit history, and Library visits) across closing and
+/// reopening the main window on macOS.
+pub(crate) struct Navigation {
+    saved: Option<SavedNavigation>,
+    holds: bool,
+    library_id: Option<ritornel_contract::LibraryId>,
+    _link: Subscription,
+}
+
+impl gpui::EventEmitter<NavigationEvent> for Navigation {}
+
+impl Navigation {
+    pub(crate) fn new(link: &Entity<Link>, cx: &mut Context<Self>) -> Self {
+        let (holds, library_id) = link
+            .read(cx)
+            .net()
+            .map_or((false, None), |net| (net.holds, net.library_id));
+        let followed = cx.subscribe(
+            link,
+            |nav: &mut Self, _, event: &crate::link::LinkEvent, cx| {
+                let net = match event {
+                    crate::link::LinkEvent::Connected(net)
+                    | crate::link::LinkEvent::Restated(net) => net,
+                    _ => return,
+                };
+                let switched = crate::net::library_switched(nav.holds, nav.library_id, net);
+                nav.library_id = if switched || !nav.holds {
+                    net.library_id
+                } else {
+                    net.library_id.or(nav.library_id)
+                };
+                nav.holds = net.holds;
+                if switched {
+                    nav.saved = None;
+                    cx.emit(NavigationEvent::Reset);
+                }
+            },
+        );
+        Self {
+            saved: None,
+            holds,
+            library_id,
+            _link: followed,
+        }
+    }
+
+    fn park(&mut self, saved: SavedNavigation) {
+        self.saved = Some(saved);
+    }
+
+    fn take(&mut self) -> Option<SavedNavigation> {
+        self.saved.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_saved(&self) -> bool {
+        self.saved.is_some()
+    }
 }
 
 impl Place for Page {
@@ -280,9 +370,12 @@ pub(crate) struct Shell {
     places: Entity<crate::places::Places>,
     /// The devices music is synced to, followed whatever page is open.
     devices: Entity<Devices>,
+    /// App-lifetime navigation holder so closing and reopening the main window
+    /// restores the page, visit history, and scroll positions.
+    nav: Entity<Navigation>,
     bar: Entity<PlayerBar>,
     search: Entity<SearchBox>,
-    pages: History<Page>,
+    pub(crate) pages: History<Page>,
     /// Last explicit Library choice, independent of links and history traversal.
     library: Rc<Visit>,
     collections: std::collections::HashMap<WallKind, Rc<Visit>>,
@@ -324,8 +417,39 @@ pub(crate) struct Shell {
     _player: Subscription,
     _notices: Subscription,
     _devices: Subscription,
+    _nav: Subscription,
     #[cfg(test)]
     pub(crate) renders: usize,
+}
+
+/// App-lifetime state shared across main-window lifecycles (macOS Dock reopen).
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub(crate) link: Entity<Link>,
+    pub(crate) player: Entity<Player>,
+    pub(crate) notices: Entity<Notices>,
+    pub(crate) places: Entity<crate::places::Places>,
+    pub(crate) devices: Entity<Devices>,
+    pub(crate) nav: Entity<Navigation>,
+}
+
+impl AppState {
+    pub(crate) fn new(link: Entity<Link>, cx: &mut gpui::App) -> Self {
+        let notices = cx.new(|_| Notices::default());
+        let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+        let places =
+            cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
+        let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
+        let nav = cx.new(|cx| Navigation::new(&link, cx));
+        Self {
+            link,
+            player,
+            notices,
+            places,
+            devices,
+            nav,
+        }
+    }
 }
 
 /// Main window root view. Keeps [`Shell`] behind a cached view boundary while
@@ -339,17 +463,18 @@ pub(crate) struct MainWindow {
 
 impl MainWindow {
     pub(crate) fn new(
-        link: Entity<Link>,
+        state: AppState,
         wall: Entity<Wall>,
-        player: Entity<Player>,
-        notices: Entity<Notices>,
-        places: Entity<crate::places::Places>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let slot = ScrubSlot::default();
-        let shell = cx.new(|cx| Shell::new(link, wall, player, notices, places, window, cx));
+        let shell = cx.new(|cx| Shell::new(state, wall, window, cx));
         let scrub = shell.update(cx, |shell, cx| shell.host_scrub(slot.clone(), cx));
+        cx.on_release(|main, cx| {
+            main.shell.update(cx, |shell, cx| shell.close_window(cx));
+        })
+        .detach();
         Self { shell, scrub, slot }
     }
 }
@@ -399,16 +524,20 @@ impl Render for MainWindow {
 
 impl Shell {
     pub(crate) fn new(
-        link: Entity<Link>,
+        state: AppState,
         wall: Entity<Wall>,
-        player: Entity<Player>,
-        notices: Entity<Notices>,
-        places: Entity<crate::places::Places>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let AppState {
+            link,
+            player,
+            notices,
+            places,
+            devices,
+            nav,
+        } = state;
         let open = cx.subscribe_in(&wall, window, Self::on_open);
-        let library = wall.update(cx, |wall, _| wall.visit());
         let choice = cx.subscribe_in(&wall, window, Self::chosen);
         let song = cx.subscribe_in(
             &wall,
@@ -431,9 +560,15 @@ impl Shell {
         // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
         let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
-        let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
         // The tab's badge says what they ask for.
         let badged = cx.observe(&devices, |_, _, cx| cx.notify());
+        let nav_reset =
+            cx.subscribe(
+                &nav,
+                |shell: &mut Self, _, event: &NavigationEvent, cx| match event {
+                    NavigationEvent::Reset => shell.reset_navigation(cx),
+                },
+            );
         let bar = cx.new(|cx| PlayerBar::new(link.clone(), player.clone(), places.clone(), cx));
         // The bar's cover, or its album's name, opens the album.
         let from_bar = cx.subscribe_in(
@@ -459,28 +594,62 @@ impl Shell {
         // window's shortcuts.
         let search = cx.new(|cx| SearchBox::new(link.clone(), focus.clone(), window, cx));
         let from_search = cx.subscribe_in(&search, window, Self::on_search);
+        // Restore parked navigation state from a previously closed main window
+        // in this app run, rebinding page event subscriptions and focus handles.
+        let mut tints = Vec::new();
+        let (pages, library, collections) = match nav.update(cx, |nav, _| nav.take()) {
+            Some(mut saved) => {
+                let fallback = saved.library.clone();
+                saved.pages.prune(
+                    |page| !page.is_gone(cx),
+                    || Page::Library {
+                        visit: fallback,
+                        detour: false,
+                    },
+                );
+                for page in saved.pages.iter_mut() {
+                    match page {
+                        Page::Album { album, events } => {
+                            *events = Some(cx.subscribe_in(album, window, Self::on_album));
+                        }
+                        Page::Artist { artist, events, .. } => {
+                            *events = Some(cx.subscribe_in(artist, window, Self::on_artist));
+                        }
+                        Page::Devices(page) => {
+                            page.update(cx, |page, _| page.set_home(focus.clone()));
+                        }
+                        Page::Library { .. } | Page::History(_) | Page::NotBuilt(_) => {}
+                    }
+                }
+                if let Page::Library { visit, .. } = saved.pages.current() {
+                    wall.update(cx, |wall, cx| wall.restore(visit, cx));
+                }
+                let current = Shown::of(saved.pages.current());
+                current.seen(true, cx);
+                if current.bannered()
+                    && let Some((key, image)) = current.wash(cx)
+                {
+                    let now = Instant::now();
+                    let since = now
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or(now);
+                    tints.push(Tint { key, image, since });
+                }
+                (saved.pages, saved.library, saved.collections)
+            }
+            None => {
+                let library = wall.update(cx, |wall, _| wall.visit());
+                let pages = History::new(Page::Library {
+                    visit: library.clone(),
+                    detour: false,
+                });
+                (pages, library, Default::default())
+            }
+        };
         // The menus' items open pages through the shell.
         let here = cx.entity().downgrade();
         cx.set_global(crate::menu::Here(here));
         crate::platform::main_window(window);
-        cx.on_release(|shell, cx| {
-            shell.tints.clear();
-            shell.carry = None;
-            // Reset window-local panel state so a reopened window starts fresh
-            // while Player and Places stay alive for the Dock and menu bar.
-            shell
-                .player
-                .update(cx, |player, cx| player.toggle_card(Some(false), cx));
-            shell
-                .places
-                .update(cx, |places, cx| places.close_picker(cx));
-            frost::clear(cx);
-            crate::carry::clear(cx);
-            crate::platform::forget_main_window();
-        })
-        .detach();
-        let mut arrival = Arrival::new(false, false, true);
-        arrival.ready = Some(arrival.started);
         Self {
             link,
             wall,
@@ -488,22 +657,20 @@ impl Shell {
             notices,
             places,
             devices,
+            nav,
             bar,
             search,
-            pages: History::new(Page::Library {
-                visit: library.clone(),
-                detour: false,
-            }),
+            pages,
             library,
-            collections: Default::default(),
+            collections,
             _choice: choice,
             _song: song,
             connection_hovered: false,
             connection_bounds: Rc::default(),
             window_id: window.window_handle().window_id(),
-            arrival,
+            arrival: Arrival::settled(),
             leaving: None,
-            tints: Vec::new(),
+            tints,
             ebbing: None,
             carry: None,
             card: None,
@@ -521,8 +688,27 @@ impl Shell {
             _player: heard,
             _notices: noticed,
             _devices: badged,
+            _nav: nav_reset,
             #[cfg(test)]
             renders: 0,
+        }
+    }
+
+    /// Cleans up window-local state and parks navigation when the main window
+    /// closes (`MainWindow::on_release`).
+    fn close_window(&mut self, cx: &mut gpui::App) {
+        self.release_carry(cx);
+        self.tints.clear();
+        // Reset window-local panel state so a reopened window starts fresh
+        // while Player and Places stay alive for the Dock and menu bar.
+        self.player
+            .update(cx, |player, cx| player.toggle_card(Some(false), cx));
+        self.places.update(cx, |places, cx| places.close_picker(cx));
+        frost::clear(cx);
+        crate::carry::clear(cx);
+        crate::platform::forget_main_window();
+        if !self.link.read(cx).quitting.get() {
+            self.park_navigation(cx);
         }
     }
 
@@ -829,16 +1015,20 @@ impl Shell {
         Shown::of(self.pages.current())
     }
 
-    /// A page has replaced `left`: it fades out before the next arrives,
-    /// which waits to be ready; between an artist and an album, at their
-    /// tops, the headings share a position.
-    fn moved(&mut self, left: Shown, left_top: f32, cx: &mut Context<Self>) {
+    fn dismiss_chrome(&mut self, cx: &mut Context<Self>) {
         ritornel_ui::OverlayHost::dismiss_in(self.window_id, cx);
-        self.move_frames = vec![Instant::now()];
         // Lying over the page, Up next's card closes when you go somewhere.
         if self.player.read(cx).open && !self.pushed(cx) {
             self.toggle_card(Some(false), cx);
         }
+    }
+
+    /// A page has replaced `left`: it fades out before the next arrives,
+    /// which waits to be ready; between an artist and an album, at their
+    /// tops, the headings share a position.
+    fn moved(&mut self, left: Shown, left_top: f32, cx: &mut Context<Self>) {
+        self.dismiss_chrome(cx);
+        self.move_frames = vec![Instant::now()];
         let still = crate::platform::reduce_motion();
         let now = self.shown();
         left.seen(false, cx);
@@ -920,7 +1110,7 @@ impl Shell {
         self.moved(Shown::Wall, 0., cx);
     }
 
-    fn leave(&mut self, cx: &mut Context<Self>) -> Shown {
+    fn save_library_visit(&mut self, cx: &mut gpui::App) {
         if let Page::Library { visit, detour } = self.pages.current_mut() {
             *visit = self.wall.update(cx, |wall, _| wall.leave());
             if !*detour {
@@ -930,7 +1120,91 @@ impl Shell {
                 }
             }
         }
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) -> Shown {
+        self.save_library_visit(cx);
         self.shown()
+    }
+
+    /// Saves the current page, Back/Forward history, and Library visits into
+    /// app-lifetime storage as the main window closes.
+    fn park_navigation(&mut self, cx: &mut gpui::App) {
+        self.save_library_visit(cx);
+        Shown::of(self.pages.current()).seen(false, cx);
+        for page in self.pages.iter_mut() {
+            page.detach_events();
+        }
+        let pages = std::mem::replace(&mut self.pages, History::new(Page::NotBuilt(Tab::Today)));
+        let library = self.library.clone();
+        let collections = std::mem::take(&mut self.collections);
+        self.nav.update(cx, |nav, _| {
+            nav.park(SavedNavigation {
+                pages,
+                library,
+                collections,
+            });
+        });
+    }
+
+    /// Drops navigation history from a previous hub or library while the
+    /// window is open and returns cleanly to Library.
+    fn reset_navigation(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_chrome(cx);
+        self.release_carry(cx);
+        Shown::of(self.pages.current()).seen(false, cx);
+        self.leaving = None;
+        self.tints.clear();
+        self.ebbing = None;
+        self.left_devices = None;
+        self.collections.clear();
+        let holds = self.link.read(cx).net().is_some_and(|net| net.holds);
+        let library = self.wall.update(cx, |wall, cx| {
+            if holds {
+                wall.collection(wall.kind, cx);
+            }
+            wall.visit()
+        });
+        self.library = library.clone();
+        self.pages = History::new(Page::Library {
+            visit: library,
+            detour: false,
+        });
+        self.arrival = Arrival::settled();
+        cx.notify();
+    }
+
+    /// Discards a removed album or artist page (when shown, stepping back to
+    /// the previous valid visit or Library with a short notice; when behind or
+    /// ahead, pruning it quietly).
+    fn page_gone(&mut self, is_current: bool, notice: &'static str, cx: &mut Context<Self>) {
+        if !is_current {
+            self.pages.retain_other(|page| !page.is_gone(cx));
+            cx.notify();
+            return;
+        }
+        self.dismiss_chrome(cx);
+        self.release_carry(cx);
+        Shown::of(self.pages.current()).seen(false, cx);
+        self.leaving = None;
+        let fallback = self.library.clone();
+        self.pages.prune(
+            |page| !page.is_gone(cx),
+            || Page::Library {
+                visit: fallback,
+                detour: false,
+            },
+        );
+        self.restore_wall(cx);
+        let now = self.shown();
+        now.seen(true, cx);
+        if !now.bannered() && !self.tints.is_empty() && self.ebbing.is_none() {
+            self.ebbing = Some(Instant::now());
+        }
+        self.arrival = Arrival::settled();
+        self.notices
+            .update(cx, |notices, cx| notices.say(notice, cx));
+        cx.notify();
     }
 
     fn restore_wall(&self, cx: &mut Context<Self>) {
@@ -1097,7 +1371,7 @@ impl Shell {
         }
         self.pages.go(Page::Album {
             album,
-            _events: events,
+            events: Some(events),
         });
         self.aim_carried(carried, &left, cx);
         self.moved(left, left_top, cx);
@@ -1123,7 +1397,7 @@ impl Shell {
 
     fn on_album(
         &mut self,
-        _album: &Entity<Album>,
+        album: &Entity<Album>,
         event: &AlbumEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1135,6 +1409,10 @@ impl Shell {
             AlbumEvent::Open(row, lift) => self.open_lifted(row, lift.as_ref(), window, cx),
             AlbumEvent::Artist(artist, name) => {
                 self.up_to_artist(*artist, name.clone(), window, cx)
+            }
+            AlbumEvent::Gone => {
+                let current = self.album_page().is_some_and(|open| open == *album);
+                self.page_gone(current, "That record is no longer in the library", cx);
             }
         }
     }
@@ -1280,7 +1558,7 @@ impl Shell {
         self.pages.go(Page::Artist {
             artist: page,
             from_wall,
-            _events: events,
+            events: Some(events),
         });
         if !flies {
             self.aim_carried(carried, &left, cx);
@@ -1384,7 +1662,7 @@ impl Shell {
 
     fn on_artist(
         &mut self,
-        _artist: &Entity<Artist>,
+        artist: &Entity<Artist>,
         event: &ArtistEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1413,6 +1691,13 @@ impl Shell {
                     });
                     self.moved(left, left_top, cx);
                 }
+            }
+            ArtistEvent::Gone => {
+                let current = matches!(
+                    self.pages.current(),
+                    Page::Artist { artist: open, .. } if open == artist
+                );
+                self.page_gone(current, "That artist is no longer in the library", cx);
             }
         }
     }
@@ -1487,9 +1772,9 @@ impl Shell {
     }
 
     /// Ends the cover's flight at once, and shows what it hid.
-    fn finish_carry(&mut self, cx: &mut Context<Self>) {
+    fn release_carry(&mut self, cx: &mut gpui::App) -> bool {
         let Some(carry) = self.carry.take() else {
-            return;
+            return false;
         };
         let gaps: Vec<f32> = carry
             .frames
@@ -1539,7 +1824,13 @@ impl Shell {
                 }),
             }
         }
-        cx.notify();
+        true
+    }
+
+    fn finish_carry(&mut self, cx: &mut Context<Self>) {
+        if self.release_carry(cx) {
+            cx.notify();
+        }
     }
 
     /// Says which page is open now, for a developer's trace.
@@ -2774,13 +3065,9 @@ mod notice_tests {
         for still in [false, true] {
             let (root, cx) = cx.add_window_view(|window, cx| {
                 let link = crate::link::unlinked(cx);
-                let notices = cx.new(|_| Notices::default());
-                let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
-                let places = cx.new(|cx| {
-                    crate::places::Places::new(&link, player.clone(), notices.clone(), cx)
-                });
-                let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-                MainWindow::new(link, wall, player, notices, places, window, cx)
+                let state = AppState::new(link, cx);
+                let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+                MainWindow::new(state, wall, window, cx)
             });
             let shell = root.read_with(cx, |root, _| root.shell.clone());
             shell.update(cx, |shell, cx| shell.go(Tab::Devices, cx));
@@ -2815,12 +3102,9 @@ mod notice_tests {
     fn the_window_says_what_the_player_could_not_do(cx: &mut gpui::TestAppContext) {
         let (root, cx) = cx.add_window_view(|window, cx| {
             let link = crate::link::unlinked(cx);
-            let notices = cx.new(|_| Notices::default());
-            let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
-            let places =
-                cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
-            let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-            MainWindow::new(link, wall, player, notices, places, window, cx)
+            let state = AppState::new(link, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            MainWindow::new(state, wall, window, cx)
         });
         let shell = root.read_with(cx, |root, _| root.shell.clone());
         cx.run_until_parked();
@@ -2885,13 +3169,9 @@ mod scrub_isolation_tests {
         let link = cx.update(crate::link::unlinked);
         let link_for_window = link.clone();
         let (root, cx) = cx.add_window_view(|window, cx| {
-            let notices = cx.new(|_| Notices::default());
-            let player = cx.new(|cx| Player::new(&link_for_window, notices.clone(), cx));
-            let places = cx.new(|cx| {
-                crate::places::Places::new(&link_for_window, player.clone(), notices.clone(), cx)
-            });
-            let wall = cx.new(|cx| Wall::new(link_for_window.clone(), player.clone(), 1., cx));
-            MainWindow::new(link_for_window, wall, player, notices, places, window, cx)
+            let state = AppState::new(link_for_window, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            MainWindow::new(state, wall, window, cx)
         });
         cx.run_until_parked();
         let (shell, scrub) = root.read_with(cx, |root, _| (root.shell.clone(), root.scrub.clone()));
@@ -4287,6 +4567,854 @@ mod scrub_isolation_tests {
         assert!(
             cx.debug_bounds("index-panel").is_none(),
             "letter index panel must not remain drawn after tab switch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use std::sync::Arc;
+
+    use gpui::{Entity, WindowHandle, px, size};
+    use ritornel_contract::{
+        AlbumRef, ArtistId, ErrorCode, Event, Id, LibraryChange, LibraryEvent, LibraryId,
+        RecordingId, ReleaseGroupId, ReleaseId, RpcError, ServerRole, TrackId,
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::link::{LinkEvent, State as LinkState};
+    use crate::net::Net;
+    use crate::places::tests::{Answers, Asked, hub, until};
+
+    fn album_row(id: Id, artist_id: Id, title: &str) -> Arc<TileRow> {
+        let album_ref = AlbumRef::ReleaseGroup { id: id.into() };
+        Arc::new(TileRow {
+            subject: Subject::Album(album_ref),
+            id,
+            title: title.to_owned().into(),
+            artist: "Invented Artist".into(),
+            names: (Some("Invented Artist".into()), Some(title.to_owned())),
+            initial: Default::default(),
+            round: false,
+            art: None,
+            soft: theme::soft(title),
+            no_cover: Some(title.to_owned()),
+            artist_id: Some(artist_id),
+            year: Some(2024),
+            plays: None,
+        })
+    }
+
+    fn album_page_json(id: Id, artist_id: Id, title: &str, rev: u64, tracks: usize) -> Value {
+        let group = ReleaseGroupId::from(id);
+        let release = ReleaseId::from(id);
+        let track_rows: Vec<Value> = (0..tracks)
+            .map(|idx| {
+                let mut bytes = [0x40u8; 16];
+                bytes[15] = idx as u8;
+                json!({
+                    "trackId": TrackId::from(Id::from_bytes(bytes)),
+                    "recordingId": RecordingId::from(Id::from_bytes(bytes)),
+                    "title": format!("Invented Track {}", idx + 1),
+                    "track": (idx + 1) as i64,
+                    "disc": 1i64,
+                    "durationMs": 210_000i64,
+                    "copies": [],
+                    "loved": false,
+                    "playCount": 0u64,
+                })
+            })
+            .collect();
+        json!({
+            "ref": AlbumRef::ReleaseGroup { id: group },
+            "title": title,
+            "artistCredit": { "text": "Invented Artist", "artistIds": [ArtistId::from(artist_id)] },
+            "releaseId": release,
+            "releaseGroupId": group,
+            "trackCount": tracks as u64,
+            "durationMs": tracks as u64 * 210_000,
+            "versionCount": 1u64,
+            "shelf": "albums",
+            "tracks": track_rows,
+            "versions": [],
+            "libraryRevision": rev,
+            "catalogRevision": rev,
+        })
+    }
+
+    fn artist_page_json(artist_id: Id, name: &str, rev: u64) -> Value {
+        json!({
+            "artistId": ArtistId::from(artist_id),
+            "name": name,
+            "albumCount": 18u64,
+            "trackCount": 180u64,
+            "portrait": false,
+            "libraryRevision": rev,
+            "catalogRevision": rev,
+        })
+    }
+
+    fn albums_list_json(artist_id: Id, count: usize, rev: u64) -> Value {
+        let items: Vec<Value> = (0..count)
+            .map(|idx| {
+                let mut bytes = [0x60u8; 16];
+                bytes[15] = idx as u8;
+                let id = Id::from_bytes(bytes);
+                let group = ReleaseGroupId::from(id);
+                json!({
+                    "ref": AlbumRef::ReleaseGroup { id: group },
+                    "title": format!("Invented Record {}", idx + 1),
+                    "artistCredit": {
+                        "text": "Invented Artist",
+                        "artistIds": [ArtistId::from(artist_id)],
+                    },
+                    "trackCount": 10u64,
+                    "durationMs": 2_000_000u64,
+                    "versionCount": 1u64,
+                    "shelf": "albums",
+                })
+            })
+            .collect();
+        json!({
+            "items": items,
+            "total": count as u64,
+            "offset": 0u64,
+            "limit": 500u64,
+            "catalogRevision": rev,
+            "libraryRevision": rev,
+            "sections": [{ "label": "Albums", "index": 0u64, "shelf": "albums" }],
+        })
+    }
+
+    fn empty_tracks_list_json(rev: u64) -> Value {
+        json!({
+            "items": [],
+            "total": 0u64,
+            "offset": 0u64,
+            "limit": 500u64,
+            "catalogRevision": rev,
+            "libraryRevision": rev,
+        })
+    }
+
+    fn push_answer(answers: &Answers, method: &str, outcome: Result<Value, RpcError>) {
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((method.to_owned(), outcome));
+    }
+
+    fn queue_artist_read(answers: &Answers, artist_id: Id, name: &str, rev: u64) {
+        push_answer(
+            answers,
+            "artists.get",
+            Ok(artist_page_json(artist_id, name, rev)),
+        );
+        push_answer(
+            answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 18, rev)),
+        );
+        push_answer(answers, "tracks.list", Ok(empty_tracks_list_json(rev)));
+    }
+
+    fn queue_album_read(answers: &Answers, id: Id, artist_id: Id, title: &str, rev: u64) {
+        push_answer(
+            answers,
+            "albums.get",
+            Ok(album_page_json(id, artist_id, title, rev, 28)),
+        );
+        push_answer(
+            answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 4, rev)),
+        );
+    }
+
+    fn connect_link(link: &Entity<Link>, net: Net, cx: &mut gpui::TestAppContext) -> Arc<Net> {
+        let net = Arc::new(net);
+        link.update(cx, |link, cx| {
+            link.state = LinkState::Connected(Arc::clone(&net));
+            cx.emit(LinkEvent::Connected(Arc::clone(&net)));
+        });
+        cx.run_until_parked();
+        net
+    }
+
+    fn draw_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_window(
+        state: &AppState,
+        cx: &mut gpui::TestAppContext,
+    ) -> (WindowHandle<MainWindow>, Entity<Shell>) {
+        let state = state.clone();
+        let handle = cx.add_window(|window, cx| {
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        let shell = handle
+            .read_with(cx, |root, _| root.shell.clone())
+            .unwrap_or_else(|e| unreachable!("read main window shell: {e}"));
+        cx.simulate_window_resize(handle.into(), size(px(1200.), px(720.)));
+        draw_window(handle, cx);
+        (handle, shell)
+    }
+
+    fn close_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
+        let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
+        cx.run_until_parked();
+    }
+
+    fn setup_hub(
+        library_id: LibraryId,
+        cx: &mut gpui::TestAppContext,
+    ) -> (AppState, Answers, Asked) {
+        cx.executor().allow_parking();
+        let answers = Answers::default();
+        let (net, asked) = hub(Vec::new(), Arc::clone(&answers));
+        let net = net.with_library_id(library_id).with_devices();
+        let link = cx.update(crate::link::unlinked);
+        let state = cx.update(|cx| AppState::new(link.clone(), cx));
+        connect_link(&link, net, cx);
+        (state, answers, asked)
+    }
+
+    #[gpui::test]
+    fn reopening_restores_deep_page_scroll_and_history_while_resetting_panels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let lib = LibraryId::from(Id::from_bytes([1; 16]));
+        let (state, answers, _asked) = setup_hub(lib, cx);
+        let artist_id = Id::from_bytes([2; 16]);
+        let album_id = Id::from_bytes([3; 16]);
+
+        let (win1, shell1) = open_window(&state, cx);
+        let wall1 = shell1.read_with(cx, |s, _| s.wall.clone());
+
+        // Set up per-collection Library visits (Albums filtered + scrolled, Artists scrolled).
+        wall1.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Albums)));
+        wall1.update(cx, |_, cx| {
+            cx.emit(Choice::Filter(Some(crate::wall::Rule::Type(
+                ritornel_contract::RecordType::Single,
+            ))));
+        });
+        wall1.update(cx, |w, _| w.top = 320.);
+        wall1.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Artists)));
+        wall1.update(cx, |w, _| w.top = 180.);
+
+        // Navigate Library -> Artist -> Album and scroll both pages.
+        queue_artist_read(&answers, artist_id, "Invented Artist", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_artist(artist_id, "Invented Artist".into(), window, cx);
+            });
+        });
+        let artist = shell1.read_with(cx, |s, _| match s.pages.current() {
+            Page::Artist { artist, .. } => Some(artist.clone()),
+            _ => None,
+        });
+        let artist = artist.unwrap_or_else(|| unreachable!("artist page open"));
+        until(cx, "artist loaded", |cx| {
+            artist.read_with(cx, |a, _| a.ready())
+        });
+        draw_window(win1, cx);
+        let artist_scroll = artist.read_with(cx, |a, _| a.scroll.clone());
+        artist_scroll.update(cx, |s, cx| s.jump(140., 600., cx));
+        let artist_top = artist_scroll.read_with(cx, |s, _| s.top());
+        assert!(artist_top > 0., "artist page scrolled before opening album");
+
+        queue_album_read(&answers, album_id, artist_id, "Invented Album", 1);
+        let row = album_row(album_id, artist_id, "Invented Album");
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| s.open_album(row, None, None, window, cx));
+        });
+        let album = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album page open"));
+        until(cx, "album loaded", |cx| {
+            album.read_with(cx, |a, _| a.ready())
+        });
+        draw_window(win1, cx);
+        let album_scroll = album.read_with(cx, |a, _| a.scroll.clone());
+        album_scroll.update(cx, |s, cx| s.jump(260., 600., cx));
+        let album_top = album_scroll.read_with(cx, |s, _| s.top());
+        assert!(album_top > 0., "album page scrolled before closing window");
+
+        // Open window-local Up Next panel so we verify it resets on close.
+        shell1.update(cx, |s, cx| s.toggle_card(Some(true), cx));
+        assert!(state.player.read_with(cx, |p, _| p.open));
+
+        // Close window 1: navigation is parked, window-local panels reset.
+        close_window(win1, cx);
+        assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+        assert!(!state.player.read_with(cx, |p, _| p.open));
+
+        // Reopen window 2: restores Album 1 + scroll + Back/Forward + Library visits.
+        let (win2, shell2) = open_window(&state, cx);
+        assert!(!state.nav.read_with(cx, |nav, _| nav.has_saved()));
+        let reopened_album = shell2
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("reopened on album page"));
+        assert_eq!(reopened_album, album);
+        assert!(
+            (reopened_album.read_with(cx, |a, cx| a.scroll.read(cx).top()) - album_top).abs() < 1.,
+            "album scroll position preserved across reopen"
+        );
+        assert!(shell2.read_with(cx, |s, _| s.pages.can_move(Previous)));
+        assert!(!state.player.read_with(cx, |p, _| p.open));
+        assert!(shell2.read_with(cx, |s, _| s.lean.is_none()));
+
+        // Back returns to Artist with its scroll position intact.
+        let _ = cx.update_window(win2.into(), |_, window, cx| {
+            shell2.update(cx, |s, cx| s.back(window, cx));
+        });
+        draw_window(win2, cx);
+        assert_eq!(
+            shell2.read_with(cx, |s, cx| s.artist_here(cx)),
+            Some(artist_id)
+        );
+        assert!(
+            (artist.read_with(cx, |a, cx| a.scroll.read(cx).top()) - artist_top).abs() < 1.,
+            "artist scroll position preserved across reopen"
+        );
+
+        // Back again returns to Library (Artists at top=180), and switching to
+        // Albums restores the saved Albums collection visit (Single filter + top=320).
+        let _ = cx.update_window(win2.into(), |_, window, cx| {
+            shell2.update(cx, |s, cx| s.back(window, cx));
+        });
+        cx.run_until_parked();
+        let wall2 = shell2.read_with(cx, |s, _| s.wall.clone());
+        assert_eq!(
+            wall2.read_with(cx, |w, _| (w.kind, w.top)),
+            (WallKind::Artists, 180.)
+        );
+        wall2.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Albums)));
+        cx.run_until_parked();
+        assert_eq!(
+            wall2.read_with(cx, |w, _| (w.kind, w.top)),
+            (WallKind::Albums, 320.)
+        );
+        let release = shell2.read_with(cx, |s, _| {
+            let Page::Library { visit, .. } = s.pages.current() else {
+                unreachable!("on Library")
+            };
+            visit.rules.active().find_map(|r| match r {
+                crate::wall::Rule::Type(kind) => Some(kind),
+                _ => None,
+            })
+        });
+        assert_eq!(release, Some(ritornel_contract::RecordType::Single));
+
+        // Closing directly on a filtered, scrolled Library page and reopening
+        // restores the exact collection, filter, and scroll offset into the new Wall.
+        close_window(win2, cx);
+        let (_win3, shell3) = open_window(&state, cx);
+        let wall3 = shell3.read_with(cx, |s, _| s.wall.clone());
+        assert_eq!(
+            wall3.read_with(cx, |w, _| (w.kind, w.top)),
+            (WallKind::Albums, 320.)
+        );
+        let release3 = shell3.read_with(cx, |s, _| {
+            let Page::Library { visit, .. } = s.pages.current() else {
+                unreachable!("reopened on Library")
+            };
+            visit.rules.active().find_map(|r| match r {
+                crate::wall::Rule::Type(kind) => Some(kind),
+                _ => None,
+            })
+        });
+        assert_eq!(release3, Some(ritornel_contract::RecordType::Single));
+    }
+
+    #[gpui::test]
+    fn reopening_after_library_change_falls_back_when_album_or_artist_removed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let lib = LibraryId::from(Id::from_bytes([10; 16]));
+        let (state, answers, asked) = setup_hub(lib, cx);
+        let artist_id = Id::from_bytes([11; 16]);
+        let album_id = Id::from_bytes([12; 16]);
+
+        // Part 1: Album removed while closed, Artist still exists -> falls back to Artist.
+        let (win1, shell1) = open_window(&state, cx);
+        queue_artist_read(&answers, artist_id, "Invented Artist", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_artist(artist_id, "Invented Artist".into(), window, cx);
+            });
+        });
+        let artist = shell1.read_with(cx, |s, _| match s.pages.current() {
+            Page::Artist { artist, .. } => Some(artist.clone()),
+            _ => None,
+        });
+        let artist = artist.unwrap_or_else(|| unreachable!("artist open"));
+        until(cx, "artist loaded", |cx| {
+            artist.read_with(cx, |a, _| a.ready())
+        });
+
+        queue_album_read(&answers, album_id, artist_id, "Vanishing Album", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_album(
+                    album_row(album_id, artist_id, "Vanishing Album"),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let album = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album open"));
+        until(cx, "album loaded", |cx| {
+            album.read_with(cx, |a, _| a.ready())
+        });
+
+        close_window(win1, cx);
+        let reads_before = asked.of("albums.get").len();
+        state.link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Membership],
+            })));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            asked.of("albums.get").len(),
+            reads_before,
+            "parked album must not poll the server while main window is closed"
+        );
+
+        push_answer(
+            &answers,
+            "albums.get",
+            Err(RpcError::new(ErrorCode::NotFound, "album not found")),
+        );
+        queue_artist_read(&answers, artist_id, "Invented Artist", 2);
+
+        let (win2, shell2) = open_window(&state, cx);
+        until(cx, "removed album falls back to artist", |cx| {
+            shell2.read_with(cx, |s, cx| s.artist_here(cx) == Some(artist_id))
+        });
+        assert!(
+            album.read_with(cx, |a, _| a.is_gone()),
+            "removed album cleared its stale state"
+        );
+        assert!(
+            !shell2.read_with(cx, |s, _| s.pages.can_move(Next)),
+            "removed album must not remain in Forward history"
+        );
+        assert_eq!(
+            state
+                .notices
+                .read_with(cx, |n, _| n.shown().map(|s| s.text.as_ref().to_owned())),
+            Some("That record is no longer in the library".to_owned()),
+            "falling back from a removed album posts a short notice"
+        );
+
+        // Part 2: Artist is also removed while closed -> falls back cleanly to Library.
+        close_window(win2, cx);
+        state.link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 3,
+                catalog_revision: 3,
+                changed: vec![LibraryChange::Membership],
+            })));
+        });
+        cx.run_until_parked();
+        push_answer(
+            &answers,
+            "artists.get",
+            Err(RpcError::new(ErrorCode::NotFound, "artist not found")),
+        );
+        push_answer(
+            &answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 0, 3)),
+        );
+        push_answer(&answers, "tracks.list", Ok(empty_tracks_list_json(3)));
+
+        let (_win3, shell3) = open_window(&state, cx);
+        until(cx, "removed artist falls back to library", |cx| {
+            shell3.read_with(cx, |s, _| matches!(s.pages.current(), Page::Library { .. }))
+        });
+        assert!(artist.read_with(cx, |a, _| a.is_gone()));
+        assert!(!shell3.read_with(cx, |s, _| s.pages.can_move(Next)));
+        assert_eq!(
+            state
+                .notices
+                .read_with(cx, |n, _| n.shown().map(|s| s.text.as_ref().to_owned())),
+            Some("That artist is no longer in the library".to_owned()),
+        );
+    }
+
+    #[gpui::test]
+    fn reopening_on_library_relocates_anchored_row_in_new_wall(cx: &mut gpui::TestAppContext) {
+        let lib = LibraryId::from(Id::from_bytes([18; 16]));
+        let (state, answers, asked) = setup_hub(lib, cx);
+        let artist_id = Id::from_bytes([19; 16]);
+
+        // Load 40 albums into Window 1's wall, draw, and scroll down so `Visit` captures an anchor.
+        push_answer(
+            &answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 40, 1)),
+        );
+        let (win1, shell1) = open_window(&state, cx);
+        let wall1 = shell1.read_with(cx, |s, _| s.wall.clone());
+        wall1.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(cx, "wall1 loaded 40 albums", |cx| {
+            wall1.update(cx, |w, _| w.ready() && w.row(39).is_some())
+        });
+        draw_window(win1, cx);
+        wall1.update(cx, |w, cx| {
+            w.top = 560.;
+            cx.notify();
+        });
+        draw_window(win1, cx);
+        let old_top = wall1.read_with(cx, |w, _| w.top);
+        assert!(old_top >= 500.);
+
+        // Close Window 1 -> navigation parks the Library visit with its subject anchor.
+        close_window(win1, cx);
+
+        // Library changed while closed: the anchored album shifted down to index 28.
+        push_answer(
+            &answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 40, 2)),
+        );
+        push_answer(
+            &answers,
+            "albums.list",
+            Ok(albums_list_json(artist_id, 40, 2)),
+        );
+        push_answer(
+            &answers,
+            "albums.locate",
+            Ok(json!({
+                "index": 28u64,
+                "total": 40u64,
+                "catalogRevision": 2u64,
+                "libraryRevision": 2u64,
+            })),
+        );
+
+        let (win2, shell2) = open_window(&state, cx);
+        let wall2 = shell2.read_with(cx, |s, _| s.wall.clone());
+        until(cx, "wall2 loaded and located anchor", |cx| {
+            !asked.of("albums.locate").is_empty()
+                && wall2.update(cx, |w, _| w.ready() && w.row(39).is_some())
+        });
+        draw_window(win2, cx);
+        until(cx, "wall2 settled relocated offset", |cx| {
+            draw_window(win2, cx);
+            wall2.read_with(cx, |w, _| w.top > old_top + 100.)
+        });
+        assert!(wall2.read_with(cx, |w, _| w.kind == WallKind::Albums));
+        close_window(win2, cx);
+    }
+
+    #[gpui::test]
+    fn reopening_after_same_library_reconnect_restores_page(cx: &mut gpui::TestAppContext) {
+        let lib1 = LibraryId::from(Id::from_bytes([21; 16]));
+        let artist_id = Id::from_bytes([23; 16]);
+        let album_id = Id::from_bytes([24; 16]);
+
+        let (state, answers1, _asked1) = setup_hub(lib1, cx);
+        let (win1, shell1) = open_window(&state, cx);
+
+        queue_album_read(&answers1, album_id, artist_id, "Reconnected Album", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_album(
+                    album_row(album_id, artist_id, "Reconnected Album"),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let album = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album open"));
+        until(cx, "album loaded", |cx| {
+            album.read_with(cx, |a, _| a.ready())
+        });
+        draw_window(win1, cx);
+        album
+            .read_with(cx, |a, _| a.scroll.clone())
+            .update(cx, |s, cx| s.jump(190., 600., cx));
+        let kept_top = album.read_with(cx, |a, cx| a.scroll.read(cx).top());
+        assert!(kept_top > 0.);
+
+        // Close window 1, drop connection, reconnect to the SAME library -> preserved.
+        close_window(win1, cx);
+        state.link.update(cx, |link, cx| {
+            link.state = LinkState::Looking;
+            cx.emit(LinkEvent::Away);
+        });
+        let answers2 = Answers::default();
+        queue_album_read(&answers2, album_id, artist_id, "Reconnected Album", 2);
+        let (net2, asked2) = hub(Vec::new(), Arc::clone(&answers2));
+        connect_link(&state.link, net2.with_library_id(lib1), cx);
+        assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+        assert!(asked2.of("albums.get").is_empty());
+
+        let (win2, shell2) = open_window(&state, cx);
+        assert_eq!(
+            shell2.read_with(cx, |s, _| s.album_page()),
+            Some(album.clone())
+        );
+        until(cx, "reopened album refreshed on new session", |_| {
+            asked2.of("albums.get").len() == 1
+        });
+        assert!((album.read_with(cx, |a, cx| a.scroll.read(cx).top()) - kept_top).abs() < 1.);
+        close_window(win2, cx);
+    }
+
+    #[gpui::test]
+    fn reopening_after_satellite_hub_switch_resets_to_library(cx: &mut gpui::TestAppContext) {
+        let lib1 = LibraryId::from(Id::from_bytes([25; 16]));
+        let lib2 = LibraryId::from(Id::from_bytes([26; 16]));
+        let artist_id = Id::from_bytes([27; 16]);
+        let album_id = Id::from_bytes([28; 16]);
+
+        cx.executor().allow_parking();
+        let answers = Answers::default();
+        let (sat_base, _) = hub(Vec::new(), Arc::clone(&answers));
+        let link = cx.update(crate::link::unlinked);
+        let sat_hub1 =
+            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib1));
+        link.update(cx, |link, cx| {
+            link.state = LinkState::Connected(Arc::clone(&sat_hub1));
+            cx.emit(LinkEvent::Connected(Arc::clone(&sat_hub1)));
+        });
+        let state = cx.update(|cx| {
+            cx.set_global(crate::remember::Looks::remembered());
+            AppState::new(link.clone(), cx)
+        });
+
+        let (win1, shell1) = open_window(&state, cx);
+        queue_album_read(&answers, album_id, artist_id, "Satellite Album", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_album(
+                    album_row(album_id, artist_id, "Satellite Album"),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let sat_album = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("satellite album open"));
+        until(cx, "satellite album loaded", |cx| {
+            sat_album.read_with(cx, |a, _| a.ready())
+        });
+        close_window(win1, cx);
+
+        // Same hub goes away and returns -> navigation stays parked.
+        let sat_away =
+            Arc::new(Net::satellite(Arc::clone(&sat_base.client), false).with_library_id(lib1));
+        let sat_back =
+            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib1));
+        state.link.update(cx, |link, cx| {
+            link.state = LinkState::Connected(Arc::clone(&sat_away));
+            cx.emit(LinkEvent::Restated(Arc::clone(&sat_away)));
+            link.state = LinkState::Connected(Arc::clone(&sat_back));
+            cx.emit(LinkEvent::Restated(Arc::clone(&sat_back)));
+        });
+        cx.run_until_parked();
+        assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+
+        // Switch to Hub 2's library -> parked navigation is discarded and reopen lands on Library.
+        let sat_hub2 =
+            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib2));
+        state.link.update(cx, |link, cx| {
+            link.state = LinkState::Connected(Arc::clone(&sat_hub2));
+            cx.emit(LinkEvent::Restated(Arc::clone(&sat_hub2)));
+        });
+        cx.run_until_parked();
+        assert!(!state.nav.read_with(cx, |nav, _| nav.has_saved()));
+
+        let (win2, shell2) = open_window(&state, cx);
+        assert!(shell2.read_with(cx, |s, _| matches!(s.pages.current(), Page::Library { .. })));
+        assert!(!shell2.read_with(cx, |s, _| s.pages.can_move(Previous)));
+        close_window(win2, cx);
+    }
+
+    #[gpui::test]
+    fn unlinking_while_open_resets_album_to_library_without_polling(cx: &mut gpui::TestAppContext) {
+        let lib = LibraryId::from(Id::from_bytes([29; 16]));
+        let artist_id = Id::from_bytes([30; 16]);
+        let album_id = Id::from_bytes([31; 16]);
+
+        let (state, answers, _asked) = setup_hub(lib, cx);
+        let (win1, shell1) = open_window(&state, cx);
+        queue_album_read(&answers, album_id, artist_id, "Before Unlink", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_album(
+                    album_row(album_id, artist_id, "Before Unlink"),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let album = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album open"));
+        until(cx, "album loaded", |cx| {
+            album.read_with(cx, |a, _| a.ready())
+        });
+
+        // Unlink to Unassigned while on the Album page: resets to Library and sends no list RPC.
+        let (unassigned_base, asked_unassigned) = hub(Vec::new(), Answers::default());
+        let unassigned = Arc::new(Net::test_session(
+            Arc::clone(&unassigned_base.client),
+            ServerRole::Unassigned,
+        ));
+        state.link.update(cx, |link, cx| {
+            link.state = LinkState::Connected(Arc::clone(&unassigned));
+            cx.emit(LinkEvent::Restated(Arc::clone(&unassigned)));
+        });
+        cx.run_until_parked();
+        assert!(shell1.read_with(cx, |s, _| matches!(s.pages.current(), Page::Library { .. })));
+        assert!(!shell1.read_with(cx, |s, _| s.pages.can_move(Previous)));
+        assert!(asked_unassigned.of("artists.list").is_empty());
+        assert!(asked_unassigned.of("albums.list").is_empty());
+        close_window(win1, cx);
+    }
+
+    #[gpui::test]
+    fn closing_and_reopening_twice_keeps_history_events_and_devices_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let lib = LibraryId::from(Id::from_bytes([40; 16]));
+        let (state, answers, _asked) = setup_hub(lib, cx);
+        let artist_id = Id::from_bytes([41; 16]);
+        let album1_id = Id::from_bytes([42; 16]);
+        let album2_id = Id::from_bytes([43; 16]);
+
+        // Window 1: Library -> Devices -> Artist -> Album 1.
+        let (win1, shell1) = open_window(&state, cx);
+        shell1.update(cx, |s, cx| s.go(Tab::Devices, cx));
+        queue_artist_read(&answers, artist_id, "Twice Artist", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_artist(artist_id, "Twice Artist".into(), window, cx);
+            });
+        });
+        queue_album_read(&answers, album1_id, artist_id, "First Album", 1);
+        let _ = cx.update_window(win1.into(), |_, window, cx| {
+            shell1.update(cx, |s, cx| {
+                s.open_album(
+                    album_row(album1_id, artist_id, "First Album"),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let album1 = shell1
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album1 open"));
+        until(cx, "album1 loaded", |cx| {
+            album1.read_with(cx, |a, _| a.ready())
+        });
+
+        // Close #1 -> Reopen #1.
+        close_window(win1, cx);
+        let (win2, shell2) = open_window(&state, cx);
+        assert_eq!(
+            shell2.read_with(cx, |s, _| s.album_page()),
+            Some(album1.clone())
+        );
+
+        // Album1's event subscription must be rebound to Window 2's Shell:
+        // opening Album 2 from Album 1 must navigate in Window 2.
+        queue_album_read(&answers, album2_id, artist_id, "Second Album", 1);
+        album1.update(cx, |_, cx| {
+            cx.emit(AlbumEvent::Open(
+                album_row(album2_id, artist_id, "Second Album"),
+                None,
+            ));
+        });
+        cx.run_until_parked();
+        let album2 = shell2
+            .read_with(cx, |s, _| s.album_page())
+            .unwrap_or_else(|| unreachable!("album2 opened via rebound subscription"));
+        assert_eq!(album2.read_with(cx, |a, _| a.row.id), album2_id);
+        until(cx, "album2 loaded", |cx| {
+            album2.read_with(cx, |a, _| a.ready())
+        });
+
+        // Close #2 -> Reopen #2.
+        close_window(win2, cx);
+        let (win3, shell3) = open_window(&state, cx);
+        assert_eq!(
+            shell3.read_with(cx, |s, _| s.album_page()),
+            Some(album2.clone())
+        );
+
+        // Album2's subscription is rebound to Window 3: up_to_artist navigates to Artist.
+        album2.update(cx, |_, cx| {
+            cx.emit(AlbumEvent::Artist(artist_id, "Twice Artist".into()));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell3.read_with(cx, |s, cx| s.artist_here(cx)),
+            Some(artist_id)
+        );
+
+        // Step back through Album 2 -> Album 1 -> Artist -> Devices and verify
+        // DevicesPage's focus handle was rebound to Window 3's Shell.
+        for _ in 0..4 {
+            let _ = cx.update_window(win3.into(), |_, window, cx| {
+                shell3.update(cx, |s, cx| s.back(window, cx));
+            });
+            cx.run_until_parked();
+        }
+        let devices = shell3.read_with(cx, |s, _| match s.pages.current() {
+            Page::Devices(devices) => Some(devices.clone()),
+            _ => None,
+        });
+        let devices = devices.unwrap_or_else(|| unreachable!("back reached Devices"));
+        let _ = cx.update_window(win3.into(), |_, window, cx| {
+            devices.update(cx, |d, cx| d.focus_field(window, cx));
+        });
+        assert!(
+            cx.update_window(win3.into(), |_, window, cx| devices
+                .read(cx)
+                .holds_keys(window, cx))
+                .unwrap_or(false)
+        );
+        // Leaving Devices returns focus to Window 3's shell focus handle.
+        shell3.update(cx, |s, cx| s.go(Tab::History, cx));
+        let _ = cx.update_window(win3.into(), |_, window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.update_window(win3.into(), |_, window, cx| shell3
+                .read(cx)
+                .focus
+                .is_focused(window))
+                .unwrap_or(false)
         );
     }
 }

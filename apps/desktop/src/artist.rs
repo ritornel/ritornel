@@ -75,6 +75,8 @@ pub(crate) enum ArtistEvent {
     Open(Arc<TileRow>, Option<record::Lift>),
     /// Up to all the artists, at this one.
     Up(Id),
+    /// The artist is no longer in the library (or no library is held).
+    Gone,
 }
 
 /// Reads a whole list page by page within a single `catalogRevision` snapshot.
@@ -223,6 +225,8 @@ pub(crate) struct Artist {
     whole_wanted: bool,
     reading: Option<Task<()>>,
     problem: Option<Problem>,
+    /// Whether the server reported this artist no longer exists.
+    gone: bool,
     /// Their portrait as it came, at its own shape.
     portrait: Option<Arc<image::RgbaImage>>,
     /// The portrait made for the banner's box (`banner::melted`): the box's
@@ -296,8 +300,12 @@ impl Artist {
         // a new session when the server is found again, and when a
         // satellite's hub is back.
         let followed = cx.subscribe(link, |page: &mut Self, _, event: &LinkEvent, cx| {
+            if page.gone {
+                return;
+            }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
+                    page.reading = None;
                     page.net = Arc::clone(net);
                     // Revisions are the server's: another may count from
                     // lower.
@@ -367,6 +375,7 @@ impl Artist {
             whole_wanted: false,
             reading: None,
             problem: None,
+            gone: false,
             portrait: None,
             melted: None,
             melting: false,
@@ -442,10 +451,16 @@ impl Artist {
         self.picture_failed = false;
     }
 
+    /// Whether the server reported this artist no longer exists.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone
+    }
+
     /// The page shown again, or put behind another: what changed while it
     /// was behind is read.
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
         if !seen {
+            self.scroll.update(cx, |scroll, _| scroll.settle());
             self.fetch_gen = self.fetch_gen.wrapping_add(1);
             self.fetches.clear();
             self.covers.cancel();
@@ -453,6 +468,9 @@ impl Artist {
             let cancelled = std::mem::take(&mut self.in_flight_pictures);
             self.read_unread.portrait |= cancelled.portrait;
             self.read_unread.blurs |= cancelled.blurs;
+        }
+        if self.gone {
+            return;
         }
         if let Some(plays_only) = self.freshness.shown(seen) {
             self.read(plays_only, cx);
@@ -548,6 +566,7 @@ impl Artist {
                         }
                         page.took(read, cx);
                     }
+                    Ok(Err(error)) if crate::net::not_found(&error) => page.vanished(cx),
                     Ok(Err(error)) => page.unreadable(error.to_string()),
                     Err(error) => page.unreadable(error.to_string()),
                 }
@@ -555,6 +574,25 @@ impl Artist {
             })
             .ok();
         }));
+    }
+
+    /// The artist is no longer in the library: drop stale data and tell the
+    /// shell so it can fall back cleanly.
+    fn vanished(&mut self, cx: &mut Context<Self>) {
+        self.gone = true;
+        self.page = None;
+        self.shelves.clear();
+        self.history = None;
+        self.problem = None;
+        self.whole_wanted = false;
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.fetches.clear();
+        self.covers.cancel();
+        self.portrait = None;
+        self.melting = false;
+        self.release_images(cx);
+        self.tracks.update(cx, |tracks, cx| tracks.clear(cx));
+        cx.emit(ArtistEvent::Gone);
     }
 
     /// A read failed. A page already read stays as it was.

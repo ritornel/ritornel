@@ -1,7 +1,7 @@
 //! What is known of the devices: the list, the one chosen, and what is asked
-//! of them. It lives as long as the window, so that the title bar's badge
-//! and a run's progress need no page open ("Devices" in
-//! docs/internals/desktop.md).
+//! of them. It lives for the app's life alongside `Link`, so that the title
+//! bar's badge and a run's progress need no page open and stay in sync across
+//! a main-window close and reopen ("Devices" in docs/internals/desktop.md).
 //!
 //! Events are hints. What one names is read again, one read of a kind at a
 //! time: a hint that comes during a read has it made once more when it ends,

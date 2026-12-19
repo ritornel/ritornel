@@ -72,7 +72,7 @@ use gpui::{
 use ritornel_ui::{accent, button, controls, marks, tracked};
 
 use crate::measure::Fling;
-use crate::shell::MainWindow;
+use crate::shell::{AppState, MainWindow};
 use crate::wall::Wall;
 
 struct Args {
@@ -199,10 +199,8 @@ fn main() {
         })
         .detach();
         let link = link::new(args.data_dir.as_deref(), cx);
-        let notices = cx.new(|_| notices::Notices::default());
-        let player = cx.new(|cx| player::Player::new(&link, notices.clone(), cx));
-        let places = cx.new(|cx| places::Places::new(&link, player.clone(), notices.clone(), cx));
-        cx.set_global(menu::AppPlayer(player.clone()));
+        let state = AppState::new(link.clone(), cx);
+        cx.set_global(menu::AppPlayer(state.player.clone()));
         // How the app looks, as remembered, for every window to follow.
         cx.set_global(remember::Looks::remembered());
         let scripted = args.script.is_some();
@@ -213,7 +211,7 @@ fn main() {
         platform::defer_native_quit(&stop, quitting.clone(), move || {
             native.spawn(async |cx| cx.update(close_windows)).detach();
         });
-        dock::install(player.clone(), cx);
+        dock::install(state.player.clone(), cx);
         install_quit(stop, quitting, cx);
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
@@ -263,54 +261,60 @@ fn main() {
             }),
         };
         // On a Mac, closing the window leaves the app running, and the
-        // Dock's icon brings a window back: a new one when it was closed,
-        // the one there is otherwise (a measure never opens a second).
-        let reopening = link.clone();
-        let reopen_player = player.clone();
-        let reopen_notices = notices.clone();
-        let reopen_places = places.clone();
+        // Dock's icon brings a window back: a new one restoring the kept
+        // navigation state when it was closed, the one there is otherwise
+        // (a measure never opens a second).
+        let reopen_state = state.clone();
         *reopen.borrow_mut() = Some(Box::new(move |cx| {
-            if reopening.read(cx).quitting.get() {
-                return;
-            }
-            let shown = cx
-                .windows()
-                .into_iter()
-                .find(|window| window.downcast::<MainWindow>().is_some());
-            match shown {
-                Some(window) => {
-                    let _ = window.update(cx, |_, window, _| window.activate_window());
-                }
-                None => {
-                    let again = Opening {
-                        display,
-                        width: args.width,
-                        height: args.height,
-                        measure: None,
-                    };
-                    if open_main(
-                        again,
-                        reopening.clone(),
-                        reopen_player.clone(),
-                        reopen_notices.clone(),
-                        reopen_places.clone(),
-                        cx,
-                    )
-                    .is_err()
-                    {
-                        complain(format_args!("the window could not be opened again"));
-                    }
-                }
-            }
-            cx.activate(true);
+            let again = Opening {
+                display,
+                width: args.width,
+                height: args.height,
+                measure: None,
+            };
+            reopen_main(again, &reopen_state, scripted, cx);
         }));
-        let Ok(window) = open_main(first, link, player, notices, places, cx) else {
+        let Ok(window) = open_main(first, state, cx) else {
             complain(format_args!("the window could not be opened"));
             cx.quit();
             return;
         };
         start_or_activate(args.script.clone(), window.into(), cx);
     });
+}
+
+/// Brings back the main window when the Dock asks to reopen the app: activates
+/// an existing main window, or opens a new one restoring parked navigation
+/// state. Does nothing once Quit has begun.
+fn reopen_main(opening: Opening, state: &AppState, quiet: bool, cx: &mut App) {
+    if state.link.read(cx).quitting.get() {
+        return;
+    }
+    let shown = cx
+        .windows()
+        .into_iter()
+        .find(|window| window.downcast::<MainWindow>().is_some());
+    match shown {
+        Some(window) => {
+            let _ = window.update(cx, |_, window, _| {
+                if quiet {
+                    platform::bring_forward_quietly(window);
+                } else {
+                    window.activate_window();
+                }
+            });
+        }
+        None => match open_main(opening, state.clone(), cx) {
+            Ok(window) if quiet => {
+                let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
+            }
+            Ok(_) => {}
+            Err(_) => complain(format_args!("the window could not be opened again")),
+        },
+    }
+    if !quiet {
+        cx.activate(true);
+    }
 }
 
 /// Keep the event loop running until the server exits. GPUI's quit observers
@@ -407,10 +411,7 @@ struct Measure {
 /// one again after it was closed.
 fn open_main(
     opening: Opening,
-    link: gpui::Entity<link::Link>,
-    player: gpui::Entity<player::Player>,
-    notices: gpui::Entity<notices::Notices>,
-    places: gpui::Entity<places::Places>,
+    state: AppState,
     cx: &mut App,
 ) -> gpui::Result<gpui::WindowHandle<MainWindow>> {
     let Opening {
@@ -444,7 +445,7 @@ fn open_main(
             })
             .detach();
         let scale = window.scale_factor();
-        let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), scale, cx));
+        let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), scale, cx));
         if let Some(measure) = measure {
             let wall = wall.clone();
             // Started once the first rows are in.
@@ -463,7 +464,7 @@ fn open_main(
                 .detach();
             });
         }
-        cx.new(|cx| MainWindow::new(link, wall, player, notices, places, window, cx))
+        cx.new(|cx| MainWindow::new(state, wall, window, cx))
     })
 }
 
@@ -491,5 +492,166 @@ mod arg_tests {
                 "default build should reject --script with a dev-tools hint"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use futures::FutureExt as _;
+
+    use super::*;
+    use crate::stage::{Place as _, Tab};
+
+    fn test_opening() -> Opening {
+        Opening {
+            display: None,
+            width: 1100.,
+            height: 700.,
+            measure: None,
+        }
+    }
+
+    #[gpui::test]
+    fn reopening_with_settings_open_restores_main_window_and_keeps_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::{Answers, hub, until};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let answers = Answers::default();
+        {
+            let mut q = answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(("sources.list".into(), Ok(json!({ "sources": [] }))));
+            q.push_back((
+                "lastfm.status".into(),
+                Ok(json!({
+                    "configured": false,
+                    "connected": false,
+                    "enabled": false,
+                    "pending": 0,
+                    "failed": 0
+                })),
+            ));
+        }
+        let (net, _) = hub(Vec::new(), answers);
+        let net = std::sync::Arc::new(net);
+        let link = cx.update(crate::link::unlinked);
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(std::sync::Arc::clone(&net));
+            cx.emit(crate::link::LinkEvent::Connected(std::sync::Arc::clone(
+                &net,
+            )));
+        });
+        let state = cx.update(|cx| {
+            cx.set_global(remember::Looks::remembered());
+            let state = AppState::new(link.clone(), cx);
+            settings::install(link.clone(), true, cx);
+            state
+        });
+
+        let main1 = cx
+            .update(|cx| open_main(test_opening(), state.clone(), cx))
+            .unwrap_or_else(|e| unreachable!("open main window: {e}"));
+        let shell1 = main1
+            .read_with(cx, |root, _| root.shell.clone())
+            .unwrap_or_else(|e| unreachable!("read shell: {e}"));
+        shell1.update(cx, |s, cx| s.go(Tab::History, cx));
+        cx.run_until_parked();
+
+        // Open Settings alongside the main window.
+        cx.update(|cx| settings::open(Some(settings::Section::Appearance), cx));
+        until(cx, "Settings window opened", |cx| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            cx.update(|cx| cx.windows().len()) == 2
+        });
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+
+        // Close MainWindow while Settings stays open.
+        let _ = cx.update_window(main1.into(), |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert!(
+            cx.update(|cx| cx
+                .windows()
+                .into_iter()
+                .all(|w| w.downcast::<MainWindow>().is_none())),
+            "only Settings remains open"
+        );
+        assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+
+        // Mutate Appearance Looks while MainWindow is closed.
+        cx.update(|cx| remember::set_letters(false, cx));
+
+        // Reopen from Dock: MainWindow returns on History while Settings stays open.
+        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        let main2 = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<MainWindow>())
+            })
+            .unwrap_or_else(|| unreachable!("reopen opened a MainWindow"));
+        let shell2 = main2
+            .read_with(cx, |root, _| root.shell.clone())
+            .unwrap_or_else(|e| unreachable!("read reopened shell: {e}"));
+        assert!(shell2.read_with(cx, |s, _| s.pages.current().tab() == Tab::History));
+        assert!(shell2.read_with(cx, |s, _| s.pages.can_move(gpui::NavigationDirection::Back)));
+        assert!(!cx.update(|cx| remember::looks(cx).letters));
+
+        // Calling reopen while MainWindow is already open does not open a second one.
+        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    }
+
+    #[gpui::test]
+    fn quitting_with_no_window_open_blocks_reopen(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        let stop: link::ServerStop = async move {
+            let _ = rx.await;
+        }
+        .boxed()
+        .shared();
+        let state = cx.update(|cx| {
+            cx.set_global(remember::Looks::remembered());
+            let state = AppState::new(link.clone(), cx);
+            install_quit(stop, link.read(cx).quitting.clone(), cx);
+            state
+        });
+
+        let main1 = cx
+            .update(|cx| open_main(test_opening(), state.clone(), cx))
+            .unwrap_or_else(|e| unreachable!("open main window: {e}"));
+        let shell1 = main1
+            .read_with(cx, |root, _| root.shell.clone())
+            .unwrap_or_else(|e| unreachable!("read shell: {e}"));
+        shell1.update(cx, |s, cx| s.go(Tab::History, cx));
+        cx.run_until_parked();
+
+        // Close the main window so zero windows remain open and navigation is parked.
+        let _ = cx.update_window(main1.into(), |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+
+        // Dispatch Quit while zero windows are open.
+        cx.update(|cx| cx.dispatch_action(&frame::Quit));
+        cx.run_until_parked();
+        assert!(state.link.read_with(cx, |link, _| link.quitting.get()));
+
+        // Reopen while Quit is in progress must not open a window.
+        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+
+        let _ = tx.send(());
+        cx.run_until_parked();
     }
 }

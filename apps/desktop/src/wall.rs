@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,10 +116,15 @@ enum Relocated {
     Unsettled,
 }
 
+/// Distinguishes visits captured from one `Wall` instance from those restored
+/// into a freshly created `Wall` after the main window is closed and reopened.
+static NEXT_WALL_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The wall shares a loader and a cache across visits. Keep only enough
 /// to reproduce the view, even when its rows have moved since this visit.
 #[derive(Clone, Debug)]
 pub(crate) struct Visit {
+    wall_id: u64,
     serial: u64,
     pub kind: WallKind,
     style: Style,
@@ -617,6 +623,9 @@ pub(crate) struct Wall {
     failed_for_hub: bool,
     /// Whether the initial list page has loaded.
     open: bool,
+    /// Unique identity of this `Wall` instance so a `Visit` saved from a
+    /// closed window never aliases this wall's `visit_serial` or `epoch`.
+    wall_id: u64,
     /// Bumped on every wall/session change or full refresh so stale page
     /// or locate replies are ignored.
     epoch: u64,
@@ -802,6 +811,7 @@ impl Wall {
             failed: false,
             failed_for_hub: false,
             open: false,
+            wall_id: NEXT_WALL_ID.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             visit_serial: 0,
             total: 0,
@@ -947,13 +957,17 @@ impl Wall {
     }
 
     /// The server says something new of itself. A library it did not hold
-    /// when the session began is opened at once.
+    /// when the session began, or a different hub/library, is opened at once.
     fn restated(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
         let opens = net.holds && !self.net.as_ref().is_some_and(|held| held.holds);
+        let switched = self
+            .net
+            .as_deref()
+            .is_some_and(|held| crate::net::library_switched(held.holds, held.library_id, &net));
         // The hub is back: what its absence kept from being read is read.
         let back = crate::away::away(&net).is_none()
             && (self.hub_away() || (self.failed && self.failed_for_hub));
-        if opens {
+        if opens || switched {
             self.start(net, cx);
             return;
         }
@@ -1258,6 +1272,7 @@ impl Wall {
     pub(crate) fn visit(&mut self) -> Rc<Visit> {
         self.visit_serial += 1;
         Rc::new(Visit {
+            wall_id: self.wall_id,
             serial: self.visit_serial,
             kind: self.kind,
             style: self.style,
@@ -1293,7 +1308,8 @@ impl Wall {
     /// Replaying a visit never changes the saved collection or sort.
     pub(crate) fn restore(&mut self, visit: &Visit, cx: &mut Context<Self>) {
         // The wall behind this page already follows catalog changes.
-        if self.visit_serial == visit.serial {
+        let same_wall = self.wall_id == visit.wall_id;
+        if same_wall && self.visit_serial == visit.serial {
             return;
         }
         // A grid line can hold several list rows. Apply the anchor in its
@@ -1307,7 +1323,7 @@ impl Wall {
         }
         self.panel.snap = true;
         self.style = visit.style;
-        if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
+        if same_wall && self.open && self.epoch == visit.epoch && self.replacing.is_none() {
             self.filters_open = visit.filters_open;
             self.locating = None;
             self.reveal = None;

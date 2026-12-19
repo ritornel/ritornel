@@ -115,6 +115,38 @@ impl<P: Place> History<P> {
         to.push(std::mem::replace(&mut self.current, from.pop()?));
         to.last()
     }
+
+    /// Visits every kept page (`behind`, `current`, and `ahead`).
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut P> {
+        self.behind
+            .iter_mut()
+            .chain(std::iter::once(&mut self.current))
+            .chain(self.ahead.iter_mut())
+    }
+
+    /// Keeps only pages in `behind` and `ahead` for which `keep` returns true.
+    pub(crate) fn retain_other(&mut self, keep: impl Fn(&P) -> bool) {
+        self.behind.retain(&keep);
+        self.ahead.retain(&keep);
+    }
+
+    /// Keeps only pages for which `keep` returns true across `behind`, `ahead`,
+    /// and `current`. If `current` is dropped, replaces it with the nearest
+    /// kept page in `behind` or `fallback()` (without pushing it onto `ahead`)
+    /// and returns `true`.
+    pub(crate) fn prune(
+        &mut self,
+        keep: impl Fn(&P) -> bool,
+        fallback: impl FnOnce() -> P,
+    ) -> bool {
+        self.retain_other(&keep);
+        if keep(&self.current) {
+            return false;
+        }
+        let next = self.behind.pop().unwrap_or_else(fallback);
+        self.current = next;
+        true
+    }
 }
 
 /// When a page kept whole reads the library again. On screen it reads each
@@ -227,5 +259,47 @@ mod tests {
         }
         assert_eq!(steps, DEPTH);
         assert_eq!(history.current(), &Test::Album(50));
+    }
+
+    #[test]
+    fn prune_drops_unkept_pages_and_steps_back_without_leaving_current_ahead() {
+        let mut history = History::new(Test::Tab(Tab::Library));
+        history.go(Test::Album(1));
+        history.go(Test::Album(2));
+        history.go(Test::Album(3));
+        assert!(history.travel(Back).is_some());
+        assert_eq!(history.current(), &Test::Album(2));
+
+        // Dropping current + Album(1) skips straight back to Library while
+        // keeping Forward on Album(3) and never leaving Album(2) ahead.
+        assert!(history.prune(
+            |p| !matches!(p, Test::Album(1) | Test::Album(2)),
+            || Test::Tab(Tab::Library),
+        ));
+        assert_eq!(history.current(), &Test::Tab(Tab::Library));
+        assert!(!history.can_move(Back));
+        assert!(history.travel(Forward).is_some());
+        assert_eq!(history.current(), &Test::Album(3));
+
+        // Pruning past the beginning falls back to the supplied page.
+        let mut sole = History::new(Test::Album(9));
+        assert!(sole.prune(|p| !matches!(p, Test::Album(9)), || Test::Tab(Tab::Library)));
+        assert_eq!(sole.current(), &Test::Tab(Tab::Library));
+        assert!(!sole.can_move(Back));
+        assert!(!sole.can_move(Forward));
+
+        // Keeping current prunes only behind/ahead and returns false.
+        let mut kept = History::new(Test::Tab(Tab::Library));
+        kept.go(Test::Album(1));
+        kept.go(Test::Album(2));
+        kept.go(Test::Album(3));
+        assert!(kept.travel(Back).is_some());
+        assert!(!kept.prune(
+            |p| !matches!(p, Test::Album(1) | Test::Album(3)),
+            || Test::Tab(Tab::Library),
+        ));
+        assert_eq!(kept.current(), &Test::Album(2));
+        assert_eq!(kept.previous(), Some(&Test::Tab(Tab::Library)));
+        assert!(!kept.can_move(Forward));
     }
 }
