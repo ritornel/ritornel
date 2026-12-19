@@ -788,10 +788,16 @@ impl Render for HistoryPage {
                 .as_ref()
                 .is_some_and(|read| read.stream.months == 0);
         if self.read.is_none()
-            && let Some(step) = self.link.read(cx).preparing
+            && let Some(status) = self.link.read(cx).preparing.clone()
         {
-            let (title, text) = crate::link::preparing_words(step);
-            body = body.child(crate::blank::Blank::new(title, text).render(viewport));
+            body = body.child(
+                div()
+                    .w_full()
+                    .pt(px((viewport * 0.34).max(80.)))
+                    .flex()
+                    .justify_center()
+                    .child(crate::launch::preparing_column(&status)),
+            );
         } else if let Some(problem) = &self.problem {
             body = body.child(div().px(px(gutter)).my(px(8.)).child(problem.notice(
                 "Your history could not be read.",

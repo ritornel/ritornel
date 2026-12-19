@@ -2276,8 +2276,16 @@ impl DevicesPage {
                 return None;
             }
             let link = model.link().read(cx);
-            if let Some(step) = link.preparing {
-                let (title, text) = crate::link::preparing_words(step);
+            if let Some(status) = &link.preparing {
+                let (title, unit) = crate::launch::preparing_copy(status);
+                let text = match (status.progress(), unit) {
+                    (Some((done, total)), Some(unit)) => format!(
+                        "{} of {} {unit}",
+                        crate::words::thousands(done),
+                        crate::words::thousands(total)
+                    ),
+                    _ => "Your library will be ready when this finishes.".to_owned(),
+                };
                 return Some(Blank::new(title, text));
             }
             return match &link.state {

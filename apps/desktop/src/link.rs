@@ -29,7 +29,7 @@ use gpui::{AppContext, Context, EventEmitter, Task};
 use ritornel_client::launch::{Launcher, Program};
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Error, EventError, EventReceiver, NotRunning, local};
-use ritornel_contract::local::Preparing;
+use ritornel_contract::local::PreparingStatus;
 use ritornel_contract::methods::ServerStatus;
 use ritornel_contract::{Event, NoParams};
 
@@ -102,23 +102,6 @@ impl Why {
     }
 }
 
-/// What the Library and History pages say while the server prepares the
-/// library before it listens.
-pub(crate) fn preparing_words(step: Preparing) -> (&'static str, &'static str) {
-    let text = match step {
-        Preparing::Backup => {
-            "Saving a copy of your library first. Your music and history will be here when it is done."
-        }
-        Preparing::Migration => {
-            "A copy of your library is saved, and it is being updated now. Your music and history will be here when it is done."
-        }
-        Preparing::History => {
-            "Bringing your listening history up to date. Your music and history will be here when it is done."
-        }
-    };
-    ("Updating your library…", text)
-}
-
 /// What the title bar says while there is no session, and its status:
 /// working while the server prepares the library, while it is looked for
 /// (at first, after the connection was lost, or when asked to look again),
@@ -127,7 +110,7 @@ pub(crate) fn preparing_words(step: Preparing) -> (&'static str, &'static str) {
 /// makes at first and when asked, not the quiet retries between, so a
 /// failure stays said until someone asks again.
 fn unconnected(
-    preparing: Option<Preparing>,
+    preparing: Option<&PreparingStatus>,
     state: &State,
     looking: bool,
 ) -> (&'static str, Status) {
@@ -196,7 +179,7 @@ pub(crate) struct Link {
     stops_on_quit: bool,
     /// What the server holding the directory says it is preparing, while
     /// there is no session.
-    pub(crate) preparing: Option<Preparing>,
+    pub(crate) preparing: Option<PreparingStatus>,
     /// Reads that again until there is a session.
     watching: Option<Task<()>>,
 }
@@ -316,7 +299,7 @@ impl Link {
 
     /// What the title bar says while there is no session, and its status.
     pub(crate) fn unconnected(&self) -> (&'static str, Status) {
-        unconnected(self.preparing, &self.state, self.looking)
+        unconnected(self.preparing.as_ref(), &self.state, self.looking)
     }
 
     /// Reads what the server holding the directory says it is preparing,
@@ -330,18 +313,18 @@ impl Link {
         self.watching = Some(cx.spawn(async move |link, cx| {
             loop {
                 let dir = dir.clone();
-                let step = cx
+                let status = cx
                     .background_executor()
-                    .spawn(async move { local::preparing(&dir).map(|status| status.step) })
+                    .spawn(async move { local::preparing(&dir) })
                     .await;
                 let changed = link.update(cx, |link, cx| {
-                    if link.preparing == step {
+                    if link.preparing == status {
                         return;
                     }
                     // Done preparing, the server is about to listen: look
                     // now rather than at the end of a wait between looks.
-                    let done = link.preparing.is_some() && step.is_none();
-                    link.preparing = step;
+                    let done = link.preparing.is_some() && status.is_none();
+                    link.preparing = status;
                     if done && !link.looking && !matches!(link.state, State::Connected(_)) {
                         link.look(cx);
                     } else {
@@ -750,6 +733,14 @@ async fn find_or_start(
     }
 }
 
+/// A link that never looks for a server, for unit tests.
+#[cfg(test)]
+impl Link {
+    pub(crate) fn testing_empty() -> Self {
+        Self::empty(None, None)
+    }
+}
+
 /// A link that never looks for a server, for tests of views that hold one.
 #[cfg(test)]
 pub(crate) fn unlinked(cx: &mut gpui::App) -> gpui::Entity<Link> {
@@ -884,9 +875,19 @@ mod tests {
         }
         // Preparing the library, or saving a copy of it first, is working
         // whatever else is so.
-        for step in [Preparing::Backup, Preparing::Migration, Preparing::History] {
+        for step in [
+            ritornel_contract::local::Preparing::Backup,
+            ritornel_contract::local::Preparing::Migration,
+            ritornel_contract::local::Preparing::History,
+        ] {
+            let status = PreparingStatus {
+                step,
+                phase: step.into(),
+                done: None,
+                total: None,
+            };
             assert_eq!(
-                unconnected(Some(step), &away(Why::Failed), false),
+                unconnected(Some(&status), &away(Why::Failed), false),
                 ("Updating your library…", Status::Working)
             );
         }

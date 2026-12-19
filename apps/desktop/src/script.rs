@@ -49,6 +49,8 @@
 //! - `waits <label>`: print how long tiles waited for their pictures since
 //!   the last, with `RITORNEL_GPUI_WAITS=1` (`waits.rs`); `waits -` starts
 //!   the count again
+//! - `launch hold <scene>` / `launch clear`: hold a launch, loading, update, or
+//!   satellite state for capture
 //! - `close`: close the window, as its close button does; the app runs on
 //! - `quit`
 
@@ -538,6 +540,23 @@ pub(crate) fn run(
                             .await;
                     }
                     pointer = to;
+                }
+                "launch" => {
+                    let arg = rest.trim();
+                    let hold = if let Some(spec) = arg.strip_prefix("hold ") {
+                        let parsed = crate::launch::Hold::parse(spec.trim());
+                        if parsed.is_none() {
+                            eprintln!("script: unknown launch state {spec}");
+                        }
+                        parsed
+                    } else {
+                        None
+                    };
+                    let _ = window.update(cx, |root, _, cx| {
+                        if let Some(shell) = shell_of(root, cx) {
+                            shell.update(cx, |shell, cx| shell.hold_launch(hold, cx));
+                        }
+                    });
                 }
                 "settings" => settings(rest, cx),
                 "close" => {

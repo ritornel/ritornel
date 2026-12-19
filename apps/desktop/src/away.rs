@@ -93,9 +93,52 @@ pub(crate) fn notice(
     }
 }
 
+/// Unified satellite-hub visibility state used by the title-bar connection
+/// mark, the Library waiting view, and the away/back toast notices so all
+/// three switch together at `QUIET_MS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HubState {
+    /// Not a satellite, or the hub is answering.
+    Fine,
+    /// Satellite has not yet heard from its hub, or the hub has been
+    /// unreachable for less than `QUIET_MS`.
+    Quiet { hub: String },
+    /// Satellite's hub has been unreachable for at least `QUIET_MS`.
+    Away(Away),
+}
+
+/// Evaluates [`HubState`] for `net` at `now_ms`.
+pub(crate) fn state(net: &Net, now_ms: i64) -> HubState {
+    let Some(hub) = net.hub.as_ref() else {
+        return HubState::Fine;
+    };
+    match hub.answers {
+        Some(true) => HubState::Fine,
+        None => HubState::Quiet {
+            hub: hub.name.clone(),
+        },
+        Some(false) => {
+            let away = Away {
+                hub: hub.name.clone(),
+                since_ms: hub.since_at_ms.unwrap_or(0),
+            };
+            if away.said(now_ms) {
+                HubState::Away(away)
+            } else {
+                HubState::Quiet {
+                    hub: hub.name.clone(),
+                }
+            }
+        }
+    }
+}
+
 /// The same, once it has been away long enough to say so.
 pub(crate) fn said(net: &Net) -> Option<Away> {
-    away(net).filter(|away| away.said(now_ms()))
+    match state(net, now_ms()) {
+        HubState::Away(away) => Some(away),
+        HubState::Fine | HubState::Quiet { .. } => None,
+    }
 }
 
 impl Away {
@@ -142,6 +185,16 @@ impl Away {
         (
             format!("Can’t reach {}.", self.hub),
             format!("Your library will be here as soon as {} is back.", self.hub),
+        )
+    }
+
+    /// The single check line shown below "Can’t reach {hub}" before the first
+    /// Library list has arrived.
+    pub(crate) fn retry_note(&self, clock: &Clock) -> String {
+        format!(
+            "Retrying since {}. Check that {} is online.",
+            self.since(clock),
+            self.hub
         )
     }
 }
@@ -235,5 +288,52 @@ mod tests {
             hub.since_at_ms = Some(5_000);
         }
         assert!(back(&session(true), &later));
+    }
+
+    #[tokio::test]
+    async fn hub_state_and_retry_note_switch_together_at_quiet_ms() {
+        let (send, _calls) = tokio::sync::mpsc::channel(1);
+        let (_answers, receive) = tokio::sync::mpsc::channel(1);
+        let client = std::sync::Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let went = 1_700_000_000_000;
+
+        let mut net = Net::satellite(std::sync::Arc::clone(&client), false);
+        let Some(status) = net.hub.as_mut() else {
+            unreachable!("satellite has hub");
+        };
+        status.answers = None;
+        assert_eq!(
+            state(&net, went),
+            HubState::Quiet {
+                hub: "Studio Mac".to_owned()
+            }
+        );
+
+        net.hub = Some(hub(false, went));
+        assert_eq!(
+            state(&net, went + QUIET_MS - 1),
+            HubState::Quiet {
+                hub: "Studio Mac".to_owned()
+            }
+        );
+        let HubState::Away(away) = state(&net, went + QUIET_MS) else {
+            unreachable!("expected Away at QUIET_MS");
+        };
+        assert_eq!(away.hub, "Studio Mac");
+        assert_eq!(away.since_ms, went);
+        let clock = Clock {
+            now: went + QUIET_MS,
+            zone: jiff::tz::TimeZone::UTC,
+            style: Style::of_locale("en-US"),
+        };
+        let note = away.retry_note(&clock);
+        assert!(note.starts_with("Retrying since "), "{note}");
+        assert!(
+            note.ends_with(". Check that Studio Mac is online."),
+            "{note}"
+        );
+
+        net.hub = Some(hub(true, went + QUIET_MS + 1));
+        assert_eq!(state(&net, went + QUIET_MS + 2), HubState::Fine);
     }
 }

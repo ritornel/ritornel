@@ -381,6 +381,8 @@ pub(crate) struct Shell {
     collections: std::collections::HashMap<WallKind, Rc<Visit>>,
     _choice: Subscription,
     _song: Subscription,
+    /// Launch, loading, update, and satellite-hub waiting state for the wall.
+    launch: crate::launch::Stage,
     /// Whether the pointer is on the title bar's connection, which then
     /// says how the library is reached.
     connection_hovered: bool,
@@ -410,6 +412,7 @@ pub(crate) struct Shell {
     left_devices: Option<Entity<DevicesPage>>,
     focus: FocusHandle,
     _open: Subscription,
+    _wall_ready: Subscription,
     _to_artist: Subscription,
     _from_bar: Subscription,
     _search: Subscription,
@@ -538,6 +541,7 @@ impl Shell {
             nav,
         } = state;
         let open = cx.subscribe_in(&wall, window, Self::on_open);
+        let wall_ready = cx.subscribe(&wall, |_, _, _: &crate::wall::WallReady, cx| cx.notify());
         let choice = cx.subscribe_in(&wall, window, Self::chosen);
         let song = cx.subscribe_in(
             &wall,
@@ -647,6 +651,7 @@ impl Shell {
             }
         };
         // The menus' items open pages through the shell.
+        let initially_ready = wall.read(cx).listed();
         let here = cx.entity().downgrade();
         cx.set_global(crate::menu::Here(here));
         crate::platform::main_window(window);
@@ -665,6 +670,7 @@ impl Shell {
             collections,
             _choice: choice,
             _song: song,
+            launch: crate::launch::Stage::new(initially_ready),
             connection_hovered: false,
             connection_bounds: Rc::default(),
             window_id: window.window_handle().window_id(),
@@ -681,6 +687,7 @@ impl Shell {
             left_devices: None,
             focus,
             _open: open,
+            _wall_ready: wall_ready,
             _to_artist: to_artist,
             _from_bar: from_bar,
             _search: from_search,
@@ -692,6 +699,16 @@ impl Shell {
             #[cfg(test)]
             renders: 0,
         }
+    }
+
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn hold_launch(
+        &mut self,
+        hold: Option<crate::launch::Hold>,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch.hold(hold);
+        cx.notify();
     }
 
     /// Cleans up window-local state and parks navigation when the main window
@@ -2545,6 +2562,54 @@ impl Render for Shell {
                 }),
             }
         });
+        let launch_frame = {
+            let wall = self.wall.read(cx);
+            let inputs = crate::launch::Inputs {
+                link,
+                link_entity: Some(self.link.clone()),
+                on_wall: matches!(shown, Shown::Wall) && !covered,
+                listed: wall.listed(),
+                confirmed_empty: wall.confirmed_empty(),
+                wall_handles_blank: wall.handles_blank(),
+                title: wall.kind.title(),
+                collection: wall.kind.name(),
+                order: wall.order_label(),
+                filter_count: wall.filter_count(),
+                width,
+                rail,
+                height,
+                now,
+                now_ms: crate::away::now_ms(),
+            };
+            self.launch.frame(&inputs, window)
+        };
+        let (server, unconnected) = launch_frame.connection(server, unconnected);
+        #[cfg(feature = "dev-tools")]
+        let devices_dimmed = self.launch.hold_devices_dimmed();
+        #[cfg(not(feature = "dev-tools"))]
+        let devices_dimmed = false;
+        #[cfg(feature = "dev-tools")]
+        let hold_disconnected = self.launch.hold_disconnected();
+        let content = if let Some(waiting) = launch_frame.page {
+            if launch_frame.revealing {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(content)
+                    .child(waiting)
+                    .into_any_element()
+            } else {
+                self.wall
+                    .update(cx, |wall, cx| wall.close_index(window, cx));
+                div()
+                    .relative()
+                    .size_full()
+                    .child(waiting)
+                    .into_any_element()
+            }
+        } else {
+            content
+        };
         let shell = cx.entity().downgrade();
         let on_tab: frame::OnTab = std::rc::Rc::new(move |tab, _, cx| {
             let _ = shell.update(cx, |shell, cx| shell.go(tab, cx));
@@ -2744,9 +2809,14 @@ impl Render for Shell {
             window.request_animation_frame();
         }
         let inline_scrub = self.bar_covered();
-        self.bar.update(cx, |bar, _| {
+        self.bar.update(cx, |bar, cx| {
             bar.washed = washed;
             bar.inline_scrub = inline_scrub;
+            bar.ready_level = launch_frame.presentation.level;
+            #[cfg(feature = "dev-tools")]
+            bar.sync_hold_disconnected(hold_disconnected, cx);
+            #[cfg(not(feature = "dev-tools"))]
+            let _ = cx;
         });
         let (card, flying_card) = self.card(height, washed, cx);
         if card.is_none() {
@@ -2759,7 +2829,11 @@ impl Render for Shell {
             .notices
             .read(cx)
             .shown()
+            .filter(|notice| !(launch_frame.presentation.suppress_hub_toast && notice.hub_away))
             .map(|notice| crate::bar::toast(notice, width, still, window));
+        let devices_offered = matches!(self.link.read(cx).state, crate::link::State::Connected(_))
+            && self.devices.read(cx).offered()
+            && !devices_dimmed;
 
         div()
             // Two-finger swipes and mouse navigation buttons.
@@ -2802,8 +2876,10 @@ impl Render for Shell {
                         unconnected,
                         self.search.clone().into_any_element(),
                         frame::DevicesTab {
-                            offered: self.devices.read(cx).offered(),
-                            badge: self.devices.read(cx).badge(),
+                            offered: devices_offered,
+                            badge: devices_offered
+                                .then(|| self.devices.read(cx).badge())
+                                .flatten(),
                         },
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         cx.listener(|shell, _, window, cx| shell.travel(Next, window, cx)),
@@ -3066,7 +3142,7 @@ mod notice_tests {
             let (root, cx) = cx.add_window_view(|window, cx| {
                 let link = crate::link::unlinked(cx);
                 let state = AppState::new(link, cx);
-                let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+                let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
                 MainWindow::new(state, wall, window, cx)
             });
             let shell = root.read_with(cx, |root, _| root.shell.clone());
@@ -3103,7 +3179,7 @@ mod notice_tests {
         let (root, cx) = cx.add_window_view(|window, cx| {
             let link = crate::link::unlinked(cx);
             let state = AppState::new(link, cx);
-            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
             MainWindow::new(state, wall, window, cx)
         });
         let shell = root.read_with(cx, |root, _| root.shell.clone());
@@ -3122,6 +3198,222 @@ mod notice_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(cx.debug_bounds("toast").is_none());
+    }
+
+    #[gpui::test]
+    fn gone_state_renders_and_clicks_look_again_through_shell(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let link_for_window = link.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let state = AppState::new(link_for_window, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Away {
+                why: crate::link::Why::Failed,
+                message: Some("spawn failed".into()),
+                data_dir: None,
+            };
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("launch-action")
+            .unwrap_or_else(|| unreachable!("Look again button is rendered on Gone scene"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            link.read_with(cx, |link, _| match &link.state {
+                crate::link::State::Away { message, .. } => {
+                    message.as_deref() != Some("spawn failed")
+                }
+                _ => true,
+            }),
+            "clicking Look again through the composed Shell must invoke Link::look_again"
+        );
+    }
+
+    #[gpui::test]
+    fn dropping_session_closes_letter_index_when_wall_unmounts(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let link_for_window = link.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let state = AppState::new(link_for_window, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        let seeded_net = wall.update(cx, |w, cx| w.seed_for_overlay_test(cx));
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(Arc::clone(&seeded_net));
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        cx.update(|window, cx| {
+            wall.update(cx, |w, cx| {
+                w.open_index(
+                    ritornel_ui::OverlayAnchor::Point(gpui::point(px(100.), px(120.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "letter index should be active before disconnect"
+        );
+
+        // Session drops: Shell unmounts Wall behind the waiting view and must
+        // close wall-index so Tab isn't trapped and it doesn't pop back on reconnect.
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Away {
+                why: crate::link::Why::Failed,
+                message: Some("spawn failed".into()),
+                data_dir: None,
+            };
+            cx.emit(crate::link::LinkEvent::Away);
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !cx.update(|window, cx| ritornel_ui::OverlayHost::is_active("wall-index", window, cx)),
+            "wall-index must close when Shell unmounts Wall for a waiting screen"
+        );
+        assert!(
+            !cx.update(|window, cx| ritornel_ui::OverlayHost::owns_focus(window, cx)),
+            "OverlayHost must not trap Tab after session drop"
+        );
+    }
+
+    #[gpui::test]
+    fn devices_tab_is_dimmed_and_inert_until_connected(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let link_for_window = link.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let state = AppState::new(link_for_window, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
+        assert!(cx.refresh().is_ok());
+
+        let bounds = cx
+            .debug_bounds("tab-Devices")
+            .unwrap_or_else(|| unreachable!("Devices tab keeps its slot while looking"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.pages.current().tab()),
+            Tab::Library,
+            "Devices tab must be inert before a server session connects"
+        );
+
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        let mut net = crate::net::Net::satellite(
+            {
+                let (send, _calls) = tokio::sync::mpsc::channel::<String>(1);
+                let (_answers, receive) = tokio::sync::mpsc::channel(1);
+                let _rt = crate::net::rt().enter();
+                Arc::new(ritornel_client::Client::over_memory(send, receive))
+            },
+            true,
+        );
+        net.devices = true;
+        let net = Arc::new(net);
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(Arc::clone(&net));
+            cx.notify();
+        });
+        let _ = wall;
+        assert!(cx.refresh().is_ok());
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.pages.current().tab()),
+            Tab::Devices,
+            "Devices tab becomes interactive once connected to a capable server"
+        );
+    }
+
+    #[gpui::test]
+    fn hub_away_toast_is_suppressed_at_presentation_time_without_hiding_other_notices(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let link = cx.update(crate::link::unlinked);
+        let link_for_window = link.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let state = AppState::new(link_for_window, cx);
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
+        let notices = shell.read_with(cx, |s, _| s.notices.clone());
+        assert!(cx.refresh().is_ok());
+
+        // Connect to a satellite whose hub has already been unreachable past
+        // the 5-second quiet window, emitting Connected before Shell draws Away.
+        let mut net = crate::net::Net::satellite(
+            {
+                let (send, _calls) = tokio::sync::mpsc::channel::<String>(1);
+                let (_answers, receive) = tokio::sync::mpsc::channel(1);
+                let _rt = crate::net::rt().enter();
+                Arc::new(ritornel_client::Client::over_memory(send, receive))
+            },
+            true,
+        );
+        let past = crate::away::now_ms() - crate::away::QUIET_MS - 1_000;
+        net.hub = Some(ritornel_contract::HubStatus {
+            server_id: ritornel_contract::Id::from_bytes([7; 16]).into(),
+            name: "Studio Mac".into(),
+            library_id: ritornel_contract::Id::from_bytes([8; 16]).into(),
+            epoch: 1,
+            routes: Vec::new(),
+            linked_at_ms: 0,
+            answers: Some(false),
+            since_at_ms: Some(past),
+            route: None,
+            problem: None,
+        });
+        let net = Arc::new(net);
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(Arc::clone(&net));
+            cx.emit(crate::link::LinkEvent::Connected(Arc::clone(&net)));
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            notices.read_with(cx, |n, _| n.shown().is_some_and(|n| n.hub_away)),
+            "Player records the hub-away notice"
+        );
+        assert!(
+            cx.debug_bounds("toast").is_none(),
+            "Shell must suppress the duplicate hub-away toast while Library shows Away"
+        );
+
+        // Switching to History shows the toast; returning to Library hides it again.
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("toast").is_some(),
+            "Hub-away toast appears on other tabs"
+        );
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("toast").is_none(),
+            "Returning to Library immediately hides the duplicate hub-away toast"
+        );
+
+        // Unrelated notices remain visible while on the Away Library screen.
+        notices.update(cx, |n, cx| n.say("Unrelated notice", cx));
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.debug_bounds("toast").is_some(),
+            "Unrelated notices must still display while hub-away is suppressed"
+        );
     }
 }
 
@@ -3170,7 +3462,7 @@ mod scrub_isolation_tests {
         let link_for_window = link.clone();
         let (root, cx) = cx.add_window_view(|window, cx| {
             let state = AppState::new(link_for_window, cx);
-            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
             MainWindow::new(state, wall, window, cx)
         });
         cx.run_until_parked();
@@ -4480,8 +4772,10 @@ mod scrub_isolation_tests {
         // 1. Tab stays trapped inside a blocking popover, and Escape still closes it.
         shell.update(cx, |s, cx| s.go(crate::stage::Tab::Library, cx));
         let wall = shell.read_with(cx, |s, _| s.wall.clone());
-        wall.update(cx, |w, cx| {
-            w.seed_for_overlay_test(cx);
+        let seeded_net = wall.update(cx, |w, cx| w.seed_for_overlay_test(cx));
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(seeded_net);
+            cx.notify();
         });
         assert!(cx.refresh().is_ok());
         cx.update(|window, cx| {
@@ -4897,7 +5191,7 @@ mod reopen_tests {
     ) -> (WindowHandle<MainWindow>, Entity<Shell>) {
         let state = state.clone();
         let handle = cx.add_window(|window, cx| {
-            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), 1., cx));
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
             MainWindow::new(state, wall, window, cx)
         });
         let shell = handle

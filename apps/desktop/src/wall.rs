@@ -44,7 +44,7 @@ use crate::layout::{self, Layout, Shape, Style};
 use crate::library_header::{
     COLLAPSE, DISPLAY_FONT, HEADER, Header, HeaderMenu, STRIP, header_height,
 };
-use crate::link::{Link, LinkEvent, State};
+use crate::link::{Link, LinkEvent};
 use crate::measure::{Fling, Stats};
 use crate::motion::Motion;
 use crate::net::Net;
@@ -219,7 +219,7 @@ impl WallKind {
         self.orders().first().cloned().unwrap_or(BY_NAME)
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Artists => "Artists",
             Self::Albums => "Albums",
@@ -462,6 +462,13 @@ pub(crate) struct OpenArtist {
     pub name: SharedString,
 }
 
+/// Fired when the wall's initial list outcome (`open` / `failed`) settles so
+/// `Shell` can advance its launch presentation without observing every scroll
+/// frame.
+pub(crate) struct WallReady;
+
+impl EventEmitter<WallReady> for Wall {}
+
 impl EventEmitter<OpenArtist> for Wall {}
 
 struct WallPage {
@@ -607,7 +614,6 @@ impl Query {
 }
 
 pub(crate) struct Wall {
-    link: gpui::Entity<Link>,
     /// The session the wall reads through, while there is one.
     net: Option<Arc<Net>>,
     _link: gpui::Subscription,
@@ -623,6 +629,14 @@ pub(crate) struct Wall {
     failed_for_hub: bool,
     /// Whether the initial list page has loaded.
     open: bool,
+    /// Per-session latch set once any list response settles without failing;
+    /// cleared only on session start or end so filter/sort/collection edits
+    /// never flash the launch waiting view.
+    ever_listed: bool,
+    /// Whether the background `Songs` total check has settled (succeeded or
+    /// failed) for the current session, so an empty Artists/Albums view knows
+    /// whether the library is truly empty or holds loose songs.
+    songs_checked: bool,
     /// Unique identity of this `Wall` instance so a `Visit` saved from a
     /// closed window never aliases this wall's `visit_serial` or `epoch`.
     wall_id: u64,
@@ -747,12 +761,10 @@ impl Wall {
     pub(crate) fn new(
         link: gpui::Entity<Link>,
         player: gpui::Entity<crate::player::Player>,
-        scale: f32,
         cx: &mut Context<Self>,
     ) -> Self {
         // 96 MB of pixels: at 2x about 260 covers of 300 pixels square, at
         // 1x four times as many, capped by `covers_capacity`.
-        let _ = scale;
         let budget = cover_budget();
         let followed = cx.subscribe(&link, |wall, _, event: &LinkEvent, cx| match event {
             LinkEvent::Connected(net) => wall.start(Arc::clone(net), cx),
@@ -794,7 +806,6 @@ impl Wall {
         });
         let now = link.read(cx).net();
         let mut wall = Self {
-            link,
             player,
             elastic: crate::elastic::Elastic::default(),
             reveal: None,
@@ -811,6 +822,8 @@ impl Wall {
             failed: false,
             failed_for_hub: false,
             open: false,
+            ever_listed: false,
+            songs_checked: false,
             wall_id: NEXT_WALL_ID.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             visit_serial: 0,
@@ -893,6 +906,7 @@ impl Wall {
         if self.revision != revision {
             self.revision = revision;
             self.totals.clear();
+            self.songs_checked = false;
             self.counts.clear();
             self.covers.retry_missing();
         }
@@ -944,6 +958,8 @@ impl Wall {
         self.header_menu = None;
         self.forget_asks();
         self.open = false;
+        self.ever_listed = false;
+        self.songs_checked = false;
         self.epoch += 1;
         self.panel.pending = None;
         self.pages.clear();
@@ -1067,6 +1083,8 @@ impl Wall {
         self.wants = None;
         self.arrivals = None;
         self.open = false;
+        self.ever_listed = false;
+        self.songs_checked = false;
         self.epoch += 1;
         self.panel.pending = None;
         self.pages.clear();
@@ -2182,6 +2200,15 @@ impl Wall {
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
                     wall.open = true;
+                    if wall.total > 0
+                        || wall.kind == WallKind::Songs
+                        || wall.rules.active().next().is_some()
+                        || wall.totals.contains_key(&WallKind::Songs)
+                        || wall.songs_checked
+                    {
+                        wall.ever_listed = true;
+                        cx.emit(WallReady);
+                    }
                     wall.counts.values.insert(wall.rules, page.total);
                     wall.count_options(cx);
                     wall.layout = None;
@@ -2206,6 +2233,7 @@ impl Wall {
                 } else if !wall.open {
                     wall.failed = true;
                     wall.failed_for_hub = for_hub;
+                    cx.emit(WallReady);
                     // If the hub returned before its error arrived, there
                     // will be no further notification to resume the read.
                     if for_hub && !wall.hub_away() {
@@ -2255,6 +2283,7 @@ impl Wall {
         if self.hub_away() {
             self.failed = true;
             self.failed_for_hub = true;
+            cx.emit(WallReady);
             cx.notify();
             return;
         }
@@ -2272,6 +2301,7 @@ impl Wall {
         {
             self.failed = true;
             self.failed_for_hub = false;
+            cx.emit(WallReady);
             cx.notify();
             return;
         }
@@ -2661,6 +2691,16 @@ impl Render for Wall {
 }
 
 impl Wall {
+    /// Closes the A–Z letter jump overlay if open. Called both from blank
+    /// wall renders and when `Shell` unmounts the wall behind a waiting screen.
+    pub(crate) fn close_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.index_anchor.take().is_some()
+            || ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
+        {
+            ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
+        }
+    }
+
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let started = Instant::now();
         self.frame += 1;
@@ -2677,14 +2717,10 @@ impl Wall {
         let scale = window.scale_factor();
         let px_size = (self.style.max_side() * scale).ceil() as u32;
 
-        // Nothing to show yet, or nothing to show: the page says why. An
-        // empty wall keeps its controls, so that the other can be chosen.
+        // Filtered-empty or loose-songs walls keep their live collection
+        // header so the listener can clear filters or switch to Songs.
         if let Some(blank) = self.blank(cx) {
-            if self.index_anchor.take().is_some()
-                || ritornel_ui::OverlayHost::is_active(WALL_INDEX_ID, window, cx)
-            {
-                ritornel_ui::OverlayHost::close(WALL_INDEX_ID, true, window, cx);
-            }
+            self.close_index(window, cx);
             let header = header - self.scroll_start();
             return div()
                 .id("wall")
@@ -3306,78 +3342,10 @@ impl Wall {
     /// What the page says instead of the wall when disconnected or empty.
     fn blank(&self, cx: &mut Context<Self>) -> Option<Blank> {
         let Some(net) = &self.net else {
-            let link = self.link.read(cx);
-            // A server getting the library ready says so, in place of a
-            // page that could pass for an empty library.
-            if let Some(step) = link.preparing {
-                let (title, text) = crate::link::preparing_words(step);
-                return Some(Blank::new(title, text));
-            }
-            // Looking for the first time: the page has only its name.
-            let State::Away {
-                why,
-                message,
-                data_dir,
-            } = &link.state
-            else {
-                return Some(Blank::new("", ""));
-            };
-            let (title, text, look) = why.words();
-            let mut blank = Blank::new(title, text);
-            blank.facts = message
-                .clone()
-                .or_else(|| data_dir.as_ref().map(|dir| format!("Looked in {dir}")))
-                .map(Into::into);
-            if look {
-                let link = self.link.clone();
-                let label = if self.link.read(cx).looking {
-                    "Looking…"
-                } else {
-                    "Look again"
-                };
-                blank.button = Some((
-                    label.into(),
-                    Box::new(move |_, _, cx| link.update(cx, |link, cx| link.look_again(cx))),
-                ));
-            }
-            return Some(blank);
+            return Some(Blank::new("", ""));
         };
         if !net.holds {
-            let (title, is, then) = match net.role {
-                ServerRole::Unassigned => (
-                    "No library yet.",
-                    "which holds no library.",
-                    "Add the folder your music is in under Settings › Library, and your artists and albums will be here.",
-                ),
-                ServerRole::Hub => (
-                    "Your library is on this server.",
-                    "which holds your library.",
-                    "Its artists and albums could not be read.",
-                ),
-                ServerRole::Satellite => (
-                    "Your library is on another server.",
-                    "which is linked to the server that holds your library.",
-                    "Showing its artists and albums here is not built yet.",
-                ),
-            };
-            let mut blank = Blank::new(title, format!("Connected to {}, {is} {then}", net.name));
-            blank.bold = Some(net.name.clone().into());
-            if net.role == ServerRole::Unassigned {
-                blank.button = Some((
-                    "Open Settings".into(),
-                    Box::new(|_, _, cx| {
-                        crate::settings::open(Some(crate::settings::Section::Library), cx);
-                    }),
-                ));
-            }
-            blank.facts = net.versions.as_ref().map(|versions| {
-                format!(
-                    "Server {} · Contract {} · SQLite {} · Schema {}",
-                    versions.server, versions.contract, versions.sqlite, versions.server_schema
-                )
-                .into()
-            });
-            return Some(blank);
+            return Some(Blank::new("", ""));
         }
         // A wall the hub's absence kept from being read says that, and
         // reads itself again when the hub is back: there is nothing to do.
@@ -3426,13 +3394,7 @@ impl Wall {
                     "Change or clear your filters.",
                 ));
             }
-            if self.kind == WallKind::Songs {
-                return Some(Blank::new(
-                    "No songs yet.",
-                    "Songs appear here when a music folder is scanned.",
-                ));
-            }
-            let (title, then) = empty_words(self.totals.get(&WallKind::Songs).copied());
+            let (title, then) = empty_words(self.kind, self.totals.get(&WallKind::Songs).copied());
             let mut blank = Blank::new(
                 title,
                 format!(
@@ -3521,19 +3483,29 @@ impl Wall {
                     .await
             });
             cx.spawn(async move |wall, cx| {
-                if let Ok(Ok(page)) = read.await {
-                    let _ = wall.update(cx, |wall, cx| {
-                        if wall.revision == page.catalog_revision
-                            && wall
-                                .net
-                                .as_ref()
-                                .is_some_and(|net| Arc::ptr_eq(&net.client, &sent_on))
-                        {
-                            wall.totals.insert(kind, page.total);
-                            cx.notify();
+                let result = read.await;
+                let _ = wall.update(cx, |wall, cx| {
+                    let same_net = wall
+                        .net
+                        .as_ref()
+                        .is_some_and(|net| Arc::ptr_eq(&net.client, &sent_on));
+                    if !same_net {
+                        return;
+                    }
+                    if let Ok(Ok(page)) = result
+                        && wall.revision == page.catalog_revision
+                    {
+                        wall.totals.insert(kind, page.total);
+                    }
+                    if kind == WallKind::Songs {
+                        wall.songs_checked = true;
+                        if wall.open && !wall.failed {
+                            wall.ever_listed = true;
+                            cx.emit(WallReady);
                         }
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -3901,6 +3873,42 @@ fn tile(
 }
 
 impl Wall {
+    /// Whether this session has received its first list response without
+    /// failing. Stays true across filter, sort, and collection changes.
+    pub(crate) fn listed(&self) -> bool {
+        self.ever_listed
+    }
+
+    /// Whether the library is confirmed empty (no items, no active filters,
+    /// and Songs explicitly counted as zero).
+    pub(crate) fn confirmed_empty(&self) -> bool {
+        self.open
+            && !self.failed
+            && self.total == 0
+            && self.rules.active().next().is_none()
+            && (self.kind == WallKind::Songs || self.totals.get(&WallKind::Songs) == Some(&0))
+    }
+
+    /// Whether the wall itself should render a non-hub error or filter-empty
+    /// screen rather than the launch waiting overlay.
+    pub(crate) fn handles_blank(&self) -> bool {
+        (self.failed && !self.failed_for_hub)
+            || (self.open
+                && self.total == 0
+                && !self.confirmed_empty()
+                && (self.rules.active().next().is_some()
+                    || self.songs_checked
+                    || self.totals.contains_key(&WallKind::Songs)))
+    }
+
+    pub(crate) fn order_label(&self) -> &'static str {
+        self.order.label
+    }
+
+    pub(crate) fn filter_count(&self) -> usize {
+        self.rules.active().count()
+    }
+
     /// A returning cover needs the restored layout before it can take aim.
     pub(crate) fn ready(&self) -> bool {
         self.layout.is_some() || self.failed || (self.open && self.total == 0)
@@ -3926,18 +3934,27 @@ impl Wall {
     }
 }
 
-/// A collection can be empty while Songs still has loose tracks.
-fn empty_words(songs: Option<u64>) -> (&'static str, &'static str) {
-    if songs.is_some_and(|songs| songs > 0) {
-        (
-            "No albums yet.",
-            "Browse Songs to find tracks without an album.",
-        )
-    } else {
-        (
+/// A collection can be empty while Songs still has loose tracks, or while the
+/// Songs total could not be read. Only an explicit zero Song count claims the
+/// whole library is empty.
+fn empty_words(kind: WallKind, songs: Option<u64>) -> (&'static str, &'static str) {
+    match (kind, songs) {
+        (_, Some(0)) => (
             "Your library is empty.",
             "There is no music in it yet: when a folder of music has been scanned, your artists and albums will be here.",
-        )
+        ),
+        (WallKind::Artists, _) => (
+            "No artists yet.",
+            "Browse Songs to find tracks without an artist.",
+        ),
+        (WallKind::Albums, _) => (
+            "No albums yet.",
+            "Browse Songs to find tracks without an album.",
+        ),
+        (WallKind::Songs, _) => (
+            "No songs yet.",
+            "When a folder of music has been scanned, your songs will be here.",
+        ),
     }
 }
 
@@ -3987,22 +4004,33 @@ mod tests {
 
     #[test]
     fn a_wall_says_the_library_is_empty_only_when_it_has_no_songs() {
-        assert_eq!(empty_words(Some(0)).0, "Your library is empty.");
-        assert_eq!(empty_words(None).0, "Your library is empty.");
-        assert_eq!(empty_words(Some(12)).0, "No albums yet.");
+        assert_eq!(
+            empty_words(WallKind::Albums, Some(0)).0,
+            "Your library is empty."
+        );
+        assert_eq!(
+            empty_words(WallKind::Artists, Some(0)).0,
+            "Your library is empty."
+        );
+        assert_eq!(empty_words(WallKind::Albums, None).0, "No albums yet.");
+        assert_eq!(empty_words(WallKind::Artists, None).0, "No artists yet.");
+        assert_eq!(empty_words(WallKind::Albums, Some(12)).0, "No albums yet.");
     }
 
     impl Wall {
-        pub(crate) fn seed_for_overlay_test(&mut self, cx: &mut Context<Self>) {
+        pub(crate) fn seed_for_overlay_test(&mut self, cx: &mut Context<Self>) -> Arc<Net> {
             let (send, _calls) = mpsc::channel::<String>(1);
             let (_answers, receive) = mpsc::channel(1);
             let _rt = crate::net::rt().enter();
             let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
-            self.net = Some(Arc::new(Net::satellite(client, false)));
+            let net = Arc::new(Net::satellite(client, true));
+            self.net = Some(Arc::clone(&net));
             self.open = true;
+            self.ever_listed = true;
             self.total = 1;
             self.sections = vec![("A".into(), 0)];
             cx.notify();
+            net
         }
     }
 
@@ -4358,7 +4386,7 @@ mod tests {
         let for_wall = link.clone();
         let (wall, cx) = cx.add_window_view(|_, cx| {
             let player = cx.new(|cx| crate::player::Player::unheard(&for_wall, cx));
-            Wall::new(for_wall, player, 1., cx)
+            Wall::new(for_wall, player, cx)
         });
         wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
         (wall, link, cx)
@@ -6123,7 +6151,7 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let (host, cx) = cx.add_window_view(|_, cx| {
             let player = cx.new(|cx| crate::player::Player::unheard(&link, cx));
-            Host(cx.new(|cx| Wall::new(link, player, 1., cx)), true)
+            Host(cx.new(|cx| Wall::new(link, player, cx)), true)
         });
         let wall = host.read_with(cx, |host, _| host.0.clone());
         let net = Net::satellite(fake.client(), true);
@@ -7030,5 +7058,84 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui::test]
+    fn filter_sort_and_collection_edits_keep_listed_true(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        assert!(wall.read_with(cx, |w, _| w.listed()));
+
+        // Editing a filter, sort order, or collection drops `open` during the
+        // reload, but `listed()` stays true so the waiting screen never flashes.
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        assert!(wall.read_with(cx, |w, _| !w.open && w.listed()));
+
+        wall.update(cx, |w, cx| {
+            w.open = true;
+            w.edit(&Choice::Order(BY_TITLE.clone()), cx);
+        });
+        assert!(wall.read_with(cx, |w, _| !w.open && w.listed()));
+
+        wall.update(cx, |w, cx| {
+            w.open = true;
+            w.edit(
+                &Choice::Filter(Some(filters::Rule::Released(1990, 1999))),
+                cx,
+            );
+        });
+        assert!(wall.read_with(cx, |w, _| !w.open && w.listed()));
+
+        // Only a session end resets `listed()`.
+        wall.update(cx, |w, cx| w.end(cx));
+        assert!(wall.read_with(cx, |w, _| !w.listed()));
+    }
+
+    #[gpui::test]
+    fn confirmed_empty_requires_explicit_zero_song_count(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+
+        wall.update(cx, |w, _| {
+            w.kind = WallKind::Artists;
+            w.open = true;
+            w.failed = false;
+            w.total = 0;
+            w.rules = Rules::default();
+            w.totals.clear();
+            w.songs_checked = false;
+        });
+        assert!(
+            wall.read_with(cx, |w, _| !w.confirmed_empty() && !w.handles_blank()),
+            "unknown Songs total must neither claim confirmed empty nor flash Wall::blank"
+        );
+
+        // Loose songs present: not empty, and Wall::blank owns the live header.
+        wall.update(cx, |w, _| {
+            w.totals.insert(WallKind::Songs, 7);
+            w.songs_checked = true;
+        });
+        assert!(wall.read_with(cx, |w, _| !w.confirmed_empty() && w.handles_blank()));
+
+        // Songs check failed: never traps user on confirmed_empty or claims the
+        // whole library is empty.
+        wall.update(cx, |w, _| {
+            w.totals.clear();
+            w.songs_checked = true;
+        });
+        assert!(wall.read_with(cx, |w, _| !w.confirmed_empty() && w.handles_blank()));
+        assert_eq!(
+            wall.update(cx, |w, cx| w.blank(cx).map(|b| b.title)),
+            Some("No artists yet.".into()),
+            "a failed Songs count must show collection-specific copy, not claim an empty library"
+        );
+
+        // Songs explicitly zero: confirmed empty.
+        wall.update(cx, |w, _| {
+            w.totals.insert(WallKind::Songs, 0);
+        });
+        assert!(wall.read_with(cx, |w, _| w.confirmed_empty() && !w.handles_blank()));
     }
 }

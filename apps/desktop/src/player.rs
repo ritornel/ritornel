@@ -839,14 +839,16 @@ impl Player {
     }
 
     /// Says once that the hub has gone, when it has been away long enough
-    /// to say so (`crate::away`), and once that it is back.
+    /// to say so (`crate::away`), and once that it is back. The shell hides a
+    /// `hub_away` notice at presentation time whenever the Library body itself
+    /// is showing the unreachable-hub screen.
     fn say_of_hub(&mut self, net: &Net, cx: &mut Context<Self>) {
         let (word, said) =
             crate::away::notice(self.hub_away_said, net.hub.as_ref(), crate::away::now_ms());
         self.hub_away_said = said;
         if let Some(word) = word {
             self.notices.update(cx, |notices, cx| match said {
-                Some(_) => notices.say_status(Mark::away(Status::Need), word, cx),
+                Some(_) => notices.say_hub_away(Mark::away(Status::Need), word, cx),
                 None => notices.say(word, cx),
             });
         }

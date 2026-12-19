@@ -25,6 +25,7 @@ mod frost;
 mod history;
 mod icons;
 mod input;
+mod launch;
 mod layout;
 mod lean;
 mod library_header;
@@ -249,6 +250,7 @@ fn main() {
         #[cfg(any(test, feature = "dev-tools"))]
         cx.set_global(TestDisplay(display));
         let first = Opening {
+            prepared: None,
             display,
             width: args.width,
             height: args.height,
@@ -264,9 +266,15 @@ fn main() {
         // Dock's icon brings a window back: a new one restoring the kept
         // navigation state when it was closed, the one there is otherwise
         // (a measure never opens a second).
+        let presenting = Rc::new(Cell::new(true));
+        let reopen_presenting = presenting.clone();
         let reopen_state = state.clone();
         *reopen.borrow_mut() = Some(Box::new(move |cx| {
+            if reopen_presenting.get() {
+                return;
+            }
             let again = Opening {
+                prepared: None,
                 display,
                 width: args.width,
                 height: args.height,
@@ -274,12 +282,7 @@ fn main() {
             };
             reopen_main(again, &reopen_state, scripted, cx);
         }));
-        let Ok(window) = open_main(first, state, cx) else {
-            complain(format_args!("the window could not be opened"));
-            cx.quit();
-            return;
-        };
-        start_or_activate(args.script.clone(), window.into(), cx);
+        present(first, state, args.script, presenting, cx);
     });
 }
 
@@ -390,8 +393,76 @@ pub(crate) fn full_rate() -> WindowOptions {
     }
 }
 
+/// Starts the first Library list before presenting the main window, waiting up
+/// to `launch::PRESENT_WAIT` (250 ms) so a fast start draws the Library on its
+/// first frame without flashing a loading state. Never waits for artwork.
+fn present(
+    mut opening: Opening,
+    state: AppState,
+    script: Option<String>,
+    presenting: Rc<Cell<bool>>,
+    cx: &mut App,
+) {
+    let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+    let start = std::time::Instant::now();
+    let step = std::time::Duration::from_millis(8);
+    cx.spawn(async move |cx| {
+        let mut waited = std::time::Duration::ZERO;
+        while start.elapsed().max(waited) < launch::PRESENT_WAIT
+            && !cx.update(|cx| ready_to_present(&wall, &state.link, cx))
+        {
+            cx.background_executor().timer(step).await;
+            waited += step;
+        }
+        cx.update(|cx| {
+            presenting.set(false);
+            if state.link.read(cx).quitting.get() {
+                return;
+            }
+            if let Some(window) = cx
+                .windows()
+                .into_iter()
+                .find(|window| window.downcast::<MainWindow>().is_some())
+            {
+                start_or_activate(script, window, cx);
+                return;
+            }
+            opening.prepared = Some(wall);
+            let Ok(window) = open_main(opening, state, cx) else {
+                complain(format_args!("the window could not be opened"));
+                cx.quit();
+                return;
+            };
+            start_or_activate(script, window.into(), cx);
+        });
+    })
+    .detach();
+}
+
+fn ready_to_present(wall: &gpui::Entity<Wall>, link: &gpui::Entity<link::Link>, cx: &App) -> bool {
+    let link = link.read(cx);
+    if link.quitting.get() {
+        return true;
+    }
+    if wall.read(cx).listed() {
+        return true;
+    }
+    if link.preparing.is_some() {
+        return true;
+    }
+    match &link.state {
+        link::State::Connected(net) => !net.holds,
+        link::State::Away { why, .. } => matches!(
+            why,
+            link::Why::NotRunning | link::Why::Incompatible | link::Why::Failed
+        ),
+        link::State::Looking => false,
+    }
+}
+
 /// How the main window opens.
 struct Opening {
+    prepared: Option<gpui::Entity<Wall>>,
     display: Option<gpui::DisplayId>,
     width: f32,
     height: f32,
@@ -415,6 +486,7 @@ fn open_main(
     cx: &mut App,
 ) -> gpui::Result<gpui::WindowHandle<MainWindow>> {
     let Opening {
+        prepared,
         display,
         width,
         height,
@@ -444,8 +516,9 @@ fn open_main(
                 window.refresh();
             })
             .detach();
-        let scale = window.scale_factor();
-        let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), scale, cx));
+        let wall = prepared.unwrap_or_else(|| {
+            cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx))
+        });
         if let Some(measure) = measure {
             let wall = wall.clone();
             // Started once the first rows are in.
@@ -504,6 +577,7 @@ mod reopen_tests {
 
     fn test_opening() -> Opening {
         Opening {
+            prepared: None,
             display: None,
             width: 1100.,
             height: 700.,
@@ -653,5 +727,66 @@ mod reopen_tests {
 
         let _ = tx.send(());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn quit_during_present_wait_opens_no_window(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        let stop: link::ServerStop = async move {
+            let _ = rx.await;
+        }
+        .boxed()
+        .shared();
+        let state = cx.update(|cx| {
+            cx.set_global(remember::Looks::remembered());
+            let state = AppState::new(link.clone(), cx);
+            install_quit(stop, link.read(cx).quitting.clone(), cx);
+            state
+        });
+        let presenting = Rc::new(Cell::new(true));
+        cx.update(|cx| present(test_opening(), state.clone(), None, presenting.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+
+        // Quit arrives while present() is still waiting on the first list.
+        cx.update(|cx| cx.dispatch_action(&frame::Quit));
+        cx.executor()
+            .advance_clock(launch::PRESENT_WAIT + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        assert!(!presenting.get());
+        assert!(
+            cx.update(|cx| cx.windows().is_empty()),
+            "Quit during the pre-present wait must open no window"
+        );
+
+        let _ = tx.send(());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn reopen_during_present_wait_opens_only_one_main_window(cx: &mut gpui::TestAppContext) {
+        let link = cx.update(crate::link::unlinked);
+        let state = cx.update(|cx| {
+            cx.set_global(remember::Looks::remembered());
+            AppState::new(link.clone(), cx)
+        });
+        let presenting = Rc::new(Cell::new(true));
+        cx.update(|cx| present(test_opening(), state.clone(), None, presenting.clone(), cx));
+        cx.run_until_parked();
+
+        // Even if reopen fires while present() is pending, only one MainWindow opens.
+        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        cx.executor()
+            .advance_clock(launch::PRESENT_WAIT + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        assert!(!presenting.get());
+        let main_count = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter(|w| w.downcast::<MainWindow>().is_some())
+                .count()
+        });
+        assert_eq!(main_count, 1, "present must not open a second MainWindow");
     }
 }
