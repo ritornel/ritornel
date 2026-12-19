@@ -252,7 +252,7 @@ impl Wall {
     }
 
     pub(crate) fn close_filters(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.available() || !self.filters_open {
+        if !self.available() || !self.filters_open || self.is_stale() {
             return false;
         }
         if self.filter_search.is_some() {
@@ -264,7 +264,7 @@ impl Wall {
     }
 
     pub(super) fn available(&self) -> bool {
-        !self.failed && self.net.as_ref().is_some_and(|n| n.holds)
+        !self.failed && (self.net.as_ref().is_some_and(|n| n.holds) || self.is_stale())
     }
 
     pub(super) fn tracks_changes(&self) -> bool {
@@ -360,6 +360,9 @@ impl Wall {
     }
 
     pub(super) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
+        if self.is_stale() {
+            return;
+        }
         self.filters_open = !self.filters_open;
         if self.filters_open {
             self.filter_search = None;

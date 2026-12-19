@@ -44,7 +44,7 @@ use crate::layout::{self, Layout, Shape, Style};
 use crate::library_header::{
     COLLAPSE, DISPLAY_FONT, HEADER, Header, HeaderMenu, STRIP, header_height,
 };
-use crate::link::{Link, LinkEvent};
+use crate::link::{Link, LinkEvent, State, Why};
 use crate::measure::{Fling, Stats};
 use crate::motion::Motion;
 use crate::net::Net;
@@ -613,10 +613,70 @@ impl Query {
     }
 }
 
+/// How long a kept read-only wall waits across a brief disconnect (including an
+/// orderly server restart whose first look sees `Unreachable` or `NotRunning`)
+/// before handing over to the disconnected launch view.
+const RECONNECT_GRACE: Duration = Duration::from_millis(5_000);
+
+/// Server and library identity of a wall kept read-only across a brief
+/// reconnect.
+#[derive(Clone, PartialEq, Eq)]
+struct WallIdentity {
+    server_id: Option<ritornel_contract::ServerId>,
+    library_id: Option<ritornel_contract::LibraryId>,
+    /// Display name shown in the title bar while reconnecting (hub name on a
+    /// satellite, otherwise server name).
+    name: String,
+}
+
+impl WallIdentity {
+    fn of(net: &Net) -> Self {
+        Self {
+            server_id: net.client.descriptor().map(|d| d.server.server_id),
+            library_id: net.library_id,
+            name: net
+                .hub
+                .as_ref()
+                .map_or_else(|| net.name.clone(), |h| h.name.clone()),
+        }
+    }
+
+    /// Whether `net` still refers to the same server and library, so a kept
+    /// wall can refresh in place instead of invalidating.
+    fn same_library(&self, net: &Net) -> bool {
+        if !net.holds {
+            return false;
+        }
+        if crate::net::library_switched(true, self.library_id, net) {
+            return false;
+        }
+        let next_server = net.client.descriptor().map(|d| d.server.server_id);
+        if let (Some(a), Some(b)) = (self.server_id, next_server)
+            && a != b
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// State held while a populated wall stays painted read-only across a brief
+/// reconnect; dropping `_grace` cancels the expiry timer on reconnect or
+/// invalidation.
+struct KeptWall {
+    identity: WallIdentity,
+    _grace: gpui::Task<()>,
+}
+
 pub(crate) struct Wall {
+    link: gpui::Entity<Link>,
     /// The session the wall reads through, while there is one.
     net: Option<Arc<Net>>,
+    /// Present while a populated wall is kept read-only across a brief
+    /// disconnect (actions gated until the session returns or grace expires).
+    kept: Option<KeptWall>,
     _link: gpui::Subscription,
+    _link_state: gpui::Subscription,
     /// Settings › Appearance, followed.
     _looks: gpui::Subscription,
     _playing: gpui::Subscription,
@@ -791,6 +851,13 @@ impl Wall {
             }
             LinkEvent::Server(_) => {}
         });
+        // If a brief reconnect turns into a preparing upgrade or terminal stop,
+        // drop the kept read-only wall at once so the launch view takes over.
+        let link_state = cx.observe(&link, |wall: &mut Self, link, cx| {
+            if wall.is_stale() && !Self::brief_reconnect(link.read(cx)) {
+                wall.invalidate_kept(cx);
+            }
+        });
         // The large letters follow Settings › Appearance at once.
         let looks = cx.observe_global::<crate::remember::Looks>(|wall: &mut Self, cx| {
             let letters = crate::remember::looks(cx).letters;
@@ -806,6 +873,7 @@ impl Wall {
         });
         let now = link.read(cx).net();
         let mut wall = Self {
+            link,
             player,
             elastic: crate::elastic::Elastic::default(),
             reveal: None,
@@ -815,7 +883,9 @@ impl Wall {
             here: None,
             settling: None,
             net: None,
+            kept: None,
             _link: followed,
+            _link_state: link_state,
             _looks: looks,
             _playing: playing,
             arrivals: None,
@@ -912,10 +982,29 @@ impl Wall {
         }
     }
 
+    /// Drops decoded artwork and cached layout when switching to a different
+    /// server or library so nothing from the previous library remains visible.
+    fn clear_library_cache(&mut self, cx: &mut Context<Self>) {
+        self.covers.drain(None, cx);
+        self.layout = None;
+        self.sections.clear();
+        self.total = 0;
+        self.top = 0.;
+    }
+
     /// A session began: the covers are loaded through it, and the view is
-    /// opened again. Where the wall was is kept.
+    /// opened again. A wall kept read-only across a brief reconnect refreshes
+    /// in place when the server and library match, or invalidates otherwise.
     fn start(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
-        self.covers.retry_missing();
+        let kept = self.kept.take();
+        let same = kept.as_ref().is_some_and(|k| k.identity.same_library(&net));
+        let preserve = same && self.open;
+        let switched_away = kept.is_some() && !same;
+        if switched_away {
+            self.clear_library_cache(cx);
+        } else {
+            self.covers.retry_missing();
+        }
         let net_holds = net.holds;
         let (wants, mut arrived, loader) = covers::start(Arc::clone(&net));
         self.arrivals = Some(cx.spawn(async move |this, cx| {
@@ -954,17 +1043,35 @@ impl Wall {
         self.heard_revision = 0;
         self.heard_library_revision = 0;
         self.totals.clear();
-        self.visit_serial += 1;
         self.header_menu = None;
+        self.panel.pending = None;
+        self.failed = false;
+        self.failed_for_hub = false;
+        self.retrying = None;
+        self.failures = 0;
+        if preserve {
+            // Same server and library: keep cached pages, scroll position,
+            // keyboard selection, and decoded covers, then refresh in place
+            // around the current anchor (`accept_revision` accepts a lower
+            // revision after a restore).
+            self.opening += 1;
+            self.replacing = None;
+            self.replace_again = false;
+            self.replace_failed = false;
+            self.schedule_replace(cx);
+            cx.notify();
+            return;
+        }
+        self.revision = 0;
+        self.library_revision = 0;
+        self.visit_serial += 1;
         self.forget_asks();
         self.open = false;
         self.ever_listed = false;
         self.songs_checked = false;
         self.epoch += 1;
-        self.panel.pending = None;
         self.pages.clear();
         self.pages_in_flight = 0;
-        self.failed = false;
         // A server with no library has no wall to open until it has one.
         if net_holds {
             self.open(cx);
@@ -981,9 +1088,15 @@ impl Wall {
             .as_deref()
             .is_some_and(|held| crate::net::library_switched(held.holds, held.library_id, &net));
         // The hub is back: what its absence kept from being read is read.
-        let back = crate::away::away(&net).is_none()
-            && (self.hub_away() || (self.failed && self.failed_for_hub));
+        let back = self
+            .net
+            .as_deref()
+            .is_some_and(|held| crate::away::back(held, &net))
+            || (crate::away::away(&net).is_none() && self.failed && self.failed_for_hub);
         if opens || switched {
+            if switched {
+                self.clear_library_cache(cx);
+            }
             self.start(net, cx);
             return;
         }
@@ -1014,6 +1127,8 @@ impl Wall {
     /// keeping the row at the top where it is. What failed is asked for again.
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.covers.retry_missing();
+        self.heard_revision = 0;
+        self.heard_library_revision = 0;
         self.retrying = None;
         self.failures = 0;
         self.pages.retain(|_, page| !matches!(page, Page::Failed));
@@ -1075,9 +1190,28 @@ impl Wall {
         }));
     }
 
-    /// The session ended: what was read is let go, and the covers already
-    /// decoded are kept.
-    fn end(&mut self, cx: &mut Context<Self>) {
+    /// Whether `link` is in a brief reconnect window (dropped or restarting
+    /// with no preparing upgrade or terminal error). `Unreachable` and
+    /// `NotRunning` are included for the bounded `RECONNECT_GRACE` window
+    /// because an orderly server restart closes sessions before clearing
+    /// `server.json` or restarting.
+    fn brief_reconnect(link: &Link) -> bool {
+        link.preparing.is_none()
+            && matches!(
+                link.state,
+                State::Away {
+                    why: Why::Lost | Why::Starting | Why::Unreachable | Why::NotRunning,
+                    ..
+                }
+            )
+    }
+
+    /// Drops the kept read-only wall when grace expires, the server prepares,
+    /// or a terminal failure arrives.
+    fn invalidate_kept(&mut self, cx: &mut Context<Self>) {
+        if self.kept.take().is_some() {
+            self.covers.drain(None, cx);
+        }
         self.forget_asks();
         self.net = None;
         self.wants = None;
@@ -1086,10 +1220,67 @@ impl Wall {
         self.ever_listed = false;
         self.songs_checked = false;
         self.epoch += 1;
+        self.header_menu = None;
+        self.index_anchor = None;
         self.panel.pending = None;
         self.pages.clear();
         self.pages_in_flight = 0;
         cx.notify();
+    }
+
+    /// The session ended: during a brief reconnect a populated wall stays
+    /// visible read-only with its scroll position and decoded artwork intact
+    /// for up to `RECONNECT_GRACE`; otherwise what was read is cleared.
+    fn end(&mut self, cx: &mut Context<Self>) {
+        // Subsequent failed reconnect polls emit `LinkEvent::Away` again while
+        // `self.net` is already `None`; keep the wall and original grace timer.
+        if self.is_stale() && Self::brief_reconnect(self.link.read(cx)) {
+            return;
+        }
+        let identity = self
+            .net
+            .as_deref()
+            .filter(|net| net.holds)
+            .map(WallIdentity::of);
+        let keep = self.open
+            && !self.failed
+            && self.total > 0
+            && Self::brief_reconnect(self.link.read(cx));
+        if keep && let Some(identity) = identity {
+            let grace = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RECONNECT_GRACE).await;
+                let _ = this.update(cx, |wall, cx| {
+                    if wall.is_stale() {
+                        wall.invalidate_kept(cx);
+                    }
+                });
+            });
+            self.kept = Some(KeptWall {
+                identity,
+                _grace: grace,
+            });
+            self.net = None;
+            self.wants = None;
+            self.arrivals = None;
+            self.header_menu = None;
+            self.index_anchor = None;
+            self.panel.pending = None;
+            self.pages_in_flight = 0;
+            self.epoch += 1;
+            if let Some(selected) = &mut self.selected {
+                selected.epoch = self.epoch;
+            }
+            self.opening += 1;
+            self.replacing = None;
+            self.locating = None;
+            self.replace_again = false;
+            self.replace_failed = false;
+            self.retrying = None;
+            self.failures = 0;
+            cx.notify();
+            return;
+        }
+        self.invalidate_kept(cx);
     }
 
     /// Lets go of every open and refresh under way: their answers are
@@ -1176,7 +1367,7 @@ impl Wall {
 
     pub(crate) fn collection(&mut self, kind: WallKind, cx: &mut Context<Self>) {
         let prefs = crate::remember::load();
-        self.reset(kind, remembered_order(kind, &prefs));
+        self.reset(kind, remembered_order(kind, &prefs), cx);
         self.style = kind.saved_style(&prefs);
         self.open(cx);
         cx.notify();
@@ -1219,7 +1410,7 @@ impl Wall {
             self.panel.pending.get_or_insert_with(Instant::now);
             self.elastic.reset();
         } else {
-            self.reset(self.kind, order);
+            self.reset(self.kind, order, cx);
         }
         self.rules = rules;
         self.filters_open = panel;
@@ -1227,7 +1418,14 @@ impl Wall {
         cx.notify();
     }
 
-    fn reset(&mut self, kind: WallKind, order: Order) {
+    fn reset(&mut self, kind: WallKind, order: Order, cx: &mut Context<Self>) {
+        if self.kept.take().is_some() {
+            self.covers.drain(None, cx);
+        }
+        if self.net.is_none() {
+            self.ever_listed = false;
+            self.songs_checked = false;
+        }
         self.visit_serial += 1;
         self.open = false;
         self.epoch += 1;
@@ -1254,7 +1452,11 @@ impl Wall {
 
     pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Rc<Visit> {
         let prefs = crate::remember::load();
-        self.reset(WallKind::Albums, remembered_order(WallKind::Albums, &prefs));
+        self.reset(
+            WallKind::Albums,
+            remembered_order(WallKind::Albums, &prefs),
+            cx,
+        );
         self.style = self.kind.saved_style(&prefs);
         self.panel_time = crate::away::now_ms();
         self.rules = self.rules.toggle(Rule::Type(release), self.panel_time);
@@ -1361,7 +1563,7 @@ impl Wall {
                 self.pending_anchor = None;
             }
         } else {
-            self.reset(visit.kind, visit.order.clone());
+            self.reset(visit.kind, visit.order.clone(), cx);
             self.rules = visit.rules;
             self.prepare_filters();
             self.panel_time = self.rules.instant().unwrap_or_else(crate::away::now_ms);
@@ -1409,7 +1611,7 @@ impl Wall {
         self.selected = None;
         self.pending_jump = false;
         if self.kind != WallKind::Artists || self.rules.active().next().is_some() {
-            self.reset(WallKind::Artists, BY_NAME);
+            self.reset(WallKind::Artists, BY_NAME, cx);
             self.style = WallKind::Artists.saved_style(&crate::remember::load());
             self.reveal = Some(artist);
             self.open(cx);
@@ -1502,6 +1704,9 @@ impl Wall {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_stale() {
+            return;
+        }
         self.index_anchor = Some(anchor);
         let this = cx.entity().downgrade();
         ritornel_ui::OverlayHost::open(
@@ -1578,6 +1783,9 @@ impl Wall {
                     .active(theme::pressed)
                     .on_click(
                         cx.listener(move |wall, event: &gpui::ClickEvent, window, cx| {
+                            if wall.is_stale() {
+                                return;
+                            }
                             let keyboard = matches!(event, gpui::ClickEvent::Keyboard(_));
                             wall.close_index_overlay(keyboard, window, cx);
                             wall.jump(start);
@@ -1634,6 +1842,9 @@ impl Wall {
         let keys = &event.keystroke;
         let mods = keys.modifiers;
         let plain = !mods.platform && !mods.control && !mods.alt && !mods.function;
+        if self.is_stale() {
+            return false;
+        }
         match keys.key.as_str() {
             "left" | "right" | "up" | "down" if plain => {
                 let step = match keys.key.as_str() {
@@ -1947,6 +2158,9 @@ impl Wall {
 
     /// Opens the selection, as a click on it does, its cover travelling.
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_stale() {
+            return;
+        }
         if self.kind == WallKind::Songs {
             return self.song_selected(false, window, cx);
         }
@@ -1958,6 +2172,9 @@ impl Wall {
 
     /// Opens the selection's context menu, under it.
     fn menu_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_stale() {
+            return;
+        }
         if self.kind == WallKind::Songs {
             return self.song_selected(true, window, cx);
         }
@@ -3233,7 +3450,7 @@ impl Wall {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|wall, _, _, cx| {
-                    if wall.selected.take().is_some() {
+                    if !wall.is_stale() && wall.selected.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -3342,6 +3559,9 @@ impl Wall {
     /// What the page says instead of the wall when disconnected or empty.
     fn blank(&self, cx: &mut Context<Self>) -> Option<Blank> {
         let Some(net) = &self.net else {
+            if self.is_stale() && Self::brief_reconnect(self.link.read(cx)) {
+                return None;
+            }
             return Some(Blank::new("", ""));
         };
         if !net.holds {
@@ -3554,6 +3774,9 @@ impl Wall {
             })
             .on_click(cx.listener(
                 move |wall, event: &gpui::ClickEvent, window, cx| {
+                    if wall.is_stale() {
+                        return;
+                    }
                     if menu == HeaderMenu::Filters {
                         return wall.toggle_filters(cx);
                     }
@@ -3850,6 +4073,9 @@ fn tile(
         })
         .on_click(
             cx.listener(move |wall, event: &gpui::ClickEvent, _window, cx| {
+                if wall.is_stale() {
+                    return;
+                }
                 if event.standard_click() {
                     let art = wall.art_bounds(index);
                     if let Some(art) = art {
@@ -3867,12 +4093,36 @@ fn tile(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |wall, event: &gpui::MouseDownEvent, window, cx| {
+                if wall.is_stale() {
+                    return;
+                }
                 crate::menu::record_menu(wall, Arc::clone(&menu_row), event.position, window, cx);
             }),
         )
 }
 
 impl Wall {
+    /// Whether the wall is currently preserved read-only across a brief
+    /// reconnect, gating mutating and navigational actions.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// The live session the wall is currently reading through, if any.
+    pub(crate) fn session_net(&self) -> Option<Arc<Net>> {
+        self.net.clone()
+    }
+
+    /// Server/hub display name while the wall is preserved read-only across a
+    /// brief reconnect; `None` once the link stops, prepares, or reconnects.
+    pub(crate) fn reconnecting_name(&self, link: &Link) -> Option<&str> {
+        if Self::brief_reconnect(link) {
+            self.kept.as_ref().map(|k| k.identity.name.as_str())
+        } else {
+            None
+        }
+    }
+
     /// Whether this session has received its first list response without
     /// failing. Stays true across filter, sort, and collection changes.
     pub(crate) fn listed(&self) -> bool {
@@ -4884,7 +5134,7 @@ mod tests {
                 .iter()
                 .find(|o| o.key == SortKey::Year)
                 .cloned();
-            wall.reset(WallKind::Albums, by_year.unwrap_or(BY_ARTIST));
+            wall.reset(WallKind::Albums, by_year.unwrap_or(BY_ARTIST), cx);
             wall.open(cx);
         });
         until(&wall, &fake, cx, |wall| wall.open && read(wall) == PAGES);
@@ -4966,7 +5216,7 @@ mod tests {
         let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, |w| w.open);
         wall.update(cx, |w, cx| {
-            w.reset(WallKind::Albums, BY_ARTIST);
+            w.reset(WallKind::Albums, BY_ARTIST, cx);
             w.rules = Rules::default()
                 .toggle(Rule::Added(30), 123)
                 .toggle(Rule::Played(7), 999)
@@ -5067,6 +5317,14 @@ mod tests {
         });
         until(&wall, &fake, cx, |w| w.open);
         draw(&wall, &fake, 1, cx);
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, _| {
+            link.state = State::Away {
+                why: Why::Failed,
+                message: None,
+                data_dir: None,
+            };
+        });
         wall.update(cx, |w, cx| {
             let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
             assert_eq!(field.read(cx).text().as_ref(), "30");
@@ -5337,7 +5595,7 @@ mod tests {
             .find(|o| o.key == SortKey::Year)
             .cloned();
         wall.update(cx, |w, cx| {
-            w.reset(WallKind::Albums, year.unwrap_or(BY_ARTIST));
+            w.reset(WallKind::Albums, year.unwrap_or(BY_ARTIST), cx);
             w.open(cx);
         });
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
@@ -5683,7 +5941,16 @@ mod tests {
             w.art_bounds(0).unwrap_or_else(|| unreachable!()).origin.y - px(w.strip())
         });
 
-        // Disconnecting at the top restores the large title and hides the panel.
+        // Full disconnect (server stopped) at the top restores the large title
+        // and hides the panel.
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, _| {
+            link.state = State::Away {
+                why: Why::Failed,
+                message: None,
+                data_dir: None,
+            };
+        });
         wall.update(cx, |w, cx| w.end(cx));
         draw(&wall, &fake, 1, cx);
         assert_eq!(header(cx), expanded);
@@ -5702,7 +5969,7 @@ mod tests {
         });
         assert_eq!(reconnected_first, first_offset);
 
-        // Scrolled down, disconnecting restores the large title and reconnecting keeps the row.
+        // Scrolled down, a full disconnect restores the large title and reconnecting keeps the row.
         wall.update(cx, |w, _| {
             w.jump(50);
             w.top += 30.;
@@ -5716,6 +5983,13 @@ mod tests {
             })
         };
         let scrolled = position(cx);
+        link.update(cx, |link, _| {
+            link.state = State::Away {
+                why: Why::Failed,
+                message: None,
+                data_dir: None,
+            };
+        });
         wall.update(cx, |w, cx| w.end(cx));
         draw(&wall, &fake, 1, cx);
         assert_eq!(header(cx), expanded);
@@ -5987,7 +6261,7 @@ mod tests {
         for shape in [Shape::Lettered, Shape::Headed, Shape::Dated] {
             wall.update(cx, |w, cx| {
                 if shape == Shape::Dated {
-                    w.reset(WallKind::Albums, saved_order(WallKind::Albums, "year"));
+                    w.reset(WallKind::Albums, saved_order(WallKind::Albums, "year"), cx);
                     w.open(cx);
                 }
                 w.letters = shape == Shape::Lettered;
@@ -7137,5 +7411,412 @@ mod tests {
             w.totals.insert(WallKind::Songs, 0);
         });
         assert!(wall.read_with(cx, |w, _| w.confirmed_empty() && !w.handles_blank()));
+    }
+
+    #[gpui::test]
+    fn brief_reconnect_keeps_read_only_wall_scroll_and_gates_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+
+        wall.update(cx, |wall, cx| {
+            wall.top = 300.;
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        let kept_pages = wall.read_with(cx, |w, _| w.pages.len());
+        assert!(kept_pages > 0);
+        // Open the filter panel and select a visible tile before disconnecting
+        // so filter, Esc, Enter, click, and right-click gating are all real.
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| w.filters_open));
+        let first_visible = wall.update(cx, |w, _| {
+            let index = w.anchor().map_or(0, |a| a.index);
+            let row = w.row(index).unwrap_or_else(|| unreachable!("visible row"));
+            w.selected = Some(Selected {
+                id: row.id,
+                index,
+                subject: row.subject,
+                revision: w.revision,
+                epoch: w.epoch,
+            });
+            index
+        });
+        draw(&wall, &fake, 1, cx);
+
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let opened_count = std::rc::Rc::clone(&opened);
+        let _open_sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, _: &OpenAlbum, _| {
+                opened_count.set(opened_count.get() + 1);
+            })
+        });
+
+        // Brief disconnect (`Why::Lost`): keep wall visible, scroll intact, stale = true.
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        draw(&wall, &fake, 1, cx);
+
+        wall.read_with(cx, |w, cx| {
+            assert!(w.is_stale());
+            assert!(w.open);
+            assert!(w.filters_open);
+            assert_eq!(w.pages.len(), kept_pages);
+            assert_eq!(w.top, 300.);
+            assert_eq!(w.reconnecting_name(link.read(cx)), Some("Studio Mac"));
+        });
+        // Actions are gated while stale: toggle/close filters, Enter, left-click, right-click.
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        assert!(wall.read_with(cx, |w, _| w.filters_open));
+        assert!(
+            !wall.update(cx, |w, cx| w.close_filters(cx)),
+            "Esc must not claim to close filters while stale"
+        );
+        assert!(wall.read_with(cx, |w, _| w.filters_open));
+        cx.update(|window, cx| {
+            wall.update(cx, |w, cx| w.open_selected(window, cx));
+        });
+        assert_eq!(opened.get(), 0, "Enter on selected tile must be gated");
+        let bounds = wall
+            .read_with(cx, |w, _| w.art_bounds(first_visible))
+            .unwrap_or_else(|| unreachable!("visible tile bounds"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.simulate_mouse_down(bounds.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(opened.get(), 0, "clicking a tile while stale must be gated");
+        assert!(
+            wall.read_with(cx, |w, _| w.menu_open.is_none()),
+            "right-clicking a tile while stale must not open its menu"
+        );
+        // Clicking an unselected tile must not clear keyboard selection while stale.
+        if let Some(other) = wall.read_with(cx, |w, _| w.art_bounds(first_visible + 1)) {
+            cx.simulate_click(other.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                wall.read_with(cx, |w, _| w.selected.is_some()),
+                "clicking an unselected tile while stale must preserve selection"
+            );
+        }
+
+        // Same server + library reconnects (even if server.status failed so hub is None):
+        // clears stale, keeps exact scroll and live selection, refreshes in place.
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(first_visible as u64);
+        let mut next = Net::satellite(fake.client(), true);
+        next.hub = None;
+        let next = Arc::new(next);
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |link, cx| {
+            link.state = State::Connected(Arc::clone(&next));
+            cx.emit(LinkEvent::Connected(next));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |w, _| {
+            assert!(!w.is_stale());
+            assert!(w.open);
+            assert_eq!(w.top, 300.);
+            assert!(
+                w.selected
+                    .as_ref()
+                    .is_some_and(|s| s.epoch == w.epoch && s.revision == w.revision),
+                "selection must stay usable immediately after reconnect"
+            );
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| {
+            w.revision == 2 && w.replacing.is_none()
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |w, _| {
+            assert!(w.open);
+            assert_eq!(w.top, 300.);
+        });
+    }
+
+    #[gpui::test]
+    fn orderly_restart_keeps_wall_during_grace_and_expires_after_5s(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let art = Id::from_bytes([9; 16]);
+        wall.update(cx, |w, cx| {
+            let img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]));
+            w.covers.land(
+                crate::covers::Arrived::Ready {
+                    art,
+                    px: 256,
+                    image: img,
+                    color: gpui::Rgba::default(),
+                    bytes: 16,
+                },
+                256,
+                |_| true,
+                1,
+                cx,
+            );
+        });
+        assert!(wall.read_with(cx, |w, _| w.covers.image(art).is_some()));
+
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.is_stale() && w.covers.image(art).is_some()));
+
+        // Orderly restart emits LinkEvent::Away on failed look attempts
+        // (Unreachable / NotRunning / Starting): stays kept inside the 5s grace.
+        for why in [Why::Unreachable, Why::NotRunning, Why::Starting] {
+            link.update(cx, |link, cx| {
+                link.state = State::Away {
+                    why,
+                    message: None,
+                    data_dir: None,
+                };
+                cx.emit(LinkEvent::Away);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(wall.read_with(cx, |w, _| w.is_stale()), "kept on {why:?}");
+        }
+
+        // Once RECONNECT_GRACE elapses without reconnecting, the wall invalidates
+        // and drains decoded artwork.
+        cx.executor()
+            .advance_clock(RECONNECT_GRACE + Duration::from_millis(50));
+        cx.run_until_parked();
+        wall.read_with(cx, |w, cx| {
+            assert!(!w.is_stale());
+            assert!(!w.open);
+            assert!(w.pages.is_empty());
+            assert!(
+                w.covers.image(art).is_none(),
+                "grace expiry must drain covers"
+            );
+            assert!(w.reconnecting_name(link.read(cx)).is_none());
+        });
+
+        // Reconnect, drop again, and verify terminal errors invalidate immediately.
+        let again = Arc::new(Net::satellite(fake.client(), true));
+        link.update(cx, |link, cx| {
+            link.state = State::Connected(Arc::clone(&again));
+            cx.emit(LinkEvent::Connected(again));
+            cx.notify();
+        });
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.is_stale()));
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Incompatible,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| !w.is_stale() && !w.open));
+    }
+
+    #[gpui::test]
+    fn back_navigation_while_stale_clears_kept_state_for_launch_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let artists_visit = wall.update(cx, |w, _| w.visit());
+
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let art = Id::from_bytes([10; 16]);
+        wall.update(cx, |w, cx| {
+            let img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]));
+            w.covers.land(
+                crate::covers::Arrived::Ready {
+                    art,
+                    px: 256,
+                    image: img,
+                    color: gpui::Rgba::default(),
+                    bytes: 16,
+                },
+                256,
+                |_| true,
+                1,
+                cx,
+            );
+        });
+
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.is_stale() && w.covers.image(art).is_some()));
+
+        // Restoring an earlier visit while stale clears kept state and drains
+        // covers so the launch view takes over cleanly.
+        wall.update(cx, |w, cx| w.restore(&artists_visit, cx));
+        wall.read_with(cx, |w, cx| {
+            assert!(!w.is_stale());
+            assert!(!w.listed());
+            assert!(
+                w.covers.image(art).is_none(),
+                "reset while stale must drain covers"
+            );
+            assert!(w.reconnecting_name(link.read(cx)).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn reconnect_to_different_library_invalidates_kept_wall(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let lib1 = ritornel_contract::LibraryId::from(Id::from_bytes([11; 16]));
+        let lib2 = ritornel_contract::LibraryId::from(Id::from_bytes([22; 16]));
+        let (wall, cx) = wall(
+            Net::satellite(fake.client(), true).with_library_id(lib1),
+            cx,
+        );
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        wall.update(cx, |wall, cx| {
+            wall.top = 300.;
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.is_stale() && w.top == 300.));
+
+        // Reconnect reporting a different library_id invalidates cached pages and scroll.
+        let other = Arc::new(Net::satellite(fake.client(), true).with_library_id(lib2));
+        link.update(cx, |link, cx| {
+            link.state = State::Connected(Arc::clone(&other));
+            cx.emit(LinkEvent::Connected(other));
+            cx.notify();
+        });
+        wall.read_with(cx, |w, _| {
+            assert!(!w.is_stale());
+            assert!(!w.open);
+            assert!(w.pages.is_empty());
+            assert_eq!(w.top, 0.);
+        });
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+    }
+
+    #[gpui::test]
+    fn brief_reconnect_invalidates_when_server_prepares_or_stops(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let art = Id::from_bytes([12; 16]);
+        wall.update(cx, |w, cx| {
+            let img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]));
+            w.covers.land(
+                crate::covers::Arrived::Ready {
+                    art,
+                    px: 256,
+                    image: img,
+                    color: gpui::Rgba::default(),
+                    bytes: 16,
+                },
+                256,
+                |_| true,
+                1,
+                cx,
+            );
+        });
+
+        let link = wall.read_with(cx, |w, _| w.link.clone());
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.is_stale() && w.covers.image(art).is_some()));
+
+        // Server starts preparing an upgrade: drop the stale wall so the update screen shows.
+        link.update(cx, |link, cx| {
+            link.preparing = Some(ritornel_contract::local::PreparingStatus {
+                step: ritornel_contract::local::Preparing::Migration,
+                phase: ritornel_contract::local::PreparingPhase::Catalog,
+                done: Some(10),
+                total: Some(100),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |w, cx| {
+            assert!(!w.is_stale());
+            assert!(!w.open);
+            assert!(w.pages.is_empty());
+            assert!(
+                w.covers.image(art).is_none(),
+                "preparing invalidation must drain covers"
+            );
+            assert!(w.reconnecting_name(link.read(cx)).is_none());
+        });
     }
 }

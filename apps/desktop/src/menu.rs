@@ -77,6 +77,7 @@ pub(crate) fn record_menu(
 ) {
     wall.menu_open = Some(row.subject);
     cx.notify();
+    let opened_net = wall.session_net();
     let wall = cx.entity().downgrade();
     let handle = window.window_handle();
     let items = if row.round { ARTIST } else { RECORD };
@@ -88,7 +89,12 @@ pub(crate) fn record_menu(
             let _ = wall.update(cx, |wall, cx| {
                 wall.menu_open = None;
                 cx.notify();
-                if let Some(item) = item {
+                let same_session =
+                    same_menu_session(opened_net.as_ref(), wall.session_net().as_ref());
+                if !wall.is_stale()
+                    && same_session
+                    && let Some(item) = item
+                {
                     act(wall, &row, item, cx);
                 }
             });
@@ -394,6 +400,7 @@ fn present_menu(
     cx: &mut App,
 ) {
     crate::debug(format_args!("menu: {key}: {}", described(&items)));
+    let opened_session = current_session(cx);
     let close_key = key.clone();
     cx.set_global(Marked {
         key: Some(key),
@@ -423,7 +430,9 @@ fn present_menu(
                     marked.since = Some(std::time::Instant::now());
                     window.refresh();
                 }
-                if let Some(run) = run {
+                let same_session =
+                    same_menu_session(opened_session.as_ref(), current_session(cx).as_ref());
+                if same_session && let Some(run) = run {
                     run(window, cx);
                 }
             });
@@ -431,6 +440,30 @@ fn present_menu(
         .detach();
     });
 }
+
+/// Whether `now` is still the same live client connection and library as when
+/// a context menu opened. Compares `Arc<Client>` rather than `Arc<Net>` so
+/// ordinary status restatements (`Link::restate`) keep menu actions working.
+fn same_menu_session(
+    opened: Option<&Arc<crate::net::Net>>,
+    now: Option<&Arc<crate::net::Net>>,
+) -> bool {
+    opened.is_none_or(|opened| {
+        now.is_some_and(|now| {
+            Arc::ptr_eq(&opened.client, &now.client)
+                && !crate::net::library_switched(opened.holds, opened.library_id, now)
+        })
+    })
+}
+
+fn current_session(cx: &App) -> Option<Arc<crate::net::Net>> {
+    cx.try_global::<AppLink>()?.0.read(cx).net()
+}
+
+/// The app's `Link` entity, read by context menus without re-entering `Shell`.
+pub(crate) struct AppLink(pub gpui::Entity<crate::link::Link>);
+
+impl Global for AppLink {}
 
 /// The window's shell, for an item that opens a page.
 pub(crate) struct Here(pub gpui::WeakEntity<crate::shell::Shell>);
@@ -933,5 +966,38 @@ mod tests {
             prepared.runs.get(2).is_some_and(Option::is_some),
             "unchecked action callback must remain"
         );
+    }
+
+    #[test]
+    fn same_menu_session_survives_status_restatement_but_rejects_disconnect_or_switch() {
+        let client = {
+            let (send, _calls) = tokio::sync::mpsc::channel::<String>(1);
+            let (_answers, receive) = tokio::sync::mpsc::channel(1);
+            let _rt = crate::net::rt().enter();
+            Arc::new(ritornel_client::Client::over_memory(send, receive))
+        };
+        let other_client = {
+            let (send, _calls) = tokio::sync::mpsc::channel::<String>(1);
+            let (_answers, receive) = tokio::sync::mpsc::channel(1);
+            let _rt = crate::net::rt().enter();
+            Arc::new(ritornel_client::Client::over_memory(send, receive))
+        };
+        let lib1 = ritornel_contract::LibraryId::from(Id::from_bytes([1; 16]));
+        let lib2 = ritornel_contract::LibraryId::from(Id::from_bytes([2; 16]));
+        let opened =
+            Arc::new(crate::net::Net::satellite(Arc::clone(&client), true).with_library_id(lib1));
+        // Restatement wraps the same Client in a fresh Arc<Net>.
+        let restated =
+            Arc::new(crate::net::Net::satellite(Arc::clone(&client), true).with_library_id(lib1));
+        assert!(same_menu_session(Some(&opened), Some(&restated)));
+        // Disconnecting invalidates the menu.
+        assert!(!same_menu_session(Some(&opened), None));
+        // A different connection invalidates the menu.
+        let reconnected =
+            Arc::new(crate::net::Net::satellite(other_client, true).with_library_id(lib1));
+        assert!(!same_menu_session(Some(&opened), Some(&reconnected)));
+        // Switching libraries on the same connection invalidates the menu.
+        let switched = Arc::new(crate::net::Net::satellite(client, true).with_library_id(lib2));
+        assert!(!same_menu_session(Some(&opened), Some(&switched)));
     }
 }

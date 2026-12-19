@@ -61,7 +61,6 @@ pub(crate) enum Scene {
         facts: Option<String>,
         can_look: bool,
     },
-    #[cfg(feature = "dev-tools")]
     Reconnecting {
         name: String,
     },
@@ -78,12 +77,7 @@ impl Scene {
 
     /// Whether the scene shows the real wall underneath without a waiting veil.
     fn shows_wall(&self) -> bool {
-        match self {
-            Self::Ready => true,
-            #[cfg(feature = "dev-tools")]
-            Self::Reconnecting { .. } => true,
-            _ => false,
-        }
+        matches!(self, Self::Ready | Self::Reconnecting { .. })
     }
 }
 
@@ -125,6 +119,9 @@ pub(crate) struct Inputs<'a> {
     /// Whether the wall has a non-hub read failure or active filter with zero
     /// results that the wall itself should render.
     pub wall_handles_blank: bool,
+    /// Server/hub display name when the wall is kept read-only across a brief
+    /// reconnect, keeping the wall visible and updating only the connection mark.
+    pub reconnecting: Option<&'a str>,
     /// Current collection header title (`"Artists"`, `"Albums"`, `"Songs"`).
     pub title: &'static str,
     /// Lowercase collection name (`"artists"`, `"albums"`, `"songs"`).
@@ -283,6 +280,12 @@ impl Stage {
             return Scene::Preparing(status.clone());
         }
 
+        if let Some(name) = inputs.reconnecting {
+            return Scene::Reconnecting {
+                name: name.to_owned(),
+            };
+        }
+
         match &inputs.link.state {
             State::Looking => Scene::Looking,
             State::Away {
@@ -437,7 +440,6 @@ impl Frame {
                 }
                 (server, quiet)
             }
-            #[cfg(feature = "dev-tools")]
             Scene::Reconnecting { name } => (None, (name.clone(), Status::Working)),
             Scene::Gone { can_look, .. } => {
                 if *can_look && unconnected.1 == Status::Working {
@@ -664,9 +666,7 @@ fn waiting_copy(scene: &Scene, inputs: &Inputs<'_>) -> WaitingCopy {
                 ));
             }
         }
-        #[cfg(feature = "dev-tools")]
-        Scene::Reconnecting { .. } => {}
-        Scene::Ready => {}
+        Scene::Reconnecting { .. } | Scene::Ready => {}
     }
     copy
 }
@@ -957,6 +957,7 @@ mod tests {
             listed: false,
             confirmed_empty: false,
             wall_handles_blank: false,
+            reconnecting: None,
             title: "Artists",
             collection: "artists",
             order: "By name",
@@ -1166,6 +1167,55 @@ mod tests {
                 can_look: true,
             }
         );
+    }
+
+    #[test]
+    fn reconnecting_keeps_wall_visible_and_yields_to_preparing() {
+        let mut link = Link::testing_empty();
+        link.state = State::Away {
+            why: Why::Lost,
+            message: None,
+            data_dir: None,
+        };
+        let t0 = Instant::now();
+        let mut stage = Stage::new(true);
+        let mut inputs = test_inputs(&link, t0, 1000);
+        inputs.reconnecting = Some("Studio Mac");
+
+        let (scene, _, _, needs_frame) = stage.step(&inputs, false);
+        assert_eq!(
+            scene,
+            Scene::Reconnecting {
+                name: "Studio Mac".to_owned()
+            }
+        );
+        assert!(scene.shows_wall());
+        assert!(!needs_frame);
+        let frame = Frame {
+            scene,
+            page: None,
+            revealing: false,
+            presentation: Presentation::default(),
+            on_wall: true,
+        };
+        let (server, (text, status)) = frame.connection(None, ("Connecting…", Status::Working));
+        assert!(server.is_none());
+        assert_eq!((text.as_str(), status), ("Studio Mac", Status::Working));
+
+        // Preparing takes precedence over reconnecting.
+        link.preparing = Some(PreparingStatus {
+            step: Preparing::Backup,
+            phase: PreparingPhase::Backup,
+            done: None,
+            total: None,
+        });
+        let inputs = Inputs {
+            link: &link,
+            reconnecting: Some("Studio Mac"),
+            ..test_inputs(&link, t0, 1000)
+        };
+        let (scene, _, _, _) = stage.step(&inputs, true);
+        assert!(matches!(scene, Scene::Preparing(_)));
     }
 
     #[cfg(feature = "dev-tools")]
