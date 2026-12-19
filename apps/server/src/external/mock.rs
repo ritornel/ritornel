@@ -24,6 +24,22 @@ const DESCRIPTION: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><devi
 
 const STATUS: &str = r#"<Status>{"firmware":"1.2.3","project":"p","DeviceName":"Hall","volume_control":"1","max_volume":100,"upnp_uuid":"TEST-123"}</Status>"#;
 
+const FAULT_701: &str = concat!(
+    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault>"#,
+    r#"<faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"#,
+    r#"<UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode>"#,
+    r#"<errorDescription>Transition not available</errorDescription></UPnPError>"#,
+    r#"</detail></s:Fault></s:Body></s:Envelope>"#,
+);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StartupPauseMode {
+    #[default]
+    Accept,
+    RefuseUntilPlaying,
+    IgnoreWithoutReplyUntilPlaying,
+}
+
 #[derive(Default)]
 pub(crate) struct Firmware {
     pub(crate) info: BTreeMap<String, String>,
@@ -31,6 +47,7 @@ pub(crate) struct Firmware {
     pub(crate) next: String,
     pub(crate) standard: bool,
     pub(crate) faults: std::collections::HashSet<String>,
+    pub(crate) startup_pause: StartupPauseMode,
     pub(crate) bad_info: bool,
     pub(crate) generic: bool,
     pub(crate) play_gate: Option<Arc<PlayGate>>,
@@ -156,55 +173,81 @@ async fn soap(
         })
         .collect();
     assert_eq!(args["InstanceID"], "0");
-    let mut f = f.lock().unwrap();
-    f.calls.push((name.into(), args.clone()));
-    if f.faults.contains(name) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
-    }
-    if name == "GetInfoEx" && f.bad_info {
-        return (StatusCode::OK, "invalid XML".into());
-    }
-    let mut fields = String::new();
-    match name {
-        "SetAVTransportURI" => f.set("TrackURI", &args["CurrentURI"]),
-        "SetNextAVTransportURI" => f.next = args["NextURI"].clone(),
-        "GetInfoEx" if f.standard => return (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
-        "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetMediaInfo" | "GetVolume"
-        | "GetMute" => {
-            for (k, v) in &f.info {
-                let include = match name {
-                    "GetInfoEx" => true,
-                    "GetPositionInfo" => matches!(
-                        k.as_str(),
-                        "RelTime" | "TrackDuration" | "TrackURI" | "TrackMetaData"
-                    ),
-                    "GetTransportInfo" => k == "CurrentTransportState",
-                    "GetMediaInfo" => k == "CurrentURI",
-                    "GetVolume" => k == "CurrentVolume",
-                    _ => k == "CurrentMute",
-                };
-                if include {
-                    fields += &format!(
-                        "<{k}>{}</{k}>",
-                        v.replace('&', "&amp;")
-                            .replace('<', "&lt;")
-                            .replace('>', "&gt;")
-                    );
+    let response = {
+        let mut f = f.lock().unwrap();
+        f.calls.push((name.into(), args.clone()));
+        if f.faults.contains(name) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+        }
+        if name == "Pause" && f.startup_pause != StartupPauseMode::Accept {
+            let playing = f
+                .info
+                .get("CurrentTransportState")
+                .is_some_and(|s| s == "PLAYING");
+            if !playing {
+                match f.startup_pause {
+                    StartupPauseMode::Accept => unreachable!(),
+                    StartupPauseMode::RefuseUntilPlaying => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, FAULT_701.to_owned());
+                    }
+                    StartupPauseMode::IgnoreWithoutReplyUntilPlaying => None,
                 }
+            } else {
+                f.set("CurrentTransportState", "PAUSED_PLAYBACK");
+                Some(String::new())
             }
-        }
-        "GetControlDeviceInfo" => fields = STATUS.to_owned(),
-        "Seek" => assert_eq!(args["Unit"], "REL_TIME"),
-        "Play" => assert_eq!(args["Speed"], "1"),
-        "SetVolume" | "SetMute" => assert_eq!(args["Channel"], "Master"),
-        "Stop" => {
-            if let Some(gate) = gate {
-                gate.stopped.notify_one();
+        } else if name == "GetInfoEx" && f.bad_info {
+            return (StatusCode::OK, "invalid XML".into());
+        } else {
+            let mut fields = String::new();
+            match name {
+                "SetAVTransportURI" => f.set("TrackURI", &args["CurrentURI"]),
+                "SetNextAVTransportURI" => f.next = args["NextURI"].clone(),
+                "GetInfoEx" if f.standard => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+                }
+                "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetMediaInfo"
+                | "GetVolume" | "GetMute" => {
+                    for (k, v) in &f.info {
+                        let include = match name {
+                            "GetInfoEx" => true,
+                            "GetPositionInfo" => matches!(
+                                k.as_str(),
+                                "RelTime" | "TrackDuration" | "TrackURI" | "TrackMetaData"
+                            ),
+                            "GetTransportInfo" => k == "CurrentTransportState",
+                            "GetMediaInfo" => k == "CurrentURI",
+                            "GetVolume" => k == "CurrentVolume",
+                            _ => k == "CurrentMute",
+                        };
+                        if include {
+                            fields += &format!(
+                                "<{k}>{}</{k}>",
+                                v.replace('&', "&amp;")
+                                    .replace('<', "&lt;")
+                                    .replace('>', "&gt;")
+                            );
+                        }
+                    }
+                }
+                "GetControlDeviceInfo" => fields = STATUS.to_owned(),
+                "Seek" => assert_eq!(args["Unit"], "REL_TIME"),
+                "Play" => assert_eq!(args["Speed"], "1"),
+                "SetVolume" | "SetMute" => assert_eq!(args["Channel"], "Master"),
+                "Stop" => {
+                    if let Some(gate) = gate {
+                        gate.stopped.notify_one();
+                    }
+                }
+                "Pause" => (),
+                _ => panic!("unexpected action {name}"),
             }
+            Some(fields)
         }
-        "Pause" => (),
-        _ => panic!("unexpected action {name}"),
-    }
+    };
+    let Some(fields) = response else {
+        return std::future::pending().await;
+    };
     (
         StatusCode::OK,
         format!(
