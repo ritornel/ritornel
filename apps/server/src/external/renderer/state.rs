@@ -389,22 +389,14 @@ impl State {
             PlaybackClock::Priming
         };
     }
-    pub(super) fn finish_pause_retry(&mut self, ok: bool, now: Instant) {
+    pub(super) fn pause_retry_accepted(&mut self, now: Instant) {
         let settle = self.timing.control_settle;
         let Some(session) = self.loaded_mut() else {
             return;
         };
-        if session.transport.value != Some(false) {
-            return;
-        }
-        let LoadedStage::Starting { pause_retry, .. } = &mut session.stage else {
-            return;
-        };
-        if ok {
+        if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
             *pause_retry = None;
             session.transport.command(false, now + settle);
-        } else if pause_retry.is_some_and(|r| r.remaining == 0 || now >= r.until) {
-            *pause_retry = None;
         }
     }
     pub(super) fn discard_next(&mut self) -> bool {

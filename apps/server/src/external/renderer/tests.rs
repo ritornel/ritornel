@@ -1913,7 +1913,11 @@ async fn startup_pause_retries_are_bounded_and_reconcile_on_persistent_fault() {
         assert!(r.output.drain().is_empty());
     }
 
-    // Retries are exhausted: stop sending Pause and reconcile to PLAYING.
+    // Retries are exhausted: keep 1s polling until the next poll reconciles to PLAYING.
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
     r.poll(5000).await;
     assert_eq!(r.calls("Pause", "InstanceID").len(), 4);
     let events = r.output.drain();
@@ -1930,10 +1934,9 @@ async fn startup_pause_retries_are_bounded_and_reconcile_on_persistent_fault() {
 }
 
 #[tokio::test]
-async fn unmet_startup_pause_handles_takeover_local_resume_expiry_and_self_pause() {
+async fn takeover_during_unmet_startup_pause_faults_without_pause_or_stop() {
     use crate::external::mock::StartupPauseMode;
 
-    // 1. Takeover during unmet startup pause still faults without sending Pause or Stop.
     let mut r = Rig::new(false).await;
     r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
     r.load(0).await;
@@ -1953,8 +1956,12 @@ async fn unmet_startup_pause_handles_takeover_local_resume_expiry_and_self_pause
     assert!(r.output.close());
     r.flush().await;
     assert!(r.calls("Stop", "InstanceID").is_empty());
+}
 
-    // 2. Local resume clears the unmet pause so subsequent PLAYING is not paused.
+#[tokio::test]
+async fn local_resume_clears_unmet_startup_pause() {
+    use crate::external::mock::StartupPauseMode;
+
     let mut r = Rig::new(false).await;
     r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
     r.load(0).await;
@@ -1973,8 +1980,12 @@ async fn unmet_startup_pause_handles_takeover_local_resume_expiry_and_self_pause
     );
     assert!(!events.contains(&Event::RemoteResumed));
     assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
 
-    // 3. Staying STOPPED past the buffering window expires the retry and lowers poll rate.
+#[tokio::test]
+async fn unmet_startup_pause_expires_after_buffering_window() {
+    use crate::external::mock::StartupPauseMode;
+
     let mut r = Rig::new(false).await;
     r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
     r.load(0).await;
@@ -1990,8 +2001,12 @@ async fn unmet_startup_pause_handles_takeover_local_resume_expiry_and_self_pause
     let events = r.output.drain();
     assert!(events.contains(&Event::RemoteResumed));
     assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
 
-    // 4. Observing PAUSED_PLAYBACK clears the unmet pause without another Pause.
+#[tokio::test]
+async fn observed_paused_state_clears_unmet_startup_pause() {
+    use crate::external::mock::StartupPauseMode;
+
     let mut r = Rig::new(false).await;
     r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
     r.load(0).await;
@@ -2013,6 +2028,40 @@ async fn unmet_startup_pause_handles_takeover_local_resume_expiry_and_self_pause
     r.poll(1000).await;
     assert!(r.output.drain().contains(&Event::RemoteResumed));
     assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn superseded_failed_startup_pause_does_not_arm_retry() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+
+    // Queue pause -> play -> pause before the actor sends the first Pause.
+    r.output.pause();
+    r.output.play();
+    r.output.pause();
+
+    let first_pause = r.actor.commands.try_recv().unwrap();
+    let play = r.actor.commands.try_recv().unwrap();
+    let second_pause = r.actor.commands.try_recv().unwrap();
+
+    // First Pause fails, then the speaker accepts Play and the newer Pause.
+    r.actor.control(first_pause).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::Accept;
+    r.actor.control(play).await;
+    r.actor.control(second_pause).await;
+
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(5000).await;
+    assert!(r.output.drain().contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
 }
 
 #[tokio::test]
