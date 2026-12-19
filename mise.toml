@@ -14,7 +14,7 @@ python = "3.15.3"
 # For making the audio fixtures again, and the tones `scripts/desktop.sh
 # tones` plays. No aqua package provides ffmpeg; conda-forge builds it for
 # macOS and Linux.
-"conda:ffmpeg" = "9.0.2"
+"conda:ffmpeg" = "9.1.0"
 # Checks every dependency's licence and RustSec advisories.
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
 # Runs the tests, each in a process of its own, all binaries at once.
