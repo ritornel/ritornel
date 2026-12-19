@@ -505,6 +505,7 @@ fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<Lay
                     track,
                     title,
                     sectors: file.sectors,
+                    present: file.present,
                 },
             ));
     }
@@ -1710,6 +1711,154 @@ mod tests {
                 .folders_with_audio
                 .contains(&(1, "Artist/Album 05".to_owned()))
         );
+    }
+
+    #[test]
+    fn parent_log_inherits_after_extra_child_file_is_marked_missing() {
+        let (_dir, db, store) = test_store();
+        let req = WriteRequest {
+            method: "test.seed",
+            command: None,
+            client: None,
+        };
+        store
+            .write(
+                req.scoped(
+                    ritornel_store::WriteScope::Arbitrary,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let conn = write.connection();
+                    let rev = write.rev();
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, server_id, kind, name, created_at_ms, rev
+                         )
+                         VALUES (
+                             10, 'root', ?1, (SELECT id FROM server LIMIT 1),
+                             'master', 'main', 1000, ?2
+                         )",
+                        (&[10u8; 16][..], rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, kind, name, root_id, created_at_ms, rev
+                         )
+                         VALUES (1, 'items', ?1, 'folder', 'main', 10, 1000, ?2)",
+                        (&[1u8; 16][..], rev),
+                    )?;
+                    // 3 matching lossless tracks in Set/CD1 plus 1 extra bonus track.
+                    seed_folder_with_audio(conn, 1, "Set/CD1", 1, rev);
+                    let bonus_id = 4i64;
+                    let mut pid = [0u8; 16];
+                    pid[8..].copy_from_slice(&bonus_id.to_be_bytes());
+                    let mut hash = [0u8; 32];
+                    hash[24..].copy_from_slice(&bonus_id.to_be_bytes());
+                    conn.execute(
+                        "INSERT INTO audio_asset (id, public_uuid, audio_hash, hash_scheme, codec,
+                            duration_ms, sample_rate_hz, channel_layout, lossless, rev)
+                         VALUES (?1, ?2, ?3, 1, 'flac', 5000, 44100, 'stereo', 1, ?4)",
+                        (bonus_id, &pid[..], &hash[..], rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO source_item (id, public_uuid, source_id, item_kind,
+                            provider_key, first_seen_at_ms, rev)
+                         VALUES (?1, ?2, 1, 'file', 'Set/CD1/04 Bonus.flac', 4000, ?3)",
+                        (bonus_id, &pid[..], rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO source_item_revision (id, source_item_id, revision_number,
+                            payload_hash, payload_zstd, audio_asset_id, observed_at_ms, rev)
+                         VALUES (?1, ?1, 1, ?2, zstd_compress('{}'), ?1, 1000, ?3)",
+                        (bonus_id, &hash[..], rev),
+                    )?;
+                    conn.execute(
+                        "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?1",
+                        [bonus_id],
+                    )?;
+                    let claims = serde_json::to_string(&vec![ritornel_domain::Claim {
+                        scope: ritornel_domain::Scope::TrackAppearance,
+                        name: "track_number".to_owned(),
+                        value: "4".to_owned(),
+                        ordinal: 0,
+                        identifier: false,
+                        source: ritornel_domain::Source::FileTags,
+                    }])
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO source_item_facts (revision_id, extractor_version,
+                            claims_json, has_mbid, has_original_date_year, rev)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                        (bonus_id, ritornel_domain::EXTRACTOR_VERSION, claims, rev),
+                    )?;
+                    // Parent rip log in `Set/` covers only tracks 1..=3.
+                    let log = concat!(
+                        "Exact Audio Copy V1.6\n",
+                        "  1 | 0:00.00 | 0:01.00 | 0 | 74\n",
+                        "  2 | 0:01.00 | 0:01.45 | 75 | 194\n",
+                        "  3 | 0:02.45 | 0:01.15 | 195 | 284\n",
+                    );
+                    let hash = blake3::hash(log.as_bytes());
+                    conn.execute(
+                        "INSERT INTO sidecar (source_id, rel_path, current, content_hash,
+                            content_zstd, observed_at_ms, content_rev, size_bytes, mtime_ms,
+                            first_seen_at_ms, rev)
+                         VALUES (1, 'Set/Set.log', 1, ?1, zstd_compress(?2),
+                            1000, ?3, ?4, 1000, 1000, ?3)",
+                        (
+                            hash.as_bytes().as_slice(),
+                            log.as_bytes(),
+                            rev,
+                            log.len() as i64,
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let conn = ritornel_store::sqlite::open_read_only_in_place(&db).unwrap();
+        let before = load_evidence_snapshot(&conn, &store, None).unwrap();
+        assert!(
+            before.cache.discs.is_empty(),
+            "present extra bonus file must block parent log inheritance"
+        );
+
+        // Marking the extra bonus file missing lets the parent log cover all
+        // remaining present files in Set/CD1.
+        store
+            .write(
+                WriteRequest {
+                    method: "scan.step",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::ItemsOnly,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let rev = write.rev();
+                    write.connection().execute(
+                        "UPDATE source_item SET missing_since_ms = 2000, rev = ?1 WHERE id = 4",
+                        [rev],
+                    )?;
+                    write.connection().execute(
+                        "UPDATE library_meta SET catalog_revision = catalog_revision + 1
+                         WHERE id = 1",
+                        [],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let after = load_evidence_snapshot(&conn, &store, Some(&before.cache)).unwrap();
+        let fresh = load_evidence_snapshot(&conn, &store, None).unwrap();
+        assert_eq!(after.cache.discs.len(), 1);
+        assert_eq!(after.cache.discs[0].folder, "Set/CD1");
+        assert_eq!(after.cache.discs[0].items, vec![(1, 1), (2, 2), (3, 3)]);
+        assert_eq!(after.cache.discs, fresh.cache.discs);
     }
 
     #[test]
