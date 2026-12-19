@@ -901,7 +901,7 @@ impl Core {
     /// Clones the hub's open library handle while `Core.stores` is read-locked
     /// (proven by `_stores`). Shutdown separately waits for in-flight calls
     /// before closing the stores.
-    pub(super) fn library_in(&self, _stores: &Stores) -> Option<Arc<LibraryStore>> {
+    pub(crate) fn library_in(&self, _stores: &Stores) -> Option<Arc<LibraryStore>> {
         lock(&self.topology).topology.library().cloned()
     }
 

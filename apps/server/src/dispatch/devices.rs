@@ -2112,7 +2112,7 @@ impl Core {
         }
         let checked = self.may_sync(at, &target, &device, params);
         if let Err(refused) = checked {
-            self.device_idle(&device);
+            self.device_done_in(at.server, at.library, &device);
             return Err(refused);
         }
         let (job, _) = crate::devices::start_job(

@@ -701,7 +701,7 @@ impl Core {
         #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
             if asked.state == JobState::Canceled {
-                crate::devices::cancelled_unclaimed(self, &asked);
+                crate::devices::cancelled_unclaimed(self, stores, &asked);
             } else if !asked.state.ended() {
                 crate::devices::stopping(self, &asked);
             }

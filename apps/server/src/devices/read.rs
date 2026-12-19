@@ -131,7 +131,7 @@ pub(crate) fn start(core: &Arc<Core>, device: &Arc<Device>, trigger: Trigger) {
         let (core, device) = (Arc::clone(core), Arc::clone(device));
         devices.spawn("ritornel-device-read", move || {
             let planned = read_and_plan(&core, &device);
-            core.device_done(&device);
+            let planned = core.device_done(&device, planned);
             if let Some(planned) = planned
                 && starts_itself(&planned, trigger)
             {
