@@ -20,7 +20,7 @@ use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
 use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id,
+    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id, LibraryId,
     MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic,
     Versions, capability, route,
 };
@@ -73,6 +73,8 @@ pub(crate) struct Net {
     pub versions: Option<Versions>,
     /// Whether the server holds a library.
     pub holds: bool,
+    /// The library's ID when reported by `server.status`.
+    pub library_id: Option<LibraryId>,
     /// On a satellite, its hub, and whether it answers.
     pub hub: Option<ritornel_contract::HubStatus>,
     /// Whether the server lists places to play (`players.list`), so the
@@ -165,6 +167,9 @@ impl Net {
                 holds: status
                     .as_ref()
                     .is_none_or(|status| status.library.is_some()),
+                library_id: status
+                    .as_ref()
+                    .and_then(|status| status.library.as_ref().map(|library| library.library_id)),
                 hub: status.as_ref().and_then(|status| status.hub.clone()),
                 players,
                 devices,
@@ -186,6 +191,7 @@ impl Net {
             role: status.role,
             versions: Some(status.versions.clone()),
             holds: status.library.is_some(),
+            library_id: status.library.as_ref().map(|library| library.library_id),
             hub: status.hub.clone(),
             // A hub and a satellite list places (`players` in their
             // descriptor): a server set up as one in this session does too.
@@ -214,6 +220,7 @@ impl Net {
             role,
             versions: None,
             holds: role != ServerRole::Unassigned,
+            library_id: None,
             hub: None,
             players: false,
             devices: false,
@@ -236,6 +243,7 @@ impl Net {
             role: ritornel_contract::ServerRole::Satellite,
             versions: None,
             holds: true,
+            library_id: Some(id.into()),
             hub: Some(ritornel_contract::HubStatus {
                 server_id: id.into(),
                 name: "Studio Mac".to_owned(),
@@ -278,6 +286,16 @@ impl Net {
         self
     }
 
+    /// The same, reporting `library_id`, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_library_id(mut self, library_id: LibraryId) -> Self {
+        self.library_id = Some(library_id);
+        if let Some(hub) = &mut self.hub {
+            hub.library_id = library_id;
+        }
+        self
+    }
+
     pub(crate) fn rt(&self) -> &'static Handle {
         rt()
     }
@@ -288,6 +306,22 @@ impl Net {
     }
 }
 
+/// Whether moving from a session with `(prev_holds, prev_library)` to `next`
+/// leaves the library that earlier navigation state belonged to.
+pub(crate) fn library_switched(
+    prev_holds: bool,
+    prev_library: Option<LibraryId>,
+    next: &Net,
+) -> bool {
+    if !prev_holds {
+        return false;
+    }
+    if !next.holds {
+        return true;
+    }
+    matches!((prev_library, next.library_id), (Some(a), Some(b)) if a != b)
+}
+
 /// Whether a call was refused because the server holds no library yet.
 pub(crate) fn no_library(error: &ritornel_client::Error) -> bool {
     matches!(
@@ -296,6 +330,16 @@ pub(crate) fn no_library(error: &ritornel_client::Error) -> bool {
             if rpc.known_kind() == ErrorCode::Unavailable
                 && rpc.reason() == Some(ErrorReason::NoLibrary)
     )
+}
+
+/// Whether a call was refused because the requested record or artist is no
+/// longer in the library (or the server holds no library).
+pub(crate) fn not_found(error: &ritornel_client::Error) -> bool {
+    no_library(error)
+        || matches!(
+            error,
+            ritornel_client::Error::Call(rpc) if rpc.known_kind() == ErrorCode::NotFound
+        )
 }
 
 /// Whether a server whose role was `was` syncs devices now that it is `now`:
@@ -670,5 +714,29 @@ mod tests {
             server.abort();
             Ok(())
         })
+    }
+
+    #[test]
+    fn library_switched_detects_library_changes_and_unlink() {
+        let l1 = LibraryId::from(Id::from_bytes([1; 16]));
+        let l2 = LibraryId::from(Id::from_bytes([2; 16]));
+        let (base, _) = crate::places::tests::hub(Vec::new(), Default::default());
+
+        let unassigned = Net::test_session(Arc::clone(&base.client), ServerRole::Unassigned);
+        let hub_l1 =
+            Net::test_session(Arc::clone(&base.client), ServerRole::Hub).with_library_id(l1);
+        let hub_l2 =
+            Net::test_session(Arc::clone(&base.client), ServerRole::Hub).with_library_id(l2);
+        let sat_l1 = Net::satellite(Arc::clone(&base.client), true).with_library_id(l1);
+        let sat_l2 = Net::satellite(Arc::clone(&base.client), true).with_library_id(l2);
+        let hub_unknown = Net::test_session(Arc::clone(&base.client), ServerRole::Hub);
+
+        assert!(!library_switched(false, None, &hub_l1));
+        assert!(!library_switched(true, Some(l1), &hub_l1));
+        assert!(!library_switched(true, Some(l1), &sat_l1));
+        assert!(!library_switched(true, Some(l1), &hub_unknown));
+        assert!(library_switched(true, Some(l1), &hub_l2));
+        assert!(library_switched(true, Some(l1), &sat_l2));
+        assert!(library_switched(true, Some(l1), &unassigned));
     }
 }

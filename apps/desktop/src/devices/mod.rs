@@ -219,11 +219,20 @@ impl DevicesPage {
         }
     }
 
+    /// Rebinds the window-level focus handle when this page moves into a
+    /// reopened main window.
+    pub(crate) fn set_home(&mut self, home: FocusHandle) {
+        self.home = home;
+        *self.revealed.borrow_mut() = None;
+    }
+
     /// The page shown again, or put behind another.
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
         if !seen {
             self.stop_typing(cx);
             self.close_card();
+            self.forgetting = None;
+            self.elastic.reset();
         }
         self.devices
             .update(cx, |devices, cx| devices.watch(seen, cx));

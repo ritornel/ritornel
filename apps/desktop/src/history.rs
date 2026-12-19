@@ -201,6 +201,10 @@ impl HistoryPage {
     /// The page shown again, or put behind another: plays that came while
     /// it was behind are read.
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        if !seen {
+            self.hover = None;
+            self.scroll.update(cx, |scroll, _| scroll.settle());
+        }
         if self.freshness.shown(seen).is_some() {
             self.load(cx);
         }

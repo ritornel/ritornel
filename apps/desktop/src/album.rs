@@ -60,6 +60,8 @@ pub(crate) enum AlbumEvent {
     Open(Arc<TileRow>, Option<record::Lift>),
     /// Up to the record's artist.
     Artist(Id, SharedString),
+    /// The record is no longer in the library (or no library is held).
+    Gone,
 }
 
 /// Everything the page reads, at once.
@@ -135,6 +137,8 @@ pub(crate) struct Album {
     whole_wanted: bool,
     reading: Option<Task<()>>,
     problem: Option<Problem>,
+    /// Whether the server reported this record no longer exists.
+    gone: bool,
     /// The wall's cover, drawn until the large one comes.
     pub small: Option<Arc<RenderImage>>,
     large: Option<(Arc<RenderImage>, Instant)>,
@@ -172,6 +176,9 @@ impl Album {
         // a new session when the server is found again, and when a
         // satellite's hub is back.
         let followed = cx.subscribe(link, |page: &mut Self, _, event: &LinkEvent, cx| {
+            if page.gone {
+                return;
+            }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
                     page.reading = None;
@@ -232,6 +239,7 @@ impl Album {
             whole_wanted: false,
             reading: None,
             problem: None,
+            gone: false,
             small,
             large: None,
             pictured_scale: 0.,
@@ -303,9 +311,20 @@ impl Album {
         dropped
     }
 
+    /// Whether the server reported this record no longer exists.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone
+    }
+
     /// The page shown again, or put behind another: what changed while it
     /// was behind is read.
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        if !seen {
+            self.scroll.update(cx, |scroll, _| scroll.settle());
+        }
+        if self.gone {
+            return;
+        }
         if let Some(plays_only) = self.freshness.shown(seen) {
             self.read(plays_only, cx);
         }
@@ -387,6 +406,7 @@ impl Album {
                         }
                         page.took(read, cx);
                     }
+                    Ok(Err(error)) if crate::net::not_found(&error) => page.vanished(cx),
                     Ok(Err(error)) => page.unreadable(error.to_string()),
                     Err(error) => page.unreadable(error.to_string()),
                 }
@@ -394,6 +414,21 @@ impl Album {
             })
             .ok();
         }));
+    }
+
+    /// The record is no longer in the library: drop stale data and tell the
+    /// shell so it can fall back cleanly.
+    fn vanished(&mut self, cx: &mut Context<Self>) {
+        self.gone = true;
+        self.page = None;
+        self.history = None;
+        self.more.clear();
+        self.problem = None;
+        self.whole_wanted = false;
+        self.fetches.clear();
+        self.release_images(cx);
+        self.tracks.update(cx, |tracks, cx| tracks.clear(cx));
+        cx.emit(AlbumEvent::Gone);
     }
 
     /// A read failed. A page already read stays as it was.

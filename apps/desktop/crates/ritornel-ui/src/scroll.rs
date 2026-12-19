@@ -215,6 +215,15 @@ impl ScrollState {
         self.top = (self.top + dy).clamp(0., self.max());
     }
 
+    /// Clears transient elastic overscroll, scrollbar drag/hover, and focus
+    /// tracking while keeping the logical scroll offset `top`.
+    pub fn settle(&mut self) {
+        self.elastic.reset();
+        self.clear_interaction();
+        self.last_active = None;
+        *self.revealed.borrow_mut() = None;
+    }
+
     /// Handles unmodified keyboard scroll keys (`PageUp`, `PageDown`, `Home`,
     /// `End`, `Up`, `Down`). Returns `true` when the key was consumed.
     pub fn scroll_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {

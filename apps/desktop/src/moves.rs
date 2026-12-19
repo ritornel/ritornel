@@ -122,6 +122,13 @@ impl Arrival {
         }
     }
 
+    /// Already settled in place, with no transition animation.
+    pub(crate) fn settled() -> Self {
+        let mut arrival = Self::new(false, false, true);
+        arrival.ready = Some(arrival.started);
+        arrival
+    }
+
     /// Wait for both the page and the previous text to clear the way.
     fn begins(&self) -> Option<Instant> {
         let ready = self.ready?;
