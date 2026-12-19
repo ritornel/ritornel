@@ -4573,19 +4573,21 @@ mod scrub_isolation_tests {
 
 #[cfg(test)]
 mod reopen_tests {
-    use std::sync::Arc;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use gpui::{Entity, WindowHandle, px, size};
     use ritornel_contract::{
-        AlbumRef, ArtistId, ErrorCode, Event, Id, LibraryChange, LibraryEvent, LibraryId,
-        RecordingId, ReleaseGroupId, ReleaseId, RpcError, ServerRole, TrackId,
+        AlbumGetParams, AlbumRef, ArtistGetParams, ArtistId, ErrorCode, Event, Frame, Id,
+        LibraryChange, LibraryEvent, LibraryId, ListParams, Predicate, RecordingId, ReleaseGroupId,
+        ReleaseId, Request, Response, RpcError, ServerRole, TrackId,
     };
     use serde_json::{Value, json};
 
     use super::*;
     use crate::link::{LinkEvent, State as LinkState};
     use crate::net::Net;
-    use crate::places::tests::{Answers, Asked, hub, until};
+    use crate::places::tests::{Asked, until};
 
     fn album_row(id: Id, artist_id: Id, title: &str) -> Arc<TileRow> {
         let album_ref = AlbumRef::ReleaseGroup { id: id.into() };
@@ -4698,38 +4700,178 @@ mod reopen_tests {
         })
     }
 
-    fn push_answer(answers: &Answers, method: &str, outcome: Result<Value, RpcError>) {
-        answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((method.to_owned(), outcome));
+    struct LibraryState {
+        revision: u64,
+        artists: HashMap<Id, String>,
+        albums: HashMap<Id, (Id, String)>,
+        /// When set, wall-level `albums.list` (no artist predicate) returns this many albums.
+        wall_albums: Option<(Id, usize)>,
+        /// Index returned by `albums.locate`.
+        locate_index: Option<u64>,
     }
 
-    fn queue_artist_read(answers: &Answers, artist_id: Id, name: &str, rev: u64) {
-        push_answer(
-            answers,
-            "artists.get",
-            Ok(artist_page_json(artist_id, name, rev)),
-        );
-        push_answer(
-            answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 18, rev)),
-        );
-        push_answer(answers, "tracks.list", Ok(empty_tracks_list_json(rev)));
+    impl Default for LibraryState {
+        fn default() -> Self {
+            Self {
+                revision: 1,
+                artists: HashMap::new(),
+                albums: HashMap::new(),
+                wall_albums: None,
+                locate_index: None,
+            }
+        }
     }
 
-    fn queue_album_read(answers: &Answers, id: Id, artist_id: Id, title: &str, rev: u64) {
-        push_answer(
-            answers,
-            "albums.get",
-            Ok(album_page_json(id, artist_id, title, rev, 28)),
-        );
-        push_answer(
-            answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 4, rev)),
-        );
+    /// Stateful in-memory fake library server for reopen tests, routing `Wall`,
+    /// `Artist`, and `Album` RPCs by parameters against live library state.
+    #[derive(Clone)]
+    struct FakeLibrary {
+        state: Arc<Mutex<LibraryState>>,
+        asked: Asked,
+    }
+
+    impl FakeLibrary {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(LibraryState::default())),
+                asked: Asked::default(),
+            }
+        }
+
+        fn edit(&self, f: impl FnOnce(&mut LibraryState)) {
+            f(&mut self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+
+        fn respond(&self, request: Request) -> Response {
+            let params = request.params.unwrap_or(Value::Null);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = match request.method.as_str() {
+                "artists.get" => match serde_json::from_value::<ArtistGetParams>(params) {
+                    Ok(req) => {
+                        let id = Id::from(req.artist_id);
+                        match state.artists.get(&id) {
+                            Some(name) => Ok(artist_page_json(id, name, state.revision)),
+                            None => Err(RpcError::new(ErrorCode::NotFound, "artist not found")),
+                        }
+                    }
+                    Err(e) => Err(RpcError::new(ErrorCode::Invalid, e.to_string())),
+                },
+                "albums.get" => match serde_json::from_value::<AlbumGetParams>(params) {
+                    Ok(req) => {
+                        let id = match req.album {
+                            AlbumRef::ReleaseGroup { id } => Id::from(id),
+                            AlbumRef::Release { id } => Id::from(id),
+                        };
+                        match state.albums.get(&id) {
+                            Some((artist_id, title)) => {
+                                Ok(album_page_json(id, *artist_id, title, state.revision, 28))
+                            }
+                            None => Err(RpcError::new(ErrorCode::NotFound, "album not found")),
+                        }
+                    }
+                    Err(e) => Err(RpcError::new(ErrorCode::Invalid, e.to_string())),
+                },
+                "albums.list" => match serde_json::from_value::<ListParams>(params) {
+                    Ok(req) => {
+                        let by_artist =
+                            req.filter
+                                .as_ref()
+                                .and_then(|filter| match &filter.predicate {
+                                    Predicate::WithArtist { artist_id }
+                                    | Predicate::ByArtist { artist_id } => {
+                                        Some(Id::from(*artist_id))
+                                    }
+                                    _ => None,
+                                });
+                        if let Some(artist_id) = by_artist {
+                            let count = if state.artists.contains_key(&artist_id) {
+                                18
+                            } else {
+                                0
+                            };
+                            Ok(albums_list_json(artist_id, count, state.revision))
+                        } else if let Some((artist_id, count)) = state.wall_albums {
+                            Ok(albums_list_json(artist_id, count, state.revision))
+                        } else {
+                            Err(RpcError::new(ErrorCode::Unsupported, "wall list unused"))
+                        }
+                    }
+                    Err(e) => Err(RpcError::new(ErrorCode::Invalid, e.to_string())),
+                },
+                "albums.locate" => {
+                    let total = state.wall_albums.map_or(0, |(_, count)| count as u64);
+                    Ok(json!({
+                        "index": state.locate_index,
+                        "total": total,
+                        "catalogRevision": state.revision,
+                        "libraryRevision": state.revision,
+                    }))
+                }
+                "tracks.list" => Ok(empty_tracks_list_json(state.revision)),
+                "events.unsubscribe" => Ok(json!({
+                    "playerId": params.get("playerId"),
+                    "topics": params.get("topics"),
+                })),
+                _ => Err(RpcError::new(ErrorCode::Unsupported, "not in this test")),
+            };
+            Response {
+                id: Some(request.id),
+                outcome,
+            }
+        }
+
+        fn client(&self) -> Arc<ritornel_client::Client> {
+            let (send, mut calls) = tokio::sync::mpsc::channel::<String>(64);
+            let (answer, receive) = tokio::sync::mpsc::channel(64);
+            let _runtime = crate::net::rt().enter();
+            let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+            let fake = self.clone();
+            crate::net::rt().spawn(async move {
+                while let Some(text) = calls.recv().await {
+                    let Ok(Frame::Request(request)) = Frame::decode(&text) else {
+                        continue;
+                    };
+                    let params = request.params.clone().unwrap_or(Value::Null);
+                    fake.asked
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((request.method.clone(), params));
+                    let frame = Frame::Response(fake.respond(request));
+                    if answer.send(frame.encode()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            client
+        }
+
+        fn hub_net(&self, library_id: LibraryId) -> Net {
+            Net::test_session(self.client(), ServerRole::Hub)
+                .with_players()
+                .with_library_id(library_id)
+                .with_devices()
+        }
+    }
+
+    /// Waits for replies already sent by `FakeLibrary` to pass through the
+    /// client's FIFO reader loop and settle on GPUI's foreground executor.
+    fn flush_client(client: &ritornel_client::Client, cx: &mut gpui::TestAppContext) {
+        crate::net::rt().block_on(async {
+            let _ = client.unsubscribe(&[]).await;
+        });
+        for _ in 0..8 {
+            let _ = crate::net::rt().block_on(crate::net::rt().spawn(async {
+                tokio::task::yield_now().await;
+            }));
+            cx.run_until_parked();
+        }
     }
 
     fn connect_link(link: &Entity<Link>, net: Net, cx: &mut gpui::TestAppContext) -> Arc<Net> {
@@ -4771,18 +4913,14 @@ mod reopen_tests {
         cx.run_until_parked();
     }
 
-    fn setup_hub(
-        library_id: LibraryId,
-        cx: &mut gpui::TestAppContext,
-    ) -> (AppState, Answers, Asked) {
+    fn setup_hub(library_id: LibraryId, cx: &mut gpui::TestAppContext) -> (AppState, FakeLibrary) {
         cx.executor().allow_parking();
-        let answers = Answers::default();
-        let (net, asked) = hub(Vec::new(), Arc::clone(&answers));
-        let net = net.with_library_id(library_id).with_devices();
+        let fake = FakeLibrary::new();
+        let net = fake.hub_net(library_id);
         let link = cx.update(crate::link::unlinked);
         let state = cx.update(|cx| AppState::new(link.clone(), cx));
         connect_link(&link, net, cx);
-        (state, answers, asked)
+        (state, fake)
     }
 
     #[gpui::test]
@@ -4790,9 +4928,14 @@ mod reopen_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let lib = LibraryId::from(Id::from_bytes([1; 16]));
-        let (state, answers, _asked) = setup_hub(lib, cx);
+        let (state, fake) = setup_hub(lib, cx);
         let artist_id = Id::from_bytes([2; 16]);
         let album_id = Id::from_bytes([3; 16]);
+        fake.edit(|s| {
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Invented Album".into()));
+        });
 
         let (win1, shell1) = open_window(&state, cx);
         let wall1 = shell1.read_with(cx, |s, _| s.wall.clone());
@@ -4809,7 +4952,6 @@ mod reopen_tests {
         wall1.update(cx, |w, _| w.top = 180.);
 
         // Navigate Library -> Artist -> Album and scroll both pages.
-        queue_artist_read(&answers, artist_id, "Invented Artist", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_artist(artist_id, "Invented Artist".into(), window, cx);
@@ -4829,7 +4971,6 @@ mod reopen_tests {
         let artist_top = artist_scroll.read_with(cx, |s, _| s.top());
         assert!(artist_top > 0., "artist page scrolled before opening album");
 
-        queue_album_read(&answers, album_id, artist_id, "Invented Album", 1);
         let row = album_row(album_id, artist_id, "Invented Album");
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| s.open_album(row, None, None, window, cx));
@@ -4938,13 +5079,17 @@ mod reopen_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let lib = LibraryId::from(Id::from_bytes([10; 16]));
-        let (state, answers, asked) = setup_hub(lib, cx);
+        let (state, fake) = setup_hub(lib, cx);
         let artist_id = Id::from_bytes([11; 16]);
         let album_id = Id::from_bytes([12; 16]);
+        fake.edit(|s| {
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Vanishing Album".into()));
+        });
 
         // Part 1: Album removed while closed, Artist still exists -> falls back to Artist.
         let (win1, shell1) = open_window(&state, cx);
-        queue_artist_read(&answers, artist_id, "Invented Artist", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_artist(artist_id, "Invented Artist".into(), window, cx);
@@ -4959,7 +5104,6 @@ mod reopen_tests {
             artist.read_with(cx, |a, _| a.ready())
         });
 
-        queue_album_read(&answers, album_id, artist_id, "Vanishing Album", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_album(
@@ -4979,7 +5123,11 @@ mod reopen_tests {
         });
 
         close_window(win1, cx);
-        let reads_before = asked.of("albums.get").len();
+        let reads_before = fake.asked.of("albums.get").len();
+        fake.edit(|s| {
+            s.albums.remove(&album_id);
+            s.revision = 2;
+        });
         state.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
                 library_revision: 2,
@@ -4989,22 +5137,23 @@ mod reopen_tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            asked.of("albums.get").len(),
+            fake.asked.of("albums.get").len(),
             reads_before,
             "parked album must not poll the server while main window is closed"
         );
-
-        push_answer(
-            &answers,
-            "albums.get",
-            Err(RpcError::new(ErrorCode::NotFound, "album not found")),
-        );
-        queue_artist_read(&answers, artist_id, "Invented Artist", 2);
 
         let (win2, shell2) = open_window(&state, cx);
         until(cx, "removed album falls back to artist", |cx| {
             shell2.read_with(cx, |s, cx| s.artist_here(cx) == Some(artist_id))
         });
+        until(cx, "fallback artist refresh asked", |_| {
+            fake.asked.of("artists.get").len() >= 2
+                && fake.asked.of("albums.list").len() >= 3
+                && fake.asked.of("tracks.list").len() >= 2
+        });
+        if let Some(net) = state.link.read_with(cx, |l, _| l.net()) {
+            flush_client(&net.client, cx);
+        }
         assert!(
             album.read_with(cx, |a, _| a.is_gone()),
             "removed album cleared its stale state"
@@ -5023,6 +5172,10 @@ mod reopen_tests {
 
         // Part 2: Artist is also removed while closed -> falls back cleanly to Library.
         close_window(win2, cx);
+        fake.edit(|s| {
+            s.artists.remove(&artist_id);
+            s.revision = 3;
+        });
         state.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
                 library_revision: 3,
@@ -5031,17 +5184,6 @@ mod reopen_tests {
             })));
         });
         cx.run_until_parked();
-        push_answer(
-            &answers,
-            "artists.get",
-            Err(RpcError::new(ErrorCode::NotFound, "artist not found")),
-        );
-        push_answer(
-            &answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 0, 3)),
-        );
-        push_answer(&answers, "tracks.list", Ok(empty_tracks_list_json(3)));
 
         let (_win3, shell3) = open_window(&state, cx);
         until(cx, "removed artist falls back to library", |cx| {
@@ -5060,15 +5202,11 @@ mod reopen_tests {
     #[gpui::test]
     fn reopening_on_library_relocates_anchored_row_in_new_wall(cx: &mut gpui::TestAppContext) {
         let lib = LibraryId::from(Id::from_bytes([18; 16]));
-        let (state, answers, asked) = setup_hub(lib, cx);
+        let (state, fake) = setup_hub(lib, cx);
         let artist_id = Id::from_bytes([19; 16]);
 
         // Load 40 albums into Window 1's wall, draw, and scroll down so `Visit` captures an anchor.
-        push_answer(
-            &answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 40, 1)),
-        );
+        fake.edit(|s| s.wall_albums = Some((artist_id, 40)));
         let (win1, shell1) = open_window(&state, cx);
         let wall1 = shell1.read_with(cx, |s, _| s.wall.clone());
         wall1.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
@@ -5088,31 +5226,15 @@ mod reopen_tests {
         close_window(win1, cx);
 
         // Library changed while closed: the anchored album shifted down to index 28.
-        push_answer(
-            &answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 40, 2)),
-        );
-        push_answer(
-            &answers,
-            "albums.list",
-            Ok(albums_list_json(artist_id, 40, 2)),
-        );
-        push_answer(
-            &answers,
-            "albums.locate",
-            Ok(json!({
-                "index": 28u64,
-                "total": 40u64,
-                "catalogRevision": 2u64,
-                "libraryRevision": 2u64,
-            })),
-        );
+        fake.edit(|s| {
+            s.revision = 2;
+            s.locate_index = Some(28);
+        });
 
         let (win2, shell2) = open_window(&state, cx);
         let wall2 = shell2.read_with(cx, |s, _| s.wall.clone());
         until(cx, "wall2 loaded and located anchor", |cx| {
-            !asked.of("albums.locate").is_empty()
+            !fake.asked.of("albums.locate").is_empty()
                 && wall2.update(cx, |w, _| w.ready() && w.row(39).is_some())
         });
         draw_window(win2, cx);
@@ -5130,10 +5252,14 @@ mod reopen_tests {
         let artist_id = Id::from_bytes([23; 16]);
         let album_id = Id::from_bytes([24; 16]);
 
-        let (state, answers1, _asked1) = setup_hub(lib1, cx);
+        let (state, fake1) = setup_hub(lib1, cx);
+        fake1.edit(|s| {
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Reconnected Album".into()));
+        });
         let (win1, shell1) = open_window(&state, cx);
 
-        queue_album_read(&answers1, album_id, artist_id, "Reconnected Album", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_album(
@@ -5164,12 +5290,16 @@ mod reopen_tests {
             link.state = LinkState::Looking;
             cx.emit(LinkEvent::Away);
         });
-        let answers2 = Answers::default();
-        queue_album_read(&answers2, album_id, artist_id, "Reconnected Album", 2);
-        let (net2, asked2) = hub(Vec::new(), Arc::clone(&answers2));
-        connect_link(&state.link, net2.with_library_id(lib1), cx);
+        let fake2 = FakeLibrary::new();
+        fake2.edit(|s| {
+            s.revision = 2;
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Reconnected Album".into()));
+        });
+        let net2 = connect_link(&state.link, fake2.hub_net(lib1), cx);
         assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
-        assert!(asked2.of("albums.get").is_empty());
+        assert!(fake2.asked.of("albums.get").is_empty());
 
         let (win2, shell2) = open_window(&state, cx);
         assert_eq!(
@@ -5177,8 +5307,9 @@ mod reopen_tests {
             Some(album.clone())
         );
         until(cx, "reopened album refreshed on new session", |_| {
-            asked2.of("albums.get").len() == 1
+            fake2.asked.of("albums.get").len() == 1 && fake2.asked.of("albums.list").len() == 1
         });
+        flush_client(&net2.client, cx);
         assert!((album.read_with(cx, |a, cx| a.scroll.read(cx).top()) - kept_top).abs() < 1.);
         close_window(win2, cx);
     }
@@ -5191,11 +5322,16 @@ mod reopen_tests {
         let album_id = Id::from_bytes([28; 16]);
 
         cx.executor().allow_parking();
-        let answers = Answers::default();
-        let (sat_base, _) = hub(Vec::new(), Arc::clone(&answers));
+        let fake = FakeLibrary::new();
+        fake.edit(|s| {
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Satellite Album".into()));
+        });
+        let sat_client = fake.client();
         let link = cx.update(crate::link::unlinked);
         let sat_hub1 =
-            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib1));
+            Arc::new(Net::satellite(Arc::clone(&sat_client), true).with_library_id(lib1));
         link.update(cx, |link, cx| {
             link.state = LinkState::Connected(Arc::clone(&sat_hub1));
             cx.emit(LinkEvent::Connected(Arc::clone(&sat_hub1)));
@@ -5206,7 +5342,6 @@ mod reopen_tests {
         });
 
         let (win1, shell1) = open_window(&state, cx);
-        queue_album_read(&answers, album_id, artist_id, "Satellite Album", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_album(
@@ -5228,9 +5363,9 @@ mod reopen_tests {
 
         // Same hub goes away and returns -> navigation stays parked.
         let sat_away =
-            Arc::new(Net::satellite(Arc::clone(&sat_base.client), false).with_library_id(lib1));
+            Arc::new(Net::satellite(Arc::clone(&sat_client), false).with_library_id(lib1));
         let sat_back =
-            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib1));
+            Arc::new(Net::satellite(Arc::clone(&sat_client), true).with_library_id(lib1));
         state.link.update(cx, |link, cx| {
             link.state = LinkState::Connected(Arc::clone(&sat_away));
             cx.emit(LinkEvent::Restated(Arc::clone(&sat_away)));
@@ -5242,7 +5377,7 @@ mod reopen_tests {
 
         // Switch to Hub 2's library -> parked navigation is discarded and reopen lands on Library.
         let sat_hub2 =
-            Arc::new(Net::satellite(Arc::clone(&sat_base.client), true).with_library_id(lib2));
+            Arc::new(Net::satellite(Arc::clone(&sat_client), true).with_library_id(lib2));
         state.link.update(cx, |link, cx| {
             link.state = LinkState::Connected(Arc::clone(&sat_hub2));
             cx.emit(LinkEvent::Restated(Arc::clone(&sat_hub2)));
@@ -5262,9 +5397,13 @@ mod reopen_tests {
         let artist_id = Id::from_bytes([30; 16]);
         let album_id = Id::from_bytes([31; 16]);
 
-        let (state, answers, _asked) = setup_hub(lib, cx);
+        let (state, fake) = setup_hub(lib, cx);
+        fake.edit(|s| {
+            s.artists.insert(artist_id, "Invented Artist".into());
+            s.albums
+                .insert(album_id, (artist_id, "Before Unlink".into()));
+        });
         let (win1, shell1) = open_window(&state, cx);
-        queue_album_read(&answers, album_id, artist_id, "Before Unlink", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_album(
@@ -5284,9 +5423,9 @@ mod reopen_tests {
         });
 
         // Unlink to Unassigned while on the Album page: resets to Library and sends no list RPC.
-        let (unassigned_base, asked_unassigned) = hub(Vec::new(), Answers::default());
+        let unassigned_fake = FakeLibrary::new();
         let unassigned = Arc::new(Net::test_session(
-            Arc::clone(&unassigned_base.client),
+            unassigned_fake.client(),
             ServerRole::Unassigned,
         ));
         state.link.update(cx, |link, cx| {
@@ -5296,8 +5435,8 @@ mod reopen_tests {
         cx.run_until_parked();
         assert!(shell1.read_with(cx, |s, _| matches!(s.pages.current(), Page::Library { .. })));
         assert!(!shell1.read_with(cx, |s, _| s.pages.can_move(Previous)));
-        assert!(asked_unassigned.of("artists.list").is_empty());
-        assert!(asked_unassigned.of("albums.list").is_empty());
+        assert!(unassigned_fake.asked.of("artists.list").is_empty());
+        assert!(unassigned_fake.asked.of("albums.list").is_empty());
         close_window(win1, cx);
     }
 
@@ -5306,21 +5445,26 @@ mod reopen_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let lib = LibraryId::from(Id::from_bytes([40; 16]));
-        let (state, answers, _asked) = setup_hub(lib, cx);
+        let (state, fake) = setup_hub(lib, cx);
         let artist_id = Id::from_bytes([41; 16]);
         let album1_id = Id::from_bytes([42; 16]);
         let album2_id = Id::from_bytes([43; 16]);
+        fake.edit(|s| {
+            s.artists.insert(artist_id, "Twice Artist".into());
+            s.albums
+                .insert(album1_id, (artist_id, "First Album".into()));
+            s.albums
+                .insert(album2_id, (artist_id, "Second Album".into()));
+        });
 
         // Window 1: Library -> Devices -> Artist -> Album 1.
         let (win1, shell1) = open_window(&state, cx);
         shell1.update(cx, |s, cx| s.go(Tab::Devices, cx));
-        queue_artist_read(&answers, artist_id, "Twice Artist", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_artist(artist_id, "Twice Artist".into(), window, cx);
             });
         });
-        queue_album_read(&answers, album1_id, artist_id, "First Album", 1);
         let _ = cx.update_window(win1.into(), |_, window, cx| {
             shell1.update(cx, |s, cx| {
                 s.open_album(
@@ -5349,7 +5493,6 @@ mod reopen_tests {
 
         // Album1's event subscription must be rebound to Window 2's Shell:
         // opening Album 2 from Album 1 must navigate in Window 2.
-        queue_album_read(&answers, album2_id, artist_id, "Second Album", 1);
         album1.update(cx, |_, cx| {
             cx.emit(AlbumEvent::Open(
                 album_row(album2_id, artist_id, "Second Album"),
