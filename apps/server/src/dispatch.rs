@@ -55,8 +55,9 @@ mod devices;
 #[path = "dispatch/no_devices.rs"]
 mod devices;
 
-/// Exhaustive discriminant for `devices.*` calls shared by both portable-sync
-/// and headless builds.
+/// Exhaustive discriminant for `devices.*` calls routed through `run_device`
+/// across both portable-sync and headless builds (`devices.eject` and
+/// `devices.forget` use `Core::run_with_handles` directly).
 #[derive(Debug, Clone, Copy)]
 enum DeviceMethod {
     List,
@@ -70,8 +71,6 @@ enum DeviceMethod {
     AddFolder,
     Resolve,
     Sync,
-    Eject,
-    Forget,
 }
 mod export;
 mod external;
@@ -178,7 +177,9 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
-/// locks so per-player actors and audio opens never hold shared store locks.
+/// locks so per-player actors, audio opens, and slow calls routed through
+/// `Core::run_with_handles` (`link.manage`, `server.backup`, `history.export`,
+/// `devices.eject`, `devices.forget`) never hold shared store locks.
 #[derive(Clone)]
 pub(super) struct StoreHandles {
     pub(super) server: Arc<ServerStore>,
@@ -2032,8 +2033,16 @@ impl Core {
             MethodId::DevicesAddFolder => self.run_device(session, DeviceMethod::AddFolder, params),
             MethodId::DevicesResolve => self.run_device(session, DeviceMethod::Resolve, params),
             MethodId::DevicesSync => self.run_device(session, DeviceMethod::Sync, params),
-            MethodId::DevicesEject => self.run_device(session, DeviceMethod::Eject, params),
-            MethodId::DevicesForget => self.run_device(session, DeviceMethod::Forget, params),
+            MethodId::DevicesEject => {
+                self.run_with_handles::<methods::DevicesEject>(external, params, |handles, p| {
+                    self.devices_eject(handles, p)
+                })
+            }
+            MethodId::DevicesForget => {
+                self.run_with_handles::<methods::DevicesForget>(external, params, |handles, p| {
+                    self.devices_forget(handles, session, p)
+                })
+            }
             MethodId::LibraryScan => {
                 self.run_stored::<methods::LibraryScan>(external, params, |stores, params| {
                     self.scan_start(stores, session, &params, show_paths)
@@ -2045,8 +2054,8 @@ impl Core {
                 |stores, params| self.library_set_watching(stores, &params),
             ),
             MethodId::ServerBackup => {
-                self.run_stored::<methods::ServerBackup>(external, params, |stores, params| {
-                    self.server_backup(stores, &params, show_paths)
+                self.run_with_handles::<methods::ServerBackup>(external, params, |handles, p| {
+                    self.server_backup(handles, &p, show_paths)
                 })
             }
             MethodId::ImagesFolders => {
@@ -2297,8 +2306,8 @@ impl Core {
                 })
             }
             MethodId::HistoryExport => {
-                self.run_stored::<methods::HistoryExport>(external, params, |stores, params| {
-                    self.history_export(stores, &params)
+                self.run_with_handles::<methods::HistoryExport>(external, params, |handles, p| {
+                    self.history_export(handles, &p)
                 })
             }
             MethodId::HealthDismiss => {
@@ -3315,6 +3324,528 @@ mod tests {
         let _ = release_tx.send(());
         let _ = join_worker.join();
         let _ = peer.join();
+    }
+
+    #[derive(Debug)]
+    struct Gate {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Gate {
+        fn new() -> (
+            Arc<Self>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    entered: Mutex::new(Some(entered_tx)),
+                    release: Mutex::new(Some(release_rx)),
+                }),
+                entered_rx,
+                release_tx,
+            )
+        }
+
+        fn wait(&self) {
+            if let Some(tx) = lock(&self.entered).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&self.release).take() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedClock {
+        armed: std::sync::atomic::AtomicBool,
+        gate: Arc<Gate>,
+    }
+
+    impl GatedClock {
+        fn new() -> (
+            Arc<Self>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (gate, entered_rx, release_tx) = Gate::new();
+            (
+                Arc::new(Self {
+                    armed: std::sync::atomic::AtomicBool::new(false),
+                    gate,
+                }),
+                entered_rx,
+                release_tx,
+            )
+        }
+
+        fn arm(&self) {
+            self.armed.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl Clock for GatedClock {
+        fn now_ms(&self) -> i64 {
+            if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.gate.wait();
+            }
+            1_794_780_000_000
+        }
+    }
+
+    #[test]
+    fn server_backup_does_not_hold_stores_read_lock_across_backup_io() {
+        let scratch = crate::testing::Scratch::new();
+        let data = scratch.path().join("data");
+        let backup_dir = scratch.path().join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let dir = DataDir::prepare(data).unwrap();
+        let (clock, entered_rx, release_tx) = GatedClock::new();
+        let store = Arc::new(
+            ServerStore::open(
+                &dir.server_db(),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+                Arc::new(OsEntropy),
+            )
+            .unwrap(),
+        );
+        let (identity, issued) = store.ensure_identity("Test").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(OsEntropy),
+            CoreServices {
+                backups: Some(crate::backup::Backups::new(Some(backup_dir))),
+                ..CoreServices::default()
+            },
+        )
+        .unwrap();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([0x61; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+
+        clock.arm();
+        let backup_core = Arc::clone(&core);
+        let backup_session = Arc::clone(&session);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let params = json!({ "commandId": CommandId::from(Id::from_bytes([0x62; 16])) });
+            let result = call(
+                &backup_core,
+                &backup_session,
+                methods::ServerBackup::NAME,
+                Some(params),
+            );
+            let _ = done_tx.send(result);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("server.backup never reached its backup path");
+        // Hold the write lock through the entire backup I/O and completion so
+        // any read lock held or reacquired during backup would block here.
+        let write_guard = core
+            .stores
+            .try_write()
+            .expect("Core.stores read lock must not be held while server.backup runs");
+        let _ = release_tx.send(());
+        let backed_up = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("server.backup blocked on Core.stores write lock during backup I/O")
+            .unwrap();
+        drop(write_guard);
+        worker.join().unwrap();
+
+        let written = std::path::PathBuf::from(backed_up["backup"]["path"].as_str().unwrap());
+        assert!(written.join("backup.json").is_file());
+        assert!(written.join("server.db").is_file());
+        assert!(written.join("library.db").is_file());
+    }
+
+    #[test]
+    fn history_export_does_not_hold_stores_read_lock_across_export_io() {
+        let (clock, entered_rx, release_tx) = GatedClock::new();
+        let (core, scratch) = crate::testing::core_with_clock(
+            CoreServices::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([0x64; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+
+        let export_dir = scratch.path().join("exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        clock.arm();
+
+        let export_core = Arc::clone(&core);
+        let export_session = Arc::clone(&session);
+        let export_path = export_dir.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let params = json!({
+                "commandId": CommandId::from(Id::from_bytes([0x65; 16])),
+                "folder": export_path,
+            });
+            let result = call(
+                &export_core,
+                &export_session,
+                methods::HistoryExport::NAME,
+                Some(params),
+            );
+            let _ = done_tx.send(result);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("history.export never reached its export path");
+        // Hold the write lock through the entire export I/O and completion so
+        // any read lock held or reacquired during export would block here.
+        let write_guard = core
+            .stores
+            .try_write()
+            .expect("Core.stores read lock must not be held while history.export runs");
+        let _ = release_tx.send(());
+        let exported = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("history.export blocked on Core.stores write lock during export I/O")
+            .unwrap();
+        drop(write_guard);
+        worker.join().unwrap();
+
+        let written = std::path::PathBuf::from(exported["path"].as_str().unwrap());
+        assert!(written.join("manifest.json").is_file());
+        assert!(written.join("plays.csv").is_file());
+    }
+
+    #[cfg(feature = "portable-sync")]
+    mod device_store_lock_tests {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::mpsc::{Receiver, Sender};
+
+        use ritornel_sync::device::{
+            Attachment, Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession,
+            Expected, InventoryPage, InventoryScope, Marker, MetadataMode, Object, ObjectKey,
+            ObjectKeyKind, PlaySource, Probe, Progress, Put, Result as DeviceResult, Signature,
+            Storage, Token, Volume, VolumeIdentity,
+        };
+
+        use super::*;
+        use crate::devices::{DevicesRun, Here, VolumeHost};
+
+        #[derive(Debug)]
+        struct TestVolumes {
+            volume: Volume,
+        }
+
+        impl VolumeHost for TestVolumes {
+            fn volumes(&self) -> Vec<Volume> {
+                vec![self.volume.clone()]
+            }
+
+            fn eject(&self, _volume: &Volume) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn disk(&self, _volume: &Volume) -> std::io::Result<String> {
+                Ok("test-disk-1".to_owned())
+            }
+        }
+
+        #[derive(Clone)]
+        struct BlockingDevice(Arc<Gate>);
+
+        impl DeviceSession for BlockingDevice {
+            fn probe(&mut self) -> DeviceResult<Probe> {
+                Err(DeviceError::Unsupported)
+            }
+            fn inventory(
+                &mut self,
+                _: &InventoryScope,
+                _: Option<u64>,
+                _: &dyn Fn() -> bool,
+            ) -> DeviceResult<InventoryPage> {
+                Ok(InventoryPage {
+                    objects: Vec::new(),
+                    next: None,
+                })
+            }
+            fn stat(&mut self, _: &[ObjectKey]) -> DeviceResult<Vec<Option<Object>>> {
+                Err(DeviceError::Unsupported)
+            }
+            fn read_range(&mut self, _: &ObjectKey, _: u64, _: usize) -> DeviceResult<Vec<u8>> {
+                Err(DeviceError::Unsupported)
+            }
+            fn signature(&mut self, _: &ObjectKey) -> DeviceResult<Signature> {
+                Err(DeviceError::Unsupported)
+            }
+            fn whole(&mut self, _: &ObjectKey) -> DeviceResult<Expected> {
+                Err(DeviceError::Unsupported)
+            }
+            fn storage(&mut self) -> DeviceResult<Storage> {
+                Err(DeviceError::Unsupported)
+            }
+            fn read_marker(&mut self, _: Marker) -> DeviceResult<Option<String>> {
+                Ok(None)
+            }
+            fn put(&mut self, _: &Authority, _: Put<'_>, _: &dyn Progress) -> DeviceResult<Object> {
+                Err(DeviceError::Unsupported)
+            }
+            fn delete(&mut self, _: &Authority, _: &ObjectKey, _: Signature) -> DeviceResult<()> {
+                Err(DeviceError::Unsupported)
+            }
+            fn write_marker(&mut self, _: &Authority, _: Marker, _: &str) -> DeviceResult<()> {
+                Ok(())
+            }
+            fn remove_marker(&mut self, _: &Authority, _: Marker) -> DeviceResult<()> {
+                self.0.wait();
+                Ok(())
+            }
+            fn clear_partial(&mut self, _: &Authority) -> DeviceResult<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> DeviceResult<()> {
+                Ok(())
+            }
+            fn close(self: Box<Self>, close: Close) -> DeviceResult<()> {
+                if matches!(close, Close::Eject) {
+                    self.0.wait();
+                }
+                Ok(())
+            }
+        }
+
+        impl DeviceDriver for BlockingDevice {
+            fn description(&self) -> Description {
+                Description {
+                    family: "folder",
+                    icon: "folder",
+                    metadata_mode: MetadataMode::Embedded,
+                    key_kind: ObjectKeyKind::Path,
+                    plays: Vec::new(),
+                    cover_px: Vec::new(),
+                    play_source: PlaySource::None,
+                    max_path_bytes: None,
+                    write_bps: 10_000_000,
+                }
+            }
+
+            fn open(&self, _: &Volume) -> DeviceResult<Box<dyn DeviceSession>> {
+                Ok(Box::new(self.clone()))
+            }
+        }
+
+        struct RemovableRig {
+            core: Arc<Core>,
+            session: Arc<Session>,
+            _scratches: (crate::testing::Scratch, crate::testing::Scratch),
+            device_id: ritornel_contract::DeviceId,
+            entered: Receiver<()>,
+            release: Sender<()>,
+        }
+
+        fn setup_removable_device() -> RemovableRig {
+            let mount_scratch = crate::testing::Scratch::new();
+            let mount_root = mount_scratch.path().join("usb");
+            let sync_folder = mount_root.join("music");
+            std::fs::create_dir_all(&sync_folder).unwrap();
+            let volume = Volume {
+                root: mount_root,
+                filesystem: Some("fat32".to_owned()),
+                removable: true,
+                identity: VolumeIdentity {
+                    serial: Some("SERIAL-700".to_owned()),
+                    bytes: Some(1_000_000_000),
+                    partition: Some("1".to_owned()),
+                },
+                usb: None,
+            };
+            let host = Arc::new(TestVolumes {
+                volume: volume.clone(),
+            });
+            let (gate, entered_rx, release_tx) = Gate::new();
+            let driver: Arc<dyn DeviceDriver> = Arc::new(BlockingDevice(gate));
+            let services = CoreServices {
+                external_start: Some((
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747),
+                    Id::from_bytes([0x66; 16]),
+                )),
+                devices: DevicesRun {
+                    host: Some(host),
+                    ..DevicesRun::default()
+                },
+                ..CoreServices::default()
+            };
+            let (core, core_scratch) = crate::testing::core_with(services);
+            let session = greeted(&core, SessionGrant::OWNER);
+            let create = json!({ "commandId": CommandId::from(Id::from_bytes([0x67; 16])) });
+            call(&core, &session, "library.create", Some(create)).unwrap();
+            let added = call(
+                &core,
+                &session,
+                "devices.addFolder",
+                Some(json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x68; 16])),
+                    "path": sync_folder,
+                    "name": "Card",
+                    "purpose": "plain_copy",
+                })),
+            )
+            .unwrap();
+            let device_id: ritornel_contract::DeviceId =
+                serde_json::from_value(added["device"]["deviceId"].clone()).unwrap();
+            let device = core.synced().known_still(Id::from(device_id)).unwrap();
+            {
+                let mut state = device.state();
+                state.here = Some(Here {
+                    attachment: Attachment::Mounted(volume),
+                    driver,
+                });
+                state.looked = true;
+                state.arrivals = 1;
+            }
+            RemovableRig {
+                core,
+                session,
+                _scratches: (mount_scratch, core_scratch),
+                device_id,
+                entered: entered_rx,
+                release: release_tx,
+            }
+        }
+
+        #[test]
+        fn devices_eject_does_not_hold_stores_read_lock_across_os_eject() {
+            let rig = setup_removable_device();
+            let eject_core = Arc::clone(&rig.core);
+            let eject_session = Arc::clone(&rig.session);
+            let device_id = rig.device_id;
+            let worker = std::thread::spawn(move || {
+                let params = json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x69; 16])),
+                    "deviceId": device_id,
+                });
+                call(
+                    &eject_core,
+                    &eject_session,
+                    methods::DevicesEject::NAME,
+                    Some(params),
+                )
+            });
+
+            rig.entered
+                .recv_timeout(Duration::from_secs(60))
+                .expect("devices.eject never reached OS eject");
+            let write_guard = rig.core.stores.try_write();
+            assert!(
+                write_guard.is_ok(),
+                "Core.stores read lock must not be held while devices.eject runs OS eject"
+            );
+            drop(write_guard);
+
+            // Device claim + disk lock still serialize concurrent mutations on
+            // the same device while Core.stores is unlocked.
+            let (code, details) = call(
+                &rig.core,
+                &rig.session,
+                methods::DevicesForget::NAME,
+                Some(json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x6a; 16])),
+                    "deviceId": rig.device_id,
+                })),
+            )
+            .unwrap_err();
+            assert_eq!(code, ErrorCode::Conflict);
+            assert_eq!(details["reason"], "busy");
+
+            let _ = rig.release.send(());
+            worker.join().unwrap().unwrap();
+
+            let detail = call(
+                &rig.core,
+                &rig.session,
+                "devices.get",
+                Some(json!({ "deviceId": rig.device_id })),
+            )
+            .unwrap();
+            assert_eq!(detail["connection"]["attached"], false);
+            assert!(detail["connection"]["ejectedAtMs"].is_i64());
+        }
+
+        #[test]
+        fn devices_forget_does_not_hold_stores_read_lock_across_marker_removal() {
+            let rig = setup_removable_device();
+            let target_id = Id::from(rig.device_id);
+            let run_id = Id::from_bytes([0x6b; 16]);
+            rig.core
+                .with_library(|_, library| {
+                    library
+                        .open_sync_run(ritornel_engine::sync::OpenRun {
+                            run: run_id,
+                            command: Id::from_bytes([0x6c; 16]),
+                            job: Id::from_bytes([0x6d; 16]),
+                            target: target_id,
+                            host: rig.core.server_id(),
+                            plan_revision: 1,
+                            begin_again: true,
+                            accept_cut: false,
+                            skip_retags: false,
+                        })
+                        .unwrap();
+                    library
+                        .begin_sync_epoch(run_id, 1, Token([0x6e; 16]))
+                        .unwrap();
+                })
+                .unwrap();
+
+            let forget_core = Arc::clone(&rig.core);
+            let forget_session = Arc::clone(&rig.session);
+            let device_id = rig.device_id;
+            let worker = std::thread::spawn(move || {
+                let params = json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x6f; 16])),
+                    "deviceId": device_id,
+                });
+                call(
+                    &forget_core,
+                    &forget_session,
+                    methods::DevicesForget::NAME,
+                    Some(params),
+                )
+            });
+
+            rig.entered
+                .recv_timeout(Duration::from_secs(60))
+                .expect("devices.forget never reached marker removal");
+            let write_guard = rig.core.stores.try_write();
+            assert!(
+                write_guard.is_ok(),
+                "Core.stores read lock must not be held while devices.forget removes marker"
+            );
+            drop(write_guard);
+
+            // Tombstone already hides the forgotten device from concurrent
+            // callers while marker removal runs without Core.stores locked.
+            let (code, _) = call(
+                &rig.core,
+                &rig.session,
+                "devices.get",
+                Some(json!({ "deviceId": rig.device_id })),
+            )
+            .unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound);
+
+            let _ = rig.release.send(());
+            worker.join().unwrap().unwrap();
+            assert!(rig.core.synced().is_gone(target_id));
+        }
     }
 
     #[test]
@@ -5496,13 +6027,32 @@ mod tests {
                     "planRevision": 3,
                 }),
             ),
+            (
+                "devices.eject",
+                json!({
+                    "commandId": CommandId::from(key),
+                    "deviceId": DeviceId::from(device),
+                }),
+            ),
+            (
+                "devices.forget",
+                json!({
+                    "commandId": CommandId::from(key),
+                    "deviceId": DeviceId::from(device),
+                }),
+            ),
         ] {
             let answer = call(&core, &session, method, Some(params));
             assert_eq!(answer, no_devices, "{method}");
         }
         // One it cannot read is told so.
-        let wrong = call(&core, &session, "devices.get", Some(json!({})));
-        assert!(matches!(wrong, Err((ErrorCode::Invalid, _))), "{wrong:?}");
+        for method in ["devices.get", "devices.eject", "devices.forget"] {
+            let wrong = call(&core, &session, method, Some(json!({})));
+            assert!(
+                matches!(wrong, Err((ErrorCode::Invalid, _))),
+                "{method}: {wrong:?}"
+            );
+        }
         // A client asks the descriptor first, and it says there are none.
         let hello = call(&core, &session, "server.hello", Some(hello())).unwrap();
         assert!(
