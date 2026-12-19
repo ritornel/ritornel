@@ -4,6 +4,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A name cut where what was typed is in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,16 +33,12 @@ fn latin(character: char) -> bool {
     matches!(character, 'a'..='z' | 'À'..='ɏ' | 'Ḁ'..='ỿ')
 }
 
-/// One character with case and accents taken away; a mark on a letter of
-/// another script stays.
-fn fold(character: char) -> String {
+/// One grapheme cluster with case and accents taken away; a mark on a letter
+/// of another script stays.
+fn fold(grapheme: &str) -> String {
     let mut folded = String::new();
     let mut is_latin = false;
-    let lower: String = character
-        .to_string()
-        .nfkc()
-        .collect::<String>()
-        .to_lowercase();
+    let lower: String = grapheme.nfkc().flat_map(char::to_lowercase).collect();
     for each in lower.nfd() {
         if is_combining_mark(each) {
             if !is_latin {
@@ -63,28 +60,33 @@ struct Word {
     start: usize,
     /// The word folded.
     text: String,
-    /// For each byte of `text`, where the character it came from ends in the name.
+    /// For each byte of `text`, where the grapheme it came from ends in the name.
     ends: Vec<usize>,
 }
 
 /// The words of `text`, folded: anything that is not a letter or a digit is
-/// a space between them.
+/// a space between them. Folding runs per grapheme cluster so base letters and
+/// combining marks stay together, while word splitting still follows each
+/// folded character to match the server's catalog folding.
 fn words(text: &str) -> Vec<Word> {
     let mut found = Vec::new();
     let mut word: Option<Word> = None;
-    for (at, character) in text.char_indices() {
-        let folded = fold(character);
-        let end = at + character.len_utf8();
-        if folded.chars().any(char::is_alphanumeric) {
-            let current = word.get_or_insert_with(|| Word {
-                start: at,
-                text: String::new(),
-                ends: Vec::new(),
-            });
-            current.text.push_str(&folded);
-            current.ends.extend(std::iter::repeat_n(end, folded.len()));
-        } else if let Some(done) = word.take() {
-            found.push(done);
+    for (at, grapheme) in text.grapheme_indices(true) {
+        let end = at + grapheme.len();
+        for each in fold(grapheme).chars() {
+            if each.is_alphanumeric() {
+                let current = word.get_or_insert_with(|| Word {
+                    start: at,
+                    text: String::new(),
+                    ends: Vec::new(),
+                });
+                current.text.push(each);
+                current
+                    .ends
+                    .extend(std::iter::repeat_n(end, each.len_utf8()));
+            } else if let Some(done) = word.take() {
+                found.push(done);
+            }
         }
     }
     found.extend(word);
@@ -97,8 +99,7 @@ fn words(text: &str) -> Vec<Word> {
 pub(crate) fn cut(name: &str, typed: &str) -> Option<Cut> {
     let wanted: Vec<String> = words(typed).into_iter().map(|word| word.text).collect();
     let last_wanted = wanted.last()?;
-    let text: String = name.nfc().collect();
-    let have = words(&text);
+    let have = words(name);
     for first in 0..=have.len().saturating_sub(wanted.len()) {
         let Some(run) = have.get(first..first + wanted.len()) else {
             break;
@@ -123,9 +124,9 @@ pub(crate) fn cut(name: &str, typed: &str) -> Option<Cut> {
         let end = *last_word.ends.get(last_wanted.len().checked_sub(1)?)?;
         let start = first_word.start;
         return Some(Cut {
-            before: text.get(..start)?.to_owned(),
-            typed: text.get(start..end)?.to_owned(),
-            after: text.get(end..)?.to_owned(),
+            before: name.get(..start)?.to_owned(),
+            typed: name.get(start..end)?.to_owned(),
+            after: name.get(end..)?.to_owned(),
         });
     }
     None
@@ -194,5 +195,42 @@ mod tests {
     #[test]
     fn finds_a_year() {
         assert_eq!(read("1994", "199").as_deref(), Some("[199]4"));
+    }
+
+    #[test]
+    fn matches_nfd_and_combining_marks_without_splitting_graphemes() {
+        assert_eq!(
+            read("Caféine", "cafe\u{0301}ine").as_deref(),
+            Some("[Caféine]")
+        );
+        assert_eq!(
+            read("Cafe\u{0301}ine", "cafe").as_deref(),
+            Some("[Cafe\u{0301}]ine")
+        );
+        assert_eq!(read("K\u{0301}am", "kam").as_deref(), Some("[K\u{0301}am]"));
+        assert_eq!(
+            read("E\u{0301}\u{0308}cho", "echo").as_deref(),
+            Some("[E\u{0301}\u{0308}cho]")
+        );
+        assert_eq!(
+            read("がっこう", "か\u{3099}").as_deref(),
+            Some("[が]っこう")
+        );
+    }
+
+    #[test]
+    fn splits_words_on_joiners_variation_selectors_and_virama_like_the_server() {
+        assert_eq!(
+            read("می\u{200C}خواهم", "می خ").as_deref(),
+            Some("[می\u{200C}خ]واهم")
+        );
+        assert_eq!(read("a\u{200D}b", "a b").as_deref(), Some("[a\u{200D}b]"));
+        assert_eq!(read("a\u{200D}b", "b").as_deref(), Some("a\u{200D}[b]"));
+        assert_eq!(
+            read("1\u{FE0F}\u{20E3} Song", "1 s").as_deref(),
+            Some("[1\u{FE0F}\u{20E3} S]ong")
+        );
+        assert_eq!(read("हिन्दी", "द").as_deref(), Some("हि[न्दी]"));
+        assert_eq!(read("हिन्दी", "दी").as_deref(), Some("हि[न्दी]"));
     }
 }

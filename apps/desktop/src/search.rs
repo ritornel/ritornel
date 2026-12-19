@@ -198,7 +198,7 @@ impl SearchBox {
         let field = cx.new(|cx| Field::new("Search", cx));
         let field_focus = field.read(cx).focus_handle(cx);
         let blur = cx.on_blur(&field_focus, window, |search: &mut Self, window, cx| {
-            if search.view.open {
+            if search.view.open || !search.field.read(cx).text().is_empty() {
                 search.close(window, cx);
             } else {
                 OverlayHost::close(SEARCH_ID, false, window, cx);
@@ -899,7 +899,7 @@ impl Render for SearchBox {
         let focused = self.field.read(cx).focused(window);
         // Close on the first rendered frame after focus leaves (including in
         // inactive windows where GPUI skips `on_blur` focus-path listeners).
-        if self.view.open && !focused {
+        if (self.view.open || !self.field.read(cx).text().is_empty()) && !focused {
             self.close(window, cx);
         }
         let width = f32::from(window.viewport_size().width);
@@ -1907,5 +1907,58 @@ mod tests {
         });
         hold_first.release_and_flush(&client2, cx);
         assert_eq!(opened.borrow().as_slice(), &[second, second]);
+    }
+
+    #[gpui::test]
+    fn blur_during_ime_preedit_clears_search_without_opening_dropdown(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        struct BlurHost {
+            search: gpui::Entity<SearchBox>,
+            home: FocusHandle,
+            other: FocusHandle,
+        }
+        impl Render for BlurHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.home)
+                    .size_full()
+                    .child(self.search.clone())
+                    .child(div().id("other").track_focus(&self.other).size(px(40.)))
+            }
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let other = cx.focus_handle();
+            let link = crate::link::unlinked(cx);
+            BlurHost {
+                search: cx.new(|cx| SearchBox::new(link, home.clone(), window, cx)),
+                home,
+                other,
+            }
+        });
+        assert!(cx.refresh().is_ok());
+
+        let (search, other) = host.read_with(cx, |h, _| (h.search.clone(), h.other.clone()));
+        let field = search.read_with(cx, |s, _| s.field.clone());
+        search.update_in(cx, |search, window, cx| search.find(window, cx));
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert_eq!(field.text().as_ref(), "ni");
+        });
+        assert!(!search.read_with(cx, |s, _| s.view.open));
+
+        // Blurring SearchBox mid-preedit must clear the field and keep the dropdown closed.
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(!search.read_with(cx, |s, _| s.view.open));
+        assert!(search.read_with(cx, |s, _| s.asking.is_none()));
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "");
+        assert_eq!(
+            field.update_in(cx, |f, window, cx| f.marked_text_range(window, cx)),
+            None
+        );
     }
 }

@@ -31,6 +31,8 @@ use ritornel_contract::{
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
+use unicode_normalization::char::is_combining_mark;
+use unicode_segmentation::UnicodeSegmentation;
 
 mod filters;
 mod songs;
@@ -50,6 +52,19 @@ use crate::motion::Motion;
 use crate::net::Net;
 use crate::theme;
 use crate::words;
+
+/// Whether `key_char` text can start or extend the wall's type-to-jump prefix.
+fn accepts_typed_text(typed: &str, text: &str) -> bool {
+    if text == " " {
+        return !typed.is_empty();
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_first = first.is_alphanumeric() || (!typed.is_empty() && is_combining_mark(first));
+    valid_first && chars.all(|c| c.is_alphanumeric() || is_combining_mark(c) || c == ' ')
+}
 
 /// Transient overlay ID for the Wall A–Z letter jump panel.
 const WALL_INDEX_ID: &str = "wall-index";
@@ -1905,7 +1920,9 @@ impl Wall {
                 return true;
             }
             "backspace" if plain && !self.typed.is_empty() => {
-                self.typed.pop();
+                if let Some((at, _)) = self.typed.grapheme_indices(true).next_back() {
+                    self.typed.truncate(at);
+                }
                 if self.typed.trim().is_empty() {
                     self.clear_typed();
                 } else {
@@ -1931,13 +1948,11 @@ impl Wall {
             }
             _ => {}
         }
-        // A character of a name: letters and digits, and a space within one.
+        // Characters of a name: letters, digits, combining marks, and a space within one.
         let Some(character) = keys.key_char.as_deref().filter(|_| plain) else {
             return false;
         };
-        let starts = character.chars().next().is_some_and(char::is_alphanumeric);
-        let continues = !self.typed.is_empty() && character == " ";
-        if !(starts || continues) || character.chars().count() != 1 {
+        if !accepts_typed_text(&self.typed, character) {
             return false;
         }
         // A track carries its own credit, not the album artist the server files it under.
@@ -7861,6 +7876,50 @@ mod tests {
                 "preparing invalidation must drain covers"
             );
             assert!(w.reconnecting_name(link.read(cx)).is_none());
+        });
+    }
+
+    #[test]
+    fn wall_type_to_jump_accepts_combining_and_multichar_text() {
+        assert!(!accepts_typed_text("", " "));
+        assert!(accepts_typed_text("a", " "));
+        assert!(accepts_typed_text("", "e\u{0301}"));
+        assert!(accepts_typed_text("e", "\u{0301}"));
+        assert!(!accepts_typed_text("", "\u{0301}"));
+        assert!(accepts_typed_text("", "க்"));
+        assert!(accepts_typed_text("", "க் க"));
+        assert!(!accepts_typed_text("", "/"));
+        assert!(!accepts_typed_text("a", "\n"));
+    }
+
+    #[gpui::test]
+    fn wall_type_to_jump_handles_combining_input_and_grapheme_backspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+
+        let key_down = |key: &str, key_char: Option<&str>| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+
+        wall.update_in(cx, |wall, window, cx| {
+            assert!(wall.key(&key_down("c", Some("C")), window, cx));
+            assert!(wall.key(&key_down("e", Some("e\u{0301}")), window, cx));
+            assert_eq!(wall.typed, "Ce\u{0301}");
+            assert!(wall.key(&key_down("backspace", None), window, cx));
+            assert_eq!(wall.typed, "C");
+            assert!(wall.key(&key_down("k", Some("க்")), window, cx));
+            assert_eq!(wall.typed, "Cக்");
+            assert!(wall.key(&key_down("backspace", None), window, cx));
+            assert_eq!(wall.typed, "C");
         });
     }
 }
