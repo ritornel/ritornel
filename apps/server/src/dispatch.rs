@@ -113,6 +113,7 @@ pub(crate) use external::Slot;
 pub(crate) use external::follow_devices;
 use lists::Fanout;
 pub use lists::NoCover;
+pub use playback::LocalMediaKey;
 #[cfg(feature = "media-session")]
 pub(crate) use playback::repeat_of;
 pub(crate) use settings::StartUp;
@@ -231,6 +232,7 @@ pub(crate) struct CoreServices {
     pub(crate) bounds: Bounds,
     pub(crate) private_port: Option<u16>,
     pub(crate) audio_telemetry: Arc<crate::playback::AudioTelemetry>,
+    pub(crate) host_audio: Option<ritornel_playback::HostAudio>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) audio_pace: Option<Duration>,
     #[cfg(any(test, feature = "test-hooks"))]

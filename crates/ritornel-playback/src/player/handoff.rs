@@ -204,6 +204,7 @@ impl Player {
                 "the queue exceeds the handoff message limit",
             ));
         }
+        self.host_resume = false;
         self.pause_output(server, Some(m.entry_id.into()))?;
         snapshot.position_ms = self.position().unsigned_abs();
         snapshot.observation_id = self.open_listen().or(self.resume_listen).map(Into::into);

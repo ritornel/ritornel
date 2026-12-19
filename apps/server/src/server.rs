@@ -22,7 +22,7 @@ use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
 use crate::dispatch::Transcodes;
-use crate::dispatch::{Core, CoreServices, OpenedStores};
+use crate::dispatch::{Core, CoreServices, LocalMediaKey, OpenedStores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -384,6 +384,7 @@ impl Server {
                 bounds,
                 private_port: listen.is_private().then_some(endpoint.port()),
                 audio_telemetry,
+                host_audio: run.playback.host_audio.clone(),
                 #[cfg(any(test, feature = "test-hooks"))]
                 fail_after_ingest: run.playback.fail_after_ingest,
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -619,6 +620,33 @@ impl Server {
         kind: ritornel_engine::invent::ChurnKind,
     ) -> Result<ritornel_engine::invent::Churned, Error> {
         self.core.invent_step(kind)
+    }
+
+    /// Applies a host-side audio hold (interruption or headphone disconnect).
+    /// Sets the lock-free audio gate immediately so silence begins within one
+    /// buffer without consuming ring frames, then pauses the local player.
+    pub fn audio_hold(&self, resumable: bool) {
+        self.core.host_audio_hold(resumable);
+    }
+
+    /// Releases a host-side audio hold under the local player lock, resuming
+    /// playback only if `may_resume` is true and no controller command or
+    /// non-resumable hold intervened.
+    pub fn audio_release(&self, may_resume: bool) {
+        self.core.host_audio_release(may_resume);
+    }
+
+    /// Handles an OS media-services reset: marks the current audio output
+    /// lost, closes any open listen as `OutputLost`, tears down the dead
+    /// output, and leaves the local player paused until the next Play.
+    pub fn audio_reset(&self) {
+        self.core.host_audio_reset();
+    }
+
+    /// Executes a system media-control command directly against this server's
+    /// own player in-process, bypassing loopback sockets.
+    pub fn local_media_key(&self, key: LocalMediaKey) -> Result<(), String> {
+        self.core.local_media_key(key).map_err(|err| err.message)
     }
 
     /// Stops the server cleanly: it stops taking calls and closes its
@@ -2051,6 +2079,206 @@ mod tests {
                 background_finished.load(std::sync::atomic::Ordering::SeqCst),
                 "phase-2 background task should finish within its own fresh stop_grace window"
             );
+        });
+    }
+
+    #[test]
+    fn host_audio_gate_and_local_media_keys_work_in_process() {
+        use ritornel_contract::methods::{
+            LibraryCreate, LibraryScan, PlaybackGet, PlaybackPlay, SourcesAdd, TracksList,
+        };
+        use ritornel_contract::{
+            Event, LibraryCreateParams, ListParams, OutputProblemReason, PlaySource,
+            PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, ScanStartParams,
+            SourcesAddParams, Topic,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn write_wav(path: &std::path::Path, seconds: u32, period: u32) {
+            let rate = 16_000_u32;
+            let frames = rate * seconds;
+            let data_bytes = frames * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16_u32.to_le_bytes());
+            wav.extend_from_slice(&1_u16.to_le_bytes());
+            wav.extend_from_slice(&1_u16.to_le_bytes());
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&(rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2_u16.to_le_bytes());
+            wav.extend_from_slice(&16_u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..frames {
+                let sample = if (i / period).is_multiple_of(2) {
+                    4_000_i16
+                } else {
+                    -4_000_i16
+                };
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+            std::fs::write(path, wav).unwrap();
+        }
+
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        let music = scratch.path().join("album");
+        std::fs::create_dir(&music).unwrap();
+        write_wav(&music.join("01.wav"), 10, 16);
+        write_wav(&music.join("02.wav"), 10, 24);
+
+        let activates = Arc::new(AtomicUsize::new(0));
+        let deactivates = Arc::new(AtomicUsize::new(0));
+        let host = crate::HostAudio::new()
+            .with_activate({
+                let activates = Arc::clone(&activates);
+                move || {
+                    activates.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .with_deactivate({
+                let deactivates = Arc::clone(&deactivates);
+                move || {
+                    deactivates.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+        watched(move || async move {
+            let run = Run {
+                playback: crate::PlaybackRun {
+                    output: Some(crate::Output::Null { speed: 1 }),
+                    host_audio: Some(host),
+                    ..crate::PlaybackRun::default()
+                },
+                ..Run::default()
+            };
+            let server = Server::start_run(
+                HeldDir::take(data_dir).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                run,
+            )
+            .await
+            .unwrap();
+
+            let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
+            let mut client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let key = || ritornel_client::idempotency_key().unwrap();
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    command_id: key().into(),
+                })
+                .await
+                .unwrap();
+            let source = client
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    command_id: key().into(),
+                    name: "album".to_owned(),
+                    path: music.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap()
+                .source;
+            client.subscribe(&[Topic::Jobs]).await.unwrap();
+            let scan = client
+                .call::<LibraryScan>(&ScanStartParams {
+                    command_id: key().into(),
+                    source_id: source.source_id,
+                })
+                .await
+                .unwrap()
+                .job;
+            loop {
+                if let Some(Ok(Event::Jobs(e))) = client.next_event().await
+                    && e.job.job_id == scan.job_id
+                    && e.job.state.ended()
+                {
+                    break;
+                }
+            }
+
+            let tracks = client
+                .call::<TracksList>(&ListParams {
+                    limit: Some(10),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            let ids: Vec<_> = tracks.items.iter().map(|t| t.track_id).collect();
+            assert_eq!(ids.len(), 2);
+
+            client
+                .call::<PlaybackPlay>(&PlaybackPlayParams {
+                    player_id: None,
+                    command_id: key().into(),
+                    source: PlaySource::Tracks { track_ids: ids },
+                    start: Some(0),
+                    context: None,
+                    shuffle: None,
+                })
+                .await
+                .unwrap();
+            let get = async |client: &ritornel_client::Client| -> ritornel_contract::PlaybackState {
+                client
+                    .call::<PlaybackGet>(&PlaybackGetParams { player_id: None })
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(get(&client).await.status, PlaybackStatus::Playing);
+            let first_entry = get(&client).await.entry_id.unwrap();
+
+            // Interruption holds and pauses; in-process Pause clears resume intent.
+            server.audio_hold(true);
+            assert_eq!(get(&client).await.status, PlaybackStatus::Paused);
+            server.local_media_key(LocalMediaKey::Pause).unwrap();
+            server.audio_release(true);
+            assert_eq!(get(&client).await.status, PlaybackStatus::Paused);
+
+            // In-process Play, Next, Seek, Toggle all work without a socket.
+            server.local_media_key(LocalMediaKey::Play).unwrap();
+            assert_eq!(get(&client).await.status, PlaybackStatus::Playing);
+            server.local_media_key(LocalMediaKey::Next).unwrap();
+            assert_ne!(get(&client).await.entry_id, Some(first_entry));
+            server.local_media_key(LocalMediaKey::Seek(1_000)).unwrap();
+            server.local_media_key(LocalMediaKey::Toggle).unwrap();
+            assert_eq!(get(&client).await.status, PlaybackStatus::Paused);
+
+            // Media-services reset tears down output and leaves player paused with Lost.
+            server.audio_reset();
+            let state = get(&client).await;
+            assert_eq!(state.status, PlaybackStatus::Paused);
+            assert_eq!(
+                state.output.problem.as_ref().and_then(|p| p.reason),
+                Some(OutputProblemReason::Lost)
+            );
+            assert!(deactivates.load(Ordering::SeqCst) >= 1);
+
+            // Next Play reopens fresh output.
+            server.local_media_key(LocalMediaKey::Play).unwrap();
+            assert_eq!(get(&client).await.status, PlaybackStatus::Playing);
+            assert!(activates.load(Ordering::SeqCst) >= 2);
+
+            drop(client);
+            server.stop().await.unwrap();
         });
     }
 }

@@ -15,10 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use ritornel_contract::OutputProblemReason;
 use rtrb::{Consumer, Producer};
 
 use crate::arriving::Starving;
-use crate::renderer::{End, Event, Played};
+use crate::renderer::{End, Event, Played, RenderError};
 
 /// How long a fade in or out lasts.
 const RAMP_MS: u32 = 20;
@@ -164,9 +165,153 @@ pub(crate) fn now() -> u64 {
     u64::try_from(origin.elapsed().as_nanos()).unwrap_or(NOT_YET - 1)
 }
 
+/// Host-side audio session gate and lifecycle hooks passed from an embedded
+/// host (such as iOS) through the playback run to the audio output.
+///
+/// While held, the output callback writes silence without consuming frames
+/// from the ring buffer so nothing is counted as heard, and new starts
+/// (`load`, `load_arriving`, `check_unchanged`) fail with
+/// [`OutputProblemReason::TakenOver`].
+#[derive(Clone, Default)]
+pub struct HostAudio(Arc<HostAudioInner>);
+
+type ActivateFn = dyn Fn() -> Result<(), String> + Send + Sync;
+type DeactivateFn = dyn Fn() + Send + Sync;
+
+#[derive(Default)]
+struct HostAudioInner {
+    held: AtomicBool,
+    hard_cut: AtomicBool,
+    lost: AtomicBool,
+    held_paused: AtomicBool,
+    activate: Option<Arc<ActivateFn>>,
+    deactivate: Option<Arc<DeactivateFn>>,
+}
+
+impl std::fmt::Debug for HostAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAudio")
+            .field("held", &self.is_held())
+            .field("lost", &self.is_lost())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostAudio {
+    /// Creates an unheld host audio gate with no hooks.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs a hook called before opening or resuming the output. Returning
+    /// `Err` refuses the start with [`OutputProblemReason::TakenOver`].
+    pub fn with_activate(
+        self,
+        activate: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(HostAudioInner {
+            held: AtomicBool::new(self.is_held()),
+            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
+            lost: AtomicBool::new(self.is_lost()),
+            held_paused: AtomicBool::new(self.0.held_paused.load(Ordering::SeqCst)),
+            activate: Some(Arc::new(activate)),
+            deactivate: self.0.deactivate.clone(),
+        }))
+    }
+
+    /// Installs a hook called after the backend closes an open output.
+    pub fn with_deactivate(self, deactivate: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(HostAudioInner {
+            held: AtomicBool::new(self.is_held()),
+            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
+            lost: AtomicBool::new(self.is_lost()),
+            held_paused: AtomicBool::new(self.0.held_paused.load(Ordering::SeqCst)),
+            activate: self.0.activate.clone(),
+            deactivate: Some(Arc::new(deactivate)),
+        }))
+    }
+
+    /// Engages the hold immediately. Lock-free and safe to call from any thread.
+    pub fn hold(&self) {
+        self.0.held.store(true, Ordering::SeqCst);
+        self.0.hard_cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears the hold.
+    pub fn release(&self) {
+        self.0.held_paused.store(false, Ordering::SeqCst);
+        self.0.held.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the host currently holds audio output.
+    pub fn is_held(&self) -> bool {
+        self.0.held.load(Ordering::SeqCst)
+    }
+
+    /// Marks the active audio output as lost (for example on iOS media
+    /// services reset) so it is torn down and reopened on the next start.
+    pub fn mark_lost(&self) {
+        self.0.lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the host has marked the active output as lost.
+    pub fn is_lost(&self) -> bool {
+        self.0.lost.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_lost(&self) {
+        self.0.lost.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_held_paused(&self) {
+        self.0.held_paused.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_held_paused(&self) -> bool {
+        self.0.held_paused.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_hard_cut(&self) -> bool {
+        self.0.hard_cut.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn check_allowed(&self) -> Result<(), RenderError> {
+        if self.is_held() {
+            return Err(RenderError::output(
+                OutputProblemReason::TakenOver,
+                None,
+                "audio output is held by the system",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&self) -> Result<(), RenderError> {
+        self.check_allowed()?;
+        if let Some(activate) = &self.0.activate {
+            activate().map_err(|detail| {
+                RenderError::output(OutputProblemReason::TakenOver, None, detail)
+            })?;
+            if let Err(error) = self.check_allowed() {
+                self.deactivate();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deactivate(&self) {
+        if let Some(deactivate) = &self.0.deactivate {
+            deactivate();
+        }
+    }
+}
+
 /// What the callback shows the control side besides its events.
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
+    /// Host audio hold and lost flags shared with the callback.
+    pub(crate) host: HostAudio,
     /// Odd while the callback publishes progress and glitch counters.
     written: AtomicU64,
     /// The span the callback is playing; 0 for none.
@@ -206,6 +351,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn with_host(host: HostAudio) -> Self {
+        Self {
+            host,
+            ..Self::default()
+        }
+    }
+
     fn publish(
         &self,
         span: u64,
@@ -586,7 +738,39 @@ impl Callback {
             out.fill(0.0);
             return 0;
         }
+        if self.shared.host.is_held() {
+            let now = (self.clock)();
+            let _ = self.shared.host.take_hard_cut();
+            let mut was_playing = self.target > 0.0 || self.gain > 0.0;
+            self.outgoing = 0;
+            self.target = 0.0;
+            self.gain = 0.0;
+            self.take_messages(now);
+            self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
+            let requested = out.len() / self.channels;
+            self.shared
+                .asked_until
+                .store(self.time_of(now, requested), Ordering::Relaxed);
+            was_playing |= self.target > 0.0 || self.gain > 0.0;
+            self.target = 0.0;
+            self.gain = 0.0;
+            self.check_gap = false;
+            self.seamless = None;
+            if was_playing {
+                self.shared.host.note_held_paused();
+            }
+            out.fill(0.0);
+            self.shared
+                .publish(self.span, self.consumed, self.last, (0, now), None);
+            return 0;
+        }
         let now = (self.clock)();
+        if self.shared.host.take_hard_cut() {
+            self.outgoing = 0;
+            self.gain = 0.0;
+            self.check_gap = false;
+            self.seamless = None;
+        }
         self.take_messages(now);
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
         let requested = out.len() / self.channels;

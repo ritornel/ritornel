@@ -33,8 +33,8 @@ mod timekeeping;
 
 pub use arriving::Arriving;
 pub use audio::{
-    AudioDiagnostic, AudioRenderer, CallbackGlitches, LocalAudioBackend, Output, Readied,
-    VolumeCurve, ready,
+    AudioDiagnostic, AudioRenderer, CallbackGlitches, HostAudio, LocalAudioBackend, Output,
+    Readied, VolumeCurve, ready,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use audio::{OutputOpener, StepDriver};
