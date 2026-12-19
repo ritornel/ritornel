@@ -79,6 +79,11 @@ pub(crate) const HUB_DEVICE_WAIT: Duration = Duration::from_secs(90);
 /// zones and rebuild derived date indexes (`history.setTimeZones`).
 pub(crate) const HUB_REBUILD_WAIT: Duration = Duration::from_secs(120);
 
+/// How long a pre-listen startup phase must run before `preparing.json` is
+/// written, matching the desktop app's 250 ms `preparing.json` poll so brief
+/// steps are skipped.
+pub const PREPARING_DELAY: Duration = Duration::from_millis(250);
+
 /// The bounds one server runs with. [`Default`] is what a server uses. A
 /// test makes them small, so that it reaches one without opening a hundred
 /// connections or waiting ten seconds.
@@ -96,6 +101,8 @@ pub struct Bounds {
     pub ticket_life: Duration,
     /// See [`HUB_CALL_WAIT`].
     pub hub_call_wait: Duration,
+    /// See [`PREPARING_DELAY`].
+    pub preparing_delay: Duration,
 }
 
 impl Default for Bounds {
@@ -107,6 +114,7 @@ impl Default for Bounds {
             stop_grace: STOP_GRACE,
             ticket_life: TICKET_LIFE,
             hub_call_wait: HUB_CALL_WAIT,
+            preparing_delay: PREPARING_DELAY,
         }
     }
 }

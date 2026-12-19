@@ -332,7 +332,7 @@ impl Link {
                 let dir = dir.clone();
                 let step = cx
                     .background_executor()
-                    .spawn(async move { local::preparing(&dir) })
+                    .spawn(async move { local::preparing(&dir).map(|status| status.step) })
                     .await;
                 let changed = link.update(cx, |link, cx| {
                     if link.preparing == step {

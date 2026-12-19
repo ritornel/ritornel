@@ -29,7 +29,7 @@ use std::time::Duration;
 
 /// How a program reads an environment variable.
 pub use ritornel_contract::local::Env;
-use ritornel_contract::local::{self, Preparing, PreparingJson, ServerJson};
+use ritornel_contract::local::{self, PreparingJson, PreparingStatus, ServerJson};
 use ritornel_contract::{ContractRange, Id, PublicDescriptor, SocketTicket};
 use tokio::net::TcpStream;
 
@@ -120,13 +120,13 @@ pub fn probe(data_dir: &Path) -> Result<Lock, Error> {
 /// holds the lock. `None` with no server, with one that has nothing to
 /// prepare or is done, and with a file that cannot be read. It contacts
 /// nothing.
-pub fn preparing(data_dir: &Path) -> Option<Preparing> {
+pub fn preparing(data_dir: &Path) -> Option<PreparingStatus> {
     let Ok(Lock::Held { pid: Some(holder) }) = probe(data_dir) else {
         return None;
     };
     let text = read(&data_dir.join(local::PREPARING_JSON)).ok()??;
     let said: PreparingJson = serde_json::from_str(&text).ok()?;
-    (said.pid == holder).then_some(said.step)
+    (said.pid == holder).then(|| said.status())
 }
 
 fn read(path: &Path) -> Result<Option<String>, Error> {
@@ -468,6 +468,8 @@ mod tests {
 
     #[test]
     fn what_a_server_is_preparing_is_believed_only_from_the_one_alive() {
+        use ritornel_contract::local::{Preparing, PreparingPhase};
+
         let scratch = Scratch::new("preparing");
         let path = scratch.0.join(local::PREPARING_JSON);
         std::fs::write(&path, r#"{"pid":4312,"step":"migration"}"#).unwrap();
@@ -475,7 +477,29 @@ mod tests {
         assert_eq!(preparing(&scratch.0), None);
 
         let held = hold(&scratch.0, "4312\n");
-        assert_eq!(preparing(&scratch.0), Some(Preparing::Migration));
+        assert_eq!(
+            preparing(&scratch.0),
+            Some(PreparingStatus {
+                step: Preparing::Migration,
+                phase: PreparingPhase::Migration,
+                done: None,
+                total: None,
+            })
+        );
+        std::fs::write(
+            &path,
+            r#"{"pid":4312,"step":"migration","phase":"catalog","done":500,"total":12000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            preparing(&scratch.0),
+            Some(PreparingStatus {
+                step: Preparing::Migration,
+                phase: PreparingPhase::Catalog,
+                done: Some(500),
+                total: Some(12_000),
+            })
+        );
         std::fs::write(&path, r#"{"pid":4313,"step":"migration"}"#).unwrap();
         assert_eq!(preparing(&scratch.0), None, "another server's");
         std::fs::write(&path, "not json").unwrap();

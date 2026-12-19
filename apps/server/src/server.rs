@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-hooks"))]
 use ritornel_contract::PermissionSet;
-use ritornel_contract::local::Preparing;
+use ritornel_contract::local::PreparingPhase;
 use ritornel_contract::{Id, TokenRole};
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 #[cfg(feature = "transcode")]
@@ -145,12 +145,12 @@ impl Server {
         let tickets = Tickets::new(Arc::clone(&entropy), bounds.ticket_life);
         // What takes more than a moment before the server listens is said
         // in `preparing.json`, until `server.json` replaces it.
-        let steps = Steps::new(&dir.preparing_json());
+        let steps = Steps::with_delay(&dir.preparing_json(), bounds.preparing_delay);
         // Nothing is migrated without a copy of it.
         let started_ms = clock.now_ms();
         let before =
             crate::backup::before_migrating(dir, run.backup_dir.as_deref(), started_ms, &|step| {
-                steps.say(step)
+                steps.begin(PreparingPhase::from(step));
             })?;
         let store = ServerStore::open(&dir.server_db(), clock.clone(), entropy.clone())?;
         info!(
@@ -196,6 +196,7 @@ impl Server {
         }
 
         let (identity, library) = library::open(dir, &store, identity, &clock, &entropy)?;
+        steps.end_phase();
         store.prune_receipts()?;
         crate::dispatch::record_backup(
             &store,
@@ -258,7 +259,7 @@ impl Server {
             // server does not start on either unfinished: what it would
             // serve is derived under another build's rules, while what it
             // derived from then on would be under this one's.
-            catalog_catch_up(library).inspect_err(|failed| {
+            catalog_catch_up(library, &steps).inspect_err(|failed| {
                 error!(
                     error = %failed,
                     "the derived catalog projections could not catch up at startup: \
@@ -277,7 +278,12 @@ impl Server {
             })?;
             // Nothing served today stands on it, and what is not read yet
             // is said, so the server starts without it.
-            match library.read_replay_gain() {
+            let gain = library.read_replay_gain_with_progress(
+                || steps.begin(PreparingPhase::Gain),
+                |done, total| steps.set_progress(done, total),
+            );
+            steps.end_phase();
+            match gain {
                 Ok(0) => {}
                 Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
                 Err(failed) => warn!(
@@ -775,7 +781,7 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
     {
         return Ok(());
     }
-    steps.say(Preparing::History);
+    let _phase = steps.enter(PreparingPhase::History);
     let request = ritornel_engine::WriteRequest {
         method: "history.rebuild",
         command: None,
@@ -783,9 +789,12 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
     };
     library
         .history()
-        .rebuild_history(request, false, |rebuilt| {
-            format!("{} plays, {} changed", rebuilt.after, rebuilt.changed)
-        })
+        .rebuild_history_with_progress(
+            request,
+            false,
+            |done, total| steps.set_progress(done, total),
+            |rebuilt| format!("{} plays, {} changed", rebuilt.after, rebuilt.changed),
+        )
         .map_err(Error::Library)
         .map(|done| info!(%done, "history is derived again under the play rule in force"))
 }
@@ -793,9 +802,13 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
 /// Catches up any unprojected catalog writes (`projected_catalog_revision <
 /// catalog_revision`) before the server starts serving reads, without the
 /// interactive 30-second RPC deadline.
-fn catalog_catch_up(library: &ritornel_engine::LibraryStore) -> Result<(), Error> {
+fn catalog_catch_up(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Result<(), Error> {
+    let _phase = steps.end_on_drop();
     let wait = library
-        .catch_up_catalog_unbounded()
+        .catch_up_catalog_unbounded_with(
+            || steps.begin(PreparingPhase::Catalog),
+            Some(steps.progress_sink()),
+        )
         .map_err(Error::Library)?;
     if !wait.projected {
         return Err(Error::Library(ritornel_engine::Error::Io(
@@ -930,7 +943,11 @@ mod tests {
         );
         let library =
             ritornel_engine::LibraryStore::open(&path, identity.server_id, clock, entropy).unwrap();
-        catalog_catch_up(&library).unwrap();
+        let steps = Steps::with_delay(
+            &scratch.path().join("preparing.json"),
+            Duration::from_secs(60),
+        );
+        catalog_catch_up(&library, &steps).unwrap();
         library.close().unwrap();
         let (caught_up, projected, tracks) = state();
         assert_eq!((caught_up, projected), (catalog, catalog));

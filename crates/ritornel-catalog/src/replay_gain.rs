@@ -125,6 +125,30 @@ impl Catalog {
     /// is read too. It returns how many it read. Each write is whole, and
     /// the next call takes up what a stop left.
     pub fn read_replay_gain(&self) -> Result<u64, Error> {
+        self.read_replay_gain_with_progress(|| {}, |_, _| {})
+    }
+
+    /// As [`read_replay_gain`](Self::read_replay_gain), invoking `on_begin`
+    /// only when work is pending and calling `on_progress(done, total)`
+    /// initially and after each committed batch.
+    pub fn read_replay_gain_with_progress(
+        &self,
+        on_begin: impl FnOnce(),
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<u64, Error> {
+        let total: u64 = self.read(|connection| {
+            let count: i64 = connection.query_row(
+                &format!("SELECT count(DISTINCT sr.id) {NOT_READ}"),
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(u64::try_from(count).unwrap_or(0))
+        })?;
+        if total == 0 {
+            return Ok(0);
+        }
+        on_begin();
+        on_progress(0, total);
         let mut read = 0;
         loop {
             let revisions: Vec<i64> = self.read(|connection| {
@@ -136,7 +160,7 @@ impl Catalog {
             if revisions.is_empty() {
                 return Ok(read);
             }
-            read += revisions.len() as u64;
+            let batch_len = revisions.len() as u64;
             let request = WriteRequest {
                 method: METHOD,
                 command: None,
@@ -162,6 +186,8 @@ impl Catalog {
                 }
                 Ok(String::new())
             })?;
+            read += batch_len;
+            on_progress(read.min(total), total);
         }
     }
 

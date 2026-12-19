@@ -55,9 +55,10 @@ pub const SERVER_JSON: &str = "server.json";
 
 /// The file in the data directory that says what a server is doing before
 /// it listens, while that takes more than a moment: copying the databases,
-/// migrating them, or deriving history again. It holds a [`PreparingJson`],
-/// and is there only for the steps that run, and gone once `server.json` is
-/// written.
+/// migrating them, catching up the catalog, deriving history again, or
+/// reading ReplayGain levels. It holds a [`PreparingJson`], and is there
+/// only for steps that outlast a readiness poll, retired when idle and
+/// removed once `server.json` is written.
 ///
 /// As with `server.json`, a client believes it only while [`SERVER_LOCK`]
 /// is held and names the same pid: a server that was killed while
@@ -147,15 +148,62 @@ impl ServerJson {
     }
 }
 
-/// What `preparing.json` holds: the server's process, and what it is doing.
+/// What `preparing.json` holds: the server's process, coarse step for older
+/// readers, and optional finer phase and measured counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PreparingJson {
     /// The server's process.
     pub pid: u32,
-    /// What it is doing now.
+    /// Coarse step kept for older local readers (`backup`, `migration`, `history`).
     pub step: Preparing,
+    /// Finer phase within `step` (for example `catalog` or `gain`). Absent in
+    /// files written by older servers and ignored by older readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PreparingPhase>,
+    /// Measured items completed in the current phase, when countable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<u64>,
+    /// Measured total items in the current phase, when countable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+impl PreparingJson {
+    /// Builds a `preparing.json` payload for `phase` and optional measured
+    /// `(done, total)` progress, filling `step` for older local readers.
+    pub fn new(pid: u32, phase: PreparingPhase, progress: Option<(u64, u64)>) -> Self {
+        let (done, total) = match progress {
+            Some((done, total)) if total > 0 => (Some(done.min(total)), Some(total)),
+            _ => (None, None),
+        };
+        Self {
+            pid,
+            step: phase.coarse_step(),
+            phase: Some(phase),
+            done,
+            total,
+        }
+    }
+
+    /// Converts the file payload into a validated [`PreparingStatus`].
+    pub fn status(&self) -> PreparingStatus {
+        let phase = match &self.phase {
+            Some(phase) => phase.clone(),
+            None => PreparingPhase::from(self.step),
+        };
+        let (done, total) = match (self.done, self.total) {
+            (Some(done), Some(total)) if total > 0 && done <= total => (Some(done), Some(total)),
+            _ => (None, None),
+        };
+        PreparingStatus {
+            step: self.step,
+            phase,
+            done,
+            total,
+        }
+    }
 }
 
 /// What a server is doing before it listens, in the order it does them.
@@ -169,6 +217,115 @@ pub enum Preparing {
     Migration,
     /// Deriving history again under this program's play rule.
     History,
+}
+
+/// The specific pre-listen phase a server is running.
+///
+/// Unknown phase names written by a newer server deserialize as
+/// [`PreparingPhase::Unrecognized`] so older local readers still accept the
+/// file and can fall back to [`PreparingJson::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
+pub enum PreparingPhase {
+    /// Copying the databases before migrating them.
+    #[cfg_attr(test, schemars(rename = "backup"))]
+    Backup,
+    /// Migrating a database to this build's schema.
+    #[cfg_attr(test, schemars(rename = "migration"))]
+    Migration,
+    /// Catching up or rebuilding derived catalog projections.
+    #[cfg_attr(test, schemars(rename = "catalog"))]
+    Catalog,
+    /// Deriving listening history again under this build's play rule.
+    #[cfg_attr(test, schemars(rename = "history"))]
+    History,
+    /// Reading ReplayGain tags from previously scanned files.
+    #[cfg_attr(test, schemars(rename = "gain"))]
+    Gain,
+    /// A phase name written by a newer server.
+    #[cfg_attr(test, schemars(skip))]
+    Unrecognized(String),
+}
+
+impl PreparingPhase {
+    /// The coarse [`Preparing`] step that older local readers understand.
+    pub const fn coarse_step(&self) -> Preparing {
+        match self {
+            Self::Backup => Preparing::Backup,
+            Self::Migration | Self::Catalog | Self::Gain | Self::Unrecognized(_) => {
+                Preparing::Migration
+            }
+            Self::History => Preparing::History,
+        }
+    }
+
+    /// The phase name as written in `preparing.json`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Backup => "backup",
+            Self::Migration => "migration",
+            Self::Catalog => "catalog",
+            Self::History => "history",
+            Self::Gain => "gain",
+            Self::Unrecognized(word) => word,
+        }
+    }
+}
+
+impl From<Preparing> for PreparingPhase {
+    fn from(step: Preparing) -> Self {
+        match step {
+            Preparing::Backup => Self::Backup,
+            Preparing::Migration => Self::Migration,
+            Preparing::History => Self::History,
+        }
+    }
+}
+
+impl Serialize for PreparingPhase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PreparingPhase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let word = String::deserialize(deserializer)?;
+        Ok(match word.as_str() {
+            "backup" => Self::Backup,
+            "migration" => Self::Migration,
+            "catalog" => Self::Catalog,
+            "history" => Self::History,
+            "gain" => Self::Gain,
+            _ => Self::Unrecognized(word),
+        })
+    }
+}
+
+/// Validated readiness status read from a live server's `preparing.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparingStatus {
+    /// Coarse step (`backup`, `migration`, `history`).
+    pub step: Preparing,
+    /// Specific phase reported by the server, or derived from `step` on older
+    /// servers.
+    pub phase: PreparingPhase,
+    /// Measured items finished in the current phase, when valid and countable.
+    pub done: Option<u64>,
+    /// Measured total items in the current phase, when valid and countable.
+    pub total: Option<u64>,
+}
+
+impl PreparingStatus {
+    /// Measured `(done, total)` progress for this phase, when both are present
+    /// and valid (`total > 0` and `done <= total`).
+    pub const fn progress(&self) -> Option<(u64, u64)> {
+        match (self.done, self.total) {
+            (Some(done), Some(total)) if total > 0 && done <= total => Some((done, total)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -294,15 +451,69 @@ pub(crate) mod tests {
 
     #[test]
     fn preparing_json_names_the_process_and_the_step() {
-        let contents = PreparingJson {
-            pid: 4312,
-            step: Preparing::Migration,
-        };
-        let wire = json!({ "pid": 4312, "step": "migration" });
-        assert_eq!(serde_json::to_value(&contents).unwrap(), wire);
+        let legacy_wire = json!({ "pid": 4312, "step": "migration" });
+        let legacy: PreparingJson = serde_json::from_value(legacy_wire).unwrap();
+        assert_eq!(
+            legacy.status(),
+            PreparingStatus {
+                step: Preparing::Migration,
+                phase: PreparingPhase::Migration,
+                done: None,
+                total: None,
+            }
+        );
+
+        let catalog = PreparingJson::new(4312, PreparingPhase::Catalog, Some((6_000, 12_000)));
+        let wire = json!({
+            "pid": 4312,
+            "step": "migration",
+            "phase": "catalog",
+            "done": 6000,
+            "total": 12000,
+        });
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), wire);
         assert_eq!(
             serde_json::from_value::<PreparingJson>(wire).unwrap(),
-            contents
+            catalog
+        );
+
+        // Older readers that only know `pid` and `step` keep decoding every phase.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderReader {
+            pid: u32,
+            step: Preparing,
+        }
+        for (phase, expected_step) in [
+            (PreparingPhase::Backup, Preparing::Backup),
+            (PreparingPhase::Migration, Preparing::Migration),
+            (PreparingPhase::Catalog, Preparing::Migration),
+            (PreparingPhase::History, Preparing::History),
+            (PreparingPhase::Gain, Preparing::Migration),
+        ] {
+            let payload = PreparingJson::new(4312, phase, Some((5, 10)));
+            let raw = serde_json::to_string(&payload).unwrap();
+            let old: OlderReader = serde_json::from_str(&raw).unwrap();
+            assert_eq!((old.pid, old.step), (4312, expected_step));
+        }
+
+        // Unknown future phases stay readable and out-of-range counts are ignored.
+        let future: PreparingJson = serde_json::from_value(json!({
+            "pid": 4312,
+            "step": "migration",
+            "phase": "future_work",
+            "done": 15,
+            "total": 10,
+        }))
+        .unwrap();
+        assert_eq!(
+            future.status(),
+            PreparingStatus {
+                step: Preparing::Migration,
+                phase: PreparingPhase::Unrecognized("future_work".into()),
+                done: None,
+                total: None,
+            }
         );
     }
 }

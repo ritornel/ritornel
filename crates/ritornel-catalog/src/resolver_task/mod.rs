@@ -232,6 +232,8 @@ impl Catalog {
     fn catch_up_catalog_with_timeout(
         &self,
         timeout: Option<std::time::Duration>,
+        on_begin: impl FnOnce(),
+        progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
     ) -> Result<ProjectionWait, Error> {
         let wm = self.read(watermarks)?;
         let stale = self.needs_resolving()?;
@@ -242,23 +244,40 @@ impl Catalog {
                 resolved: Resolved::default(),
             });
         }
+        on_begin();
         self.resolver
-            .request_and_wait(wm.catalog_rev, stale, timeout)
+            .request_and_wait(wm.catalog_rev, stale, timeout, progress)
     }
 
     pub fn catch_up_catalog(&self) -> Result<ProjectionWait, Error> {
-        self.catch_up_catalog_with_timeout(Some(INTERACTIVE_WAIT_TIMEOUT))
+        self.catch_up_catalog_with_timeout(Some(INTERACTIVE_WAIT_TIMEOUT), || {}, None)
     }
 
     /// Catches up any pending catalog projection without the interactive RPC
     /// deadline, for server startup and migration catch-up.
     pub fn catch_up_catalog_unbounded(&self) -> Result<ProjectionWait, Error> {
-        self.catch_up_catalog_with_timeout(None)
+        self.catch_up_catalog_with_timeout(None, || {}, None)
+    }
+
+    /// As [`catch_up_catalog_unbounded`](Self::catch_up_catalog_unbounded),
+    /// invoking `on_begin` only when catalog work is actually pending and
+    /// forwarding lock-free `(done, total)` track counts to `progress`.
+    pub fn catch_up_catalog_unbounded_with(
+        &self,
+        on_begin: impl FnOnce(),
+        progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<ProjectionWait, Error> {
+        self.catch_up_catalog_with_timeout(None, on_begin, progress)
     }
 
     pub(crate) fn wait_for_projection(&self, target_catalog_rev: i64) -> ProjectionWait {
         self.resolver
-            .request_and_wait(target_catalog_rev, false, Some(INTERACTIVE_WAIT_TIMEOUT))
+            .request_and_wait(
+                target_catalog_rev,
+                false,
+                Some(INTERACTIVE_WAIT_TIMEOUT),
+                None,
+            )
             .unwrap_or_default()
     }
 }
@@ -295,7 +314,7 @@ impl Catalog {
             expected,
             new_entities,
             None,
-            move |projection, allocated| staged.plan.project(projection, allocated),
+            move |projection, allocated| staged.plan.project(projection, allocated, None),
         )?;
         let done: Resolved = serde_json::from_str(&commit.written.result_json)?;
         Ok((commit.written, done))

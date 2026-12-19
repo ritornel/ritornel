@@ -613,6 +613,7 @@ impl Plan {
         self,
         projection: &CatalogProjection<'_>,
         allocated: &[AllocatedEntity],
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<(CommittedPatch, CatalogDurableDelta), Error> {
         let (conn, rev) = (projection, projection.rev());
         let mut done = Resolved::default();
@@ -897,11 +898,24 @@ impl Plan {
         let mut appearance_rows = Vec::with_capacity(res.appearances.len());
         let mut release_of_app = HashMap::new();
         let mut search_updates = Vec::new();
-        for ((o, &dirty), search) in res
+        let appearance_writes = self
+            .appearances
+            .iter()
+            .zip(&self.search)
+            .any(|(&dirty, search)| dirty || search.is_some());
+        let appearance_total = res.appearances.len() as u64;
+        if appearance_writes
+            && appearance_total > 0
+            && let Some(report) = progress
+        {
+            report(0, appearance_total);
+        }
+        for (idx, ((o, &dirty), search)) in res
             .appearances
             .iter()
             .zip(&self.appearances)
             .zip(&self.search)
+            .enumerate()
         {
             let rel_id = release(o.release)?;
             let fallback_rec = recording(o.recording)?;
@@ -957,6 +971,12 @@ impl Plan {
             }
             release_of_app.insert(row, rel_id);
             appearance_rows.push(row);
+            if appearance_writes
+                && ((idx + 1) & 127 == 0 || idx + 1 == res.appearances.len())
+                && let Some(report) = progress
+            {
+                report((idx + 1) as u64, appearance_total);
+            }
         }
         for row in &self.unsearchable {
             conn.prepare_cached("DELETE FROM search_text WHERE rowid = ?1")?
@@ -1262,7 +1282,8 @@ impl Plan {
             dirty_track_tiles: &dirty_track_tiles,
             dirty_tiles: &dirty_tiles,
         };
-        super::list_columns::project(conn, rev, res, &projected_rows, &after_live)?;
+        let list_progress = (!appearance_writes).then_some(progress).flatten();
+        super::list_columns::project(conn, rev, res, &projected_rows, &after_live, list_progress)?;
 
         let mut origin_memory_inserts = Vec::new();
         for &(kind, entity) in &created_entities {

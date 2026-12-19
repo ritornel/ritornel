@@ -93,6 +93,23 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(message) => f.write_str(message),
+            Self::Client(
+                error @ ritornel_client::Error::NotRunning {
+                    data_dir,
+                    why: ritornel_client::NotRunning::Starting,
+                },
+            ) => {
+                if let Some(status) = ritornel_client::local::preparing(data_dir) {
+                    write!(
+                        f,
+                        "no server is running on {} ({})",
+                        data_dir.display(),
+                        preparing_summary(&status)
+                    )
+                } else {
+                    write!(f, "{error}")
+                }
+            }
             Self::Client(error) => write!(f, "{error}"),
             Self::TimedOut => f.write_str("the server did not answer in time"),
             Self::Runtime(error) => write!(f, "cannot start: {error}"),
@@ -127,6 +144,26 @@ impl fmt::Display for Error {
 impl From<ritornel_client::Error> for Error {
     fn from(error: ritornel_client::Error) -> Self {
         Self::Client(error)
+    }
+}
+
+fn preparing_summary(status: &ritornel_client::contract::local::PreparingStatus) -> String {
+    use ritornel_client::contract::local::{Preparing, PreparingPhase};
+    let (what, unit) = match &status.phase {
+        PreparingPhase::Backup => ("backing up the library", None),
+        PreparingPhase::Migration => ("updating the library", None),
+        PreparingPhase::Catalog => ("rebuilding the catalog", Some("tracks")),
+        PreparingPhase::History => ("updating listening history", Some("plays")),
+        PreparingPhase::Gain => ("reading volume levels", Some("tracks")),
+        PreparingPhase::Unrecognized(_) => match status.step {
+            Preparing::Backup => ("backing up the library", None),
+            Preparing::Migration => ("updating the library", None),
+            Preparing::History => ("updating listening history", None),
+        },
+    };
+    match (status.progress(), unit) {
+        (Some((done, total)), Some(unit)) => format!("{what}: {done} of {total} {unit}"),
+        _ => what.to_owned(),
     }
 }
 
@@ -1931,5 +1968,71 @@ mod tests {
         assert_eq!((code, out.as_str()), (EXIT_NO_SERVER, ""));
         assert!(!err.contains('\u{202e}'), "{err}");
         assert!(err.contains("unavailable\\u{202e}INVENTED"), "{err}");
+    }
+
+    #[test]
+    fn preparing_summary_names_each_phase_and_count() {
+        use ritornel_client::contract::local::{Preparing, PreparingPhase, PreparingStatus};
+
+        let status = |step, phase, done, total| PreparingStatus {
+            step,
+            phase,
+            done,
+            total,
+        };
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::Backup,
+                PreparingPhase::Backup,
+                None,
+                None
+            )),
+            "backing up the library"
+        );
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::Migration,
+                PreparingPhase::Migration,
+                None,
+                None
+            )),
+            "updating the library"
+        );
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::History,
+                PreparingPhase::Unrecognized("future".into()),
+                Some(10),
+                Some(20)
+            )),
+            "updating listening history"
+        );
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::Migration,
+                PreparingPhase::Catalog,
+                Some(420),
+                Some(1200)
+            )),
+            "rebuilding the catalog: 420 of 1200 tracks"
+        );
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::History,
+                PreparingPhase::History,
+                Some(500),
+                Some(9500)
+            )),
+            "updating listening history: 500 of 9500 plays"
+        );
+        assert_eq!(
+            preparing_summary(&status(
+                Preparing::Migration,
+                PreparingPhase::Gain,
+                Some(200),
+                Some(1400)
+            )),
+            "reading volume levels: 200 of 1400 tracks"
+        );
     }
 }

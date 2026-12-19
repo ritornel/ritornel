@@ -61,6 +61,10 @@ struct TestHooks {
     rehydrate_count: usize,
 }
 
+/// Lock-free progress callback invoked with `(done, total)` track counts
+/// while a catalog projection runs. Must never perform blocking I/O.
+pub(super) type ProgressSink = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 #[derive(Default)]
 struct Control {
     shutdown: bool,
@@ -74,8 +78,19 @@ struct Control {
     last_failed_cycle: u64,
     paused_for_failure: bool,
     last_resolved: Resolved,
+    progress: Option<ProgressSink>,
     #[cfg(feature = "test-helpers")]
     test_hooks: TestHooks,
+}
+
+struct ClearProgress<'a>(&'a ResolverShared);
+
+impl Drop for ClearProgress<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut ctrl) = self.0.ctrl() {
+            ctrl.progress = None;
+        }
+    }
 }
 
 struct WorkerAliveGuard(Arc<ResolverShared>);
@@ -234,8 +249,13 @@ impl ResolverHandle {
         target_catalog_rev: i64,
         force_pass: bool,
         timeout: Option<Duration>,
+        progress: Option<ProgressSink>,
     ) -> Result<ProjectionWait, Error> {
+        let _clear_progress = progress.is_some().then(|| ClearProgress(&self.shared));
         let mut ctrl = self.shared.ctrl()?;
+        if let Some(sink) = progress {
+            ctrl.progress = Some(sink);
+        }
         ctrl.requested_catalog_rev = ctrl.requested_catalog_rev.max(target_catalog_rev);
         ctrl.force_pass |= force_pass;
         let start_cycle = ctrl.cycle;
@@ -660,12 +680,13 @@ fn run_projection_cycle(
             return Ok(None);
         }
         let new_entities = plan.new_entities();
+        let progress = shared.ctrl().ok().and_then(|c| c.progress.clone());
         match shared.store.commit_catalog_projection(
             job.request,
             target_cat_rev,
             new_entities,
             job.cancel.clone(),
-            move |projection, allocated| plan.project(projection, allocated),
+            move |projection, allocated| plan.project(projection, allocated, progress.as_deref()),
         ) {
             Ok(commit) => {
                 if let (Some(patch), Some(delta)) = (commit.output, commit.delta) {
@@ -756,7 +777,7 @@ mod tests {
             .unwrap();
         poison_resident(&resolver);
         let projected = resolver
-            .request_and_wait(0, true, Some(Duration::from_secs(5)))
+            .request_and_wait(0, true, Some(Duration::from_secs(5)), None)
             .unwrap();
         assert!(projected.projected);
     }

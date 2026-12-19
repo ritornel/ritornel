@@ -59,6 +59,17 @@ impl Drop for ServerJson {
 /// Writes `contents` as JSON under a temporary name and renames it into
 /// place, so a reader sees all of it or none.
 pub(crate) fn write_whole(path: &Path, contents: &impl serde::Serialize) -> Result<(), Error> {
+    write_json(path, contents, true)
+}
+
+/// Writes transient status JSON atomically (temp file + rename) without
+/// fsyncing, for files like `preparing.json` that are meaningless after a
+/// crash and updated repeatedly during startup.
+pub(crate) fn write_ephemeral(path: &Path, contents: &impl serde::Serialize) -> Result<(), Error> {
+    write_json(path, contents, false)
+}
+
+fn write_json(path: &Path, contents: &impl serde::Serialize, sync: bool) -> Result<(), Error> {
     let mut text = serde_json::to_string_pretty(contents)
         .map_err(|error| io_error("write", path)(error.into()))?;
     text.push('\n');
@@ -67,7 +78,10 @@ pub(crate) fn write_whole(path: &Path, contents: &impl serde::Serialize) -> Resu
     let written = std::fs::File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
-            file.sync_all()
+            if sync {
+                file.sync_all()?;
+            }
+            Ok(())
         })
         .map_err(io_error("write", &temporary))
         .and_then(|()| std::fs::rename(&temporary, path).map_err(io_error("write", path)));

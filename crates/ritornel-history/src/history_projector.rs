@@ -350,12 +350,26 @@ impl crate::History<'_> {
     /// carried out before is answered from its receipt. `between` runs at
     /// each [`Phase`] of each attempt: a test changes there what plays derive
     /// from.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn project_history(
         &self,
         request: WriteRequest,
         rule: PlayRule,
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
         between: impl Fn(&Self, usize, Phase) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        self.project_history_with_progress(request, rule, receipt, between, |_, _| {})
+    }
+
+    /// As [`project_history`](Self::project_history), calling `on_progress(done,
+    /// total)` once the snapshot total is known and after each committed batch.
+    pub(crate) fn project_history_with_progress(
+        &self,
+        request: WriteRequest,
+        rule: PlayRule,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+        between: impl Fn(&Self, usize, Phase) -> Result<(), Error>,
+        mut on_progress: impl FnMut(u64, u64),
     ) -> Result<String, Error> {
         let _rebuilding = self.rebuilding_history()?;
         let command = request.command;
@@ -374,21 +388,26 @@ impl crate::History<'_> {
         let receipt = Arc::new(receipt);
         let mut before = None;
         let mut changed = Changed::new();
+        // Progress is attempt-scoped: if a concurrent write causes `PlanStale`
+        // to retry, the new attempt starts from `(0, total)` for its snapshot.
         for attempt in 1..=ATTEMPTS {
             let snapshot = self.read_snapshot(move |connection| snapshot(connection, rule))?;
             between(self, attempt, Phase::AfterSnapshot)?;
             before = before.or(Some(snapshot.stored.len() as i64));
             let (revision, last) = (snapshot.revision, snapshot.last_observation);
-            let bounds = bounds(
-                snapshot
-                    .stored
-                    .iter()
-                    .chain(snapshot.plays.keys())
-                    .collect(),
-            );
+            let ids: BTreeSet<&Vec<u8>> = snapshot
+                .stored
+                .iter()
+                .chain(snapshot.plays.keys())
+                .collect();
+            let total = ids.len() as u64;
+            if total > 0 {
+                on_progress(0, total);
+            }
+            let bounds = bounds(ids);
             let mut plays = snapshot.plays;
             let mut after: Option<Vec<u8>> = None;
-            for upto in bounds {
+            for (batch_idx, upto) in bounds.into_iter().enumerate() {
                 let rest = match &upto {
                     Some(upto) => {
                         let mut rest = plays.split_off(upto);
@@ -436,6 +455,10 @@ impl crate::History<'_> {
                     Err(error) => return Err(error),
                 }
                 after = upto;
+                if total > 0 {
+                    let done = ((batch_idx + 1) * BATCH).min(total as usize) as u64;
+                    on_progress(done, total);
+                }
             }
             between(self, attempt, Phase::AfterBatches)?;
             let (so_far, last_attempt) = (changed.clone(), attempt == ATTEMPTS);
