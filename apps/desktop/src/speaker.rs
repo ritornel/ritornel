@@ -306,6 +306,8 @@ pub(crate) struct Speaker {
     /// The picker's list, scrolled to the row the keys are on.
     scroll: gpui::ScrollHandle,
     scrolled_to: Option<Id>,
+    #[cfg(feature = "dev-tools")]
+    pub(crate) hold_disconnected: bool,
     _places: Subscription,
     _player: Subscription,
 }
@@ -347,6 +349,8 @@ impl Speaker {
             picker_opened: None,
             scroll: gpui::ScrollHandle::new(),
             scrolled_to: None,
+            #[cfg(feature = "dev-tools")]
+            hold_disconnected: false,
             _places: followed,
             _player: heard,
         }
@@ -821,6 +825,13 @@ impl Speaker {
 impl Render for Speaker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let places = self.places.read(cx);
+        #[cfg(feature = "dev-tools")]
+        let look = if self.hold_disconnected {
+            Look::Empty
+        } else {
+            places.look(cx)
+        };
+        #[cfg(not(feature = "dev-tools"))]
         let look = places.look(cx);
         let open = places.picker.is_some();
         let moving = places.moving.is_some();
@@ -1093,6 +1104,27 @@ impl Render for Speaker {
                 .gap(px(6.))
                 .child(mute(volume, 15., cx))
                 .child(self.slider(volume, answers, dimmed, cx)),
+            (None, None)
+                if crate::remember::looks(cx).volume == crate::places::VolumeControl::Always =>
+            {
+                div()
+                    .id("place-name")
+                    .flex_1()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .opacity(theme::DISABLED)
+                    .child(icon("volume2", 15., theme::dim()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .mr(px(4.))
+                            .rounded(px(2.))
+                            .h(px(3.))
+                            .bg(theme::faint()),
+                    )
+            }
             (None, None) => div().id("place-name").flex_1(),
         };
 

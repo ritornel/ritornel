@@ -249,7 +249,7 @@ pub(crate) fn title_bar(
     server: Option<Server>,
     // What is said while there is none, and its status: working while the
     // server is looked for or prepares, failed when there is none to reach.
-    unconnected: (&'static str, Status),
+    unconnected: (String, Status),
     search: gpui::AnyElement,
     devices: DevicesTab,
     on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
@@ -271,16 +271,20 @@ pub(crate) fn title_bar(
     // does not nudge the others: the name at 600, unseen, sets the width.
     let tab = |tab: Tab| {
         let (label, on, go) = (tab.label(), tab == lit, on_tab.clone());
+        let unavailable = tab == Tab::Devices && !offered && !on;
         let base = div()
             .id(label)
             .debug_selector(move || format!("tab-{label}"))
             .relative()
-            .keyboard_tab(label, on, theme::focus_ring())
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| go(tab, window, cx))
-            .when(!on, |base| {
-                base.hover(theme::hovered_ink).active(theme::pressed)
+            .when(!unavailable, |base| {
+                base.keyboard_tab(label, on, theme::focus_ring())
+                    .on_click(move |_, window, cx| go(tab, window, cx))
+                    .when(!on, |base| {
+                        base.hover(theme::hovered_ink).active(theme::pressed)
+                    })
             })
+            .when(unavailable, |base| base.opacity(0.5))
             .px(px(11.))
             .py(px(5.))
             .rounded(px(8.))
@@ -313,10 +317,7 @@ pub(crate) fn title_bar(
                     .child(Mark::here(status).draw(6.))
             }))
     };
-    let tabs = Tab::ALL
-        .into_iter()
-        .filter(|tab| offered || *tab != Tab::Devices || *tab == lit)
-        .map(tab);
+    let tabs = Tab::ALL.into_iter().map(tab);
     div()
         .id("title-bar")
         .role(A11yRole::Navigation)
@@ -410,10 +411,13 @@ fn connection_mark(away: Option<bool>, unconnected: Status) -> Mark {
 /// The connection's mark and name, and what hovering them says.
 fn connection(
     server: Option<Server>,
-    unconnected: (&'static str, Status),
+    unconnected: (String, Status),
     window: &Window,
 ) -> impl IntoElement {
     let (unconnected, status) = unconnected;
+    if server.is_none() && unconnected.is_empty() {
+        return div().into_any_element();
+    }
     let mark = connection_mark(server.as_ref().map(|server| server.away), status);
     let Some(Server {
         name,
@@ -594,7 +598,7 @@ mod tests {
                 self.lit,
                 false,
                 None,
-                ("Connecting…", Status::Working),
+                ("Connecting…".to_owned(), Status::Working),
                 div().into_any_element(),
                 DevicesTab {
                     offered: self.offered,
@@ -634,7 +638,9 @@ mod tests {
             // It takes no room, so the tab does not move as it comes.
             assert_eq!(drawn(true, Some(status), Tab::Library), (plain, true));
         }
-        assert_eq!(drawn(false, None, Tab::Library), (None, false));
+        // Unavailable Devices keeps its slot dimmed without shifting the tabs,
+        // and clears any badge.
+        assert_eq!(drawn(false, None, Tab::Library), (plain, false));
         // The page open keeps its tab.
         assert!(drawn(false, None, Tab::Devices).0.is_some());
     }

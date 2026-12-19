@@ -522,6 +522,10 @@ pub(crate) struct PlayerBar {
     pub washed: bool,
     /// Whether the cover is hidden while a copy of it travels (Lean back's).
     pub cover_away: bool,
+    /// Launch reveal level (0 while waiting, rising to 1 across the reveal).
+    pub(crate) ready_level: f32,
+    #[cfg(feature = "dev-tools")]
+    pub(crate) hold_disconnected: bool,
     /// How the locale writes a time, for when the output stopped working.
     style: Style,
     _player: Subscription,
@@ -535,6 +539,13 @@ impl PlayerBar {
     #[cfg(test)]
     pub(crate) fn speaker(&self) -> Entity<Speaker> {
         self.speaker.clone()
+    }
+
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn sync_hold_disconnected(&mut self, held: bool, cx: &mut Context<Self>) {
+        self.hold_disconnected = held;
+        self.speaker
+            .update(cx, |speaker, _| speaker.hold_disconnected = held);
     }
 
     pub(crate) fn new(
@@ -573,6 +584,9 @@ impl PlayerBar {
             album_hovered: false,
             washed: false,
             cover_away: false,
+            ready_level: 1.,
+            #[cfg(feature = "dev-tools")]
+            hold_disconnected: false,
             style: Style::of_locale(
                 &crate::platform::locale().unwrap_or_else(|| "en-US".to_owned()),
             ),
@@ -672,6 +686,9 @@ impl Render for PlayerBar {
         let player = self.player.read(cx);
         let state = player.state.clone();
         let track = state.as_ref().and_then(|state| state.track.clone());
+        #[cfg(feature = "dev-tools")]
+        let on = player.on() && !self.hold_disconnected;
+        #[cfg(not(feature = "dev-tools"))]
         let on = player.on();
         let playing = player.playing();
         let shuffle = state.as_ref().is_some_and(|state| state.shuffle);
@@ -977,6 +994,7 @@ impl Render for PlayerBar {
                         div()
                             .text_size(px(13.))
                             .text_color(theme::faint())
+                            .opacity(self.ready_level)
                             .child("Double-click a song, or press Play"),
                     ),
                 })
@@ -1430,6 +1448,7 @@ mod tests {
                 Toast(Notice {
                     text: "That did not work".into(),
                     mark,
+                    hub_away: false,
                     since: Instant::now(),
                 })
             });

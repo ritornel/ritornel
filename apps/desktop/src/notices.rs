@@ -18,6 +18,9 @@ pub(crate) struct Notice {
     pub text: SharedString,
     /// The mark of what waits on you or went wrong. Anything else has none.
     pub mark: Option<Mark>,
+    /// True for a satellite's "hub away" notice, which the shell hides while
+    /// the Library body itself is already showing the unreachable-hub view.
+    pub hub_away: bool,
     pub since: Instant,
 }
 
@@ -36,7 +39,7 @@ impl Notices {
 
     /// Says `text` for a moment, in place of whatever was being said.
     pub(crate) fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show(None, text.into(), cx);
+        self.show(None, text.into(), false, cx);
     }
 
     /// The same, of what waits on you or went wrong, after its mark: a
@@ -47,13 +50,31 @@ impl Notices {
         text: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.show(Some(status.into()), text.into(), cx);
+        self.show(Some(status.into()), text.into(), false, cx);
     }
 
-    fn show(&mut self, mark: Option<Mark>, text: SharedString, cx: &mut Context<Self>) {
+    /// A satellite's "hub away" notice; tagged so the shell can suppress it at
+    /// presentation time when the Library body already shows the away screen.
+    pub(crate) fn say_hub_away(
+        &mut self,
+        status: impl Into<Mark>,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(Some(status.into()), text.into(), true, cx);
+    }
+
+    fn show(
+        &mut self,
+        mark: Option<Mark>,
+        text: SharedString,
+        hub_away: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.shown = Some(Notice {
             text,
             mark,
+            hub_away,
             since: Instant::now(),
         });
         self.ends = Some(cx.spawn(async move |this, cx| {

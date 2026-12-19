@@ -318,7 +318,7 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
     let model = cx.update(|cx| crate::settings::new_model(link.clone(), true, cx));
     let notices = cx.new(|_| Notices::default());
     let player = cx.new(|cx| Player::new(&link, notices, cx));
-    let wall = cx.new(|cx| Wall::new(link.clone(), player, 1., cx));
+    let wall = cx.new(|cx| Wall::new(link.clone(), player, cx));
 
     wait_until(
         cx,
