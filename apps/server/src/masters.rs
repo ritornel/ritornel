@@ -3,7 +3,7 @@
 //! whole. See "Progressive masters" in docs/internals/playback.md.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::SeekFrom;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::{HubCopy, Id, route};
 use ritornel_playback::Arriving;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::dispatch::lock;
@@ -124,10 +125,11 @@ impl Master {
         }
     }
 
-    /// Goes on with it, if no more of it was coming. Whether it is to be begun.
+    /// Goes on with it, if no more of it was coming and it has not been
+    /// rejected. Whether it is to be begun.
     fn goes_on(&self) -> bool {
         let mut stage = lock(&self.stage);
-        let cut = matches!(*stage, Stage::CutOff(..));
+        let cut = !self.is_rejected() && matches!(*stage, Stage::CutOff(..));
         if cut {
             *stage = Stage::Coming;
             self.arriving.resumed();
@@ -420,7 +422,7 @@ impl Masters {
                     if let Ok(true) = finished {
                         lock(&masters.whole).push(master.kept.clone());
                     } else {
-                        discard(&master.part);
+                        discard_async(master.part.clone()).await;
                     }
                     masters.ended(&master);
                 }
@@ -432,11 +434,17 @@ impl Masters {
                     );
                     // With nothing of it here, there is nothing to go on from.
                     let gone = matches!(cut, CutOff::Gone(_)) || master.arriving.is_empty();
+                    if gone || master.through.ended() {
+                        // Mark rejected before waking readers so a concurrent
+                        // `pull()` cannot revive this master while
+                        // `discard_async` is removing its partial file.
+                        master.reject();
+                    }
                     master.stopped(cut);
                     // After that, as whoever ends the link or lets go of it looks
                     // for one that was cut off.
-                    if gone || master.is_rejected() || master.through.ended() {
-                        discard(&master.part);
+                    if master.is_rejected() || master.through.ended() {
+                        discard_async(master.part.clone()).await;
                         masters.ended(&master);
                     } else {
                         masters.notify();
@@ -445,7 +453,7 @@ impl Masters {
                 None => {
                     let why = "it is no longer being pulled".to_owned();
                     master.stopped(CutOff::Unreachable(why));
-                    discard(&master.part);
+                    discard_async(master.part.clone()).await;
                     masters.ended(&master);
                 }
             }
@@ -500,6 +508,12 @@ enum Failed {
     Refused(String),
 }
 
+/// Removes a partial file on a blocking thread so async pull tasks do not run
+/// synchronous filesystem unlinks on runtime worker threads.
+async fn discard_async(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || discard(&path)).await;
+}
+
 /// Brings what has not come of a master, in the order its readers want it,
 /// until it has all come.
 async fn fetch(master: &Master) -> Result<(), CutOff> {
@@ -511,9 +525,10 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
         copy.source_item_id,
         copy.revision
     );
-    let mut writer = File::options()
+    let mut writer = tokio::fs::File::options()
         .write(true)
         .open(&master.part)
+        .await
         .map_err(|error| CutOff::Gone(error.to_string()))?;
     let mut brought = false;
     let mut failing: Option<Instant> = None;
@@ -543,12 +558,10 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
             }
         }
     }
-    let synced = tokio::task::spawn_blocking(move || writer.sync_all()).await;
-    match synced {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(CutOff::Gone(error.to_string())),
-        Err(error) => Err(CutOff::Gone(error.to_string())),
-    }
+    writer
+        .sync_all()
+        .await
+        .map_err(|error| CutOff::Gone(error.to_string()))
 }
 
 /// Brings `range` of a master, or leaves it for what a reader wants more. How
@@ -557,7 +570,7 @@ async fn fetch_range(
     master: &Master,
     path: &str,
     range: Range<u64>,
-    writer: &mut File,
+    writer: &mut tokio::fs::File,
 ) -> (u64, Result<(), Failed>) {
     let asked = master.through.get_media_range(path, range).await;
     let mut media = match asked {
@@ -632,7 +645,7 @@ async fn next_range_chunk(
 async fn write_range(
     master: &Master,
     body: &mut ritornel_client::Ranged,
-    writer: &mut File,
+    writer: &mut tokio::fs::File,
 ) -> (u64, Result<bool, Failed>) {
     let size = master.copy.size_bytes;
     if body.total() != size {
@@ -647,8 +660,7 @@ async fn write_range(
     let in_order = body.is_whole();
     let actual = body.range();
     let (mut at, end) = (actual.start, actual.end);
-    let written = writer.seek(SeekFrom::Start(at));
-    if let Err(error) = written {
+    if let Err(error) = writer.seek(SeekFrom::Start(at)).await {
         return (0, Err(Failed::Refused(error.to_string())));
     }
     // Drain up to one search block to keep the connection reusable across seek
@@ -676,7 +688,13 @@ async fn write_range(
             let why = "the hub sent more of a master than it was asked for".to_owned();
             return (arrived_bytes, Err(Failed::Refused(why)));
         }
-        if let Err(error) = writer.write_all(&chunk) {
+        // `tokio::fs::File::write_all` can return before its blocking write
+        // completes; `flush` waits for that write and surfaces any I/O error
+        // before publishing the range to `Arriving`.
+        if let Err(error) = writer.write_all(&chunk).await {
+            return (arrived_bytes, Err(Failed::Refused(error.to_string())));
+        }
+        if let Err(error) = writer.flush().await {
             return (arrived_bytes, Err(Failed::Refused(error.to_string())));
         }
         if to < end {
@@ -765,6 +783,8 @@ fn keep(master: &Master, index: &HubCache, ms: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
     use crate::testing::Scratch;
     use crate::uplink::wait_tests::uplink;
@@ -1062,7 +1082,8 @@ mod tests {
             ),
         ] {
             let scratch = Scratch::new();
-            let (master, mut writer, arriving) = ranged_master(&scratch, 4, 1_000, "flac");
+            let (master, writer, arriving) = ranged_master(&scratch, 4, 1_000, "flac");
+            let mut writer = tokio::fs::File::from_std(writer);
 
             let (ours, mut theirs) = tokio::io::duplex(4096);
             let server = async {
@@ -1150,7 +1171,8 @@ mod tests {
         let data_bytes = 64 * 16_000u32;
         let total = 44 + u64::from(data_bytes);
         let scratch = Scratch::new();
-        let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
+        let (master, writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
+        let mut writer = tokio::fs::File::from_std(writer);
         let range_len = first_chunk + arriving.block_bytes() as usize + extra_after_block;
         let first_bytes = wav_head_chunk(first_chunk, data_bytes);
 
@@ -1276,6 +1298,7 @@ mod tests {
         let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
         let head_bytes = wav_head_chunk(first_chunk, data_bytes);
         writer.write_all(&head_bytes).unwrap();
+        let mut writer = tokio::fs::File::from_std(writer);
         arriving.arrived(0..first_chunk as u64);
 
         let keep_waiting = Arc::new(AtomicBool::new(true));
@@ -1362,6 +1385,7 @@ mod tests {
             let (master, mut writer, arriving) = ranged_master(&scratch, total, 64_000, "wav");
             let head_bytes = wav_head_chunk(first_chunk, data_bytes);
             writer.write_all(&head_bytes).unwrap();
+            let mut writer = tokio::fs::File::from_std(writer);
             arriving.arrived(0..first_chunk as u64);
             // Mark the tail arrived so Symphonia's ID3v1 probe finishes and
             // each reader blocks at its actual seek target.
@@ -1490,5 +1514,114 @@ mod tests {
             assert!(elapsed >= DRAIN_WAIT, "elapsed={elapsed:?}");
             assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn write_range_flushes_chunks_before_publishing_and_withholds_failed_writes() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+        let scratch = Scratch::new();
+        let (master, _initial_writer, arriving) = ranged_master(&scratch, 24, 1_000, "flac");
+        let mut writer = tokio::fs::File::options()
+            .write(true)
+            .open(&master.part)
+            .await
+            .unwrap();
+
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        let (chunk1_checked_tx, chunk1_checked_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(theirs.read_u8().await.unwrap());
+            }
+            let head_and_first = "HTTP/1.1 206 Partial Content\r\n\
+                                  content-range: bytes 8-23/24\r\n\
+                                  transfer-encoding: chunked\r\n\r\n\
+                                  8\r\nabcdefgh\r\n";
+            theirs.write_all(head_and_first.as_bytes()).await.unwrap();
+            theirs.flush().await.unwrap();
+            // Hold back the second chunk until the observer confirms the first
+            // chunk is both published in `Arriving` and readable on disk.
+            chunk1_checked_rx.await.unwrap();
+            theirs
+                .write_all(b"8\r\nijklmnop\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = theirs.shutdown().await;
+        };
+        let observer = {
+            let arriving = Arc::clone(&arriving);
+            let part = master.part.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while arriving.next().unwrap() != Some(0..8) {
+                    assert!(Instant::now() < deadline, "first chunk was never published");
+                    // sleep: poll `Arriving::next` without consuming its waiter Notify.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let on_disk = std::fs::read(&part).unwrap();
+                assert_eq!(&on_disk[..8], &[0; 8]);
+                assert_eq!(&on_disk[8..16], b"abcdefgh");
+                let _ = chunk1_checked_tx.send(());
+            }
+        };
+        let client = async {
+            let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                .await
+                .unwrap();
+            let mut ranged = conn
+                .get_range(
+                    "/v1/audio",
+                    &ritornel_client::Credential::new("test"),
+                    8..24,
+                )
+                .await
+                .unwrap();
+            write_range(&master, &mut ranged, &mut writer).await
+        };
+        let ((bytes, result), (), ()) = tokio::join!(client, server, observer);
+        assert_eq!(bytes, 16);
+        assert!(matches!(result, Ok(true)));
+        writer.sync_all().await.unwrap();
+        let on_disk = std::fs::read(&master.part).unwrap();
+        assert_eq!(&on_disk[8..24], b"abcdefghijklmnop");
+
+        // A failed write (read-only handle) returns `Refused` and leaves the
+        // range unpublished in `Arriving`.
+        let (fail_master, _fail_init, fail_arriving) = ranged_master(&scratch, 16, 1_000, "flac");
+        let mut readonly = tokio::fs::File::open(&fail_master.part).await.unwrap();
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        let fail_server = async move {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(theirs.read_u8().await.unwrap());
+            }
+            let raw = "HTTP/1.1 206 Partial Content\r\n\
+                       content-range: bytes 0-7/16\r\n\
+                       content-length: 8\r\n\r\n\
+                       abcdefgh";
+            theirs.write_all(raw.as_bytes()).await.unwrap();
+            let _ = theirs.shutdown().await;
+        };
+        let fail_client = async {
+            let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                .await
+                .unwrap();
+            let mut ranged = conn
+                .get_range("/v1/audio", &ritornel_client::Credential::new("test"), 0..8)
+                .await
+                .unwrap();
+            write_range(&fail_master, &mut ranged, &mut readonly).await
+        };
+        let ((fail_bytes, fail_result), ()) = tokio::join!(fail_client, fail_server);
+        assert_eq!(fail_bytes, 0);
+        assert!(matches!(fail_result, Err(Failed::Refused(_))));
+        assert!(fail_arriving.is_empty());
+
+        discard_async(master.part.clone()).await;
+        assert!(!master.part.exists());
     }
 }
