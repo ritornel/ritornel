@@ -33,6 +33,7 @@ use ritornel_ui::{
 use crate::icons::icon;
 use crate::input::{Field, FieldEvent};
 use crate::link::{Link, LinkEvent};
+use crate::net::Net;
 use crate::theme;
 use crate::wall::TileRow;
 
@@ -55,6 +56,24 @@ pub(crate) enum Hit {
     Artist(ArtistRow),
     Album(AlbumTile),
     Song(TrackFound),
+}
+
+/// Stable identity of a hit across refreshed search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitKey {
+    Artist(ritornel_contract::ArtistId),
+    Album(ritornel_contract::AlbumRef),
+    Song(ritornel_contract::TrackId),
+}
+
+impl Hit {
+    fn key(&self) -> HitKey {
+        match self {
+            Self::Artist(row) => HitKey::Artist(row.artist_id),
+            Self::Album(tile) => HitKey::Album(tile.album),
+            Self::Song(found) => HitKey::Song(found.track.track_id),
+        }
+    }
 }
 
 /// The results as they drop down: artists, then records, then songs.
@@ -138,7 +157,7 @@ impl View {
 }
 
 pub(crate) struct SearchBox {
-    link: Entity<Link>,
+    net: Option<Arc<Net>>,
     pub field: Entity<Field>,
     view: View,
     /// Bumped by every keystroke: an answer for an older one is dropped.
@@ -195,21 +214,47 @@ impl SearchBox {
                 FieldEvent::Escaped => search.close(window, cx),
             },
         );
-        let session = cx.subscribe(&link, |search: &mut Self, _, event: &LinkEvent, cx| {
-            if let LinkEvent::Connected(_) = event {
-                search.pictures.reset_session();
-                if search.view.open && search.view.settled {
-                    search.pictures_wanted(cx);
+        let session = cx.subscribe_in(
+            &link,
+            window,
+            |search: &mut Self, _, event: &LinkEvent, window, cx| match event {
+                LinkEvent::Connected(net) => {
+                    search.net = Some(Arc::clone(net));
+                    search.pictures.reset_session();
+                    search.retry_open(window, cx);
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
+                LinkEvent::Restated(net) => {
+                    let back = search
+                        .net
+                        .as_ref()
+                        .is_some_and(|before| crate::away::back(before, net));
+                    search.net = Some(Arc::clone(net));
+                    if back {
+                        search.pictures.reset_retries();
+                        search.retry_open(window, cx);
+                    }
+                    cx.notify();
+                }
+                LinkEvent::Away => {
+                    search.net = None;
+                    search.asked += 1;
+                    search.asking = None;
+                    if search.view.open && !search.view.settled {
+                        search.view.fail();
+                    }
+                    cx.notify();
+                }
+                LinkEvent::Server(_) => {}
+            },
+        );
         cx.on_release(|search, cx| {
             search.pictures.drain(None, cx);
         })
         .detach();
+        let net = link.read(cx).net();
         Self {
-            link,
+            net,
             field,
             view: View {
                 settled: true,
@@ -315,11 +360,43 @@ impl SearchBox {
         cx.notify();
     }
 
+    /// Invalidates any in-flight search from an earlier session or before the
+    /// hub returned, and retries an open query without needing another edit.
+    fn retry_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked += 1;
+        self.asking = None;
+        if !self.view.open || self.view.text.trim().is_empty() {
+            return;
+        }
+        let text = self.view.text.clone();
+        let asked = self.asked;
+        if self.view.settled && !self.view.failed {
+            // Keep visible hits and selection interactive while refreshing.
+            self.send_query(text, asked, true, window, cx);
+            return;
+        }
+        let waiting = self.view.waiting;
+        self.view.start(text.clone());
+        self.view.waiting = waiting;
+        self.ask(text, asked, window, cx);
+    }
+
     fn ask(&mut self, text: String, asked: u64, window: &mut Window, cx: &mut Context<Self>) {
         if asked != self.asked || !self.view.dispatch() {
             return;
         }
-        let Some(net) = self.link.read(cx).net() else {
+        self.send_query(text, asked, false, window, cx);
+    }
+
+    fn send_query(
+        &mut self,
+        text: String,
+        asked: u64,
+        keep_selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(net) = self.net.clone() else {
             self.view.fail();
             cx.notify();
             return;
@@ -343,7 +420,16 @@ impl SearchBox {
                 match answer {
                     Ok(Ok(results)) => {
                         let hits = hits_of(&results);
-                        let selected = top_of(&hits, &results);
+                        let prev_selected = search.view.selected;
+                        let selected =
+                            keep_selected
+                                .then(|| {
+                                    search.view.hits.get(prev_selected).map(Hit::key).and_then(
+                                        |key| hits.iter().position(|hit| hit.key() == key),
+                                    )
+                                })
+                                .flatten()
+                                .unwrap_or_else(|| top_of(&hits, &results));
                         let waiting = search.view.waiting;
                         search.view = View {
                             text,
@@ -355,14 +441,18 @@ impl SearchBox {
                             sent: true,
                             waiting: false,
                         };
-                        search.scroll_needed = true;
+                        search.scroll_needed = !keep_selected || selected != prev_selected;
                         search.pictures_wanted(cx);
                         if waiting {
                             search.pick(selected, window, cx);
                         }
                     }
                     _ => {
-                        search.view.fail();
+                        // A background refresh over already visible hits keeps
+                        // what is on screen instead of wiping it with an error.
+                        if !keep_selected {
+                            search.view.fail();
+                        }
                     }
                 }
                 cx.notify();
@@ -373,7 +463,7 @@ impl SearchBox {
 
     /// The pictures of the rows, at 36 points.
     fn pictures_wanted(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.link.read(cx).net() else {
+        let Some(net) = self.net.clone() else {
             return;
         };
         let arts: Vec<Id> = self
@@ -671,6 +761,7 @@ impl SearchBox {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, sub, art, key, round) = Self::shown(hit);
+        let hit_key = hit.key();
         let asked = self.asked;
         let settled = self.view.settled;
         let lit = settled && index == self.view.selected;
@@ -766,8 +857,10 @@ impl SearchBox {
                     }
                 }))
                 .on_click(cx.listener(move |search, _, window, cx| {
-                    if search.asked == asked {
-                        search.pick(index, window, cx);
+                    if search.asked == asked
+                        && let Some(at) = search.view.hits.iter().position(|h| h.key() == hit_key)
+                    {
+                        search.pick(at, window, cx);
                     }
                 }))
             })
@@ -1401,5 +1494,418 @@ mod tests {
         assert!(cache.get(evictable, THUMB_PX).is_none());
         // Evicted art can be requested again on a later search.
         assert!(cache.want(evictable, THUMB_PX, now).is_some());
+    }
+
+    fn search_results(artists: &[(Id, &str)]) -> serde_json::Value {
+        let artists: Vec<serde_json::Value> = artists
+            .iter()
+            .map(|(id, name)| {
+                serde_json::json!({
+                    "artistId": ritornel_contract::ArtistId::from(*id),
+                    "name": name,
+                    "albumCount": 1,
+                    "trackCount": 1,
+                    "portrait": false,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "artists": artists,
+            "albums": [],
+            "tracks": [],
+            "top": "artists",
+            "libraryRevision": 1,
+            "catalogRevision": 1,
+        })
+    }
+
+    fn search_result(name: &str) -> serde_json::Value {
+        search_results(&[(HARBOUR, name)])
+    }
+
+    type OpenedArtists = Rc<std::cell::RefCell<Vec<Id>>>;
+
+    fn search_host(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<SearchBox>,
+        Entity<Link>,
+        OpenedArtists,
+        &mut gpui::VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&opened);
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            crate::input::bind_keys(cx);
+            let home = cx.focus_handle();
+            window.focus(&home, cx);
+            let search = cx.new(|cx| SearchBox::new(followed.clone(), home.clone(), window, cx));
+            let chosen = cx.subscribe(
+                &search,
+                move |host: &mut Host, _, event: &SearchEvent, _| {
+                    host.chosen += 1;
+                    if let SearchEvent::OpenArtist(id, _) = event {
+                        recorded.borrow_mut().push(*id);
+                    }
+                },
+            );
+            Host {
+                search,
+                home,
+                other: cx.focus_handle(),
+                kept: 0,
+                keys: Vec::new(),
+                chosen: 0,
+                _chosen: chosen,
+            }
+        });
+        let search = host.read_with(cx, |host, _| host.search.clone());
+        (search, link, opened, cx)
+    }
+
+    #[gpui::test]
+    fn reconnect_retries_open_query_and_ignores_late_old_session_answer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::{Answers, Gate, hub, scripted, until};
+
+        let (search, link, _, cx) = search_host(cx);
+
+        // Search while disconnected: after settle, the open query fails.
+        type_in(&search, "harbour", cx);
+        cx.executor().advance_clock(SETTLE);
+        cx.run_until_parked();
+        assert!(search.read_with(cx, |s, _| s.view.open && s.view.failed));
+
+        // Reconnect: the open query is retried without another edit.
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("library.search".into(), Ok(search_result("Harbour"))));
+        let (net1, asked1) = hub(Vec::new(), answers);
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net1))));
+        until(cx, "retried open query after reconnect", |cx| {
+            asked1.of("library.search").len() == 1
+                && search.read_with(cx, |s, _| {
+                    s.view.settled && !s.view.failed && s.view.hits.len() == 1
+                })
+        });
+
+        // Start a search whose response from the old session is held until
+        // after a reconnect; the late old-session response must be ignored.
+        let old_answers = Answers::default();
+        old_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((
+                "library.search".into(),
+                Ok(search_result("Stale Old Session")),
+            ));
+        let gate = Gate::on("library.search", 0);
+        let (old_client, old_asked) = scripted(old_answers, Some(&gate));
+        let old_net = crate::net::Net::test_session(
+            Arc::clone(&old_client),
+            ritornel_contract::ServerRole::Hub,
+        );
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(old_net))));
+        until(cx, "old session search in flight", |_| {
+            old_asked.of("library.search").len() == 1
+        });
+
+        // Disconnect and reconnect to a fresh session answering "Fresh Session".
+        let answers2 = Answers::default();
+        answers2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("library.search".into(), Ok(search_result("Fresh Session"))));
+        let (net2, _) = hub(Vec::new(), answers2);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Away);
+            cx.emit(LinkEvent::Connected(Arc::new(net2)));
+        });
+        until(cx, "fresh session answered", |cx| {
+            search.read_with(cx, |s, _| {
+                s.view.settled
+                    && matches!(
+                        s.view.hits.first(),
+                        Some(Hit::Artist(row)) if row.name.as_deref() == Some("Fresh Session")
+                    )
+            })
+        });
+        gate.release_and_flush(&old_client, cx);
+        search.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.view.hits.first(),
+                Some(Hit::Artist(row)) if row.name.as_deref() == Some("Fresh Session")
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn hub_return_retries_open_query_and_ignores_late_answer(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, Gate, scripted, until};
+
+        let (search, link, _, cx) = search_host(cx);
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                (
+                    "library.search".into(),
+                    Err(ritornel_contract::RpcError::new(
+                        ritornel_contract::ErrorCode::Unavailable,
+                        "hub away",
+                    )),
+                ),
+                ("library.search".into(), Ok(search_result("Harbour Back"))),
+                (
+                    "library.search".into(),
+                    Ok(search_result("Stale Before Hub Return")),
+                ),
+                (
+                    "library.search".into(),
+                    Ok(search_result("Fresh After Hub Return")),
+                ),
+            ]);
+        let gate = Gate::on("library.search", 2);
+        let (client, asked) = scripted(answers, Some(&gate));
+
+        // Connected to a satellite whose hub is away.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+        });
+        type_in(&search, "harbour", cx);
+        cx.executor().advance_clock(SETTLE);
+        until(cx, "search failed while hub away", |cx| {
+            asked.of("library.search").len() == 1
+                && search.read_with(cx, |s, _| s.view.open && s.view.failed)
+        });
+
+        // Hub returns within the same local session.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "retried open query when hub returned", |cx| {
+            asked.of("library.search").len() == 2
+                && search.read_with(cx, |s, _| {
+                    s.view.settled
+                        && !s.view.failed
+                        && matches!(
+                            s.view.hits.first(),
+                            Some(Hit::Artist(row)) if row.name.as_deref() == Some("Harbour Back")
+                        )
+                })
+        });
+
+        // Start another search whose reply is held across a hub drop and return.
+        type_in(&search, "north", cx);
+        cx.executor().advance_clock(SETTLE);
+        until(cx, "in-flight search started before hub drop", |_| {
+            asked.of("library.search").len() == 3
+        });
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "fresh search landed after hub return", |cx| {
+            asked.of("library.search").len() == 4
+                && search.read_with(cx, |s, _| {
+                    s.view.settled
+                        && matches!(
+                            s.view.hits.first(),
+                            Some(Hit::Artist(row))
+                                if row.name.as_deref() == Some("Fresh After Hub Return")
+                        )
+                })
+        });
+        gate.release_and_flush(&client, cx);
+        search.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.view.hits.first(),
+                Some(Hit::Artist(row)) if row.name.as_deref() == Some("Fresh After Hub Return")
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn hub_return_preserves_selection_and_pending_enter(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, Gate, scripted, until};
+
+        let first = Id::from_bytes([1; 16]);
+        let second = Id::from_bytes([2; 16]);
+        let third = Id::from_bytes([3; 16]);
+
+        // 1. Highlight stays on the same result by ID across a refresh, and
+        //    pressing Enter while a refresh is in flight still opens the
+        //    highlighted visible row rather than jumping to index 0.
+        let (search, link, opened, cx) = search_host(cx);
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                (
+                    "library.search".into(),
+                    Ok(search_results(&[(first, "First"), (second, "Second")])),
+                ),
+                (
+                    "library.search".into(),
+                    Ok(search_results(&[
+                        (third, "New Top"),
+                        (first, "First"),
+                        (second, "Second"),
+                    ])),
+                ),
+                (
+                    "library.search".into(),
+                    Err(ritornel_contract::RpcError::new(
+                        ritornel_contract::ErrorCode::Unavailable,
+                        "hub briefly away again",
+                    )),
+                ),
+                (
+                    "library.search".into(),
+                    Ok(search_results(&[(first, "First"), (second, "Second")])),
+                ),
+            ]);
+        let hold_second_refresh = Gate::on("library.search", 3);
+        let (client, asked) = scripted(answers, Some(&hold_second_refresh));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        type_in(&search, "harbour", cx);
+        cx.executor().advance_clock(SETTLE);
+        until(cx, "initial two hits landed", |cx| {
+            asked.of("library.search").len() == 1
+                && search.read_with(cx, |s, _| s.view.settled && s.view.hits.len() == 2)
+        });
+        search.update(cx, |s, cx| s.move_by(1, cx));
+        assert_eq!(search.read_with(cx, |s, _| s.view.selected), 1);
+
+        // Hub returns with a new top result: highlight follows `second` to index 2.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "refreshed hits preserved selection by id", |cx| {
+            asked.of("library.search").len() == 2
+                && search.read_with(cx, |s, _| s.view.hits.len() == 3)
+        });
+        assert_eq!(search.read_with(cx, |s, _| s.view.selected), 2);
+
+        // A failed background refresh keeps the visible hits and highlight intact.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "failed background refresh answered", |_| {
+            asked.of("library.search").len() == 3
+        });
+        crate::net::rt().block_on(async {
+            let _ = client.unsubscribe(&[]).await;
+        });
+        cx.run_until_parked();
+        search.read_with(cx, |s, _| {
+            assert!(!s.view.failed && s.view.settled && s.view.hits.len() == 3);
+            assert_eq!(s.view.selected, 2);
+        });
+
+        // Hub returns again and the refresh is held in flight: pressing Enter
+        // before it lands still opens `second`, not `third` (index 0).
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "held refresh started", |_| {
+            asked.of("library.search").len() == 4
+        });
+        search.update_in(cx, |s, window, cx| s.enter(window, cx));
+        assert_eq!(opened.borrow().as_slice(), &[second]);
+        hold_second_refresh.release_and_flush(&client, cx);
+
+        // 2. Pressing Enter while a search is still in flight survives a hub
+        //    return and opens the result once the retry answers.
+        let answers2 = Answers::default();
+        answers2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                (
+                    "library.search".into(),
+                    Ok(search_results(&[(first, "Stale")])),
+                ),
+                (
+                    "library.search".into(),
+                    Ok(search_results(&[(second, "Chosen")])),
+                ),
+            ]);
+        let hold_first = Gate::on("library.search", 0);
+        let (client2, asked2) = scripted(answers2, Some(&hold_first));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client2),
+                true,
+            ))));
+        });
+        type_in(&search, "chosen", cx);
+        search.update_in(cx, |s, window, cx| s.enter(window, cx));
+        until(cx, "enter dispatched initial search", |_| {
+            asked2.of("library.search").len() == 1
+        });
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client2),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(crate::net::Net::satellite(
+                Arc::clone(&client2),
+                true,
+            ))));
+        });
+        until(cx, "pending enter opened retried result", |cx| {
+            asked2.of("library.search").len() == 2
+                && opened.borrow().as_slice() == [second, second]
+                && search.read_with(cx, |s, _| !s.view.open)
+        });
+        hold_first.release_and_flush(&client2, cx);
+        assert_eq!(opened.borrow().as_slice(), &[second, second]);
     }
 }

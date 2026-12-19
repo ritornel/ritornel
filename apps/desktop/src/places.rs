@@ -1693,6 +1693,139 @@ pub(crate) mod tests {
         (net, asked)
     }
 
+    /// Holds one matching RPC response until released, then flushes the same
+    /// client via a FIFO barrier call so a late reply crosses `ritornel-client`
+    /// and reaches GPUI before assertions run.
+    pub(crate) struct Gate {
+        method: &'static str,
+        nth: usize,
+        release: Arc<tokio::sync::Notify>,
+        sent: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Gate {
+        pub(crate) fn on(method: &'static str, nth: usize) -> Self {
+            Self {
+                method,
+                nth,
+                release: Arc::new(tokio::sync::Notify::new()),
+                sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        pub(crate) fn release_and_flush(
+            &self,
+            client: &ritornel_client::Client,
+            cx: &mut gpui::VisualTestContext,
+        ) {
+            self.release.notify_one();
+            until(cx, "held reply sent", |_| {
+                self.sent.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            // A barrier call on the same client only returns after its FIFO
+            // reader loop has decoded and delivered the held reply.
+            crate::net::rt().block_on(async {
+                let _ = client.unsubscribe(&[]).await;
+            });
+            for _ in 0..8 {
+                let _ = crate::net::rt().block_on(crate::net::rt().spawn(async {
+                    tokio::task::yield_now().await;
+                }));
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    /// In-memory `Client` answering from `answers` by method name, optionally
+    /// holding one response behind `gate` and always answering `events.unsubscribe`
+    /// for FIFO barrier flushes.
+    pub(crate) fn scripted(
+        answers: Answers,
+        gate: Option<&Gate>,
+    ) -> (Arc<ritornel_client::Client>, Asked) {
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(64);
+        let (answer, receive) = tokio::sync::mpsc::channel(64);
+        let _runtime = crate::net::rt().enter();
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let asked = Asked::default();
+        let heard = asked.clone();
+        let gate = gate.map(|g| {
+            (
+                g.method,
+                g.nth,
+                Arc::clone(&g.release),
+                Arc::clone(&g.sent),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            )
+        });
+        crate::net::rt().spawn(async move {
+            while let Some(text) = calls.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&text) else {
+                    continue;
+                };
+                let params = request.params.clone().unwrap_or(Value::Null);
+                if request.method == "events.unsubscribe" {
+                    let frame = Frame::Response(Response {
+                        id: Some(request.id),
+                        outcome: Ok(json!({
+                            "playerId": params.get("playerId"),
+                            "topics": params.get("topics"),
+                        })),
+                    });
+                    let _ = answer.send(frame.encode()).await;
+                    continue;
+                }
+                heard
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((request.method.clone(), params));
+                let hold = gate
+                    .as_ref()
+                    .and_then(|(method, nth, release, sent, seen)| {
+                        if request.method == *method
+                            && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == *nth
+                        {
+                            Some((Arc::clone(release), Arc::clone(sent)))
+                        } else {
+                            None
+                        }
+                    });
+                let entry = {
+                    let mut queue = answers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue
+                        .iter()
+                        .position(|(method, _)| *method == request.method)
+                        .and_then(|at| queue.remove(at))
+                };
+                let answer = answer.clone();
+                crate::net::rt().spawn(async move {
+                    if let Some((release, _)) = &hold {
+                        release.notified().await;
+                    }
+                    let outcome = match entry {
+                        Some((_, outcome)) => outcome,
+                        None => Err(ritornel_contract::RpcError::new(
+                            ritornel_contract::ErrorCode::Unsupported,
+                            "not in this test",
+                        )),
+                    };
+                    let frame = Frame::Response(Response {
+                        id: Some(request.id),
+                        outcome,
+                    });
+                    let _ = answer.send(frame.encode()).await;
+                    if let Some((_, sent)) = &hold {
+                        sent.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        (client, asked)
+    }
+
     pub(crate) struct Rig {
         pub link: Entity<Link>,
         pub player: Entity<Player>,

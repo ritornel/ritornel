@@ -181,21 +181,22 @@ impl Album {
             }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
-                    page.reading = None;
-                    page.revision = 0;
+                    page.reset_revision_line();
                     page.net = Arc::clone(net);
                     page.reset_picture_reads();
                     page.more_covers.reset_session();
                     false
                 }
                 // The same session, its hub back: what could not be read
-                // while it was away is read again.
+                // while it was away is read again, and revisions restart in
+                // case the hub was restored from a lower backup.
                 LinkEvent::Restated(net) => {
                     let back = crate::away::back(&page.net, net);
                     page.net = Arc::clone(net);
                     if !back {
                         return;
                     }
+                    page.reset_revision_line();
                     // Only those that failed: one read, or one the server
                     // has none of, is not asked for again.
                     page.large_read.retry_now();
@@ -259,6 +260,11 @@ impl Album {
         page.read(false, cx);
         page.pictures(window, cx);
         page
+    }
+
+    fn reset_revision_line(&mut self) {
+        self.reading = None;
+        self.revision = 0;
     }
 
     fn reset_picture_reads(&mut self) {
@@ -440,11 +446,13 @@ impl Album {
     }
 
     fn took(&mut self, read: Read, cx: &mut Context<Self>) {
-        self.revision = self.revision.max(read.page.library_revision).max(
-            read.history
-                .as_ref()
-                .map_or(0, |history| history.library_revision),
-        );
+        let read_rev = read
+            .history
+            .as_ref()
+            .map_or(read.page.library_revision, |history| {
+                read.page.library_revision.min(history.library_revision)
+            });
+        self.revision = self.revision.max(read_rev);
         if let Some(history) = read.history {
             self.history = Some(history);
         }
@@ -1472,10 +1480,10 @@ mod tests {
         assert_eq!(columns(3000.), 6);
     }
 
-    fn open(
+    fn open_with_link(
         net: Net,
         cx: &mut gpui::TestAppContext,
-    ) -> (Entity<Album>, &mut gpui::VisualTestContext) {
+    ) -> (Entity<Album>, Entity<Link>, &mut gpui::VisualTestContext) {
         cx.executor().allow_parking();
         let id = Id::from_bytes([7; 16]);
         let link = cx.update(crate::link::unlinked);
@@ -1494,12 +1502,350 @@ mod tests {
             plays: None,
             year: None,
         };
-        cx.add_window_view(|window, cx| {
-            let player = cx.new(|cx| Player::unheard(&link, cx));
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |window, cx| {
+            let player = cx.new(|cx| Player::unheard(&followed, cx));
             let album = AlbumRef::ReleaseGroup { id: id.into() };
             let row = Arc::new(row);
-            Album::new(Arc::new(net), &link, player, album, row, None, window, cx)
+            Album::new(
+                Arc::new(net),
+                &followed,
+                player,
+                album,
+                row,
+                None,
+                window,
+                cx,
+            )
+        });
+        (page, link, cx)
+    }
+
+    fn open(
+        net: Net,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Album>, &mut gpui::VisualTestContext) {
+        let (page, _, cx) = open_with_link(net, cx);
+        (page, cx)
+    }
+
+    fn album_json(rev: u64, title: &str) -> serde_json::Value {
+        let id = Id::from_bytes([7; 16]);
+        let group = ritornel_contract::ReleaseGroupId::from(id);
+        serde_json::json!({
+            "ref": AlbumRef::ReleaseGroup { id: group }, "title": title,
+            "releaseId": ritornel_contract::ReleaseId::from(id), "releaseGroupId": group,
+            "trackCount": 0, "durationMs": 0, "versionCount": 1,
+            "shelf": "albums", "tracks": [], "versions": [],
+            "libraryRevision": rev, "catalogRevision": rev
         })
+    }
+
+    fn history_json(rev: u64, plays: u64) -> serde_json::Value {
+        serde_json::json!({
+            "plays": plays, "lastYear": 0, "years": [], "records": [], "sentence": [],
+            "libraryRevision": rev,
+        })
+    }
+
+    #[gpui::test]
+    fn hub_restore_resets_revision_and_accepts_lower_change(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::LibraryEvent;
+
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(50, "Before Restore"))),
+                ("history.album".into(), Ok(history_json(50, 5))),
+                ("albums.get".into(), Ok(album_json(10, "After Restore"))),
+                ("history.album".into(), Ok(history_json(10, 1))),
+                ("albums.get".into(), Ok(album_json(11, "After Change 11"))),
+                ("history.album".into(), Ok(history_json(11, 2))),
+                ("albums.get".into(), Ok(album_json(10, "Local Reconnect"))),
+                ("history.album".into(), Ok(history_json(10, 1))),
+                ("albums.get".into(), Ok(album_json(11, "Local Change 11"))),
+                ("history.album".into(), Ok(history_json(11, 2))),
+            ]);
+        let (client, asked) = crate::places::tests::scripted(answers, None);
+        let (page, link, cx) = open_with_link(Net::satellite(Arc::clone(&client), true), cx);
+        until(cx, "loaded at revision 50", |cx| {
+            page.read_with(cx, |page, _| page.revision == 50)
+        });
+
+        // Hub goes away, restores from 50 to 10, and comes back in the same local session.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "re-read restored revision 10", |cx| {
+            asked.of("albums.get").len() == 2
+                && page.read_with(cx, |page, _| {
+                    page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                        == Some("After Restore")
+                })
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.revision),
+            10,
+            "hub return must reset revision line to restored revision 10"
+        );
+
+        // Next change at revision 11 must be accepted.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 11,
+                catalog_revision: 11,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        until(cx, "accepted revision 11 after restore", |cx| {
+            asked.of("albums.get").len() == 3
+                && page.read_with(cx, |page, _| {
+                    page.revision == 11
+                        && page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                            == Some("After Change 11")
+                })
+        });
+
+        // Local reconnect after restore also resets revisions and accepts 11.
+        page.update(cx, |page, _| page.revision = 50);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Away);
+            cx.emit(LinkEvent::Connected(Arc::new(Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        until(cx, "re-read revision 10 on local reconnect", |cx| {
+            asked.of("albums.get").len() == 4
+                && page.read_with(cx, |page, _| {
+                    page.revision == 10
+                        && page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                            == Some("Local Reconnect")
+                })
+        });
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 11,
+                catalog_revision: 11,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        until(cx, "accepted revision 11 after local reconnect", |cx| {
+            asked.of("albums.get").len() == 5
+                && page.read_with(cx, |page, _| {
+                    page.revision == 11
+                        && page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                            == Some("Local Change 11")
+                })
+        });
+    }
+
+    #[gpui::test]
+    fn late_read_after_hub_return_and_reconnect_while_behind_is_ignored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(50, "Stale Pre-Restore"))),
+                ("history.album".into(), Ok(history_json(50, 5))),
+                ("albums.get".into(), Ok(album_json(10, "Fresh Restored"))),
+                ("history.album".into(), Ok(history_json(10, 1))),
+            ]);
+        let gate = crate::places::tests::Gate::on("albums.get", 0);
+        let (client, asked) = crate::places::tests::scripted(answers, Some(&gate));
+        let (page, link, cx) = open_with_link(Net::satellite(Arc::clone(&client), true), cx);
+        until(cx, "initial read started", |_| {
+            asked.of("albums.get").len() == 1
+        });
+
+        // Put the page behind another while the rev-50 read is still in flight,
+        // then drop and return the hub.
+        page.update(cx, |page, cx| page.seen(false, cx));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(Arc::new(Net::satellite(
+                Arc::clone(&client),
+                false,
+            ))));
+            cx.emit(LinkEvent::Restated(Arc::new(Net::satellite(
+                Arc::clone(&client),
+                true,
+            ))));
+        });
+        gate.release_and_flush(&client, cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.revision),
+            0,
+            "late pre-restore read must not land after hub return"
+        );
+
+        // Returning to the page reads the restored revision 10.
+        page.update(cx, |page, cx| page.seen(true, cx));
+        until(cx, "read fresh restored album when shown", |cx| {
+            page.read_with(cx, |page, _| {
+                page.revision == 10
+                    && page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                        == Some("Fresh Restored")
+            })
+        });
+
+        // Also cover a late old-session read on a local reconnect while behind.
+        let old_answers = Answers::default();
+        old_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(60, "Stale Old Session"))),
+                ("history.album".into(), Ok(history_json(60, 6))),
+            ]);
+        let reconnect_gate = crate::places::tests::Gate::on("albums.get", 0);
+        let (old_client, old_asked) =
+            crate::places::tests::scripted(old_answers, Some(&reconnect_gate));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(Net::satellite(
+                Arc::clone(&old_client),
+                true,
+            ))));
+        });
+        until(cx, "old session read started", |_| {
+            old_asked.of("albums.get").len() == 1
+        });
+        page.update(cx, |page, cx| page.seen(false, cx));
+        let fresh_answers = Answers::default();
+        fresh_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(10, "Fresh Session"))),
+                ("history.album".into(), Ok(history_json(10, 1))),
+            ]);
+        let (fresh_client, _) = crate::places::tests::scripted(fresh_answers, None);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(Net::satellite(
+                fresh_client,
+                true,
+            ))));
+        });
+        reconnect_gate.release_and_flush(&old_client, cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.revision),
+            0,
+            "late old-session read must not land after local reconnect"
+        );
+    }
+
+    #[gpui::test]
+    fn away_during_first_read_reports_problem_instead_of_blank_page(cx: &mut gpui::TestAppContext) {
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(16);
+        let (answer, receive) = tokio::sync::mpsc::channel::<String>(16);
+        let _runtime = crate::net::rt().enter();
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let asked = crate::places::tests::Asked::default();
+        let heard = asked.clone();
+        let drop_conn = Arc::new(tokio::sync::Notify::new());
+        let drop_task = Arc::clone(&drop_conn);
+        crate::net::rt().spawn(async move {
+            let _hold = answer;
+            while let Some(text) = calls.recv().await {
+                if let Ok(ritornel_contract::Frame::Request(req)) =
+                    ritornel_contract::Frame::decode(&text)
+                {
+                    heard
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((req.method, serde_json::Value::Null));
+                    if heard.of("albums.get").len() == 1 {
+                        drop_task.notified().await;
+                        return;
+                    }
+                }
+            }
+        });
+        let (page, link, cx) = open_with_link(Net::satellite(client, true), cx);
+        until(cx, "first read started", |_| {
+            asked.of("albums.get").len() == 1
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        drop_conn.notify_one();
+        until(cx, "first read failure recorded problem", |cx| {
+            page.read_with(cx, |page, _| page.problem.is_some() && page.ready())
+        });
+    }
+
+    #[gpui::test]
+    fn change_between_page_and_history_snapshots_keeps_lower_revision(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ritornel_contract::LibraryEvent;
+
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(10, "At 10"))),
+                ("history.album".into(), Ok(history_json(11, 2))),
+                ("albums.get".into(), Ok(album_json(12, "At 12"))),
+                ("history.album".into(), Ok(history_json(11, 2))),
+                ("albums.get".into(), Ok(album_json(12, "At 12 Both"))),
+                ("history.album".into(), Ok(history_json(12, 3))),
+            ]);
+        let (client, asked) = crate::places::tests::scripted(answers, None);
+        let (page, link, cx) = open_with_link(Net::satellite(client, true), cx);
+        until(cx, "initial skewed read finished", |cx| {
+            page.read_with(cx, |page, _| page.page.is_some())
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.revision),
+            10,
+            "watermark must stay at oldest snapshot (10) across page (10) and history (11)"
+        );
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 11,
+                catalog_revision: 11,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        until(
+            cx,
+            "refreshed for change 11 with reverse skew (page 12, history 11)",
+            |cx| {
+                asked.of("albums.get").len() == 2
+                    && page.read_with(cx, |page, _| {
+                        page.revision == 11
+                            && page.page.as_ref().and_then(|p| p.tile.title.as_deref())
+                                == Some("At 12")
+                    })
+            },
+        );
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 12,
+                catalog_revision: 12,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        until(cx, "refreshed for change 12 after reverse skew", |cx| {
+            asked.of("albums.get").len() == 3
+                && page.read_with(cx, |page, _| {
+                    page.revision == 12 && page.history.as_ref().map(|h| h.plays) == Some(3)
+                })
+        });
     }
 
     #[test]

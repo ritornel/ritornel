@@ -305,12 +305,10 @@ impl Artist {
             }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
-                    page.reading = None;
                     page.net = Arc::clone(net);
                     // Revisions are the server's: another may count from
                     // lower.
-                    page.revision = 0;
-                    page.catalog_revision = 0;
+                    page.reset_revision_line();
                     // What could not be read is asked for again at once.
                     page.covers.reset_session();
                     page.returns += 1;
@@ -318,13 +316,15 @@ impl Artist {
                     false
                 }
                 // The same session, its hub back: what could not be read
-                // while it was away is read again, once.
+                // while it was away is read again, once, and revisions restart
+                // in case the hub was restored from a lower backup.
                 LinkEvent::Restated(net) => {
                     let back = crate::away::back(&page.net, net);
                     page.net = Arc::clone(net);
                     if !back {
                         return;
                     }
+                    page.reset_revision_line();
                     page.covers.reset_retries();
                     page.returns += 1;
                     page.read_unread = page.unread;
@@ -333,9 +333,12 @@ impl Artist {
                 LinkEvent::Server(Event::Library(event))
                     if {
                         let has_catalog = catalog_changed(&event.changed);
-                        let has_history_or_ratings = event.changed.iter().any(|change| {
-                            matches!(change, LibraryChange::Stats | LibraryChange::Ratings)
-                        });
+                        // An empty `changed` list is a wildcard change (matching
+                        // `catalog_changed`), so check both watermarks.
+                        let has_history_or_ratings = event.changed.is_empty()
+                            || event.changed.iter().any(|change| {
+                                matches!(change, LibraryChange::Stats | LibraryChange::Ratings)
+                            });
                         (has_catalog && event.catalog_revision > page.catalog_revision)
                             || (has_history_or_ratings && event.library_revision > page.revision)
                     } =>
@@ -407,6 +410,12 @@ impl Artist {
         .detach();
         page.read(false, cx);
         page
+    }
+
+    fn reset_revision_line(&mut self) {
+        self.reading = None;
+        self.revision = 0;
+        self.catalog_revision = 0;
     }
 
     fn drop_images(&mut self, reset_covers: bool, cx: &mut gpui::App) {
@@ -2372,6 +2381,308 @@ mod tests {
             );
             assert_eq!(page.catalog_revision, 4);
             assert_eq!(page.tracks.read(cx).revision(), 10);
+        });
+    }
+
+    #[gpui::test]
+    fn hub_restore_resets_revisions_and_accepts_lower_change(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::LibraryEvent;
+        use std::sync::atomic::AtomicU64;
+
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(64);
+        let (answer, receive) = tokio::sync::mpsc::channel(64);
+        let _runtime = crate::net::rt().enter();
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let rev = Arc::new(AtomicU64::new(50));
+        let asked_artist = Arc::new(AtomicUsize::new(0));
+        let rev_task = Arc::clone(&rev);
+        let asked_task = Arc::clone(&asked_artist);
+        crate::net::rt().spawn(async move {
+            while let Some(text) = calls.recv().await {
+                let Ok(ritornel_contract::Frame::Request(request)) =
+                    ritornel_contract::Frame::decode(&text)
+                else {
+                    continue;
+                };
+                let r = rev_task.load(Ordering::SeqCst);
+                let outcome = match request.method.as_str() {
+                    "artists.get" => {
+                        asked_task.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({
+                            "artistId": ArtistId::from(ARTIST),
+                            "name": format!("Artist v{r}"),
+                            "sortName": null,
+                            "albumCount": 0,
+                            "trackCount": 0,
+                            "imageId": null,
+                            "portrait": false,
+                            "dominantColor": null,
+                            "libraryRevision": r,
+                            "catalogRevision": r,
+                        }))
+                    }
+                    "albums.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": r, "libraryRevision": r,
+                        "items": [], "sections": [],
+                    })),
+                    "tracks.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": r, "libraryRevision": r,
+                        "items": [],
+                    })),
+                    "history.artist" => Ok(json!({
+                        "plays": r, "lastYear": 0, "years": [], "records": [], "sentence": [],
+                        "libraryRevision": r,
+                    })),
+                    _ => Err(ritornel_contract::RpcError::new(
+                        ritornel_contract::ErrorCode::Unsupported,
+                        "not in this test",
+                    )),
+                };
+                let frame = ritornel_contract::Frame::Response(ritornel_contract::Response {
+                    id: Some(request.id),
+                    outcome,
+                });
+                if answer.send(frame.encode()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (_pictures, address) = Pictures::start();
+        let net = Net::satellite(Arc::clone(&client), true).with_art(address, SIZES.to_vec());
+        let (page, link, cx) = open(net, cx);
+        until(&page, cx, "loaded at revision 50", |page| {
+            page.revision == 50 && page.catalog_revision == 50
+        });
+
+        // Hub goes away, restores to 10, and comes back in the same local session.
+        rev.store(10, Ordering::SeqCst);
+        say(
+            &link,
+            Net::satellite(Arc::clone(&client), false).with_art(address, SIZES.to_vec()),
+            cx,
+        );
+        say(
+            &link,
+            Net::satellite(Arc::clone(&client), true).with_art(address, SIZES.to_vec()),
+            cx,
+        );
+        until(&page, cx, "re-read restored revision 10", |page| {
+            asked_artist.load(Ordering::SeqCst) == 2 && page.name.as_ref() == "Artist v10"
+        });
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.revision, 10, "hub return must reset library revision");
+            assert_eq!(
+                page.catalog_revision, 10,
+                "hub return must reset catalog revision"
+            );
+        });
+
+        // Next change at revision 11 must be accepted.
+        rev.store(11, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 11,
+                catalog_revision: 11,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        until(&page, cx, "accepted revision 11 after restore", |page| {
+            asked_artist.load(Ordering::SeqCst) == 3
+                && page.revision == 11
+                && page.catalog_revision == 11
+                && page.name.as_ref() == "Artist v11"
+        });
+
+        // Local reconnect after restore also resets revisions and accepts 11.
+        page.update(cx, |page, _| {
+            page.revision = 50;
+            page.catalog_revision = 50;
+        });
+        rev.store(10, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Away);
+            cx.emit(LinkEvent::Connected(Arc::new(
+                Net::satellite(Arc::clone(&client), true).with_art(address, SIZES.to_vec()),
+            )));
+        });
+        until(
+            &page,
+            cx,
+            "re-read revision 10 on local reconnect",
+            |page| {
+                asked_artist.load(Ordering::SeqCst) == 4
+                    && page.revision == 10
+                    && page.catalog_revision == 10
+                    && page.name.as_ref() == "Artist v10"
+            },
+        );
+        rev.store(11, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 11,
+                catalog_revision: 11,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        until(
+            &page,
+            cx,
+            "accepted revision 11 after local reconnect",
+            |page| page.revision == 11,
+        );
+    }
+
+    fn artist_read_answers(rev: u64, name: &str) -> crate::places::tests::Answers {
+        let answers = crate::places::tests::Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                (
+                    "artists.get".into(),
+                    Ok(json!({
+                        "artistId": ArtistId::from(ARTIST),
+                        "name": name,
+                        "sortName": null,
+                        "albumCount": 0,
+                        "trackCount": 0,
+                        "imageId": null,
+                        "portrait": false,
+                        "dominantColor": null,
+                        "libraryRevision": rev,
+                        "catalogRevision": rev,
+                    })),
+                ),
+                (
+                    "albums.list".into(),
+                    Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": rev, "libraryRevision": rev,
+                        "items": [], "sections": [],
+                    })),
+                ),
+                (
+                    "tracks.list".into(),
+                    Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": rev, "libraryRevision": rev,
+                        "items": [],
+                    })),
+                ),
+                (
+                    "history.artist".into(),
+                    Ok(json!({
+                        "plays": rev, "lastYear": 0, "years": [], "records": [], "sentence": [],
+                        "libraryRevision": rev,
+                    })),
+                ),
+            ]);
+        answers
+    }
+
+    #[gpui::test]
+    fn late_read_after_reconnect_and_hub_return_while_behind_is_ignored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let gate = crate::places::tests::Gate::on("artists.get", 0);
+        let (client, asked) =
+            crate::places::tests::scripted(artist_read_answers(50, "Stale v50"), Some(&gate));
+        let (_pictures, address) = Pictures::start();
+        let net = Net::satellite(Arc::clone(&client), true).with_art(address, SIZES.to_vec());
+        let (page, link, cx) = open(net, cx);
+        until(&page, cx, "old read started", |_| {
+            asked.of("artists.get").len() == 1
+        });
+
+        // Move the page behind another, then reconnect to a new session while
+        // the old read is still in flight.
+        page.update(cx, |page, cx| page.seen(false, cx));
+        let hub_answers = artist_read_answers(60, "Stale Pre-Restore");
+        let hub_gate = crate::places::tests::Gate::on("artists.get", 0);
+        let (client2, asked2) = crate::places::tests::scripted(hub_answers, Some(&hub_gate));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(
+                Net::satellite(Arc::clone(&client2), true).with_art(address, SIZES.to_vec()),
+            )));
+        });
+        gate.release_and_flush(&client, cx);
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.revision, 0,
+                "late old-session read must not stamp revision 50 after reconnect"
+            );
+            assert_eq!(
+                page.catalog_revision, 0,
+                "late old-session read must not stamp catalog_revision 50 after reconnect"
+            );
+        });
+
+        // Show the page so a new read begins on `client2`, hide it again, then
+        // drop and return the hub within the same session while that read is held.
+        page.update(cx, |page, cx| page.seen(true, cx));
+        until(&page, cx, "hub read started", |_| {
+            asked2.of("artists.get").len() == 1
+        });
+        page.update(cx, |page, cx| page.seen(false, cx));
+        say(
+            &link,
+            Net::satellite(Arc::clone(&client2), false).with_art(address, SIZES.to_vec()),
+            cx,
+        );
+        say(
+            &link,
+            Net::satellite(Arc::clone(&client2), true).with_art(address, SIZES.to_vec()),
+            cx,
+        );
+        hub_gate.release_and_flush(&client2, cx);
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.revision, 0,
+                "late pre-restore read must not stamp revision 60 after hub return"
+            );
+            assert_eq!(
+                page.catalog_revision, 0,
+                "late pre-restore read must not stamp catalog_revision 60 after hub return"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn away_during_first_read_reports_problem_instead_of_blank_page(cx: &mut gpui::TestAppContext) {
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(16);
+        let (answer, receive) = tokio::sync::mpsc::channel::<String>(16);
+        let _runtime = crate::net::rt().enter();
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let asked = crate::places::tests::Asked::default();
+        let heard = asked.clone();
+        let drop_conn = Arc::new(tokio::sync::Notify::new());
+        let drop_task = Arc::clone(&drop_conn);
+        crate::net::rt().spawn(async move {
+            let _hold = answer;
+            while let Some(text) = calls.recv().await {
+                if let Ok(ritornel_contract::Frame::Request(req)) =
+                    ritornel_contract::Frame::decode(&text)
+                {
+                    heard
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((req.method, serde_json::Value::Null));
+                    if heard.of("artists.get").len() == 1 {
+                        drop_task.notified().await;
+                        return;
+                    }
+                }
+            }
+        });
+        let (_pictures, address) = Pictures::start();
+        let net = Net::satellite(client, true).with_art(address, SIZES.to_vec());
+        let (page, link, cx) = open(net, cx);
+        until(&page, cx, "first read started", |_| {
+            asked.of("artists.get").len() == 1
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        drop_conn.notify_one();
+        until(&page, cx, "first read failure recorded problem", |page| {
+            page.problem.is_some() && page.ready()
         });
     }
 }

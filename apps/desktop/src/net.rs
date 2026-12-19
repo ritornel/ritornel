@@ -102,6 +102,42 @@ fn allowed(descriptor: &Descriptor, permission: Permission) -> bool {
             .is_none_or(|hub| hub.contains(&permission))
 }
 
+/// What this session may read, change, and follow, derived from a server's
+/// descriptor.
+#[derive(Clone, Copy)]
+struct Capabilities {
+    players: bool,
+    devices: bool,
+    reads_library: bool,
+    changes_library: bool,
+    manages_folders: bool,
+}
+
+impl Capabilities {
+    fn of(descriptor: &Descriptor) -> Self {
+        let reads_library = allowed(descriptor, Permission::LibraryRead);
+        let changes_library = allowed(descriptor, Permission::LibraryWrite);
+        // A folder is this server's own: the link has nothing to do with it.
+        let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
+        let players = descriptor.server.has(capability::PLAYERS);
+        // While a satellite's hub is away, `hub_capabilities` is `None` and the
+        // satellite retains its last known `devices` flag in `server.capabilities`.
+        let has_devices = descriptor.server.has(capability::DEVICES)
+            && descriptor
+                .hub_capabilities
+                .as_deref()
+                .is_none_or(|hub| hub.iter().any(|flag| flag == capability::DEVICES));
+        let devices = has_devices && reads_library;
+        Self {
+            players,
+            devices,
+            reads_library,
+            changes_library,
+            manages_folders,
+        }
+    }
+}
+
 impl Net {
     /// Opens a session with a server that has been found: says hello,
     /// subscribes to everything the app follows, and reads what the Library
@@ -122,7 +158,7 @@ impl Net {
             })
             .await?;
         let events = client.take_events();
-        let players = descriptor.server.has(capability::PLAYERS);
+        let initial = Capabilities::of(&descriptor);
         let mut topics = vec![
             Topic::Servers,
             // Scans and imports as they run, for Settings.
@@ -132,18 +168,34 @@ impl Net {
             Topic::Progress,
             Topic::Queue,
         ];
-        if players {
+        if initial.players {
             topics.push(Topic::Players);
         }
-        let reads_library = allowed(&descriptor, Permission::LibraryRead);
-        let devices = descriptor.server.has(capability::DEVICES) && reads_library;
-        if devices {
+        if initial.devices {
             topics.push(Topic::Devices);
         }
-        let changes_library = allowed(&descriptor, Permission::LibraryWrite);
-        // A folder is this server's own: the link has nothing to do with it.
-        let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
         client.subscribe(&topics).await?;
+        // `events.subscribe` can deliver a newer server snapshot directly into
+        // `client.descriptor()` without emitting a separate `servers` event.
+        let caps = client
+            .descriptor()
+            .map_or(initial, |desc| Capabilities::of(&desc));
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        if caps.players && !initial.players {
+            add.push(Topic::Players);
+        }
+        if caps.devices && !initial.devices {
+            add.push(Topic::Devices);
+        } else if !caps.devices && initial.devices {
+            remove.push(Topic::Devices);
+        }
+        if !add.is_empty() {
+            client.subscribe(&add).await?;
+        }
+        if !remove.is_empty() {
+            let _ = client.unsubscribe(&remove).await;
+        }
         // A session of the local owner is `full`, and may read the status.
         let (token, status) = tokio::join!(
             client.call::<MediaTokenCall>(&NoParams {}),
@@ -171,11 +223,11 @@ impl Net {
                     .as_ref()
                     .and_then(|status| status.library.as_ref().map(|library| library.library_id)),
                 hub: status.as_ref().and_then(|status| status.hub.clone()),
-                players,
-                devices,
-                reads_library,
-                changes_library,
-                manages_folders,
+                players: caps.players,
+                devices: caps.devices,
+                reads_library: caps.reads_library,
+                changes_library: caps.changes_library,
+                manages_folders: caps.manages_folders,
             },
             events,
         ))
@@ -183,6 +235,30 @@ impl Net {
 
     /// The same session, with what the server now says of itself.
     pub(crate) fn restated(&self, status: &ServerStatus) -> Self {
+        let caps = self.client.descriptor().map_or(
+            Capabilities {
+                players: self.players,
+                devices: self.devices,
+                reads_library: self.reads_library,
+                changes_library: self.changes_library,
+                manages_folders: self.manages_folders,
+            },
+            |descriptor| {
+                let mut caps = Capabilities::of(&descriptor);
+                // While a satellite's hub is temporarily away, `hub_permissions`
+                // is absent: keep the last known hub permissions so edit
+                // controls do not briefly appear on a read-only link.
+                if self.role == ServerRole::Satellite
+                    && status.role == ServerRole::Satellite
+                    && descriptor.hub_permissions.is_none()
+                {
+                    caps.reads_library = self.reads_library;
+                    caps.changes_library = self.changes_library;
+                    caps.devices = caps.devices && caps.reads_library;
+                }
+                caps
+            },
+        );
         Self {
             client: Arc::clone(&self.client),
             art: Arc::clone(&self.art),
@@ -193,13 +269,11 @@ impl Net {
             holds: status.library.is_some(),
             library_id: status.library.as_ref().map(|library| library.library_id),
             hub: status.hub.clone(),
-            // A hub and a satellite list places (`players` in their
-            // descriptor): a server set up as one in this session does too.
-            players: self.players || matches!(status.role, ServerRole::Hub | ServerRole::Satellite),
-            devices: self.devices || begins_to_sync(self.reads_library, self.role, status.role),
-            reads_library: self.reads_library,
-            changes_library: self.changes_library,
-            manages_folders: self.manages_folders,
+            players: caps.players,
+            devices: caps.devices,
+            reads_library: caps.reads_library,
+            changes_library: caps.changes_library,
+            manages_folders: caps.manages_folders,
         }
     }
 
@@ -340,15 +414,6 @@ pub(crate) fn not_found(error: &ritornel_client::Error) -> bool {
             error,
             ritornel_client::Error::Call(rpc) if rpc.known_kind() == ErrorCode::NotFound
         )
-}
-
-/// Whether a server whose role was `was` syncs devices now that it is `now`:
-/// a hub and a satellite do. One that was either as the session began said
-/// then whether it does, and a session that may not read the library is told
-/// of none.
-fn begins_to_sync(reads_library: bool, was: ServerRole, now: ServerRole) -> bool {
-    let either = |role| matches!(role, ServerRole::Hub | ServerRole::Satellite);
-    reads_library && !either(was) && either(now)
 }
 
 /// A few HTTP/1.1 connections to the server, kept alive between covers.
@@ -512,16 +577,185 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_server_set_up_in_this_session_syncs_devices_only_where_the_session_may_read() {
-        use ServerRole::{Hub, Satellite, Unassigned};
-        for now in [Hub, Satellite] {
-            assert!(begins_to_sync(true, Unassigned, now));
-            assert!(!begins_to_sync(false, Unassigned, now));
-            // One that was a hub already said whether it syncs any.
-            assert!(!begins_to_sync(true, Hub, now));
-        }
-        assert!(!begins_to_sync(true, Unassigned, Unassigned));
+    #[tokio::test]
+    async fn restated_refreshes_devices_from_descriptor_without_role_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ritornel_contract::{
+            Event, Frame, Limits, ListSupport, PublicDescriptor, Response, ServerId, ServerInfo,
+            ServersEvent,
+        };
+        use serde_json::json;
+
+        let server_id = ServerId::from(Id::from_bytes([9; 16]));
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(32);
+        let (answer, receive) = tokio::sync::mpsc::channel::<String>(32);
+        let mut client = Client::over_memory(send, receive);
+        let mut events = client.take_events();
+        let client = Arc::new(client);
+        let hello_descriptor = Descriptor {
+            server: PublicDescriptor {
+                server_id,
+                name: "Study Mac".to_owned(),
+                role: ServerRole::Satellite,
+                revision: 1,
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
+                capabilities: vec![capability::LINK.to_owned(), capability::PLAYERS.to_owned()],
+                lists: ListSupport::for_server(
+                    ServerRole::Satellite,
+                    CONTRACT_VERSION,
+                    Some(CONTRACT_VERSION),
+                ),
+                image_sizes: vec![300],
+                limits: Limits {
+                    max_message_bytes: 1 << 20,
+                    max_page_rows: 200,
+                },
+                public_key: None,
+                proof: None,
+            },
+            permissions: vec![Permission::LibraryRead, Permission::LibraryWrite],
+            token_role: None,
+            hub_permissions: Some(vec![Permission::LibraryRead]),
+            hub_contract_version: Some(CONTRACT_VERSION),
+            hub_min_contract_version: Some(MIN_CONTRACT_VERSION),
+            hub_capabilities: Some(vec![capability::LINK.to_owned()]),
+        };
+        let answer_task = answer.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(text) = calls.recv().await {
+                if let Ok(Frame::Request(req)) = Frame::decode(&text)
+                    && req.method == "server.hello"
+                {
+                    let frame = Frame::Response(Response {
+                        id: Some(req.id),
+                        outcome: Ok(json!(hello_descriptor)),
+                    });
+                    let _ = answer_task.send(frame.encode()).await;
+                }
+            }
+        });
+        client
+            .hello(&HelloParams {
+                presence: None,
+                name: "ritornel-desktop-gpui".to_owned(),
+                kind: ClientKind::Desktop,
+                version: "0.2.0".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
+            })
+            .await?;
+        let status: ServerStatus = serde_json::from_value(json!({
+            "serverId": server_id,
+            "name": "Study Mac",
+            "role": "satellite",
+            "versions": {
+                "server": "0.2.0",
+                "contract": CONTRACT_VERSION,
+                "sqlite": "3.45.0",
+                "librarySchema": 1,
+                "serverSchema": 1
+            },
+            "freeDisk": { "availableBytes": 1000, "totalBytes": 2000 },
+        }))?;
+        let mut net = Net::satellite(Arc::clone(&client), true);
+        net.changes_library = false;
+        assert!(!net.devices);
+
+        let push = |rev: u64,
+                    caps: Vec<&str>,
+                    hub_caps: Option<Vec<&str>>,
+                    hub_perms: Option<Vec<Permission>>| {
+            let ev = ServersEvent {
+                server: ServerInfo {
+                    server_id,
+                    name: "Study Mac".to_owned(),
+                    role: ServerRole::Satellite,
+                    is_this_server: true,
+                    reachable: true,
+                    revision: rev,
+                },
+                capabilities: caps.into_iter().map(str::to_owned).collect(),
+                hub_permissions: hub_perms,
+                hub_contract_version: hub_caps.as_ref().map(|_| CONTRACT_VERSION),
+                hub_min_contract_version: hub_caps.as_ref().map(|_| MIN_CONTRACT_VERSION),
+                hub_capabilities: hub_caps
+                    .map(|list| list.into_iter().map(str::to_owned).collect()),
+            };
+            Frame::Notification(ritornel_contract::Notification {
+                method: ritornel_contract::EVENT_METHOD.to_owned(),
+                params: Some(serde_json::to_value(Event::Servers(ev)).unwrap_or_default()),
+            })
+            .encode()
+        };
+
+        // Hub gains portable sync without changing role.
+        answer
+            .send(push(
+                2,
+                vec![capability::LINK, capability::PLAYERS, capability::DEVICES],
+                Some(vec![capability::LINK, capability::DEVICES]),
+                Some(vec![Permission::LibraryRead]),
+            ))
+            .await?;
+        let _ = events.recv().await;
+        let gained = net.restated(&status);
+        assert!(
+            gained.devices && !gained.changes_library,
+            "restated must gain devices while keeping read-only hub permissions"
+        );
+
+        // Hub temporarily goes away: server keeps capability::DEVICES while
+        // hub_capabilities and hub_permissions are None.
+        answer
+            .send(push(
+                3,
+                vec![capability::LINK, capability::PLAYERS, capability::DEVICES],
+                None,
+                None,
+            ))
+            .await?;
+        let _ = events.recv().await;
+        let away = gained.restated(&status);
+        assert!(
+            away.devices && !away.changes_library,
+            "temporary hub absence must keep devices and read-only hub permissions"
+        );
+
+        // Hub returns without portable sync, still role Satellite.
+        answer
+            .send(push(
+                4,
+                vec![capability::LINK, capability::PLAYERS],
+                Some(vec![capability::LINK]),
+                Some(vec![Permission::LibraryRead]),
+            ))
+            .await?;
+        let _ = events.recv().await;
+        let lost = away.restated(&status);
+        assert!(
+            !lost.devices,
+            "restated must drop devices when descriptor loses capability::DEVICES"
+        );
+
+        // Devices stays off when the link lacks library:read even with DEVICES.
+        answer
+            .send(push(
+                5,
+                vec![capability::LINK, capability::PLAYERS, capability::DEVICES],
+                Some(vec![capability::LINK, capability::DEVICES]),
+                Some(vec![]),
+            ))
+            .await?;
+        let _ = events.recv().await;
+        let unread = lost.restated(&status);
+        assert!(
+            !unread.devices && !unread.reads_library,
+            "devices must require library:read permission"
+        );
+
+        responder.abort();
+        Ok(())
     }
 
     #[tokio::test]
