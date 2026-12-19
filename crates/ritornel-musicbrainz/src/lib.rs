@@ -1,6 +1,7 @@
 //! MusicBrainz as a [`Catalogue`]: asks its web service about a CD by its
-//! disc ID and hands the reply over exactly as it came. See "MusicBrainz
-//! lookups" in docs/internals/corrections.md.
+//! disc ID and hands the reply over (merging pages into one reply when a disc
+//! has more than 25 releases). See "MusicBrainz lookups" in
+//! docs/internals/corrections.md.
 //!
 //! It only fetches. The core keeps each reply whole and reads it itself, so
 //! that a reply kept once can be read again without this crate or the
@@ -166,19 +167,16 @@ impl Catalogue for MusicBrainz {
 
 impl MusicBrainz {
     fn disc_url(&self, question: &Question, offset: usize) -> String {
-        if offset == 0 {
-            // CD stubs are left out: they are not releases. MusicBrainz defaults
-            // to `limit=25` and `offset=0` on `/ws/2/discid/`.
-            format!(
-                "{}discid/{}?inc={}&cdstubs=no&fmt=json",
-                self.base_url, question.key, question.includes
-            )
-        } else {
-            format!(
-                "{}discid/{}?inc={}&cdstubs=no&fmt=json&limit={PAGE_LIMIT}&offset={offset}",
-                self.base_url, question.key, question.includes
-            )
+        // CD stubs are left out: they are not releases. MusicBrainz defaults
+        // to `limit=25` and `offset=0` on `/ws/2/discid/`.
+        let mut url = format!(
+            "{}discid/{}?inc={}&cdstubs=no&fmt=json",
+            self.base_url, question.key, question.includes
+        );
+        if offset > 0 {
+            url.push_str(&format!("&limit={PAGE_LIMIT}&offset={offset}"));
         }
+        url
     }
 
     async fn ask_disc(&self, question: &Question) -> Result<Reply, Error> {
@@ -194,107 +192,40 @@ impl MusicBrainz {
         if first.status != 200 {
             return Ok(first);
         }
-        let Ok(mut merged) = serde_json::from_str::<Value>(&first.body) else {
+        let disc_id = question.key.clone();
+        let (first, paged) = tokio::task::spawn_blocking(move || start_paging(first, &disc_id))
+            .await
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?;
+        let Some(mut state) = paged else {
             return Ok(first);
         };
-        if merged.get("id").and_then(Value::as_str) != Some(question.key.as_str()) {
-            return Ok(first);
-        }
-        let Some(first_count) = merged
-            .get("releases")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-        else {
-            return Ok(first);
-        };
-        let total_hint = merged.get("release-count").and_then(Value::as_u64);
-        if first_count < PAGE_LIMIT || total_hint.is_some_and(|total| first_count as u64 >= total) {
-            return Ok(first);
-        }
-        let mut seen_ids: HashSet<String> = merged
-            .get("releases")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|release| release.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        let mut offset = first_count;
-        let mut merged_any = false;
         let mut fetched_bytes = first.body.len();
-        for page in 1.. {
-            if page >= MAX_PAGES {
-                return Err(Error::source("MusicBrainz returned too many pages"));
-            }
+        for page in 1..MAX_PAGES {
             let budget = MAX_REPLY_BYTES.saturating_sub(fetched_bytes);
             let next = self
-                .fetch_paced(&self.disc_url(question, offset), budget)
+                .fetch_paced(&self.disc_url(question, state.offset), budget)
                 .await?;
             if next.status != 200 {
                 return Err(Error::source(format!(
-                    "MusicBrainz failed ({}) on page at offset {offset}",
-                    next.status
+                    "MusicBrainz failed ({}) on page at offset {}",
+                    next.status, state.offset
                 )));
             }
             fetched_bytes = fetched_bytes.saturating_add(next.body.len());
-            let mut parsed: Value = serde_json::from_str(&next.body)
-                .map_err(|_| Error::source("MusicBrainz's page reply was not valid JSON"))?;
-            if parsed.get("id").and_then(Value::as_str) != Some(question.key.as_str()) {
-                return Err(Error::source(
-                    "MusicBrainz's page reply was about another disc",
-                ));
+            let disc_id = question.key.clone();
+            let (next_state, page_len) =
+                tokio::task::spawn_blocking(move || append_page(state, &next.body, &disc_id))
+                    .await
+                    .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
+            state = next_state;
+            if page_len == 0 && page == 1 {
+                return Ok(first);
             }
-            let Some(page_releases) = parsed
-                .get_mut("releases")
-                .and_then(Value::as_array_mut)
-                .map(std::mem::take)
-            else {
-                return Err(Error::source("MusicBrainz's page reply had no releases"));
-            };
-            let page_len = page_releases.len();
-            if page_len == 0 {
-                break;
-            }
-            let Some(all_releases) = merged.get_mut("releases").and_then(Value::as_array_mut)
-            else {
-                return Err(Error::source("MusicBrainz's reply had no releases"));
-            };
-            let mut added = 0usize;
-            for release in page_releases {
-                match release.get("id").and_then(Value::as_str) {
-                    Some(id) => {
-                        if seen_ids.insert(id.to_owned()) {
-                            all_releases.push(release);
-                            added += 1;
-                        }
-                    }
-                    None => {
-                        all_releases.push(release);
-                        added += 1;
-                    }
-                }
-            }
-            if added == 0 {
-                return Err(Error::source("MusicBrainz returned a repeated page"));
-            }
-            merged_any = true;
-            offset = offset.saturating_add(page_len);
-            let page_total = parsed
-                .get("release-count")
-                .and_then(Value::as_u64)
-                .or(total_hint);
-            if page_len < PAGE_LIMIT || page_total.is_some_and(|total| offset as u64 >= total) {
-                break;
+            if page_len < PAGE_LIMIT {
+                return encode_merged(state.merged).await;
             }
         }
-        if !merged_any {
-            return Ok(first);
-        }
-        let body = serde_json::to_string(&merged)
-            .map_err(|_| Error::source("could not encode merged MusicBrainz reply"))?;
-        if body.len() > MAX_REPLY_BYTES {
-            return Err(Error::source("MusicBrainz's reply was too large"));
-        }
-        Ok(Reply { status: 200, body })
+        Err(Error::source("MusicBrainz returned too many pages"))
     }
 
     async fn fetch_paced(&self, url: &str, max_bytes: usize) -> Result<Reply, Error> {
@@ -379,6 +310,90 @@ impl MusicBrainz {
             .map_err(|_| Error::source("MusicBrainz's reply was not UTF-8"))?;
         Ok(Reply { status, body })
     }
+}
+
+struct PageState {
+    merged: Value,
+    seen_ids: HashSet<String>,
+    offset: usize,
+}
+
+fn start_paging(first: Reply, disc_id: &str) -> (Reply, Option<PageState>) {
+    let Ok(merged) = serde_json::from_str::<Value>(&first.body) else {
+        return (first, None);
+    };
+    if merged.get("id").and_then(Value::as_str) != Some(disc_id) {
+        return (first, None);
+    }
+    let Some(releases) = merged.get("releases").and_then(Value::as_array) else {
+        return (first, None);
+    };
+    if releases.len() < PAGE_LIMIT {
+        return (first, None);
+    }
+    let offset = releases.len();
+    let seen_ids = releases
+        .iter()
+        .filter_map(|release| release.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    (
+        first,
+        Some(PageState {
+            merged,
+            seen_ids,
+            offset,
+        }),
+    )
+}
+
+fn append_page(
+    mut state: PageState,
+    body: &str,
+    disc_id: &str,
+) -> Result<(PageState, usize), Error> {
+    let mut parsed: Value = serde_json::from_str(body)
+        .map_err(|_| Error::source("MusicBrainz's page reply was not valid JSON"))?;
+    if parsed.get("id").and_then(Value::as_str) != Some(disc_id) {
+        return Err(Error::source(
+            "MusicBrainz's page reply was about another disc",
+        ));
+    }
+    let Some(page_releases) = parsed
+        .get_mut("releases")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+    else {
+        return Err(Error::source("MusicBrainz's page reply had no releases"));
+    };
+    let page_len = page_releases.len();
+    if page_len == 0 {
+        return Ok((state, 0));
+    }
+    let Some(all_releases) = state
+        .merged
+        .get_mut("releases")
+        .and_then(Value::as_array_mut)
+    else {
+        return Err(Error::source("MusicBrainz's reply had no releases"));
+    };
+    for release in page_releases {
+        if let Some(id) = release.get("id").and_then(Value::as_str)
+            && !state.seen_ids.insert(id.to_owned())
+        {
+            return Err(Error::source("MusicBrainz returned a repeated release"));
+        }
+        all_releases.push(release);
+    }
+    state.offset = state.offset.saturating_add(page_len);
+    Ok((state, page_len))
+}
+
+async fn encode_merged(merged: Value) -> Result<Reply, Error> {
+    let body = tokio::task::spawn_blocking(move || serde_json::to_string(&merged))
+        .await
+        .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
+        .map_err(|_| Error::source("could not encode merged MusicBrainz reply"))?;
+    Ok(Reply { status: 200, body })
 }
 
 #[cfg(test)]
@@ -568,22 +583,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disc_lookup_deduplicates_overlapping_page_and_rejects_repeated_page() {
+    async fn disc_lookup_rejects_repeated_release_id_across_pages() {
         let fake = FakeMusicBrainz::start();
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
-        // Overlaps release 24 from page 0 alongside 4 new releases.
+        // Overlaps release 24 from page 0: shifted pagination must fail instead
+        // of silently dropping a release.
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 24..29));
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
-        let reply = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap();
-        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
-        assert_eq!(parsed["releases"].as_array().unwrap().len(), 29);
+        let err = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
+        assert_eq!(err.to_string(), "MusicBrainz returned a repeated release");
 
         // A service that ignores `offset` and repeats page 0 fails instead of looping.
         let stuck = FakeMusicBrainz::start();
         stuck.reply(DISC, 200, &disc_page(DISC, 0..25));
         let musicbrainz = MusicBrainz::new(Some(&stuck.base_url())).unwrap();
         let err = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
-        assert_eq!(err.to_string(), "MusicBrainz returned a repeated page");
+        assert_eq!(err.to_string(), "MusicBrainz returned a repeated release");
+    }
+
+    #[tokio::test]
+    async fn disc_lookup_stops_between_pages_when_stopped() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = disc_page(DISC, 0..25);
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+            let _ = tx.send(());
+        });
+
+        let mut musicbrainz = MusicBrainz::new(Some(&url)).unwrap();
+        musicbrainz.pace = Duration::from_secs(30);
+        let musicbrainz = std::sync::Arc::new(musicbrainz);
+        let asking = std::sync::Arc::clone(&musicbrainz);
+        let handle = tokio::spawn(async move { asking.ask(&asking.disc(DISC)).await });
+
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("the catalogue never requested page 0")
+            .unwrap();
+        musicbrainz.stop();
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "MusicBrainz lookup stopped");
     }
 
     #[tokio::test]

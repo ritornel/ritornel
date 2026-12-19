@@ -202,13 +202,14 @@ pub struct Question {
     pub includes: &'static str,
 }
 
-/// What a catalogue replied, kept as it came. A catalogue that does not
-/// know the thing asked about replies too: that is an answer, not a failure.
+/// What a catalogue replied. A catalogue that does not know the thing asked
+/// about replies too: that is an answer, not a failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     /// The HTTP status: 200, or 404 for nothing found.
     pub status: u16,
-    /// The body, exactly as it came.
+    /// The JSON body: verbatim for a single-page reply, or with paged
+    /// `releases` merged into one reply.
     pub body: String,
 }
 

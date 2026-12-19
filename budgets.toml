@@ -217,10 +217,10 @@ max_loc = 1050
 [crates."crates/ritornel-musicbrainz"]
 baseline_loc = 207
 shipped = true
-# Disc ID lookup pagination past MusicBrainz's 25-release page cap (page fetch
-# pacing, validation, deduplication, and combined size limit) adds 122 lines
-# (194 -> 316).
-max_loc = 316
+# Disc ID lookup pagination past MusicBrainz's 25-release page cap (paced
+# follow-up fetches, off-worker JSON merge, repeated-release check, and
+# combined size cap) adds 132 lines (194 -> 326).
+max_loc = 326
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
