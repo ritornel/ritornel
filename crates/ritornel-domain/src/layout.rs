@@ -329,6 +329,27 @@ pub struct FolderLayouts {
     pub layouts: Vec<Layout>,
 }
 
+/// Parent folders of every sidecar folder, for [`near_sidecars`].
+pub fn sidecar_parents(sidecars: &BTreeMap<String, Vec<Sidecar>>) -> HashSet<&str> {
+    sidecars
+        .keys()
+        .filter_map(|folder| parent(folder))
+        .collect()
+}
+
+/// Whether a folder of audio can produce or affect layouts from `sidecars`:
+/// it owns a sidecar, sits directly under a sidecar folder, or has a direct
+/// child folder with a sidecar.
+pub fn near_sidecars(
+    folder: &str,
+    sidecars: &BTreeMap<String, Vec<Sidecar>>,
+    sidecar_parents: &HashSet<&str>,
+) -> bool {
+    sidecars.contains_key(folder)
+        || parent(folder).is_some_and(|above| sidecars.contains_key(above))
+        || sidecar_parents.contains(folder)
+}
+
 /// Indexes non-music sidecar folders by their parent folder, preserving
 /// `sidecars`'s sorted folder order for each parent.
 fn non_music_child_sidecars<'a>(

@@ -214,7 +214,7 @@ pub(crate) fn values_of(facts: &Facts, field: &str) -> u32 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InRamDisc {
     pub(crate) source: i64,
     pub(crate) root: String,
@@ -286,20 +286,17 @@ struct CachedFile {
 }
 
 #[derive(Debug, Clone)]
-struct CachedSidecar {
-    source_id: i64,
-    rel_path: String,
-    folder: String,
-    sidecar: Sidecar,
-}
-
-#[derive(Debug, Clone)]
 struct LayoutState {
     sidecar_rev: i64,
     source_names: HashMap<i64, String>,
     items: HashMap<i64, CachedFile>,
-    sidecars: HashMap<i64, CachedSidecar>,
-    public_ids: HashMap<SourceItemKey, [u8; 16]>,
+}
+
+struct LayoutBundle {
+    state: Arc<LayoutState>,
+    folders_with_audio: Arc<HashSet<(i64, String)>>,
+    discs: Arc<Vec<InRamDisc>>,
+    paths: Arc<HashMap<i64, (Id, String, String)>>,
 }
 
 #[derive(Debug)]
@@ -322,13 +319,6 @@ struct EvidenceSnapshot {
 
 type ReplyMap = HashMap<String, Vec<ReplyRelease>>;
 type ReplyMetaMap = HashMap<i64, (i64, u32)>;
-
-fn parent_folder(path: &str) -> Option<&str> {
-    if path.is_empty() {
-        return None;
-    }
-    Some(path.rsplit_once('/').map_or("", |(above, _)| above))
-}
 
 fn read_track_and_title(
     connection: &Connection,
@@ -419,124 +409,72 @@ fn sync_file_items(
     Ok(changed)
 }
 
-fn sync_sidecars(
+fn load_active_sidecars(
     connection: &Connection,
-    sidecars: &mut HashMap<i64, CachedSidecar>,
-    since_rev: Option<i64>,
-) -> Result<bool, Error> {
+) -> Result<BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>>, Error> {
+    let mut sidecars: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
     let mut stmt = connection.prepare_cached(
-        "SELECT s.id, s.source_id, s.rel_path,
-                (s.current = 1 AND s.missing_since_ms IS NULL) AS active,
-                CASE WHEN s.current = 1 AND s.missing_since_ms IS NULL
-                     THEN zstd_decompress(s.content_zstd) END AS bytes
+        "SELECT s.source_id, s.rel_path, s.id, zstd_decompress(s.content_zstd) AS bytes
          FROM sidecar s
-         WHERE (?1 IS NULL AND s.current = 1 AND s.missing_since_ms IS NULL)
-            OR (?1 IS NOT NULL AND s.rev > ?1)",
+         WHERE s.current = 1 AND s.missing_since_ms IS NULL
+         ORDER BY s.source_id, s.rel_path",
     )?;
-    let mut changed = false;
-    let mut rows = stmt.query([since_rev])?;
+    let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        changed = true;
-        let id: i64 = r.get("id")?;
-        let active: bool = r.get("active")?;
-        if !active {
-            sidecars.remove(&id);
-            continue;
-        }
-        let source_id: i64 = r.get("source_id")?;
-        let rel_path: String = r.get("rel_path")?;
+        let source: i64 = r.get("source_id")?;
+        let path: String = r.get("rel_path")?;
+        let rev_id: i64 = r.get("id")?;
         let bytes: Vec<u8> = r.get("bytes")?;
-        let folder = folder_of(&rel_path).to_owned();
-        let name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_owned();
-        sidecars.insert(
-            id,
-            CachedSidecar {
-                source_id,
-                rel_path,
-                folder,
-                sidecar: Sidecar {
-                    revision: SidecarRevisionKey::from_raw(id),
-                    name,
-                    bytes,
-                },
-            },
-        );
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        sidecars
+            .entry(source)
+            .or_default()
+            .entry(folder_of(&path).to_owned())
+            .or_default()
+            .push(Sidecar {
+                revision: SidecarRevisionKey::from_raw(rev_id),
+                name,
+                bytes,
+            });
     }
-    Ok(changed)
+    Ok(sidecars)
 }
 
-type DerivedLayouts = (
-    HashSet<(i64, String)>,
-    Vec<InRamDisc>,
-    HashMap<i64, (Id, String, String)>,
-    HashMap<SourceItemKey, [u8; 16]>,
-);
-
-fn derive_layouts(
-    connection: &Connection,
-    state: &mut LayoutState,
-) -> Result<DerivedLayouts, Error> {
+fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<LayoutBundle, Error> {
     let mut folders_with_audio = HashSet::new();
     for file in state.items.values() {
         if file.present {
             folders_with_audio.insert((file.source_id, file.folder.clone()));
         }
     }
-    if state.sidecars.is_empty() {
-        return Ok((
-            folders_with_audio,
-            Vec::new(),
-            HashMap::new(),
-            HashMap::new(),
-        ));
+    let sidecars_by_source = if state.sidecar_rev > 0 {
+        load_active_sidecars(connection)?
+    } else {
+        BTreeMap::new()
+    };
+    if sidecars_by_source.is_empty() {
+        return Ok(LayoutBundle {
+            state: Arc::new(state),
+            folders_with_audio: Arc::new(folders_with_audio),
+            discs: Arc::new(Vec::new()),
+            paths: Arc::new(HashMap::new()),
+        });
     }
 
-    type RawSidecars<'a> = BTreeMap<i64, BTreeMap<String, Vec<(&'a str, &'a Sidecar)>>>;
-    let mut sidecars_raw: RawSidecars<'_> = BTreeMap::new();
-    let mut sidecar_folders: HashMap<i64, HashSet<String>> = HashMap::new();
-    let mut sidecar_parents: HashMap<i64, HashSet<String>> = HashMap::new();
-    for cached in state.sidecars.values() {
-        sidecars_raw
-            .entry(cached.source_id)
-            .or_default()
-            .entry(cached.folder.clone())
-            .or_default()
-            .push((cached.rel_path.as_str(), &cached.sidecar));
-        sidecar_folders
-            .entry(cached.source_id)
-            .or_default()
-            .insert(cached.folder.clone());
-        if let Some(above) = parent_folder(&cached.folder) {
-            sidecar_parents
-                .entry(cached.source_id)
-                .or_default()
-                .insert(above.to_owned());
-        }
-    }
-    let mut sidecars_by_source: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
-    for (source, by_folder) in sidecars_raw {
-        let mut source_map = BTreeMap::new();
-        for (folder, mut entries) in by_folder {
-            entries.sort_by_key(|(rel_path, _)| *rel_path);
-            source_map.insert(
-                folder,
-                entries.into_iter().map(|(_, sc)| sc.clone()).collect(),
-            );
-        }
-        sidecars_by_source.insert(source, source_map);
-    }
+    let sidecar_parents: HashMap<i64, HashSet<&str>> = sidecars_by_source
+        .iter()
+        .map(|(&source, by_folder)| (source, layout::sidecar_parents(by_folder)))
+        .collect();
 
-    // Only folders that own a sidecar, have a direct child with a sidecar, or
-    // sit directly under a sidecar folder can produce or affect layouts.
     let mut folders_raw: BTreeMap<i64, BTreeMap<String, Vec<(String, AudioFile)>>> =
         BTreeMap::new();
     for (&item_id, file) in &mut state.items {
-        let adjacent = sidecar_folders.get(&file.source_id).is_some_and(|set| {
-            set.contains(file.folder.as_str())
-                || parent_folder(&file.folder).is_some_and(|above| set.contains(above))
-        }) || sidecar_parents
+        let adjacent = sidecars_by_source
             .get(&file.source_id)
-            .is_some_and(|set| set.contains(file.folder.as_str()));
+            .zip(sidecar_parents.get(&file.source_id))
+            .is_some_and(|(by_folder, parents)| {
+                layout::near_sidecars(file.folder.as_str(), by_folder, parents)
+            });
         if !adjacent {
             continue;
         }
@@ -623,7 +561,6 @@ fn derive_layouts(
     });
 
     let mut paths = HashMap::new();
-    let mut public_ids = HashMap::new();
     for disc in &discs {
         for &(_, item_id) in &disc.items {
             if paths.contains_key(&item_id) {
@@ -635,7 +572,6 @@ fn derive_layouts(
                     .get(&file.source_id)
                     .cloned()
                     .unwrap_or_default();
-                public_ids.insert(SourceItemKey::from_raw(item_id), file.public_uuid);
                 paths.insert(
                     item_id,
                     (Id::from_bytes(file.public_uuid), root, file.path.clone()),
@@ -643,7 +579,12 @@ fn derive_layouts(
             }
         }
     }
-    Ok((folders_with_audio, discs, paths, public_ids))
+    Ok(LayoutBundle {
+        state: Arc::new(state),
+        folders_with_audio: Arc::new(folders_with_audio),
+        discs: Arc::new(discs),
+        paths: Arc::new(paths),
+    })
 }
 
 fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), Error> {
@@ -692,7 +633,7 @@ fn load_evidence_snapshot(
     .into_iter()
     .collect();
 
-    let (layout_state, folders_with_audio, discs, paths) = match prev {
+    let bundle = match prev {
         Some(prev) if prev.synced_rev <= rev => {
             let (check_external, check_items, _) = store.write_revs_since(prev.synced_rev);
             if check_external {
@@ -701,48 +642,30 @@ fn load_evidence_snapshot(
                 let sources_changed = source_names != prev.layout_state.source_names;
                 let sidecar_changed = key.sidecar_rev != prev.layout_state.sidecar_rev;
                 if !check_items && !sidecar_changed && !sources_changed {
-                    (
-                        Arc::clone(&prev.layout_state),
-                        Arc::clone(&prev.folders_with_audio),
-                        Arc::clone(&prev.discs),
-                        Arc::clone(&prev.paths),
-                    )
+                    LayoutBundle {
+                        state: Arc::clone(&prev.layout_state),
+                        folders_with_audio: Arc::clone(&prev.folders_with_audio),
+                        discs: Arc::clone(&prev.discs),
+                        paths: Arc::clone(&prev.paths),
+                    }
                 } else {
                     let mut state = (*prev.layout_state).clone();
                     state.source_names = source_names;
+                    state.sidecar_rev = key.sidecar_rev;
                     let items_changed = if check_items {
                         sync_file_items(connection, &mut state.items, Some(prev.synced_rev))?
                     } else {
                         false
                     };
-                    let sidecars_changed = if sidecar_changed {
-                        let changed = sync_sidecars(
-                            connection,
-                            &mut state.sidecars,
-                            Some(prev.layout_state.sidecar_rev),
-                        )?;
-                        state.sidecar_rev = key.sidecar_rev;
-                        changed
+                    if !items_changed && !sidecar_changed && !sources_changed {
+                        LayoutBundle {
+                            state: Arc::new(state),
+                            folders_with_audio: Arc::clone(&prev.folders_with_audio),
+                            discs: Arc::clone(&prev.discs),
+                            paths: Arc::clone(&prev.paths),
+                        }
                     } else {
-                        false
-                    };
-                    if !items_changed && !sidecars_changed && !sources_changed {
-                        (
-                            Arc::new(state),
-                            Arc::clone(&prev.folders_with_audio),
-                            Arc::clone(&prev.discs),
-                            Arc::clone(&prev.paths),
-                        )
-                    } else {
-                        let (folders_with_audio, discs, paths, public_ids) =
-                            derive_layouts(connection, &mut state)?;
-                        state.public_ids = public_ids;
-                        (
-                            Arc::new(state),
-                            Arc::new(folders_with_audio),
-                            Arc::new(discs),
-                            Arc::new(paths),
-                        )
+                        derive_layouts(connection, state)?
                     }
                 }
             }
@@ -750,7 +673,7 @@ fn load_evidence_snapshot(
         _ => hydrate_layouts(connection, key.sidecar_rev, source_names)?,
     };
 
-    let (replies, reply_meta) = if discs.is_empty() {
+    let (replies, reply_meta) = if bundle.discs.is_empty() {
         (HashMap::new(), HashMap::new())
     } else {
         current_replies(connection)?
@@ -758,12 +681,12 @@ fn load_evidence_snapshot(
     let cache = EvidenceCache {
         key,
         synced_rev: rev,
-        layout_state,
-        folders_with_audio,
-        discs,
+        layout_state: bundle.state,
+        folders_with_audio: bundle.folders_with_audio,
+        discs: bundle.discs,
         proposals: Vec::new(),
         reply_meta,
-        paths,
+        paths: bundle.paths,
     };
     Ok(EvidenceSnapshot {
         rev,
@@ -772,37 +695,18 @@ fn load_evidence_snapshot(
     })
 }
 
-type HydratedLayouts = (
-    Arc<LayoutState>,
-    Arc<HashSet<(i64, String)>>,
-    Arc<Vec<InRamDisc>>,
-    Arc<HashMap<i64, (Id, String, String)>>,
-);
-
 fn hydrate_layouts(
     connection: &Connection,
     sidecar_rev: i64,
     source_names: HashMap<i64, String>,
-) -> Result<HydratedLayouts, Error> {
+) -> Result<LayoutBundle, Error> {
     let mut state = LayoutState {
         sidecar_rev,
         source_names,
         items: HashMap::new(),
-        sidecars: HashMap::new(),
-        public_ids: HashMap::new(),
     };
     sync_file_items(connection, &mut state.items, None)?;
-    if sidecar_rev > 0 {
-        sync_sidecars(connection, &mut state.sidecars, None)?;
-    }
-    let (folders_with_audio, discs, paths, public_ids) = derive_layouts(connection, &mut state)?;
-    state.public_ids = public_ids;
-    Ok((
-        Arc::new(state),
-        Arc::new(folders_with_audio),
-        Arc::new(discs),
-        Arc::new(paths),
-    ))
+    derive_layouts(connection, state)
 }
 
 pub(super) fn build_evidence_cache(
@@ -874,11 +778,17 @@ pub(super) fn build_evidence_cache(
                 .into_iter()
                 .map(|(folder, layouts)| FolderDiscs { folder, layouts })
                 .collect();
+            let public_ids: HashMap<SourceItemKey, [u8; 16]> = snap
+                .cache
+                .paths
+                .iter()
+                .map(|(&id, (pid, _, _))| (SourceItemKey::from_raw(id), *pid.as_bytes()))
+                .collect();
             let derived = propose(
                 &state.library,
                 &folder_discs,
                 &snap.replies,
-                &snap.cache.layout_state.public_ids,
+                &public_ids,
                 &Policy::current(),
             );
             Ok((snap, derived))
@@ -901,10 +811,9 @@ pub(super) fn build_evidence_cache(
                 .cloned()
                 .unwrap_or_default();
             let group_pid = cache
-                .layout_state
-                .public_ids
-                .get(&prop.group)
-                .copied()
+                .paths
+                .get(&prop.group.raw())
+                .map(|(pid, _, _)| *pid.as_bytes())
                 .unwrap_or_default();
             let group_id = Id::from_bytes(propose::proposal_id("album", Some(&group_pid)));
             prop.items.sort_unstable();
@@ -1612,26 +1521,10 @@ mod tests {
             fresh_after_sidecar.cache.folders_with_audio
         );
         assert_eq!(after_sidecar.cache.paths, fresh_after_sidecar.cache.paths);
-        assert_eq!(
-            after_sidecar.cache.layout_state.public_ids,
-            fresh_after_sidecar.cache.layout_state.public_ids
-        );
-        assert_eq!(
-            after_sidecar
-                .cache
-                .discs
-                .iter()
-                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
-                .collect::<Vec<_>>(),
-            fresh_after_sidecar
-                .cache
-                .discs
-                .iter()
-                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(after_sidecar.cache.discs, fresh_after_sidecar.cache.discs);
 
-        // 3. Lookup-only write: zero source_item, facts, or sidecar queries; discs Arc reused.
+        // 3. Lookup-only write: zero source_item, facts, or sidecar-content
+        //    queries (evidence_key still reads max(rev) FROM sidecar); discs Arc reused.
         store
             .write(
                 WriteRequest {
@@ -1667,7 +1560,8 @@ mod tests {
             &after_lookup.cache.discs
         ));
 
-        // 4. ItemsOnly scan batch: add 1 new folder and retire 1 file in Album 00.
+        // 4. ItemsOnly scan batch: add 1 new folder, retire 1 file in Album 00,
+        //    mark 1 file in Album 02 missing, and advance catalog_revision as scans do.
         store
             .write(
                 WriteRequest {
@@ -1686,6 +1580,16 @@ mod tests {
                         "UPDATE source_item SET retired_at_ms = 4000, rev = ?1 WHERE id = 1",
                         [rev],
                     )?;
+                    write.connection().execute(
+                        "UPDATE source_item SET missing_since_ms = 4000, rev = ?1
+                         WHERE provider_key LIKE 'Artist/Album 02/%'",
+                        [rev],
+                    )?;
+                    write.connection().execute(
+                        "UPDATE library_meta SET catalog_revision = catalog_revision + 1
+                         WHERE id = 1",
+                        [],
+                    )?;
                     Ok(String::new())
                 },
             )
@@ -1694,29 +1598,76 @@ mod tests {
             trace_snapshot(&db, &store, Some(&after_lookup.cache));
         assert_eq!(item_q, 1);
         assert_eq!(facts_q, 0, "existing sidecar-adjacent claims stay cached");
-        assert_eq!(sidecar_q, 0);
+        assert_eq!(sidecar_q, 1, "active sidecars load without retaining bytes");
+        assert_ne!(after_items.cache.key, after_lookup.cache.key);
         let (fresh_after_items, _, _, _) = trace_snapshot(&db, &store, None);
         assert_eq!(
             after_items.cache.folders_with_audio,
             fresh_after_items.cache.folders_with_audio
         );
         assert_eq!(after_items.cache.paths, fresh_after_items.cache.paths);
-        assert_eq!(
-            after_items
-                .cache
-                .discs
-                .iter()
-                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
-                .collect::<Vec<_>>(),
-            fresh_after_items
-                .cache
-                .discs
-                .iter()
-                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(after_items.cache.discs, fresh_after_items.cache.discs);
 
-        // 5. Arbitrary write that modifies source_item without advancing its rev
+        // 5. Sidecar removed then returned, and missing folder returned (ItemsOnly).
+        store
+            .write(
+                WriteRequest {
+                    method: "scan.sidecars",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::NonCatalog,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let rev = write.rev();
+                    write.connection().execute(
+                        "UPDATE sidecar SET missing_since_ms = 4500, rev = ?1
+                         WHERE rel_path = 'Artist/Album 01/rip.log'",
+                        [rev],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let (after_sc_gone, item_q, facts_q, _) =
+            trace_snapshot(&db, &store, Some(&after_items.cache));
+        assert_eq!((item_q, facts_q), (0, 0));
+        let (fresh_sc_gone, _, _, _) = trace_snapshot(&db, &store, None);
+        assert_eq!(after_sc_gone.cache.discs, fresh_sc_gone.cache.discs);
+        assert_eq!(after_sc_gone.cache.paths, fresh_sc_gone.cache.paths);
+
+        store
+            .write(
+                WriteRequest {
+                    method: "scan.sidecars",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::NonCatalog,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let rev = write.rev();
+                    write.connection().execute(
+                        "UPDATE sidecar SET missing_since_ms = NULL, rev = ?1
+                         WHERE rel_path = 'Artist/Album 01/rip.log'",
+                        [rev],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let (after_sc_back, item_q, facts_q, _) =
+            trace_snapshot(&db, &store, Some(&after_sc_gone.cache));
+        assert_eq!((item_q, facts_q), (0, 0));
+        let (fresh_sc_back, _, _, _) = trace_snapshot(&db, &store, None);
+        assert_eq!(after_sc_back.cache.discs, fresh_sc_back.cache.discs);
+        assert_eq!(after_sc_back.cache.paths, fresh_sc_back.cache.paths);
+
+        // 6. Arbitrary write that modifies source_item without advancing its rev
         //    triggers a full rehydrate and still matches a cold build.
         store
             .write(
@@ -1735,17 +1686,24 @@ mod tests {
                          WHERE provider_key LIKE 'Artist/Album 05/%'",
                         [],
                     )?;
+                    write.connection().execute(
+                        "UPDATE library_meta SET catalog_revision = catalog_revision + 1
+                         WHERE id = 1",
+                        [],
+                    )?;
                     Ok(String::new())
                 },
             )
             .unwrap();
-        let (after_arb, item_q, _, _) = trace_snapshot(&db, &store, Some(&after_items.cache));
+        let (after_arb, item_q, _, _) = trace_snapshot(&db, &store, Some(&after_sc_back.cache));
         assert_eq!(item_q, 1);
         let (fresh_after_arb, _, _, _) = trace_snapshot(&db, &store, None);
         assert_eq!(
             after_arb.cache.folders_with_audio,
             fresh_after_arb.cache.folders_with_audio
         );
+        assert_eq!(after_arb.cache.paths, fresh_after_arb.cache.paths);
+        assert_eq!(after_arb.cache.discs, fresh_after_arb.cache.discs);
         assert!(
             !after_arb
                 .cache
