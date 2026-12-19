@@ -329,6 +329,23 @@ pub struct FolderLayouts {
     pub layouts: Vec<Layout>,
 }
 
+/// Indexes non-music sidecar folders by their parent folder, preserving
+/// `sidecars`'s sorted folder order for each parent.
+fn non_music_child_sidecars<'a>(
+    sidecars: &'a BTreeMap<String, Vec<Sidecar>>,
+    music: &HashSet<&str>,
+) -> HashMap<&'a str, Vec<&'a [Sidecar]>> {
+    let mut children: HashMap<&'a str, Vec<&'a [Sidecar]>> = HashMap::new();
+    for (sub, items) in sidecars {
+        if let Some(above) = parent(sub)
+            && !music.contains(sub.as_str())
+        {
+            children.entry(above).or_default().push(items.as_slice());
+        }
+    }
+    children
+}
+
 /// The layouts of every folder of audio, from the sidecars kept, by the
 /// folder they are in. A folder's own sidecars count, and those in a folder
 /// inside it that holds no audio, such as `Misc/`. The sidecars of a folder
@@ -339,15 +356,20 @@ pub fn layouts(
     sidecars: &BTreeMap<String, Vec<Sidecar>>,
 ) -> Vec<FolderLayouts> {
     let music: HashSet<&str> = folders.iter().map(|folder| folder.path.as_str()).collect();
+    let child_sidecars = non_music_child_sidecars(sidecars, &music);
     let mut found = Vec::new();
     for folder in folders {
         let mut local: Vec<&Sidecar> = sidecars.get(&folder.path).into_iter().flatten().collect();
-        for (sub, items) in sidecars {
-            if parent(sub) == Some(folder.path.as_str()) && !music.contains(sub.as_str()) {
-                local.extend(items);
+        if let Some(children) = child_sidecars.get(folder.path.as_str()) {
+            for items in children {
+                local.extend(items.iter());
             }
         }
-        let mut layouts = describe(&folder.files, &local);
+        let mut layouts = if local.is_empty() {
+            Vec::new()
+        } else {
+            describe(&folder.files, &local)
+        };
         if let Some(above) = parent(&folder.path)
             && !music.contains(above)
             && let Some(items) = sidecars.get(above)

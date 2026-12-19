@@ -310,13 +310,18 @@ impl ResolverHandle {
 
     pub(crate) fn evidence(&self) -> Result<(u64, Arc<EvidenceCache>), Error> {
         let (rev, key) = self.shared.store.read(evidence_key)?;
-        if let Ok(guard) = self.shared.evidence_cache.read()
-            && let Some(cache) = guard.as_ref()
+        let prev = self
+            .shared
+            .evidence_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(cache) = prev.as_ref()
             && cache.key == key
         {
             return Ok((unsigned(rev), Arc::clone(cache)));
         }
-        let (built_rev, built) = build_evidence_cache(self)?;
+        let (built_rev, built) = build_evidence_cache(self, prev.as_deref())?;
         let built = Arc::new(built);
         if let Ok(mut guard) = self.shared.evidence_cache.write() {
             *guard = Some(Arc::clone(&built));

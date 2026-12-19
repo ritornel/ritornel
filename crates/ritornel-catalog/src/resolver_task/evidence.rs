@@ -2,6 +2,7 @@
 //! helpers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use ritornel_contract::{
     AlbumShape, Choice, CurationList, CurationSummary, Disc, DiscFile, DiscList, DiscsParams,
@@ -270,20 +271,51 @@ pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey)
     )?)
 }
 
+#[derive(Debug, Clone)]
+struct CachedFile {
+    public_uuid: [u8; 16],
+    source_id: i64,
+    path: String,
+    folder: String,
+    present: bool,
+    revision_id: Option<i64>,
+    sectors: Option<u64>,
+    /// Cached `(track_number, title)` from `FileTags` claims for `revision_id`,
+    /// populated lazily only for files in folders adjacent to a sidecar.
+    claims: Option<(Option<u64>, Option<String>)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSidecar {
+    source_id: i64,
+    rel_path: String,
+    folder: String,
+    sidecar: Sidecar,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutState {
+    sidecar_rev: i64,
+    source_names: HashMap<i64, String>,
+    items: HashMap<i64, CachedFile>,
+    sidecars: HashMap<i64, CachedSidecar>,
+    public_ids: HashMap<SourceItemKey, [u8; 16]>,
+}
+
 #[derive(Debug)]
 pub(crate) struct EvidenceCache {
     pub(crate) key: EvidenceKey,
-    pub(crate) folders_with_audio: HashSet<(i64, String)>,
-    pub(crate) discs: Vec<InRamDisc>,
+    synced_rev: i64,
+    layout_state: Arc<LayoutState>,
+    pub(crate) folders_with_audio: Arc<HashSet<(i64, String)>>,
+    pub(crate) discs: Arc<Vec<InRamDisc>>,
     pub(crate) proposals: Vec<CachedProposal>,
     pub(crate) reply_meta: HashMap<i64, (i64, u32)>,
-    pub(crate) paths: HashMap<i64, (Id, String, String)>,
+    pub(crate) paths: Arc<HashMap<i64, (Id, String, String)>>,
 }
 
 struct EvidenceSnapshot {
     rev: i64,
-    source_names: HashMap<i64, String>,
-    public_ids: HashMap<SourceItemKey, [u8; 16]>,
     replies: ReplyMap,
     cache: EvidenceCache,
 }
@@ -291,190 +323,269 @@ struct EvidenceSnapshot {
 type ReplyMap = HashMap<String, Vec<ReplyRelease>>;
 type ReplyMetaMap = HashMap<i64, (i64, u32)>;
 
-fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), Error> {
-    let mut replies: HashMap<String, Vec<ReplyRelease>> = HashMap::new();
-    let mut meta: HashMap<i64, (i64, u32)> = HashMap::new();
-    for (reply_id, key, status, body, received_at_ms) in rows(
-        connection,
-        "SELECT id, request_key, status, CAST(zstd_decompress(body_zstd) AS TEXT), received_at_ms
-         FROM lookup_response
-         WHERE id IN (
-           SELECT max(id) FROM lookup_response
-           WHERE catalog = 'musicbrainz' AND request_kind = 'disc'
-           GROUP BY request_key
-         )",
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, u16>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        },
-    )? {
-        let (parsed, count) = parse_disc_reply(reply_id, &key, status, &body);
-        meta.insert(reply_id, (received_at_ms, count));
-        replies.entry(key).or_default().extend(parsed);
+fn parent_folder(path: &str) -> Option<&str> {
+    if path.is_empty() {
+        return None;
     }
-    Ok((replies, meta))
+    Some(path.rsplit_once('/').map_or("", |(above, _)| above))
 }
 
-fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, Error> {
-    let (rev, key) = evidence_key(connection)?;
-    let source_names: HashMap<i64, String> = rows(
-        connection,
-        "SELECT id, name FROM source WHERE role = 'items'",
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-    )?
-    .into_iter()
-    .collect();
-    let has_sidecars: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sidecar WHERE current = 1 AND missing_since_ms IS NULL)",
-        [],
-        |r| r.get(0),
-    )?;
-
-    let mut folders_with_audio = HashSet::new();
-    let mut item_paths = HashMap::new();
-    let mut public_ids = HashMap::new();
-    let mut folders: BTreeMap<i64, BTreeMap<String, Vec<AudioFile>>> = BTreeMap::new();
-    for (item, pid, source, path, rev_id, present, duration, rate, channels, lossless) in rows(
-        connection,
-        "SELECT si.id, si.public_uuid, si.source_id, si.provider_key,
-                            si.current_revision_id, si.missing_since_ms IS NULL,
-                            aa.duration_ms, aa.sample_rate_hz, aa.channel_layout, aa.lossless
-                     FROM source_item si
-                     LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                     LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                     WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                     ORDER BY si.source_id, si.provider_key",
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<bool>>(9)?,
-            ))
-        },
-    )? {
-        let root = source_names.get(&source).cloned().unwrap_or_default();
-        if present {
-            folders_with_audio.insert((source, folder_of(&path).to_owned()));
-        }
-        public_ids.insert(SourceItemKey::from_raw(item), pid);
-        item_paths.insert(item, (Id::from_bytes(pid), root, path.clone()));
-        if !has_sidecars {
+fn read_track_and_title(
+    connection: &Connection,
+    rev_id: Option<i64>,
+) -> Result<(Option<u64>, Option<String>), Error> {
+    let Some(id) = rev_id else {
+        return Ok((None, None));
+    };
+    let mut best_track: Option<(u32, String)> = None;
+    let mut best_title: Option<(u32, String)> = None;
+    for c in claims_for_revision(connection, id)? {
+        if c.identifier || c.source != Source::FileTags {
             continue;
         }
-        let (track, title) = match rev_id {
-            Some(id) => {
-                let mut best_track: Option<(u32, String)> = None;
-                let mut best_title: Option<(u32, String)> = None;
-                for c in claims_for_revision(connection, id)? {
-                    if c.identifier || c.source != Source::FileTags {
-                        continue;
-                    }
-                    if c.name == "track_number"
-                        && best_track.as_ref().is_none_or(|(o, _)| c.ordinal < *o)
-                    {
-                        best_track = Some((c.ordinal, c.value));
-                    } else if c.name == "title"
-                        && best_title.as_ref().is_none_or(|(o, _)| c.ordinal < *o)
-                    {
-                        best_title = Some((c.ordinal, c.value));
-                    }
-                }
-                (
-                    best_track.and_then(|(_, v)| v.parse().ok()),
-                    best_title.map(|(_, v)| v),
-                )
-            }
-            None => (None, None),
-        };
+        if c.name == "track_number" && best_track.as_ref().is_none_or(|(o, _)| c.ordinal < *o) {
+            best_track = Some((c.ordinal, c.value));
+        } else if c.name == "title" && best_title.as_ref().is_none_or(|(o, _)| c.ordinal < *o) {
+            best_title = Some((c.ordinal, c.value));
+        }
+    }
+    Ok((
+        best_track.and_then(|(_, v)| v.parse().ok()),
+        best_title.map(|(_, v)| v),
+    ))
+}
+
+fn sync_file_items(
+    connection: &Connection,
+    items: &mut HashMap<i64, CachedFile>,
+    since_rev: Option<i64>,
+) -> Result<bool, Error> {
+    let mut stmt = connection.prepare_cached(
+        "SELECT si.id, si.public_uuid, si.source_id, si.provider_key,
+                si.current_revision_id, si.missing_since_ms IS NULL AS present,
+                si.retired_at_ms IS NOT NULL AS retired,
+                aa.duration_ms, aa.sample_rate_hz, aa.channel_layout, aa.lossless
+         FROM source_item si
+         LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+         WHERE si.item_kind = 'file'
+           AND ((?1 IS NULL AND si.retired_at_ms IS NULL)
+                OR (?1 IS NOT NULL AND (si.rev > ?1 OR sr.rev > ?1)))",
+    )?;
+    let mut changed = false;
+    let mut rows = stmt.query([since_rev])?;
+    while let Some(r) = rows.next()? {
+        changed = true;
+        let id: i64 = r.get("id")?;
+        let retired: bool = r.get("retired")?;
+        if retired {
+            items.remove(&id);
+            continue;
+        }
+        let public_uuid: [u8; 16] = r.get("public_uuid")?;
+        let source_id: i64 = r.get("source_id")?;
+        let path: String = r.get("provider_key")?;
+        let revision_id: Option<i64> = r.get("current_revision_id")?;
+        let present: bool = r.get("present")?;
+        let duration: Option<i64> = r.get("duration_ms")?;
+        let rate: Option<i64> = r.get("sample_rate_hz")?;
+        let channels: Option<String> = r.get("channel_layout")?;
+        let lossless: Option<bool> = r.get("lossless")?;
         let sectors = match (duration, rate, channels.as_deref(), lossless) {
             (Some(d), Some(r), Some("stereo"), Some(l)) => {
                 layout::sectors(unsigned(d), u32::try_from(r).unwrap_or(0), 2, l)
             }
             _ => None,
         };
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        folders
-            .entry(source)
-            .or_default()
-            .entry(folder_of(&path).to_owned())
-            .or_default()
-            .push(AudioFile {
-                item: SourceItemKey::from_raw(item),
-                name,
-                track,
-                title,
+        let claims = items
+            .get(&id)
+            .filter(|prev| prev.revision_id == revision_id)
+            .and_then(|prev| prev.claims.clone());
+        let folder = folder_of(&path).to_owned();
+        items.insert(
+            id,
+            CachedFile {
+                public_uuid,
+                source_id,
+                path,
+                folder,
+                present,
+                revision_id,
                 sectors,
-            });
+                claims,
+            },
+        );
+    }
+    Ok(changed)
+}
+
+fn sync_sidecars(
+    connection: &Connection,
+    sidecars: &mut HashMap<i64, CachedSidecar>,
+    since_rev: Option<i64>,
+) -> Result<bool, Error> {
+    let mut stmt = connection.prepare_cached(
+        "SELECT s.id, s.source_id, s.rel_path,
+                (s.current = 1 AND s.missing_since_ms IS NULL) AS active,
+                CASE WHEN s.current = 1 AND s.missing_since_ms IS NULL
+                     THEN zstd_decompress(s.content_zstd) END AS bytes
+         FROM sidecar s
+         WHERE (?1 IS NULL AND s.current = 1 AND s.missing_since_ms IS NULL)
+            OR (?1 IS NOT NULL AND s.rev > ?1)",
+    )?;
+    let mut changed = false;
+    let mut rows = stmt.query([since_rev])?;
+    while let Some(r) = rows.next()? {
+        changed = true;
+        let id: i64 = r.get("id")?;
+        let active: bool = r.get("active")?;
+        if !active {
+            sidecars.remove(&id);
+            continue;
+        }
+        let source_id: i64 = r.get("source_id")?;
+        let rel_path: String = r.get("rel_path")?;
+        let bytes: Vec<u8> = r.get("bytes")?;
+        let folder = folder_of(&rel_path).to_owned();
+        let name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_owned();
+        sidecars.insert(
+            id,
+            CachedSidecar {
+                source_id,
+                rel_path,
+                folder,
+                sidecar: Sidecar {
+                    revision: SidecarRevisionKey::from_raw(id),
+                    name,
+                    bytes,
+                },
+            },
+        );
+    }
+    Ok(changed)
+}
+
+type DerivedLayouts = (
+    HashSet<(i64, String)>,
+    Vec<InRamDisc>,
+    HashMap<i64, (Id, String, String)>,
+    HashMap<SourceItemKey, [u8; 16]>,
+);
+
+fn derive_layouts(
+    connection: &Connection,
+    state: &mut LayoutState,
+) -> Result<DerivedLayouts, Error> {
+    let mut folders_with_audio = HashSet::new();
+    for file in state.items.values() {
+        if file.present {
+            folders_with_audio.insert((file.source_id, file.folder.clone()));
+        }
+    }
+    if state.sidecars.is_empty() {
+        return Ok((
+            folders_with_audio,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+        ));
     }
 
-    let mut cache = EvidenceCache {
-        key,
-        folders_with_audio,
-        discs: Vec::new(),
-        proposals: Vec::new(),
-        reply_meta: HashMap::new(),
-        paths: item_paths,
-    };
-    if !has_sidecars {
-        return Ok(EvidenceSnapshot {
-            rev,
-            source_names,
-            public_ids,
-            replies: HashMap::new(),
-            cache,
-        });
+    type RawSidecars<'a> = BTreeMap<i64, BTreeMap<String, Vec<(&'a str, &'a Sidecar)>>>;
+    let mut sidecars_raw: RawSidecars<'_> = BTreeMap::new();
+    let mut sidecar_folders: HashMap<i64, HashSet<String>> = HashMap::new();
+    let mut sidecar_parents: HashMap<i64, HashSet<String>> = HashMap::new();
+    for cached in state.sidecars.values() {
+        sidecars_raw
+            .entry(cached.source_id)
+            .or_default()
+            .entry(cached.folder.clone())
+            .or_default()
+            .push((cached.rel_path.as_str(), &cached.sidecar));
+        sidecar_folders
+            .entry(cached.source_id)
+            .or_default()
+            .insert(cached.folder.clone());
+        if let Some(above) = parent_folder(&cached.folder) {
+            sidecar_parents
+                .entry(cached.source_id)
+                .or_default()
+                .insert(above.to_owned());
+        }
+    }
+    let mut sidecars_by_source: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
+    for (source, by_folder) in sidecars_raw {
+        let mut source_map = BTreeMap::new();
+        for (folder, mut entries) in by_folder {
+            entries.sort_by_key(|(rel_path, _)| *rel_path);
+            source_map.insert(
+                folder,
+                entries.into_iter().map(|(_, sc)| sc.clone()).collect(),
+            );
+        }
+        sidecars_by_source.insert(source, source_map);
     }
 
-    let mut sidecars: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
-    for (source, path, rev_id, bytes) in rows(
-        connection,
-        "SELECT s.source_id, s.rel_path, s.id, zstd_decompress(s.content_zstd)
-                 FROM sidecar s
-                 WHERE s.current = 1 AND s.missing_since_ms IS NULL
-                 ORDER BY s.source_id, s.rel_path",
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        },
-    )? {
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        sidecars
-            .entry(source)
+    // Only folders that own a sidecar, have a direct child with a sidecar, or
+    // sit directly under a sidecar folder can produce or affect layouts.
+    let mut folders_raw: BTreeMap<i64, BTreeMap<String, Vec<(String, AudioFile)>>> =
+        BTreeMap::new();
+    for (&item_id, file) in &mut state.items {
+        let adjacent = sidecar_folders.get(&file.source_id).is_some_and(|set| {
+            set.contains(file.folder.as_str())
+                || parent_folder(&file.folder).is_some_and(|above| set.contains(above))
+        }) || sidecar_parents
+            .get(&file.source_id)
+            .is_some_and(|set| set.contains(file.folder.as_str()));
+        if !adjacent {
+            continue;
+        }
+        let (track, title) = match &file.claims {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = read_track_and_title(connection, file.revision_id)?;
+                file.claims = Some(loaded.clone());
+                loaded
+            }
+        };
+        let name = file
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&file.path)
+            .to_owned();
+        folders_raw
+            .entry(file.source_id)
             .or_default()
-            .entry(folder_of(&path).to_owned())
+            .entry(file.folder.clone())
             .or_default()
-            .push(Sidecar {
-                revision: SidecarRevisionKey::from_raw(rev_id),
-                name,
-                bytes,
-            });
+            .push((
+                file.path.clone(),
+                AudioFile {
+                    item: SourceItemKey::from_raw(item_id),
+                    name,
+                    track,
+                    title,
+                    sectors: file.sectors,
+                },
+            ));
     }
 
     let mut discs = Vec::new();
-    for (source, by_folder) in folders {
-        let Some(found_sidecars) = sidecars.get(&source) else {
+    for (source, by_folder) in folders_raw {
+        let Some(found_sidecars) = sidecars_by_source.get(&source) else {
             continue;
         };
-        let root = source_names.get(&source).cloned().unwrap_or_default();
+        let root = state.source_names.get(&source).cloned().unwrap_or_default();
         let folder_list: Vec<Folder> = by_folder
             .into_iter()
-            .map(|(path, files)| Folder { path, files })
+            .map(|(path, mut entries)| {
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Folder {
+                    path,
+                    files: entries.into_iter().map(|(_, file)| file).collect(),
+                }
+            })
             .collect();
         for folder in layout::layouts(&folder_list, found_sidecars) {
             for found in folder.layouts {
@@ -510,27 +621,198 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
             .then_with(|| a.disc_id.cmp(&b.disc_id))
             .then(a.source.cmp(&b.source))
     });
+
+    let mut paths = HashMap::new();
+    let mut public_ids = HashMap::new();
+    for disc in &discs {
+        for &(_, item_id) in &disc.items {
+            if paths.contains_key(&item_id) {
+                continue;
+            }
+            if let Some(file) = state.items.get(&item_id) {
+                let root = state
+                    .source_names
+                    .get(&file.source_id)
+                    .cloned()
+                    .unwrap_or_default();
+                public_ids.insert(SourceItemKey::from_raw(item_id), file.public_uuid);
+                paths.insert(
+                    item_id,
+                    (Id::from_bytes(file.public_uuid), root, file.path.clone()),
+                );
+            }
+        }
+    }
+    Ok((folders_with_audio, discs, paths, public_ids))
+}
+
+fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), Error> {
+    let mut replies: HashMap<String, Vec<ReplyRelease>> = HashMap::new();
+    let mut meta: HashMap<i64, (i64, u32)> = HashMap::new();
+    for (reply_id, key, status, body, received_at_ms) in rows(
+        connection,
+        "SELECT id, request_key, status, CAST(zstd_decompress(body_zstd) AS TEXT), received_at_ms
+         FROM lookup_response
+         WHERE id IN (
+           SELECT max(id) FROM lookup_response
+           WHERE catalog = 'musicbrainz' AND request_kind = 'disc'
+           GROUP BY request_key
+         )",
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u16>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )? {
+        let (parsed, count) = parse_disc_reply(reply_id, &key, status, &body);
+        meta.insert(reply_id, (received_at_ms, count));
+        replies.entry(key).or_default().extend(parsed);
+    }
+    Ok((replies, meta))
+}
+
+fn load_evidence_snapshot(
+    connection: &Connection,
+    store: &ritornel_store::LibraryStore,
+    prev: Option<&EvidenceCache>,
+) -> Result<EvidenceSnapshot, Error> {
+    // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
+    // (recorded before `transaction.commit()` with Release ordering), so any
+    // commit visible in this snapshot is guaranteed to appear in `check_*`.
+    let (rev, key) = evidence_key(connection)?;
+    let source_names: HashMap<i64, String> = rows(
+        connection,
+        "SELECT id, name FROM source WHERE role = 'items'",
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .collect();
+
+    let (layout_state, folders_with_audio, discs, paths) = match prev {
+        Some(prev) if prev.synced_rev <= rev => {
+            let (check_external, check_items, _) = store.write_revs_since(prev.synced_rev);
+            if check_external {
+                hydrate_layouts(connection, key.sidecar_rev, source_names)?
+            } else {
+                let sources_changed = source_names != prev.layout_state.source_names;
+                let sidecar_changed = key.sidecar_rev != prev.layout_state.sidecar_rev;
+                if !check_items && !sidecar_changed && !sources_changed {
+                    (
+                        Arc::clone(&prev.layout_state),
+                        Arc::clone(&prev.folders_with_audio),
+                        Arc::clone(&prev.discs),
+                        Arc::clone(&prev.paths),
+                    )
+                } else {
+                    let mut state = (*prev.layout_state).clone();
+                    state.source_names = source_names;
+                    let items_changed = if check_items {
+                        sync_file_items(connection, &mut state.items, Some(prev.synced_rev))?
+                    } else {
+                        false
+                    };
+                    let sidecars_changed = if sidecar_changed {
+                        let changed = sync_sidecars(
+                            connection,
+                            &mut state.sidecars,
+                            Some(prev.layout_state.sidecar_rev),
+                        )?;
+                        state.sidecar_rev = key.sidecar_rev;
+                        changed
+                    } else {
+                        false
+                    };
+                    if !items_changed && !sidecars_changed && !sources_changed {
+                        (
+                            Arc::new(state),
+                            Arc::clone(&prev.folders_with_audio),
+                            Arc::clone(&prev.discs),
+                            Arc::clone(&prev.paths),
+                        )
+                    } else {
+                        let (folders_with_audio, discs, paths, public_ids) =
+                            derive_layouts(connection, &mut state)?;
+                        state.public_ids = public_ids;
+                        (
+                            Arc::new(state),
+                            Arc::new(folders_with_audio),
+                            Arc::new(discs),
+                            Arc::new(paths),
+                        )
+                    }
+                }
+            }
+        }
+        _ => hydrate_layouts(connection, key.sidecar_rev, source_names)?,
+    };
+
     let (replies, reply_meta) = if discs.is_empty() {
         (HashMap::new(), HashMap::new())
     } else {
         current_replies(connection)?
     };
-    cache.discs = discs;
-    cache.reply_meta = reply_meta;
+    let cache = EvidenceCache {
+        key,
+        synced_rev: rev,
+        layout_state,
+        folders_with_audio,
+        discs,
+        proposals: Vec::new(),
+        reply_meta,
+        paths,
+    };
     Ok(EvidenceSnapshot {
         rev,
-        source_names,
-        public_ids,
         replies,
         cache,
     })
 }
 
-pub(super) fn build_evidence_cache(handle: &ResolverHandle) -> Result<(i64, EvidenceCache), Error> {
+type HydratedLayouts = (
+    Arc<LayoutState>,
+    Arc<HashSet<(i64, String)>>,
+    Arc<Vec<InRamDisc>>,
+    Arc<HashMap<i64, (Id, String, String)>>,
+);
+
+fn hydrate_layouts(
+    connection: &Connection,
+    sidecar_rev: i64,
+    source_names: HashMap<i64, String>,
+) -> Result<HydratedLayouts, Error> {
+    let mut state = LayoutState {
+        sidecar_rev,
+        source_names,
+        items: HashMap::new(),
+        sidecars: HashMap::new(),
+        public_ids: HashMap::new(),
+    };
+    sync_file_items(connection, &mut state.items, None)?;
+    if sidecar_rev > 0 {
+        sync_sidecars(connection, &mut state.sidecars, None)?;
+    }
+    let (folders_with_audio, discs, paths, public_ids) = derive_layouts(connection, &mut state)?;
+    state.public_ids = public_ids;
+    Ok((
+        Arc::new(state),
+        Arc::new(folders_with_audio),
+        Arc::new(discs),
+        Arc::new(paths),
+    ))
+}
+
+pub(super) fn build_evidence_cache(
+    handle: &ResolverHandle,
+    prev: Option<&EvidenceCache>,
+) -> Result<(i64, EvidenceCache), Error> {
     let store = handle.store();
     let (snap, derived) = handle.with_consistent_resident(
         || {
-            let snap = store.read_snapshot(load_evidence_snapshot)?;
+            let snap = store.read_snapshot(|conn| load_evidence_snapshot(conn, store, prev))?;
             if snap.cache.discs.is_empty() {
                 return Ok(SnapState::Done((snap, Vec::new())));
             }
@@ -596,7 +878,7 @@ pub(super) fn build_evidence_cache(handle: &ResolverHandle) -> Result<(i64, Evid
                 &state.library,
                 &folder_discs,
                 &snap.replies,
-                &snap.public_ids,
+                &snap.cache.layout_state.public_ids,
                 &Policy::current(),
             );
             Ok((snap, derived))
@@ -606,20 +888,24 @@ pub(super) fn build_evidence_cache(handle: &ResolverHandle) -> Result<(i64, Evid
         return Ok((snap.rev, snap.cache));
     }
 
-    let EvidenceSnapshot {
-        rev,
-        source_names,
-        public_ids,
-        mut cache,
-        ..
-    } = snap;
+    let EvidenceSnapshot { rev, mut cache, .. } = snap;
     let mut proposals: Vec<CachedProposal> = derived
         .into_iter()
         .map(|mut prop| {
             let (src_str, folder) = prop.folder.split_once('/').unwrap_or((&prop.folder, ""));
             let source: i64 = src_str.parse().unwrap_or_default();
-            let root = source_names.get(&source).cloned().unwrap_or_default();
-            let group_pid = public_ids.get(&prop.group).copied().unwrap_or_default();
+            let root = cache
+                .layout_state
+                .source_names
+                .get(&source)
+                .cloned()
+                .unwrap_or_default();
+            let group_pid = cache
+                .layout_state
+                .public_ids
+                .get(&prop.group)
+                .copied()
+                .unwrap_or_default();
             let group_id = Id::from_bytes(propose::proposal_id("album", Some(&group_pid)));
             prop.items.sort_unstable();
             let mut files: Vec<String> = prop
@@ -1039,7 +1325,434 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
-    use super::{now_of, values_of};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{load_evidence_snapshot, now_of, values_of};
+    use crate::{ServerStore, WriteRequest};
+
+    fn test_store() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<ritornel_store::LibraryStore>,
+    ) {
+        let dir = tempfile::Builder::new()
+            .prefix("ritornel-evidence-test-")
+            .tempdir()
+            .unwrap();
+        let db = dir.path().join("library.db");
+        let clock = Arc::new(ritornel_store::SystemClock);
+        let entropy = Arc::new(ritornel_store::OsEntropy);
+        let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let (hub, _) = server.ensure_identity("desk").unwrap();
+        let create = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (store, _) = ritornel_store::LibraryStore::create(
+            &db,
+            &hub,
+            create,
+            |_| String::new(),
+            clock,
+            entropy,
+        )
+        .unwrap();
+        (dir, db, Arc::new(store))
+    }
+
+    fn seed_folder_with_audio(
+        conn: &rusqlite::Connection,
+        source_id: i64,
+        folder: &str,
+        start_id: i64,
+        rev: i64,
+    ) {
+        let lengths_ms = [1000i64, 1600, 1200];
+        for (idx, dur_ms) in lengths_ms.into_iter().enumerate() {
+            let track = (idx + 1) as i64;
+            let item_id = start_id + idx as i64;
+            let mut uuid = [0u8; 16];
+            uuid[8..].copy_from_slice(&item_id.to_be_bytes());
+            let mut hash = [0u8; 32];
+            hash[24..].copy_from_slice(&item_id.to_be_bytes());
+            conn.execute(
+                "INSERT INTO audio_asset (id, public_uuid, audio_hash, hash_scheme, codec,
+                    duration_ms, sample_rate_hz, channel_layout, lossless, rev)
+                 VALUES (?1, ?2, ?3, 1, 'flac', ?4, 44100, 'stereo', 1, ?5)",
+                (item_id, &uuid[..], &hash[..], dur_ms, rev),
+            )
+            .unwrap();
+            let path = format!("{folder}/{track:02} Track {track}.flac");
+            conn.execute(
+                "INSERT INTO source_item (id, public_uuid, source_id, item_kind, provider_key,
+                    first_seen_at_ms, rev)
+                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6)",
+                (item_id, &uuid[..], source_id, &path, item_id * 1000, rev),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_item_revision (id, source_item_id, revision_number,
+                    payload_hash, payload_zstd, audio_asset_id, observed_at_ms, rev)
+                 VALUES (?1, ?1, 1, ?2, zstd_compress('{}'), ?1, 1000, ?3)",
+                (item_id, &hash[..], rev),
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?1",
+                [item_id],
+            )
+            .unwrap();
+            let claims = serde_json::to_string(&[
+                ritornel_domain::Claim {
+                    scope: ritornel_domain::Scope::TrackAppearance,
+                    name: "track_number".to_owned(),
+                    value: track.to_string(),
+                    ordinal: 0,
+                    identifier: false,
+                    source: ritornel_domain::Source::FileTags,
+                },
+                ritornel_domain::Claim {
+                    scope: ritornel_domain::Scope::Recording,
+                    name: "title".to_owned(),
+                    value: format!("Track {track}"),
+                    ordinal: 0,
+                    identifier: false,
+                    source: ritornel_domain::Source::FileTags,
+                },
+            ])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_item_facts (revision_id, extractor_version, claims_json,
+                    has_mbid, has_original_date_year, rev)
+                 VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                (item_id, ritornel_domain::EXTRACTOR_VERSION, claims, rev),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn incremental_evidence_sync_avoids_reloading_unchanged_items_and_matches_cold_build() {
+        let (_dir, db, store) = test_store();
+        let req = WriteRequest {
+            method: "test.seed",
+            command: None,
+            client: None,
+        };
+        store
+            .write(
+                req.scoped(
+                    ritornel_store::WriteScope::Arbitrary,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let conn = write.connection();
+                    let rev = write.rev();
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, server_id, kind, name, created_at_ms, rev
+                         )
+                         VALUES (
+                             10, 'root', ?1, (SELECT id FROM server LIMIT 1),
+                             'master', 'main', 1000, ?2
+                         )",
+                        (&[10u8; 16][..], rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, kind, name, root_id, created_at_ms, rev
+                         )
+                         VALUES (1, 'items', ?1, 'folder', 'main', 10, 1000, ?2)",
+                        (&[1u8; 16][..], rev),
+                    )?;
+                    for folder_idx in 0..20i64 {
+                        seed_folder_with_audio(
+                            conn,
+                            1,
+                            &format!("Artist/Album {folder_idx:02}"),
+                            folder_idx * 10 + 1,
+                            rev,
+                        );
+                    }
+                    let log = concat!(
+                        "Exact Audio Copy V1.6\n",
+                        "  1 | 0:00.00 | 0:01.00 | 0 | 74\n",
+                        "  2 | 0:01.00 | 0:01.45 | 75 | 194\n",
+                        "  3 | 0:02.45 | 0:01.15 | 195 | 284\n",
+                    );
+                    let hash = blake3::hash(log.as_bytes());
+                    conn.execute(
+                        "INSERT INTO sidecar (source_id, rel_path, current, content_hash,
+                            content_zstd, observed_at_ms, content_rev, size_bytes, mtime_ms,
+                            first_seen_at_ms, rev)
+                         VALUES (1, 'Artist/Album 00/rip.log', 1, ?1, zstd_compress(?2),
+                            1000, ?3, ?4, 1000, 1000, ?3)",
+                        (
+                            hash.as_bytes().as_slice(),
+                            log.as_bytes(),
+                            rev,
+                            log.len() as i64,
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        fn trace_snapshot(
+            db: &std::path::Path,
+            store: &ritornel_store::LibraryStore,
+            prev: Option<&super::EvidenceCache>,
+        ) -> (super::EvidenceSnapshot, usize, usize, usize) {
+            use rusqlite::trace::{TraceEvent, TraceEventCodes};
+            let item_q = Arc::new(AtomicUsize::new(0));
+            let facts_q = Arc::new(AtomicUsize::new(0));
+            let sidecar_q = Arc::new(AtomicUsize::new(0));
+            let (iq, fq, sq) = (
+                Arc::clone(&item_q),
+                Arc::clone(&facts_q),
+                Arc::clone(&sidecar_q),
+            );
+            let mut conn = ritornel_store::sqlite::open_read_only_in_place(db).unwrap();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |ev: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = ev {
+                        if sql.contains("FROM source_item ") {
+                            iq.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if sql.contains("source_item_facts") {
+                            fq.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if sql.contains("FROM sidecar s") {
+                            sq.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+            let snap = load_evidence_snapshot(&conn, store, prev).unwrap();
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            (
+                snap,
+                item_q.load(Ordering::Relaxed),
+                facts_q.load(Ordering::Relaxed),
+                sidecar_q.load(Ordering::Relaxed),
+            )
+        }
+
+        // 1. Cold build: 20 folders * 3 files = 60 files, only 1 folder has a sidecar.
+        let (cold, item_q, facts_q, sidecar_q) = trace_snapshot(&db, &store, None);
+        assert_eq!(cold.cache.discs.len(), 1);
+        assert_eq!(cold.cache.folders_with_audio.len(), 20);
+        assert_eq!(item_q, 1);
+        assert_eq!(
+            facts_q, 3,
+            "only the 3 files in the sidecar folder need claims"
+        );
+        assert_eq!(sidecar_q, 1);
+
+        // 2. Sidecar-only layout rebuild: add a rip log to Artist/Album 01 (NonCatalog).
+        let log = concat!(
+            "Exact Audio Copy V1.6\n",
+            "  1 | 0:00.00 | 0:01.00 | 0 | 74\n",
+            "  2 | 0:01.00 | 0:01.45 | 75 | 194\n",
+            "  3 | 0:02.45 | 0:01.15 | 195 | 284\n",
+        );
+        store
+            .write(
+                WriteRequest {
+                    method: "scan.sidecars",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::NonCatalog,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                move |write| {
+                    let rev = write.rev();
+                    let hash = blake3::hash(log.as_bytes());
+                    write.connection().execute(
+                        "INSERT INTO sidecar (source_id, rel_path, current, content_hash,
+                            content_zstd, observed_at_ms, content_rev, size_bytes, mtime_ms,
+                            first_seen_at_ms, rev)
+                         VALUES (1, 'Artist/Album 01/rip.log', 1, ?1, zstd_compress(?2),
+                            2000, ?3, ?4, 2000, 2000, ?3)",
+                        (
+                            hash.as_bytes().as_slice(),
+                            log.as_bytes(),
+                            rev,
+                            log.len() as i64,
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let (after_sidecar, item_q, facts_q, sidecar_q) =
+            trace_snapshot(&db, &store, Some(&cold.cache));
+        assert_eq!(
+            item_q, 0,
+            "sidecar-only rebuild must not reload source_item"
+        );
+        assert_eq!(
+            facts_q, 3,
+            "only the 3 newly sidecar-adjacent files need claims"
+        );
+        assert_eq!(sidecar_q, 1);
+        let (fresh_after_sidecar, _, _, _) = trace_snapshot(&db, &store, None);
+        assert_eq!(after_sidecar.cache.discs.len(), 2);
+        assert_eq!(
+            after_sidecar.cache.folders_with_audio,
+            fresh_after_sidecar.cache.folders_with_audio
+        );
+        assert_eq!(after_sidecar.cache.paths, fresh_after_sidecar.cache.paths);
+        assert_eq!(
+            after_sidecar.cache.layout_state.public_ids,
+            fresh_after_sidecar.cache.layout_state.public_ids
+        );
+        assert_eq!(
+            after_sidecar
+                .cache
+                .discs
+                .iter()
+                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
+                .collect::<Vec<_>>(),
+            fresh_after_sidecar
+                .cache
+                .discs
+                .iter()
+                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Lookup-only write: zero source_item, facts, or sidecar queries; discs Arc reused.
+        store
+            .write(
+                WriteRequest {
+                    method: "curation.lookup",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::NonCatalog,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let body = r#"{"error":"Not Found"}"#;
+                    let hash = blake3::hash(body.as_bytes());
+                    write.connection().execute(
+                        "INSERT INTO lookup_response
+                           (catalog, request_kind, request_key, includes, status, body_zstd,
+                            body_hash, received_at_ms, rev)
+                         VALUES ('musicbrainz', 'disc', 'YuBQA_w4y7cbiR1haQP4UVic4Ko-',
+                            'artist-credits+release-groups+recordings', 404, zstd_compress(?1),
+                            ?2, 3000, ?3)",
+                        (body, hash.as_bytes().as_slice(), write.rev()),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let (after_lookup, item_q, facts_q, sidecar_q) =
+            trace_snapshot(&db, &store, Some(&after_sidecar.cache));
+        assert_eq!((item_q, facts_q, sidecar_q), (0, 0, 0));
+        assert!(Arc::ptr_eq(
+            &after_sidecar.cache.discs,
+            &after_lookup.cache.discs
+        ));
+
+        // 4. ItemsOnly scan batch: add 1 new folder and retire 1 file in Album 00.
+        store
+            .write(
+                WriteRequest {
+                    method: "scan.step",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::ItemsOnly,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let rev = write.rev();
+                    seed_folder_with_audio(write.connection(), 1, "Artist/Album 20", 901, rev);
+                    write.connection().execute(
+                        "UPDATE source_item SET retired_at_ms = 4000, rev = ?1 WHERE id = 1",
+                        [rev],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let (after_items, item_q, facts_q, sidecar_q) =
+            trace_snapshot(&db, &store, Some(&after_lookup.cache));
+        assert_eq!(item_q, 1);
+        assert_eq!(facts_q, 0, "existing sidecar-adjacent claims stay cached");
+        assert_eq!(sidecar_q, 0);
+        let (fresh_after_items, _, _, _) = trace_snapshot(&db, &store, None);
+        assert_eq!(
+            after_items.cache.folders_with_audio,
+            fresh_after_items.cache.folders_with_audio
+        );
+        assert_eq!(after_items.cache.paths, fresh_after_items.cache.paths);
+        assert_eq!(
+            after_items
+                .cache
+                .discs
+                .iter()
+                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
+                .collect::<Vec<_>>(),
+            fresh_after_items
+                .cache
+                .discs
+                .iter()
+                .map(|d| (&d.folder, &d.disc_id, &d.items, &d.found_ways))
+                .collect::<Vec<_>>()
+        );
+
+        // 5. Arbitrary write that modifies source_item without advancing its rev
+        //    triggers a full rehydrate and still matches a cold build.
+        store
+            .write(
+                WriteRequest {
+                    method: "test.arbitrary",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_store::WriteScope::Arbitrary,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    write.connection().execute(
+                        "UPDATE source_item SET missing_since_ms = 5000
+                         WHERE provider_key LIKE 'Artist/Album 05/%'",
+                        [],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let (after_arb, item_q, _, _) = trace_snapshot(&db, &store, Some(&after_items.cache));
+        assert_eq!(item_q, 1);
+        let (fresh_after_arb, _, _, _) = trace_snapshot(&db, &store, None);
+        assert_eq!(
+            after_arb.cache.folders_with_audio,
+            fresh_after_arb.cache.folders_with_audio
+        );
+        assert!(
+            !after_arb
+                .cache
+                .folders_with_audio
+                .contains(&(1, "Artist/Album 05".to_owned()))
+        );
+    }
 
     #[test]
     fn a_field_of_one_value_has_it_once_and_a_credit_as_many_as_it_names() {

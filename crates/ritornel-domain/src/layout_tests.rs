@@ -640,3 +640,184 @@ fn numbers_no_cd_can_hold_are_read_as_nothing_and_never_overflow() {
     };
     assert_eq!(past.disc_id(), None);
 }
+
+/// Reference quadratic implementation of `layouts`, kept only to verify the
+/// indexed implementation returns identical results on varied fixtures.
+fn reference_quadratic_layouts(
+    folders: &[Folder],
+    sidecars: &BTreeMap<String, Vec<Sidecar>>,
+) -> Vec<FolderLayouts> {
+    let music: HashSet<&str> = folders.iter().map(|folder| folder.path.as_str()).collect();
+    let mut found = Vec::new();
+    for folder in folders {
+        let mut local: Vec<&Sidecar> = sidecars.get(&folder.path).into_iter().flatten().collect();
+        for (sub, items) in sidecars {
+            if parent(sub) == Some(folder.path.as_str()) && !music.contains(sub.as_str()) {
+                local.extend(items);
+            }
+        }
+        let mut layouts = describe(&folder.files, &local);
+        if let Some(above) = parent(&folder.path)
+            && !music.contains(above)
+            && let Some(items) = sidecars.get(above)
+        {
+            let items: Vec<&Sidecar> = items.iter().collect();
+            for layout in describe(&folder.files, &items) {
+                let fits = !layout.tracks.is_empty() || layout.whole_file.is_some();
+                if fits
+                    && !layout.provisional
+                    && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
+                {
+                    layouts.push(layout);
+                }
+            }
+        }
+        if !layouts.is_empty() {
+            found.push(FolderLayouts {
+                folder: folder.path.clone(),
+                layouts,
+            });
+        }
+    }
+    found
+}
+
+#[test]
+fn indexed_layouts_match_reference_on_varied_fixture() {
+    let files = spec_files();
+    let shifted_files = |offset: i64| -> Vec<AudioFile> {
+        files
+            .iter()
+            .map(|f| AudioFile {
+                item: item_key(f.item.raw() + offset),
+                ..f.clone()
+            })
+            .collect()
+    };
+    let mut folders = vec![
+        // Root folder with sidecar in non-music subfolder `Misc`.
+        Folder {
+            path: String::new(),
+            files: shifted_files(0),
+        },
+        // Album with own CUE and two non-music subfolders (`Logs`, `Support`).
+        Folder {
+            path: "Artist A/Album 1".to_owned(),
+            files: shifted_files(100),
+        },
+        // Parent and child BOTH hold audio: sidecars must not cross between them.
+        Folder {
+            path: "Artist B/Parent".to_owned(),
+            files: shifted_files(200),
+        },
+        Folder {
+            path: "Artist B/Parent/Bonus".to_owned(),
+            files: shifted_files(300),
+        },
+        // Non-music parent `Set` holding a log above two child folders.
+        Folder {
+            path: "Set/CD1".to_owned(),
+            files: shifted_files(400)
+                .into_iter()
+                .map(|f| AudioFile {
+                    sectors: Some(1),
+                    ..f
+                })
+                .collect(),
+        },
+        Folder {
+            path: "Set/CD2".to_owned(),
+            files: shifted_files(500),
+        },
+        // Folder with whole-disc image and provisional CUE.
+        Folder {
+            path: "Artist C/Image".to_owned(),
+            files: vec![AudioFile {
+                item: item_key(900),
+                name: "Image.flac".to_owned(),
+                track: None,
+                title: None,
+                sectors: Some(SPEC_LEAD_OUT),
+            }],
+        },
+        // Folder with no nearby sidecars.
+        Folder {
+            path: "Artist D/Quiet".to_owned(),
+            files: shifted_files(600),
+        },
+    ];
+    for idx in 0..40 {
+        folders.push(Folder {
+            path: format!("Bulk/Folder {idx:03}"),
+            files: shifted_files(1000 + idx * 10),
+        });
+    }
+
+    let mut sidecars: BTreeMap<String, Vec<Sidecar>> = BTreeMap::new();
+    sidecars.insert(
+        "Misc".to_owned(),
+        vec![sidecar(1, "root.log", &eac_table(0))],
+    );
+    sidecars.insert(
+        "Artist A/Album 1".to_owned(),
+        vec![sidecar(2, "a.cue", &cue_per_track(&files))],
+    );
+    sidecars.insert(
+        "Artist A/Album 1/Logs".to_owned(),
+        vec![sidecar(3, "a.log", &eac_table(0))],
+    );
+    sidecars.insert(
+        "Artist A/Album 1/Support".to_owned(),
+        vec![sidecar(4, "b.log", &eac_table(10))],
+    );
+    sidecars.insert(
+        "Artist B/Parent".to_owned(),
+        vec![sidecar(5, "parent.log", &eac_table(0))],
+    );
+    sidecars.insert(
+        "Artist B/Parent/Bonus".to_owned(),
+        vec![sidecar(6, "bonus.log", &eac_table(20))],
+    );
+    sidecars.insert("Set".to_owned(), vec![sidecar(7, "set.log", &eac_table(0))]);
+    sidecars.insert(
+        "Artist C/Image".to_owned(),
+        vec![sidecar(8, "img.log", &eac_table(0))],
+    );
+    // Unrelated sidecars far from audio.
+    for idx in 0..40 {
+        sidecars.insert(
+            format!("Orphan/Dir {idx:03}"),
+            vec![sidecar(100 + idx, "orphan.log", &eac_table(0))],
+        );
+    }
+
+    let expected = reference_quadratic_layouts(&folders, &sidecars);
+    let actual = layouts(&folders, &sidecars);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 6);
+}
+
+#[test]
+fn child_sidecar_index_groups_only_non_music_children_in_sorted_order() {
+    let mut sidecars: BTreeMap<String, Vec<Sidecar>> = BTreeMap::new();
+    sidecars.insert("Album/Logs".to_owned(), vec![sidecar(1, "a.log", "")]);
+    sidecars.insert("Album/Misc".to_owned(), vec![sidecar(2, "b.log", "")]);
+    sidecars.insert("Album/CD2".to_owned(), vec![sidecar(3, "c.log", "")]);
+    sidecars.insert("Top".to_owned(), vec![sidecar(4, "top.log", "")]);
+    sidecars.insert(String::new(), vec![sidecar(5, "root.log", "")]);
+
+    let music = HashSet::from(["Album", "Album/CD2"]);
+    let index = non_music_child_sidecars(&sidecars, &music);
+
+    assert_eq!(index.len(), 2);
+    let album_children: Vec<SidecarRevisionKey> = index["Album"]
+        .iter()
+        .flat_map(|slice| slice.iter().map(|s| s.revision))
+        .collect();
+    assert_eq!(album_children, vec![rev_key(1), rev_key(2)]);
+    let root_children: Vec<SidecarRevisionKey> = index[""]
+        .iter()
+        .flat_map(|slice| slice.iter().map(|s| s.revision))
+        .collect();
+    assert_eq!(root_children, vec![rev_key(4)]);
+}

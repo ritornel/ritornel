@@ -26,6 +26,7 @@ test-helpers = []
 
 [dev-dependencies]
 ritornel-audio = { workspace = true, features = ["confinement", "test-helpers"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["trace"] }
 tempfile = "3.27.0"
 
 [lints]
