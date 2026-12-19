@@ -2412,10 +2412,10 @@ impl Wall {
     }
 
     /// What is wanted, most wanted first: where the flick will rest, what
-    /// is in view, the way between, and a screen past it. `visible` marks
-    /// regions currently in view so the look-ahead working-set cap never
-    /// excludes visible tiles, and `reverse` walks lines from bottom to top
-    /// so upward travel requests and keeps covers nearest the viewport first.
+    /// is in view, the way between and a screen past it, and half a screen
+    /// behind. `visible` keeps on-screen tiles outside the look-ahead
+    /// working-set cap, and `reverse` walks lines bottom-to-top so tiles
+    /// nearer the leading edge are requested and touched first.
     fn regions(&self, viewport: f32, now: Instant) -> Vec<Region> {
         let start = self.scroll_start();
         let max = (self.content_height() - viewport).max(start);
@@ -2423,41 +2423,56 @@ impl Wall {
         let throw = self.motion.throw(now);
         let rest = (self.top + throw).clamp(start, max);
         let up = velocity < 0.;
-        let mut regions = Vec::new();
-        let mut push = |from: f32, to: f32, visible: bool, reverse: bool| {
-            if from < to {
-                regions.push(Region {
-                    from,
-                    to,
-                    visible,
-                    reverse,
-                });
-            }
-        };
+        let mut regions = Vec::with_capacity(4);
         let has_rest = velocity.abs() > 600. && (rest - self.top).abs() > viewport * 0.5;
         if has_rest {
-            push(rest, rest + viewport, false, up);
+            regions.push(Region {
+                from: rest,
+                to: rest + viewport,
+                visible: false,
+                reverse: up,
+            });
         }
         // What is in view, leading edge first, as it stays longest; but not
         // above 6,000 points a second, when a screen passes in a sixth of
         // one. (Measured both ways under the fling: no difference beyond
         // the noise, so the plainer rule.)
         if velocity.abs() <= 6000. || !has_rest {
-            push(self.top, self.top + viewport, true, velocity > 0.);
+            regions.push(Region {
+                from: self.top,
+                to: self.top + viewport,
+                visible: true,
+                reverse: velocity > 0.,
+            });
         }
-        if rest > self.top {
-            push(self.top + viewport, rest, false, false);
-        } else if rest < self.top {
-            push(rest + viewport, self.top, false, true);
-        }
-        // The rest screen (when skipped above) and a screen past it in the
-        // direction of travel, plus half a screen behind.
+        // Everything from the viewport's leading edge to a screen past rest,
+        // plus half a screen behind.
         if up {
-            push(rest - viewport, rest + viewport, false, true);
-            push(self.top + viewport, self.top + viewport * 1.5, false, false);
+            regions.push(Region {
+                from: rest - viewport,
+                to: self.top,
+                visible: false,
+                reverse: true,
+            });
+            regions.push(Region {
+                from: self.top + viewport,
+                to: self.top + viewport * 1.5,
+                visible: false,
+                reverse: false,
+            });
         } else {
-            push(rest, rest + viewport * 2., false, false);
-            push(self.top - viewport * 0.5, self.top, false, true);
+            regions.push(Region {
+                from: self.top + viewport,
+                to: rest + viewport * 2.,
+                visible: false,
+                reverse: false,
+            });
+            regions.push(Region {
+                from: self.top - viewport * 0.5,
+                to: self.top,
+                visible: false,
+                reverse: true,
+            });
         }
         regions
     }
@@ -2569,10 +2584,13 @@ impl Wall {
     }
 }
 
+/// A vertical strip of the wall that `Wall::plan` walks for pages and covers.
 struct Region {
     from: f32,
     to: f32,
+    /// Visible tiles bypass the look-ahead working-set cap.
     visible: bool,
+    /// Walk lines bottom-to-top so tiles nearer the leading edge come first.
     reverse: bool,
 }
 
@@ -6644,6 +6662,56 @@ mod tests {
         (wall, fake, cx)
     }
 
+    /// Drives steady 120 Hz scroll events from `start_top` so `Motion::velocity`
+    /// converges to `velocity`, returning the final event timestamp.
+    fn scroll_steady(wall: &mut Wall, start_top: f32, velocity: f32, viewport: f32) -> Instant {
+        let t0 = Instant::now();
+        wall.top = start_top;
+        wall.motion = Motion::default();
+        let dt = Duration::from_micros(8_333);
+        let step = velocity / 120.;
+        for i in 0..8 {
+            let phase = if i == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            wall.scroll_by(
+                crate::elastic::Wheel::plain(step),
+                phase,
+                viewport,
+                t0 + dt * i,
+            );
+        }
+        t0 + dt * 7
+    }
+
+    fn planned_ids(wall: &Wall) -> Vec<Id> {
+        wall.wants
+            .as_ref()
+            .map(|sender| sender.borrow().ids.clone())
+            .unwrap_or_default()
+    }
+
+    fn land_cover(wall: &mut Wall, art: Id, px_size: u32, frame: u64, cx: &mut Context<Wall>) {
+        let image = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        wall.covers.land(
+            covers::Arrived::Ready {
+                art,
+                px: px_size,
+                image,
+                color: gpui::Rgba::default(),
+                bytes: (px_size as usize).pow(2) * 4,
+            },
+            px_size,
+            |_| false,
+            frame,
+            cx,
+        );
+    }
+
     #[gpui::test]
     fn upward_scroll_plans_leading_covers_symmetrically_with_downward(
         cx: &mut gpui::TestAppContext,
@@ -6654,32 +6722,11 @@ mod tests {
         let px_size = (Style::Grid.max_side() * scale).ceil() as u32;
         assert_eq!(px_size, 464);
 
-        // Drive steady 120 Hz scroll events so `Motion::velocity` converges to `velocity`.
         let plan_with_velocity =
             |wall: &mut Wall, start_top: f32, velocity: f32, cx: &mut Context<Wall>| -> Vec<Id> {
-                let t0 = Instant::now();
-                wall.top = start_top;
-                wall.motion = Motion::default();
-                let dt = Duration::from_micros(8_333);
-                let step = velocity / 120.;
-                for i in 0..8 {
-                    let phase = if i == 0 {
-                        TouchPhase::Started
-                    } else {
-                        TouchPhase::Moved
-                    };
-                    wall.scroll_by(
-                        crate::elastic::Wheel::plain(step),
-                        phase,
-                        viewport,
-                        t0 + dt * i,
-                    );
-                }
-                wall.plan(viewport, px_size, scale, t0 + dt * 7, cx);
-                wall.wants
-                    .as_ref()
-                    .map(|sender| sender.borrow().ids.clone())
-                    .unwrap_or_default()
+                let now = scroll_steady(wall, start_top, velocity, viewport);
+                wall.plan(viewport, px_size, scale, now, cx);
+                planned_ids(wall)
             };
 
         wall.update(cx, |wall, cx| {
@@ -6690,7 +6737,7 @@ mod tests {
             let header = HEADER + wall.panel_height();
             let mid = header + layout.height * 0.5;
 
-            // 1. Small throws (|velocity| <= 600 and |throw| <= 0.5 * viewport):
+            // 1. Small throws (|velocity| <= 600 or |throw| <= 0.5 * viewport):
             // the first offscreen line beyond the leading edge must be wanted in both directions.
             for speed in [500., 800.] {
                 let down = plan_with_velocity(wall, mid, speed, cx);
@@ -6825,13 +6872,6 @@ mod tests {
         let viewport = 772.;
         let scale = 2.;
         let px_size = (Style::Grid.max_side() * scale).ceil() as u32;
-        let bytes_per_cover = (px_size as usize).pow(2) * 4;
-
-        let tiny = || {
-            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-                image::RgbaImage::new(1, 1),
-            )]))
-        };
 
         let simulate = |wall: &mut Wall,
                         start_top: f32,
@@ -6891,26 +6931,9 @@ mod tests {
 
                 // Land 4 covers per frame from the front of `wants.ids`, matching
                 // bounded fetch + decode throughput on a Retina grid.
-                let wanted_ids = wall
-                    .wants
-                    .as_ref()
-                    .map(|sender| sender.borrow().ids.clone())
-                    .unwrap_or_default();
                 let frame = wall.frame;
-                for art in wanted_ids.into_iter().take(4) {
-                    wall.covers.land(
-                        covers::Arrived::Ready {
-                            art,
-                            px: px_size,
-                            image: tiny(),
-                            color: gpui::Rgba::default(),
-                            bytes: bytes_per_cover,
-                        },
-                        px_size,
-                        |_| false,
-                        frame,
-                        cx,
-                    );
+                for art in planned_ids(wall).into_iter().take(4) {
+                    land_cover(wall, art, px_size, frame, cx);
                 }
             }
             (entered_total, entered_blank)
@@ -6935,6 +6958,10 @@ mod tests {
         for (speed, (down_total, down_blank), (up_total, up_blank)) in results {
             assert!(down_total > 0 && up_total > 0);
             assert!(
+                down_blank < down_total / 2,
+                "speed {speed}: baseline downward flick lost prefetch ({down_blank}/{down_total})"
+            );
+            assert!(
                 up_blank <= down_blank + 2,
                 "speed {speed}: upward flick entered more tiles without covers \
                  ({up_blank}/{up_total}) than downward ({down_blank}/{down_total})"
@@ -6948,12 +6975,6 @@ mod tests {
         let viewport = 772.;
         let scale = 2.;
         let px_size = (Style::Grid.max_side() * scale).ceil() as u32;
-        let bytes_per_cover = (px_size as usize).pow(2) * 4;
-        let tiny = || {
-            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-                image::RgbaImage::new(1, 1),
-            )]))
-        };
 
         wall.update(cx, |wall, cx| {
             let layout = wall
@@ -6962,24 +6983,7 @@ mod tests {
                 .unwrap_or_else(|| unreachable!("layout"));
             let header = HEADER + wall.panel_height();
             let mid = header + layout.height * 0.5;
-            let t0 = Instant::now();
-            wall.top = mid;
-            wall.motion = Motion::default();
-            let dt = Duration::from_micros(8_333);
-            let step = -12_000. / 120.;
-            for i in 0..8 {
-                let phase = if i == 0 {
-                    TouchPhase::Started
-                } else {
-                    TouchPhase::Moved
-                };
-                wall.scroll_by(
-                    crate::elastic::Wheel::plain(step),
-                    phase,
-                    viewport,
-                    t0 + dt * i,
-                );
-            }
+            let now = scroll_steady(wall, mid, -12_000., viewport);
             let near_line = layout
                 .lines_between(wall.top - header - layout.pitch, wall.top - header - 1.)
                 .into_iter()
@@ -6993,19 +6997,7 @@ mod tests {
             // Seed the cache near its 96 MiB budget with imminent covers older than unrelated ones.
             wall.covers.drain(None, cx);
             for &art in &imminent {
-                wall.covers.land(
-                    covers::Arrived::Ready {
-                        art,
-                        px: px_size,
-                        image: tiny(),
-                        color: gpui::Rgba::default(),
-                        bytes: bytes_per_cover,
-                    },
-                    px_size,
-                    |_| false,
-                    1,
-                    cx,
-                );
+                land_cover(wall, art, px_size, 1, cx);
             }
             let capacity = wall.covers_capacity(px_size);
             let mut seeded = imminent.len();
@@ -7019,45 +7011,16 @@ mod tests {
                 if imminent.contains(&art) {
                     continue;
                 }
-                wall.covers.land(
-                    covers::Arrived::Ready {
-                        art,
-                        px: px_size,
-                        image: tiny(),
-                        color: gpui::Rgba::default(),
-                        bytes: bytes_per_cover,
-                    },
-                    px_size,
-                    |_| false,
-                    2,
-                    cx,
-                );
+                land_cover(wall, art, px_size, 2, cx);
                 seeded += 1;
             }
 
             // Planning the upward flick must touch the imminent covers so subsequent arrivals
             // evict unrelated entries instead.
             wall.frame = 20;
-            wall.plan(viewport, px_size, scale, t0 + dt * 7, cx);
-            let wanted_ids = wall
-                .wants
-                .as_ref()
-                .map(|sender| sender.borrow().ids.clone())
-                .unwrap_or_default();
-            for art in wanted_ids.into_iter().take(16) {
-                wall.covers.land(
-                    covers::Arrived::Ready {
-                        art,
-                        px: px_size,
-                        image: tiny(),
-                        color: gpui::Rgba::default(),
-                        bytes: bytes_per_cover,
-                    },
-                    px_size,
-                    |_| false,
-                    20,
-                    cx,
-                );
+            wall.plan(viewport, px_size, scale, now, cx);
+            for art in planned_ids(wall).into_iter().take(16) {
+                land_cover(wall, art, px_size, 20, cx);
             }
             assert!(wall.covers.evicted > 0, "expected LRU eviction to trigger");
             for art in imminent {
