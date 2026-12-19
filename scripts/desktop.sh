@@ -4,8 +4,9 @@
 # each of them; on Windows the task runs scripts/desktop.ps1 instead.
 #
 #   scripts/desktop.sh check          check formatting, run clippy with
-#                                          warnings denied, run the tests and
-#                                          check that the patched GPUI
+#                                          warnings denied, run the tests,
+#                                          verify the macOS app icon,
+#                                          and check that the patched GPUI
 #                                          backend is used
 #   scripts/desktop.sh release        build the desktop app in release
 #   scripts/desktop.sh app            build Ritornel.app, with the release
@@ -152,6 +153,8 @@ case "${1:-}" in
         bash "$root/scripts/tests/wait-for-server.sh"
         bash "$root/scripts/tests/hidden-display.sh"
         bash "$root/scripts/tests/install.sh"
+        python3 "$root/scripts/tests/macos-icon.py"
+        python3 "$root/scripts/macos-icon.py" check
         gpui fmt --all -- --check
         gpui clippy --locked --workspace --all-targets -- -D warnings
         gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings
@@ -233,7 +236,7 @@ case "${1:-}" in
             version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$app/Cargo.toml" | head -1)
             mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
             sed "s/VERSION/$version/" "$app/bundle/Info.plist" >"$bundle/Contents/Info.plist"
-            cp "$app/bundle/icon.icns" "$bundle/Contents/Resources/icon.icns"
+            python3 "$root/scripts/macos-icon.py" bundle --bundle "$bundle"
             cp "$app/fonts/OFL.txt" "$bundle/Contents/Resources/InterTight-OFL.txt"
             payload=$bundle/Contents/MacOS
         fi
