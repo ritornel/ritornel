@@ -96,7 +96,10 @@ impl Wall {
                 .when(self.order.key == key, |c| {
                     c.text_color(theme::ink()).font_weight(FontWeight::SEMIBOLD)
                 })
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    if wall.is_stale() {
+                        return;
+                    }
                     if let Some(order) = order.clone() {
                         cx.emit(Choice::Order(order));
                     }
@@ -156,6 +159,7 @@ impl Wall {
         let context = song.clone();
         let more = song.clone();
         let hit = song.clone();
+        let live = self.open && !self.is_stale();
         let row = div()
             .id(("song", index))
             .debug_selector(move || format!("song-{index}"))
@@ -183,21 +187,23 @@ impl Wall {
                 )
             })
             .when(strength > 0., |row| row.bg(menu::fill(strength)))
-            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                actions(&context, event.position, window, cx)
+            .when(live, |row| {
+                row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    actions(&context, event.position, window, cx)
+                })
+                .on_drag(
+                    crate::carry::Carried::Songs {
+                        ids: vec![track.into()],
+                        name: title.clone(),
+                        context: None,
+                        art: None,
+                    },
+                    crate::carry::lift,
+                )
             })
-            .on_drag(
-                crate::carry::Carried::Songs {
-                    ids: vec![track.into()],
-                    name: title.clone(),
-                    context: None,
-                    art: None,
-                },
-                crate::carry::lift,
-            )
             .child(
                 icon_button(("song-play", index), "play", format!("Play {title}"))
-                    .disabled(!self.open)
+                    .disabled(!live)
                     .on_click(move |_, _, cx| play(track, cx)),
             )
             .child(
@@ -205,7 +211,7 @@ impl Wall {
                     .id(("song-name", index))
                     .flex_1()
                     .min_w_0()
-                    .when(self.open, |b| {
+                    .when(live, |b| {
                         b.keyboard_button(format!("Open {title} by {artist}"), theme::focus_ring())
                     })
                     .child(
@@ -221,9 +227,14 @@ impl Wall {
                             .text_color(theme::dim())
                             .child(artist),
                     )
-                    .on_click(cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
-                        open(&hit, event.position(), window, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |wall, event: &gpui::ClickEvent, window, cx| {
+                            if wall.is_stale() {
+                                return;
+                            }
+                            open(&hit, event.position(), window, cx)
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -232,7 +243,7 @@ impl Wall {
                     .min_w_0()
                     .truncate()
                     .text_color(theme::dim())
-                    .when(song.release_id.is_some(), |cell| {
+                    .when(live && song.release_id.is_some(), |cell| {
                         cell.hover(theme::hovered_ink)
                             .cursor_pointer()
                             .on_click(cx.listener(
@@ -260,7 +271,7 @@ impl Wall {
             )
             .child(
                 icon_button(("song-more", index), "dots", "Song actions")
-                    .disabled(!self.open)
+                    .disabled(!live)
                     .on_click(move |event, window, cx| {
                         actions(&more, event.position(), window, cx)
                     }),

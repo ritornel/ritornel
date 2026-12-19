@@ -654,6 +654,7 @@ impl Shell {
         let initially_ready = wall.read(cx).listed();
         let here = cx.entity().downgrade();
         cx.set_global(crate::menu::Here(here));
+        cx.set_global(crate::menu::AppLink(link.clone()));
         crate::platform::main_window(window);
         Self {
             link,
@@ -1084,6 +1085,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if wall.read(cx).is_stale() {
+            return;
+        }
         let Page::Library { visit, detour } = self.pages.current_mut() else {
             return;
         };
@@ -2571,6 +2575,7 @@ impl Render for Shell {
                 listed: wall.listed(),
                 confirmed_empty: wall.confirmed_empty(),
                 wall_handles_blank: wall.handles_blank(),
+                reconnecting: wall.reconnecting_name(link),
                 title: wall.kind.title(),
                 collection: wall.kind.name(),
                 order: wall.order_label(),

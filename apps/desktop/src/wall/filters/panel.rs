@@ -189,6 +189,9 @@ impl Wall {
     }
 
     pub(super) fn quick(&mut self, cx: &mut Context<Self>) {
+        if self.is_stale() {
+            return;
+        }
         self.filter_search = None;
         self.panel.artist_request = None;
         self.panel.mode_at = Some(Instant::now());
@@ -204,6 +207,9 @@ impl Wall {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_stale() {
+            return;
+        }
         if !self.filters_open {
             self.toggle_filters(cx);
         }
@@ -219,23 +225,28 @@ impl Wall {
                 "Search filters and artists"
             };
             let field = cx.new(|cx| Field::new(placeholder, cx));
-            let sub = cx.subscribe(&field, |wall, _, event: &FieldEvent, cx| match event {
-                FieldEvent::Escaped => wall.quick(cx),
-                FieldEvent::Changed(text) => {
-                    if let Some(y) = text
-                        .split(|ch: char| !ch.is_ascii_digit())
-                        .find(|p| p.len() == 4)
-                        .and_then(|p| p.parse::<u16>().ok())
-                        .filter(|y| *y >= 1000)
-                    {
-                        wall.panel.year = y;
-                        wall.panel.decade = y / 10 * 10;
-                    }
-                    wall.find_artists(0, cx);
-                    wall.count_options(cx);
-                    cx.notify();
+            let sub = cx.subscribe(&field, |wall, _, event: &FieldEvent, cx| {
+                if wall.is_stale() {
+                    return;
                 }
-                _ => {}
+                match event {
+                    FieldEvent::Escaped => wall.quick(cx),
+                    FieldEvent::Changed(text) => {
+                        if let Some(y) = text
+                            .split(|ch: char| !ch.is_ascii_digit())
+                            .find(|p| p.len() == 4)
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .filter(|y| *y >= 1000)
+                        {
+                            wall.panel.year = y;
+                            wall.panel.decade = y / 10 * 10;
+                        }
+                        wall.find_artists(0, cx);
+                        wall.count_options(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
             });
             self.filter_search = Some((field, sub));
         }
@@ -311,6 +322,9 @@ impl Wall {
     }
 
     fn browse_dates(&mut self, g: Group, forward: bool, cx: &mut Context<Self>) {
+        if self.is_stale() {
+            return;
+        }
         let (number, step, max) = if g == Period {
             (&mut self.panel.year, 1, ZonedDateTime::now().year() as u16)
         } else {
@@ -367,6 +381,9 @@ impl Wall {
                             .child(icon(Group::of(rule).symbol(), 13., tinted_text()))
                             .child(div().min_w_0().truncate().child(text.clone()))
                             .on_click(cx.listener(move |wall, _, window, cx| {
+                                if wall.is_stale() {
+                                    return;
+                                }
                                 // An edited chip takes precedence over the previous search.
                                 wall.filter_search = None;
                                 wall.reveal_group(Group::of(rule), false, window, cx);
@@ -659,6 +676,7 @@ impl Wall {
                     .child("No matching filters"),
             );
         }
+        let live = !self.is_stale();
         let back = div()
             .id("quick")
             .keyboard_button("Back to quick filters", theme::focus_ring())
@@ -668,11 +686,36 @@ impl Wall {
             .rounded(px(6.))
             .h(px(30.))
             .px(px(9.))
-            .hover(theme::hovered)
-            .active(theme::pressed)
+            .when(live, |el| el.hover(theme::hovered).active(theme::pressed))
             .child(icon("back", 13., theme::dim()))
             .child("Back")
             .on_click(cx.listener(|wall, _, _, cx| wall.quick(cx)));
+        let search_body = if live {
+            div().flex_1().h_full().child(field.clone())
+        } else {
+            let text = field.read(cx).text().clone();
+            let placeholder = if self.kind == WallKind::Artists {
+                "Search filters or enter a year"
+            } else {
+                "Search filters and artists"
+            };
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .text_color(if text.is_empty() {
+                    theme::faint()
+                } else {
+                    theme::ink()
+                })
+                .child(if text.is_empty() {
+                    SharedString::from(placeholder)
+                } else {
+                    text
+                })
+        };
         let search = div()
             .flex()
             .flex_1()
@@ -684,11 +727,14 @@ impl Wall {
             .pr(px(4.))
             .h(px(32.))
             .child(icon("search", 15., theme::dim()))
-            .child(div().flex_1().h_full().child(field.clone()))
+            .child(search_body)
             .child(
                 crate::button::icon_button("clear-filter-search", "close", "Clear search")
                     .square(23.)
                     .on_click(cx.listener(|wall, _, window, cx| {
+                        if wall.is_stale() {
+                            return;
+                        }
                         if let Some((field, _)) = &wall.filter_search {
                             field.update(cx, |f, cx| {
                                 f.clear(window, cx);
