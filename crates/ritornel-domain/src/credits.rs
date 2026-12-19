@@ -144,6 +144,7 @@ pub enum RoleCode {
     AssistantProducer,
     AssociateProducer,
     Mix,
+    DjMixer,
     Engineer,
     Recording,
     Mastering,
@@ -185,6 +186,7 @@ impl RoleCode {
             Self::AssistantProducer => "assistant_producer",
             Self::AssociateProducer => "associate_producer",
             Self::Mix => "mix",
+            Self::DjMixer => "dj_mixer",
             Self::Engineer => "engineer",
             Self::Recording => "recording",
             Self::Mastering => "mastering",
@@ -226,6 +228,7 @@ impl RoleCode {
             | Self::AssistantProducer
             | Self::AssociateProducer
             | Self::Mix
+            | Self::DjMixer
             | Self::Engineer
             | Self::Recording
             | Self::Mastering
@@ -285,6 +288,7 @@ impl RoleFilter {
             "assistant_producer" => Some(Self::Code(RoleCode::AssistantProducer)),
             "associate_producer" => Some(Self::Code(RoleCode::AssociateProducer)),
             "mix" | "mixing" => Some(Self::Code(RoleCode::Mix)),
+            "dj_mixer" | "djmixer" | "mix_dj" => Some(Self::Code(RoleCode::DjMixer)),
             "engineer" => Some(Self::Code(RoleCode::Engineer)),
             "recording" => Some(Self::Code(RoleCode::Recording)),
             "mastering" => Some(Self::Code(RoleCode::Mastering)),
@@ -340,7 +344,8 @@ pub fn classify_mb_role(rel_type: &str, attributes: &[String]) -> (RoleCode, Rol
                 RoleCode::Producer
             }
         }
-        "mix" | "mix-dj" => RoleCode::Mix,
+        "mix" => RoleCode::Mix,
+        "mix-dj" => RoleCode::DjMixer,
         "engineer" => RoleCode::Engineer,
         "recording" => RoleCode::Recording,
         "mastering" => RoleCode::Mastering,
