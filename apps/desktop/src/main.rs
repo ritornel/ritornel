@@ -270,9 +270,6 @@ fn main() {
         let reopen_presenting = presenting.clone();
         let reopen_state = state.clone();
         *reopen.borrow_mut() = Some(Box::new(move |cx| {
-            if reopen_presenting.get() {
-                return;
-            }
             let again = Opening {
                 prepared: None,
                 display,
@@ -280,17 +277,34 @@ fn main() {
                 height: args.height,
                 measure: None,
             };
-            reopen_main(again, &reopen_state, scripted, cx);
+            reopen_main(again, &reopen_state, &reopen_presenting, scripted, cx);
         }));
-        present(first, state, args.script, presenting, cx);
+        present_wall(
+            first,
+            state,
+            PresentKind::Initial {
+                script: args.script,
+            },
+            presenting,
+            cx,
+        );
     });
 }
 
 /// Brings back the main window when the Dock asks to reopen the app: activates
 /// an existing main window, or opens a new one restoring parked navigation
-/// state. Does nothing once Quit has begun.
-fn reopen_main(opening: Opening, state: &AppState, quiet: bool, cx: &mut App) {
-    if state.link.read(cx).quitting.get() {
+/// state. When reopening lands on a Library page, pre-loads the parked visit
+/// for up to `launch::PRESENT_WAIT` so the first frame draws the Library
+/// instead of flashing a loading state. Does nothing once Quit has begun or
+/// while another main window is already waiting to present.
+fn reopen_main(
+    opening: Opening,
+    state: &AppState,
+    presenting: &Rc<Cell<bool>>,
+    quiet: bool,
+    cx: &mut App,
+) {
+    if state.link.read(cx).quitting.get() || presenting.get() {
         return;
     }
     let shown = cx
@@ -298,25 +312,23 @@ fn reopen_main(opening: Opening, state: &AppState, quiet: bool, cx: &mut App) {
         .into_iter()
         .find(|window| window.downcast::<MainWindow>().is_some());
     match shown {
-        Some(window) => {
-            let _ = window.update(cx, |_, window, _| {
-                if quiet {
-                    platform::bring_forward_quietly(window);
-                } else {
-                    window.activate_window();
-                }
-            });
-        }
-        None => match open_main(opening, state.clone(), cx) {
-            Ok(window) if quiet => {
-                let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
+        Some(window) => start_or_activate(None, quiet, window, cx),
+        None => match state.nav.read(cx).reopen_target(cx) {
+            shell::ReopenTarget::Library(visit) => {
+                presenting.set(true);
+                present_wall(
+                    opening,
+                    state.clone(),
+                    PresentKind::Reopen { visit, quiet },
+                    presenting.clone(),
+                    cx,
+                );
             }
-            Ok(_) => {}
-            Err(_) => complain(format_args!("the window could not be opened again")),
+            shell::ReopenTarget::Other => match open_main(opening, state.clone(), cx) {
+                Ok(window) => start_or_activate(None, quiet, window.into(), cx),
+                Err(_) => complain(format_args!("the window could not be opened again")),
+            },
         },
-    }
-    if !quiet {
-        cx.activate(true);
     }
 }
 
@@ -361,16 +373,27 @@ fn close_windows(cx: &mut App) {
     });
 }
 
-/// Starts a `--script` run without stealing focus, or activates the app normally.
-fn start_or_activate(script: Option<String>, window: gpui::AnyWindowHandle, cx: &mut App) {
+/// Starts a `--script` run, brings a quiet window forward without stealing
+/// focus, or activates the window and app normally.
+fn start_or_activate(
+    script: Option<String>,
+    quiet: bool,
+    window: gpui::AnyWindowHandle,
+    cx: &mut App,
+) {
     #[cfg(feature = "dev-tools")]
     if let Some(script) = script {
         let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
         script::run(script, window, &mut cx.to_async()).detach();
         return;
     }
-    let _ = (script, window);
-    cx.activate(true);
+    let _ = script;
+    if quiet {
+        let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
+    } else {
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+        cx.activate(true);
+    }
 }
 
 /// The display no one sees that a test runs on (`RITORNEL_TEST_DISPLAY`),
@@ -393,23 +416,49 @@ pub(crate) fn full_rate() -> WindowOptions {
     }
 }
 
+enum PresentKind {
+    Initial {
+        script: Option<String>,
+    },
+    Reopen {
+        visit: Option<Rc<wall::Visit>>,
+        quiet: bool,
+    },
+}
+
 /// Starts the first Library list before presenting the main window, waiting up
-/// to `launch::PRESENT_WAIT` (250 ms) so a fast start draws the Library on its
-/// first frame without flashing a loading state. Never waits for artwork.
-fn present(
+/// to `launch::PRESENT_WAIT` (250 ms) so a fast start or warm reopen draws the
+/// Library on its first frame without flashing a loading state. Never waits for
+/// artwork.
+fn present_wall(
     mut opening: Opening,
     state: AppState,
-    script: Option<String>,
+    kind: PresentKind,
     presenting: Rc<Cell<bool>>,
     cx: &mut App,
 ) {
-    let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+    let visit = match &kind {
+        PresentKind::Initial { .. } => None,
+        PresentKind::Reopen { visit, .. } => visit.clone(),
+    };
+    let preloaded_visit = visit.is_some();
+    let wall = cx.new(|cx| {
+        Wall::new_with_visit(
+            state.link.clone(),
+            state.player.clone(),
+            visit.as_deref(),
+            cx,
+        )
+    });
     let start = std::time::Instant::now();
     let step = std::time::Duration::from_millis(8);
     cx.spawn(async move |cx| {
         let mut waited = std::time::Duration::ZERO;
         while start.elapsed().max(waited) < launch::PRESENT_WAIT
-            && !cx.update(|cx| ready_to_present(&wall, &state.link, cx))
+            && !cx.update(|cx| {
+                (preloaded_visit && !state.nav.read(cx).has_saved())
+                    || ready_to_present(&wall, &state.link, cx)
+            })
         {
             cx.background_executor().timer(step).await;
             waited += step;
@@ -419,21 +468,37 @@ fn present(
             if state.link.read(cx).quitting.get() {
                 return;
             }
+            let (script, quiet, is_initial) = match kind {
+                PresentKind::Initial { script } => {
+                    let quiet = script.is_some();
+                    (script, quiet, true)
+                }
+                PresentKind::Reopen { quiet, .. } => (None, quiet, false),
+            };
             if let Some(window) = cx
                 .windows()
                 .into_iter()
                 .find(|window| window.downcast::<MainWindow>().is_some())
             {
-                start_or_activate(script, window, cx);
+                start_or_activate(script, quiet, window, cx);
                 return;
             }
-            opening.prepared = Some(wall);
+            // If Navigation discarded its parked state during the wait (for
+            // example after a library switch or unlink), drop the pre-loaded
+            // wall so Shell::new opens a fresh Library on the new library.
+            if !preloaded_visit || state.nav.read(cx).has_saved() {
+                opening.prepared = Some(wall);
+            }
             let Ok(window) = open_main(opening, state, cx) else {
-                complain(format_args!("the window could not be opened"));
-                cx.quit();
+                if is_initial {
+                    complain(format_args!("the window could not be opened"));
+                    cx.quit();
+                } else {
+                    complain(format_args!("the window could not be opened again"));
+                }
                 return;
             };
-            start_or_activate(script, window.into(), cx);
+            start_or_activate(script, quiet, window.into(), cx);
         });
     })
     .detach();
@@ -444,7 +509,8 @@ fn ready_to_present(wall: &gpui::Entity<Wall>, link: &gpui::Entity<link::Link>, 
     if link.quitting.get() {
         return true;
     }
-    if wall.read(cx).listed() {
+    let wall = wall.read(cx);
+    if wall.listed() || wall.confirmed_empty() || wall.handles_blank() {
         return true;
     }
     if link.preparing.is_some() {
@@ -661,7 +727,8 @@ mod reopen_tests {
         cx.update(|cx| remember::set_letters(false, cx));
 
         // Reopen from Dock: MainWindow returns on History while Settings stays open.
-        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 2);
         let main2 = cx
@@ -679,7 +746,7 @@ mod reopen_tests {
         assert!(!cx.update(|cx| remember::looks(cx).letters));
 
         // Calling reopen while MainWindow is already open does not open a second one.
-        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 2);
     }
@@ -721,7 +788,8 @@ mod reopen_tests {
         assert!(state.link.read_with(cx, |link, _| link.quitting.get()));
 
         // Reopen while Quit is in progress must not open a window.
-        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
 
@@ -745,11 +813,19 @@ mod reopen_tests {
             state
         });
         let presenting = Rc::new(Cell::new(true));
-        cx.update(|cx| present(test_opening(), state.clone(), None, presenting.clone(), cx));
+        cx.update(|cx| {
+            present_wall(
+                test_opening(),
+                state.clone(),
+                PresentKind::Initial { script: None },
+                presenting.clone(),
+                cx,
+            );
+        });
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
 
-        // Quit arrives while present() is still waiting on the first list.
+        // Quit arrives while present_wall() is still waiting on the first list.
         cx.update(|cx| cx.dispatch_action(&frame::Quit));
         cx.executor()
             .advance_clock(launch::PRESENT_WAIT + std::time::Duration::from_millis(20));
@@ -772,11 +848,19 @@ mod reopen_tests {
             AppState::new(link.clone(), cx)
         });
         let presenting = Rc::new(Cell::new(true));
-        cx.update(|cx| present(test_opening(), state.clone(), None, presenting.clone(), cx));
+        cx.update(|cx| {
+            present_wall(
+                test_opening(),
+                state.clone(),
+                PresentKind::Initial { script: None },
+                presenting.clone(),
+                cx,
+            );
+        });
         cx.run_until_parked();
 
-        // Even if reopen fires while present() is pending, only one MainWindow opens.
-        cx.update(|cx| reopen_main(test_opening(), &state, true, cx));
+        // Even if reopen fires while present_wall() is pending, only one MainWindow opens.
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
         cx.executor()
             .advance_clock(launch::PRESENT_WAIT + std::time::Duration::from_millis(20));
         cx.run_until_parked();
@@ -788,5 +872,337 @@ mod reopen_tests {
                 .count()
         });
         assert_eq!(main_count, 1, "present must not open a second MainWindow");
+    }
+
+    #[gpui::test]
+    fn reopening_on_connected_library_draws_library_on_first_frame_without_looking(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::until;
+        use crate::shell::reopen_tests::{close_window, draw_window, flush_client, setup_hub};
+        use ritornel_contract::{Id, LibraryId};
+
+        let lib = LibraryId::from(Id::from_bytes([51; 16]));
+        let artist_id = Id::from_bytes([52; 16]);
+        let (state, fake) = setup_hub(lib, cx);
+        fake.edit(|s| s.wall_albums = Some((artist_id, 40)));
+        cx.update(|cx| cx.set_global(remember::Looks::remembered()));
+
+        let main1 = cx
+            .update(|cx| open_main(test_opening(), state.clone(), cx))
+            .unwrap_or_else(|e| unreachable!("open main window: {e}"));
+        let wall1 = main1
+            .read_with(cx, |root, cx| root.shell.read(cx).wall.clone())
+            .unwrap_or_else(|e| unreachable!("read wall1: {e}"));
+        // Switch to Albums, open filters, select a tile, and scroll so Visit captures all of them.
+        wall1.update(cx, |w, cx| w.collection(wall::WallKind::Albums, cx));
+        until(cx, "wall1 loaded 40 albums", |cx| {
+            wall1.update(cx, |w, _| w.ready() && w.row(39).is_some())
+        });
+        cx.simulate_window_resize(main1.into(), size(px(1200.), px(720.)));
+        draw_window(main1, cx);
+        wall1.update(cx, |w, cx| {
+            w.toggle_filters(cx);
+            w.top = 560.;
+            cx.notify();
+        });
+        draw_window(main1, cx);
+        // Select a tile via keyboard arrow right.
+        let _ = cx.update_window(main1.into(), |_, window, cx| {
+            wall1.update(cx, |w, cx| {
+                let _ = w.key(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("right")
+                            .unwrap_or_else(|e| unreachable!("keystroke: {e}")),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_window(main1, cx);
+        let old_top = wall1.read_with(cx, |w, _| w.top);
+        let selected_before = wall1.read_with(cx, |w, _| w.selected_id());
+        assert!(old_top >= 500.);
+        assert!(selected_before.is_some(), "expected a keyboard selection");
+
+        // Close MainWindow without quitting; shift the anchored album to index 28.
+        close_window(main1, cx);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        let wall_opens = || {
+            fake.asked
+                .of("albums.list")
+                .into_iter()
+                .filter(|params| {
+                    params
+                        .get("includeSections")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
+                .count()
+        };
+        let opens_before = wall_opens();
+        fake.edit(|s| {
+            s.revision = 2;
+            s.locate_index = Some(28);
+        });
+
+        let locates_before = fake.asked.of("albums.locate").len();
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
+        // Let the pre-loaded wall finish list + anchor/selection locates before stepping the wait.
+        until(cx, "pre-loaded wall finished list and locates", |_| {
+            wall_opens() > opens_before
+                && fake.asked.of("albums.locate").len() >= locates_before + 2
+        });
+        let net = state
+            .link
+            .read_with(cx, |l, _| l.net())
+            .unwrap_or_else(|| unreachable!("connected net"));
+        flush_client(&net.client, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+
+        let main2 = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<MainWindow>())
+            })
+            .unwrap_or_else(|| unreachable!("reopened MainWindow presented on first poll"));
+        cx.simulate_window_resize(main2.into(), size(px(1200.), px(720.)));
+        draw_window(main2, cx);
+
+        let (scene, listed, kind, panel_width, selected_after) = main2
+            .read_with(cx, |root, cx| {
+                let shell = root.shell.read(cx);
+                let wall = shell.wall.read(cx);
+                (
+                    shell.launch_scene().clone(),
+                    wall.listed(),
+                    wall.kind,
+                    wall.filter_panel_width(),
+                    wall.selected_id(),
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("read reopened state: {e}"));
+        assert_eq!(
+            scene,
+            launch::Scene::Ready,
+            "reopened window on a connected app must draw Library on frame 1, not Looking/Loading"
+        );
+        assert!(listed);
+        assert_eq!(kind, wall::WallKind::Albums);
+        assert_eq!(
+            wall_opens() - opens_before,
+            1,
+            "reopen must pre-load the parked visit once without re-fetching on Shell::new handoff"
+        );
+        assert_eq!(
+            selected_after, selected_before,
+            "reopen through Dock must preserve keyboard selection"
+        );
+        assert!(
+            (panel_width - 204.).abs() < 0.5,
+            "open filter panel must snap to 204 px on reopen (got {panel_width})"
+        );
+        let wall2 = main2
+            .read_with(cx, |root, cx| root.shell.read(cx).wall.clone())
+            .unwrap_or_else(|e| unreachable!("read wall2: {e}"));
+        until(cx, "wall2 settled relocated offset", |cx| {
+            draw_window(main2, cx);
+            wall2.read_with(cx, |w, _| w.top > old_top + 100.)
+        });
+        close_window(main2, cx);
+    }
+
+    #[gpui::test]
+    fn reopening_on_slow_connected_server_never_shows_looking_for_the_server(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (send, _calls) = tokio::sync::mpsc::channel::<String>(64);
+        let (_answers, receive) = tokio::sync::mpsc::channel(64);
+        let client = {
+            let _rt = crate::net::rt().enter();
+            std::sync::Arc::new(ritornel_client::Client::over_memory(send, receive))
+        };
+        let net = std::sync::Arc::new(crate::net::Net::satellite(client, true));
+        let link = cx.update(crate::link::unlinked);
+        link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(std::sync::Arc::clone(&net));
+            cx.emit(crate::link::LinkEvent::Connected(std::sync::Arc::clone(
+                &net,
+            )));
+        });
+        let state = cx.update(|cx| {
+            cx.set_global(remember::Looks::remembered());
+            AppState::new(link.clone(), cx)
+        });
+
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
+        cx.executor()
+            .advance_clock(launch::PRESENT_WAIT + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+
+        let main = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<MainWindow>())
+            })
+            .unwrap_or_else(|| unreachable!("reopened MainWindow after timeout"));
+        let _ = cx.update_window(main.into(), |_, window, _| window.refresh());
+        cx.run_until_parked();
+
+        let scene = main
+            .read_with(cx, |root, cx| root.shell.read(cx).launch_scene().clone())
+            .unwrap_or_else(|e| unreachable!("read launch scene: {e}"));
+        assert!(
+            matches!(scene, launch::Scene::Loading { .. }),
+            "slow reopen while already connected must show Loading, never Looking: got {scene:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn reopening_discards_preloaded_visit_when_library_switches_during_wait(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::until;
+        use crate::shell::reopen_tests::{close_window, draw_window, setup_hub};
+        use ritornel_contract::{Id, LibraryId, RecordType, ServerRole};
+
+        let make_filtered_albums_visit = |cx: &mut gpui::TestAppContext,
+                                          lib_byte: u8|
+         -> (AppState, std::sync::Arc<crate::net::Net>) {
+            let lib1 = LibraryId::from(Id::from_bytes([lib_byte; 16]));
+            let artist_id = Id::from_bytes([lib_byte + 1; 16]);
+            let (state, fake) = setup_hub(lib1, cx);
+            fake.edit(|s| s.wall_albums = Some((artist_id, 40)));
+            cx.update(|cx| cx.set_global(remember::Looks::remembered()));
+
+            let main1 = cx
+                .update(|cx| open_main(test_opening(), state.clone(), cx))
+                .unwrap_or_else(|e| unreachable!("open main window: {e}"));
+            let wall1 = main1
+                .read_with(cx, |root, cx| root.shell.read(cx).wall.clone())
+                .unwrap_or_else(|e| unreachable!("read wall1: {e}"));
+            wall1.update(cx, |w, cx| {
+                let _ = w.by_release(RecordType::Ep, cx);
+            });
+            until(cx, "filtered albums listed", |cx| {
+                wall1.update(cx, |w, _| w.ready() && w.filter_count() == 1)
+            });
+            cx.simulate_window_resize(main1.into(), size(px(1200.), px(720.)));
+            draw_window(main1, cx);
+            let _ = cx.update_window(main1.into(), |_, window, cx| {
+                wall1.update(cx, |w, cx| {
+                    let _ = w.key(
+                        &gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("right")
+                                .unwrap_or_else(|e| unreachable!("keystroke: {e}")),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            });
+            assert!(wall1.read_with(cx, |w, _| w.selected_id().is_some()));
+            close_window(main1, cx);
+            assert!(state.nav.read_with(cx, |nav, _| nav.has_saved()));
+
+            let (send, _calls) = tokio::sync::mpsc::channel::<String>(64);
+            let (_answers, receive) = tokio::sync::mpsc::channel(64);
+            let client2 = {
+                let _rt = crate::net::rt().enter();
+                std::sync::Arc::new(ritornel_client::Client::over_memory(send, receive))
+            };
+            let lib2 = LibraryId::from(Id::from_bytes([lib_byte + 10; 16]));
+            let net2 = std::sync::Arc::new(
+                crate::net::Net::test_session(client2, ServerRole::Hub).with_library_id(lib2),
+            );
+            (state, net2)
+        };
+
+        // Case 1: Restated event switches libraries during the pre-present reopen wait.
+        let (state, net2) = make_filtered_albums_visit(cx, 61);
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
+        state.link.update(cx, |link, cx| {
+            link.state = crate::link::State::Connected(std::sync::Arc::clone(&net2));
+            cx.emit(crate::link::LinkEvent::Restated(std::sync::Arc::clone(
+                &net2,
+            )));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+        let main2 = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<MainWindow>())
+            })
+            .unwrap_or_else(|| unreachable!("reopened MainWindow after Restated library switch"));
+        draw_window(main2, cx);
+        let (filters, selected, panel_width) = main2
+            .read_with(cx, |root, cx| {
+                let w = root.shell.read(cx).wall.read(cx);
+                (w.filter_count(), w.selected_id(), w.filter_panel_width())
+            })
+            .unwrap_or_else(|e| unreachable!("read wall2: {e}"));
+        assert_eq!(filters, 0, "new library must not inherit previous filters");
+        assert!(selected.is_none(), "new library must not inherit selection");
+        assert_eq!(
+            panel_width, 0.,
+            "new library must not open previous filters"
+        );
+        close_window(main2, cx);
+
+        // Case 2: Disconnect + Connected to another library during the pre-present reopen wait.
+        let (state, net3) = make_filtered_albums_visit(cx, 81);
+        let presenting = Rc::new(Cell::new(false));
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
+        state.link.update(cx, |link, cx| {
+            link.state = crate::link::State::Looking;
+            cx.emit(crate::link::LinkEvent::Away);
+            link.state = crate::link::State::Connected(std::sync::Arc::clone(&net3));
+            cx.emit(crate::link::LinkEvent::Connected(std::sync::Arc::clone(
+                &net3,
+            )));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+        let main3 = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<MainWindow>())
+            })
+            .unwrap_or_else(|| unreachable!("reopened MainWindow after reconnect library switch"));
+        draw_window(main3, cx);
+        let (filters, selected, panel_width) = main3
+            .read_with(cx, |root, cx| {
+                let w = root.shell.read(cx).wall.read(cx);
+                (w.filter_count(), w.selected_id(), w.filter_panel_width())
+            })
+            .unwrap_or_else(|e| unreachable!("read wall3: {e}"));
+        assert_eq!(filters, 0, "reconnected new library must drop old filters");
+        assert!(
+            selected.is_none(),
+            "reconnected new library must drop selection"
+        );
+        assert_eq!(
+            panel_width, 0.,
+            "reconnected new library must close filters"
+        );
+        close_window(main3, cx);
     }
 }
