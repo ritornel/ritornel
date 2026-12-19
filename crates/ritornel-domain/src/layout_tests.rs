@@ -517,6 +517,107 @@ fn a_log_above_two_disc_folders_counts_for_the_disc_it_fits() {
 }
 
 #[test]
+fn a_parent_log_does_not_apply_when_the_child_has_uncovered_audio_files() {
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &eac_table(0))]);
+
+    let mut with_extra_lossless = spec_files();
+    with_extra_lossless.push(AudioFile {
+        item: item_key(99),
+        name: "07 Bonus.flac".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: Some(12_345),
+    });
+
+    let mut with_extra_lossy = spec_files();
+    with_extra_lossy.push(AudioFile {
+        item: item_key(100),
+        name: "07 Bonus.mp3".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: None,
+    });
+
+    let image_with_bonus = vec![
+        AudioFile {
+            item: item_key(101),
+            name: "Image.flac".to_owned(),
+            track: None,
+            title: None,
+            sectors: Some(SPEC_LEAD_OUT),
+        },
+        AudioFile {
+            item: item_key(102),
+            name: "Bonus.flac".to_owned(),
+            track: None,
+            title: None,
+            sectors: Some(5_000),
+        },
+    ];
+
+    let image_only = vec![AudioFile {
+        item: item_key(103),
+        name: "Image.flac".to_owned(),
+        track: None,
+        title: None,
+        sectors: Some(SPEC_LEAD_OUT),
+    }];
+
+    let found = layouts(
+        &[
+            Folder {
+                path: "Set/ExtraLossless".to_owned(),
+                files: with_extra_lossless,
+            },
+            Folder {
+                path: "Set/ExtraLossy".to_owned(),
+                files: with_extra_lossy,
+            },
+            Folder {
+                path: "Set/ImageWithBonus".to_owned(),
+                files: image_with_bonus,
+            },
+            Folder {
+                path: "Set/ImageOnly".to_owned(),
+                files: image_only,
+            },
+        ],
+        &sidecars,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].folder, "Set/ImageOnly");
+    assert_eq!(found[0].layouts[0].whole_file, Some(item_key(103)));
+}
+
+#[test]
+fn a_parent_log_with_a_prefix_table_does_not_apply_to_a_longer_child_folder() {
+    // Table 1 matches only the first 3 tracks of `spec_files()`; table 2
+    // matches all 6. Only table 2 covers every audio file in the child folder.
+    let mut prefix = String::new();
+    for (index, window) in SPEC_STARTS[..4].windows(2).enumerate() {
+        let start = window[0];
+        let last = window[1] - 1;
+        prefix.push_str(&format!(
+            "  {} | 0:00.00 | 0:00.00 | {start} | {last}\n",
+            index + 1,
+        ));
+    }
+    let log = format!("{prefix}\n\n{}", eac_table(0));
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &log)]);
+    let child = Folder {
+        path: "Set/Disc".to_owned(),
+        files: spec_files(),
+    };
+    let found = layouts(&[child], &sidecars);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].layouts.len(), 1);
+    assert_eq!(found[0].layouts[0].disc_id, SPEC_ID);
+    assert_eq!(found[0].layouts[0].tracks.len(), spec_files().len());
+}
+
+#[test]
 fn a_folder_with_no_sidecars_has_no_layout() {
     assert!(one("a", spec_files(), vec![]).is_empty());
 }
@@ -663,7 +764,8 @@ fn reference_quadratic_layouts(
         {
             let items: Vec<&Sidecar> = items.iter().collect();
             for layout in describe(&folder.files, &items) {
-                let fits = !layout.tracks.is_empty() || layout.whole_file.is_some();
+                let fits = (!layout.tracks.is_empty() && layout.tracks.len() == folder.files.len())
+                    || layout.whole_file.is_some();
                 if fits
                     && !layout.provisional
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
