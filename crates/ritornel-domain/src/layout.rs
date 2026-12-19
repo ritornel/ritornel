@@ -17,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::key::{SidecarRevisionKey, SourceItemKey};
 
 /// The version of how sidecars are read into layouts.
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 /// The largest sidecar a scan keeps, in bytes.
 pub const SIDECAR_MAX_BYTES: u64 = 1 << 20;
@@ -245,6 +245,8 @@ pub struct AudioFile {
     pub title: Option<String>,
     /// Its length in CD sectors, from [`sectors`].
     pub sectors: Option<u64>,
+    /// Whether the file was present at the last scan (`missing_since_ms IS NULL`).
+    pub present: bool,
 }
 
 /// One folder of audio.
@@ -370,8 +372,8 @@ fn non_music_child_sidecars<'a>(
 /// The layouts of every folder of audio, from the sidecars kept, by the
 /// folder they are in. A folder's own sidecars count, and those in a folder
 /// inside it that holds no audio, such as `Misc/`. The sidecars of a folder
-/// above it that holds no audio count only for a layout that fits its files
-/// exactly, as one log for the two discs of a set does.
+/// above it that holds no audio count only for a layout that covers every
+/// audio file in the folder, as one log for the two discs of a set does.
 pub fn layouts(
     folders: &[Folder],
     sidecars: &BTreeMap<String, Vec<Sidecar>>,
@@ -396,8 +398,19 @@ pub fn layouts(
             && let Some(items) = sidecars.get(above)
         {
             let items: Vec<&Sidecar> = items.iter().collect();
+            let any_present = folder.files.iter().any(|file| file.present);
+            let covers_folder = |placed: &[SourceItemKey]| {
+                !placed.is_empty()
+                    && folder
+                        .files
+                        .iter()
+                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
+            };
             for layout in describe(&folder.files, &items) {
-                let fits = !layout.tracks.is_empty() || layout.whole_file.is_some();
+                let fits = covers_folder(&layout.tracks)
+                    || layout
+                        .whole_file
+                        .is_some_and(|whole| covers_folder(&[whole]));
                 if fits
                     && !layout.provisional
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)

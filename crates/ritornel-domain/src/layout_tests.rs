@@ -44,6 +44,7 @@ fn spec_files() -> Vec<AudioFile> {
             track: Some(n),
             title: Some(format!("Track {n}")),
             sectors: Some(sectors),
+            present: true,
         })
         .collect()
 }
@@ -363,6 +364,7 @@ fn a_whole_disc_image_and_its_cue_sheet_give_the_layout() {
         track: None,
         title: None,
         sectors: Some(SPEC_LEAD_OUT),
+        present: true,
     };
     let mut text = String::from("FILE \"Album.wav\" WAVE\n");
     for (n, start) in (1..).zip(&SPEC_STARTS) {
@@ -517,6 +519,179 @@ fn a_log_above_two_disc_folders_counts_for_the_disc_it_fits() {
 }
 
 #[test]
+fn parent_log_rejects_child_with_uncovered_audio_files() {
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &eac_table(0))]);
+
+    let mut with_extra_lossless = spec_files();
+    with_extra_lossless.push(AudioFile {
+        item: item_key(99),
+        name: "07 Bonus.flac".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: Some(12_345),
+        present: true,
+    });
+
+    let mut with_extra_lossy = spec_files();
+    with_extra_lossy.push(AudioFile {
+        item: item_key(100),
+        name: "07 Bonus.mp3".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: None,
+        present: true,
+    });
+
+    let found = layouts(
+        &[
+            Folder {
+                path: "Set/ExtraLossless".to_owned(),
+                files: with_extra_lossless,
+            },
+            Folder {
+                path: "Set/ExtraLossy".to_owned(),
+                files: with_extra_lossy,
+            },
+        ],
+        &sidecars,
+    );
+    assert!(found.is_empty());
+}
+
+#[test]
+fn parent_log_accepts_whole_disc_image_alone() {
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &eac_table(0))]);
+    let found = layouts(
+        &[Folder {
+            path: "Set/ImageOnly".to_owned(),
+            files: vec![AudioFile {
+                item: item_key(103),
+                name: "Image.flac".to_owned(),
+                track: None,
+                title: None,
+                sectors: Some(SPEC_LEAD_OUT),
+                present: true,
+            }],
+        }],
+        &sidecars,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].folder, "Set/ImageOnly");
+    assert_eq!(found[0].layouts[0].whole_file, Some(item_key(103)));
+}
+
+#[test]
+fn parent_log_rejects_prefix_table_on_longer_child_folder() {
+    // Table 1 matches only the first 3 tracks of `spec_files()`; table 2
+    // matches all 6. Only table 2 covers every audio file in the child folder.
+    let mut prefix = String::new();
+    for (index, window) in SPEC_STARTS[..4].windows(2).enumerate() {
+        let start = window[0];
+        let last = window[1] - 1;
+        prefix.push_str(&format!(
+            "  {} | 0:00.00 | 0:00.00 | {start} | {last}\n",
+            index + 1,
+        ));
+    }
+    let log = format!("{prefix}\n\n{}", eac_table(0));
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &log)]);
+    let child = Folder {
+        path: "Set/Disc".to_owned(),
+        files: spec_files(),
+    };
+    let found = layouts(&[child], &sidecars);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].layouts.len(), 1);
+    assert_eq!(found[0].layouts[0].disc_id, SPEC_ID);
+    assert_eq!(found[0].layouts[0].tracks.len(), spec_files().len());
+}
+
+#[test]
+fn parent_log_ignores_missing_uncovered_files_when_present_files_are_covered() {
+    let mut sidecars = BTreeMap::new();
+    sidecars.insert("Set".to_owned(), vec![sidecar(1, "Set.log", &eac_table(0))]);
+
+    // 1. Deleted bonus track (`present: false`) does not block inheritance.
+    let mut deleted_bonus = spec_files();
+    deleted_bonus.push(AudioFile {
+        item: item_key(200),
+        name: "07 Bonus.flac".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: Some(12_345),
+        present: false,
+    });
+
+    // 2. Old MP3s replaced by FLACs under new names (`present: false` MP3 rows stay).
+    let mut replaced = spec_files();
+    for n in 1..=6u64 {
+        replaced.push(AudioFile {
+            item: item_key(300 + n as i64),
+            name: format!("{n:02} Old.mp3"),
+            track: Some(n),
+            title: Some(format!("Old {n}")),
+            sectors: None,
+            present: false,
+        });
+    }
+
+    // 3. One of the disc's own tracks temporarily missing still keeps its layout.
+    let mut one_missing = spec_files();
+    one_missing[1].present = false;
+
+    // 4. Entire folder offline with an extra missing bonus track stays rejected.
+    let mut all_missing_with_extra: Vec<AudioFile> = spec_files()
+        .into_iter()
+        .map(|f| AudioFile {
+            present: false,
+            ..f
+        })
+        .collect();
+    all_missing_with_extra.push(AudioFile {
+        item: item_key(400),
+        name: "07 Bonus.flac".to_owned(),
+        track: Some(7),
+        title: Some("Bonus".to_owned()),
+        sectors: Some(12_345),
+        present: false,
+    });
+
+    let found = layouts(
+        &[
+            Folder {
+                path: "Set/DeletedBonus".to_owned(),
+                files: deleted_bonus,
+            },
+            Folder {
+                path: "Set/Replaced".to_owned(),
+                files: replaced,
+            },
+            Folder {
+                path: "Set/OneMissing".to_owned(),
+                files: one_missing,
+            },
+            Folder {
+                path: "Set/AllMissingExtra".to_owned(),
+                files: all_missing_with_extra,
+            },
+        ],
+        &sidecars,
+    );
+    let folders: Vec<&str> = found.iter().map(|f| f.folder.as_str()).collect();
+    assert_eq!(
+        folders,
+        vec!["Set/DeletedBonus", "Set/Replaced", "Set/OneMissing"]
+    );
+    for entry in &found {
+        assert_eq!(entry.layouts.len(), 1);
+        assert_eq!(entry.layouts[0].disc_id, SPEC_ID);
+    }
+}
+
+#[test]
 fn a_folder_with_no_sidecars_has_no_layout() {
     assert!(one("a", spec_files(), vec![]).is_empty());
 }
@@ -571,6 +746,7 @@ fn a_disc_of_one_track_is_that_track_and_not_an_image() {
         track: Some(1),
         title: None,
         sectors: Some(1000),
+        present: true,
     };
     let log = "Exact Audio Copy\n  1 | 0:00.00 | 0:13.25 | 0 | 999\n";
     let found = one("a", vec![file], vec![("a", sidecar(1, "a.log", log))]);
@@ -662,8 +838,19 @@ fn reference_quadratic_layouts(
             && let Some(items) = sidecars.get(above)
         {
             let items: Vec<&Sidecar> = items.iter().collect();
+            let any_present = folder.files.iter().any(|file| file.present);
+            let covers_folder = |placed: &[SourceItemKey]| {
+                !placed.is_empty()
+                    && folder
+                        .files
+                        .iter()
+                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
+            };
             for layout in describe(&folder.files, &items) {
-                let fits = !layout.tracks.is_empty() || layout.whole_file.is_some();
+                let fits = covers_folder(&layout.tracks)
+                    || layout
+                        .whole_file
+                        .is_some_and(|whole| covers_folder(&[whole]));
                 if fits
                     && !layout.provisional
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
@@ -738,6 +925,7 @@ fn indexed_layouts_match_reference_on_varied_fixture() {
                 track: None,
                 title: None,
                 sectors: Some(SPEC_LEAD_OUT),
+                present: true,
             }],
         },
         // Folder with no nearby sidecars.

@@ -21,7 +21,7 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 
 ### Reading a layout
 
-`layout::layouts` (`LAYOUT_VERSION = 1`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that fits the folder's files exactly, as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
+`layout::layouts` (`LAYOUT_VERSION = 2`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
 
 | Method | From | Checked by |
 |---|---|---|
