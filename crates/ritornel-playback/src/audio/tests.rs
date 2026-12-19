@@ -2347,6 +2347,10 @@ impl Coming {
     /// Ten seconds of it, so that the output can outrun it, each sample its
     /// own.
     fn long() -> (Self, Vec<u8>, Vec<f32>) {
+        Self::long_with_lead(1)
+    }
+
+    fn long_with_lead(lead: u64) -> (Self, Vec<u8>, Vec<f32>) {
         let rate = AS_IS.rate;
         let samples: Vec<i16> = (0..rate * 10).map(|at| (at % 30_000) as i16 + 1).collect();
         let data = rate * 10 * 2;
@@ -2372,7 +2376,7 @@ impl Coming {
             .iter()
             .map(|sample| f32::from(*sample) / 32_768.0)
             .collect();
-        let (coming, whole) = Self::holding("long.wav", whole, 1);
+        let (coming, whole) = Self::holding("long.wav", whole, lead);
         (coming, whole, decoded)
     }
 
@@ -2582,10 +2586,203 @@ fn a_track_let_go_of_as_it_waits_is_let_go_of_at_once() {
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
+    let progress = renderer.progress();
+    assert!(
+        progress.waiting && progress.played.is_nonzero(),
+        "{progress:?}"
+    );
     renderer.unload();
-    let (_, end) = ended(&renderer.drain(), 1).unwrap();
+    let (frames, end) = ended(&renderer.drain(), 1).unwrap();
+    assert!(frames > 0);
     assert_eq!(end, End::Replaced);
     assert!(!coming.arriving.waits_for_bytes(1));
+}
+
+#[test]
+fn starved_waits_until_callback_drains_buffered_frames() {
+    let (coming, bytes, _) = Coming::long();
+    coming.bring_start(&bytes);
+    let (mut backend, driver) = super::LocalAudioBackend::stepped(16_000, 1);
+    backend
+        .load_arriving(&coming.path, &coming.arriving, &NO_META, 0, 1)
+        .unwrap();
+    // Loaded paused: decoder has not started, so never starved.
+    let paused = backend.progress();
+    assert!(!paused.starved && !paused.waiting, "{paused:?}");
+    backend.play();
+
+    // Drain the initial burst completely so the callback's last observed
+    // `ring_fill_frames` is guaranteed to be 0 before the second burst arrives
+    // (avoiding any race with `Play`'s zero-length `notify_control` render).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !coming.arriving.waits_for_bytes(1) {
+        assert!(Instant::now() < deadline, "decoder never waited for bytes");
+        std::thread::yield_now();
+    }
+    let mut buf = [0.0_f32; 160];
+    let mut first_burst = 0;
+    loop {
+        let n = driver.render_into(&mut buf);
+        first_burst += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert!(first_burst > 160);
+    assert!(backend.progress().starved);
+
+    // Deliver a second burst smaller than the 500 ms ring with no control
+    // messages or callbacks in flight: the decoder commits the new frames and
+    // blocks again while `ring_fill_frames` remains stale 0.
+    assert!(coming.arriving.bring(&bytes, 4_000));
+    while !coming.arriving.waits_for_bytes(1) {
+        assert!(
+            Instant::now() < deadline,
+            "decoder never consumed second burst"
+        );
+        std::thread::yield_now();
+    }
+    let progress = backend.progress();
+    assert!(
+        !progress.starved && !progress.waiting,
+        "reported starved with frames still unread in the ring: {progress:?}"
+    );
+    assert_eq!(backend.cut_off(), None);
+
+    // One partial callback pass leaves frames buffered; still not starved.
+    assert_eq!(driver.render_into(&mut buf), 160);
+    assert!(!backend.progress().starved);
+
+    // Drain every buffered frame of the second burst; only then is the output
+    // starved again.
+    let mut second_burst = 160;
+    loop {
+        let n = driver.render_into(&mut buf);
+        second_burst += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert!(second_burst > 160);
+    let progress = backend.progress();
+    assert!(progress.starved && progress.waiting, "{progress:?}");
+}
+
+#[test]
+fn cut_off_after_starvation_plays_buffered_arrival_before_pausing() {
+    use crate::Status;
+
+    // 64 kB = 2 s at 16 kHz mono 16-bit PCM, matching production LEAD_MS.
+    let lead = 64_000;
+    let (coming, bytes, whole) = Coming::long_with_lead(lead);
+    coming.bring_start(&bytes);
+    let (backend, driver) = super::LocalAudioBackend::stepped(16_000, 1);
+    let mut rig = Pipeline::new(&[10_000], Box::new(backend));
+    let appearance = rig.appearances[0];
+    let request = rig.request("playback.play");
+    let away = std::collections::HashSet::from([appearance]);
+    let catalog = crate::tests::Away::new(&rig.library, &away);
+    let what = crate::PlayTracks {
+        tracks: vec![appearance],
+        start: Some(0),
+        context: (crate::ContextKind::Album, None),
+        actor: None,
+        shuffle: None,
+        known: false,
+    };
+    rig.player
+        .play(request, what, &rig.server, Some(&catalog))
+        .unwrap();
+    let initial_fetch = rig.player.wanted().unwrap();
+    let local_copy = rig
+        .library
+        .copies(appearance, rig.player.player_id())
+        .unwrap()
+        .remove(0);
+    let fetching = crate::Copy::fetching(
+        local_copy.source_item(),
+        local_copy.revision_number(),
+        local_copy.asset(),
+        local_copy.duration_ms(),
+        coming.path.clone(),
+        std::sync::Arc::clone(&coming.arriving),
+    );
+    rig.player
+        .fetched(initial_fetch, Ok(fetching), &rig.server, Some(&catalog))
+        .unwrap();
+
+    // Drain the initial burst until the output is genuinely starved.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !coming.arriving.waits_for_bytes(lead) {
+        assert!(Instant::now() < deadline, "decoder never waited on lead");
+        std::thread::yield_now();
+    }
+    let mut heard = Vec::new();
+    let mut buf = [0.0_f32; 160];
+    loop {
+        let n = driver.render_into(&mut buf);
+        if n == 0 {
+            break;
+        }
+        heard.extend_from_slice(&buf[..n]);
+    }
+    assert!(!heard.is_empty());
+    assert!(heard == whole[..heard.len()]);
+    rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+    assert_eq!(rig.player.state().status, Status::Buffering);
+    let first_len = heard.len();
+
+    // Deliver less than both the lead and the 500 ms ring (4 kB = 125 ms),
+    // then cut off the hub so Arriving::read_at releases the partial tail.
+    assert!(coming.arriving.bring(&bytes, 4_000));
+    // Measure the exact frame count decodable from everything arrived so far.
+    let mut expected_len = 0;
+    let mut probe = coming.source(0).unwrap();
+    while probe.next().unwrap_or(false) {
+        expected_len += probe.frames().len();
+    }
+    assert!(
+        expected_len >= first_len + 1_000,
+        "partial arrival decoded too few frames: {expected_len} vs {first_len}"
+    );
+    let expected_pos_ms = i64::try_from(expected_len * 1000 / AS_IS.rate as usize).unwrap();
+
+    coming.arriving.cut_off("the hub has gone".to_owned());
+    while !coming.arriving.waits_for_bytes(1) {
+        assert!(Instant::now() < deadline, "decoder never consumed partial");
+        std::thread::yield_now();
+    }
+
+    // Tick before any callback runs: the player must keep playing the buffered
+    // arrival instead of pausing early on a stale ring-fill reading.
+    rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.player.wanted(), None);
+
+    // Render all of the newly arrived tail; every decodable sample must be
+    // heard with no truncation.
+    loop {
+        let n = driver.render_into(&mut buf);
+        if n == 0 {
+            break;
+        }
+        heard.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(heard.len(), expected_len);
+    assert!(heard == whole[..expected_len]);
+
+    // Once the ring is genuinely drained, the next tick asks for more at the
+    // exact advanced position and pauses cleanly when the hub does not answer.
+    rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+    let retry = rig.player.wanted().expect("player must request more now");
+    assert_eq!(retry.position_ms, expected_pos_ms);
+    rig.player
+        .fetched_unreachable(retry, "the hub does not answer".to_owned(), &rig.server)
+        .unwrap();
+    let paused = rig.player.state();
+    assert_eq!(paused.status, Status::Paused);
+    assert_eq!(paused.position_ms, expected_pos_ms);
+    assert_eq!(rig.staged()[0].ended, None);
 }
 
 #[test]

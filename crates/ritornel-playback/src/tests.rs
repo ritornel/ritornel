@@ -54,7 +54,7 @@ fn copy_database(from: &std::path::Path, to: &std::path::Path) {
 /// The library as a satellite's player reads it: each appearance in `away`
 /// has only a copy elsewhere, to be fetched before it plays, until it is
 /// taken out of `away`.
-struct Away<'a> {
+pub(crate) struct Away<'a> {
     library: &'a LibraryStore,
     away: &'a std::collections::HashSet<Id>,
     /// The copies the player said it could not play.
@@ -62,7 +62,7 @@ struct Away<'a> {
 }
 
 impl<'a> Away<'a> {
-    fn new(library: &'a LibraryStore, away: &'a std::collections::HashSet<Id>) -> Self {
+    pub(crate) fn new(library: &'a LibraryStore, away: &'a std::collections::HashSet<Id>) -> Self {
         Self {
             library,
             away,

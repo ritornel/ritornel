@@ -713,6 +713,11 @@ impl Callback {
                 self.take_messages(self.last);
             }
         }
+        if !self.ended
+            && let Some(feed) = &self.feed
+        {
+            feed.starving.set_taken(self.read);
+        }
         let at = self.time_of(now, written);
         // A track that ends where this buffer does ends into the next now.
         self.cross(at);
