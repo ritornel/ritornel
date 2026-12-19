@@ -588,6 +588,10 @@ impl Fake {
                 device.ok_or_else(none)?;
                 with(json!({}))
             }
+            "events.subscribe" | "events.unsubscribe" => json!({
+                "playerId": params.get("playerId"),
+                "topics": params.get("topics"),
+            }),
             "albums.list" | "artists.list" | "tracks.list" => json!({
                 "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1, "items": [],
             }),
@@ -1817,6 +1821,72 @@ fn a_server_that_syncs_no_devices_is_asked_nothing_and_offers_no_tab(cx: &mut Te
     assert!(open.look(Devices::offered));
     open.until(|fake| fake.asked("events.subscribe").len() == 1);
     assert!(open.drawn("device-name"));
+}
+
+#[gpui::test]
+fn hub_gaining_and_losing_portable_sync_refreshes_tab_and_subscriptions(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    // Satellite starts connected to a hub without portable sync.
+    let initial = Net::satellite(fake.client(), true);
+    assert!(!initial.devices);
+    let mut open = open(fake, initial, cx);
+    let Some(client) = open.look(Devices::client) else {
+        unreachable!("session holds client");
+    };
+    open.settle();
+    assert!(!open.look(Devices::offered));
+    assert!(open.fake.asked("devices.list").is_empty());
+
+    // Hub gains portable sync without changing role (still Satellite).
+    let gained = Arc::new(Net::satellite(Arc::clone(&client), true).with_devices());
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Restated(gained));
+    });
+    open.settle();
+    assert!(open.look(Devices::offered));
+    open.until(|fake| fake.asked("events.subscribe").len() == 1);
+    assert!(open.drawn("device-name"));
+    assert!(open.look(|devices| devices.list.is_some() && devices.open.is_some()));
+
+    // Hub loses portable sync without changing role (still Satellite).
+    let lost = Arc::new(Net::satellite(Arc::clone(&client), true));
+    assert!(!lost.devices);
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Restated(lost));
+    });
+    open.settle();
+    assert!(!open.look(Devices::offered));
+    open.until(|fake| fake.asked("events.unsubscribe").len() == 1);
+    assert!(open.look(|devices| devices.list.is_none() && devices.open.is_none()));
+    assert!(!open.drawn("device-name"));
+    // A late devices event arriving before unsubscribe completes is ignored.
+    let list_asks = open.fake.asked("devices.list").len();
+    open.heard(1, &[DeviceChange::State], Some(running(4, true)));
+    open.settle();
+    assert_eq!(open.fake.asked("devices.list").len(), list_asks);
+    assert!(open.look(|devices| devices.percent(id(1)).is_none()));
+
+    // Local reconnect after hub regains portable sync restores the tab and data.
+    let reconnected = Arc::new(Net::satellite(open.fake.client(), true).with_devices());
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Away);
+        cx.emit(crate::link::LinkEvent::Connected(reconnected));
+    });
+    open.settle();
+    assert!(open.look(Devices::offered));
+    assert!(open.drawn("device-name"));
+    assert!(open.look(|devices| devices.list.is_some() && devices.open.is_some()));
+
+    // Local reconnect after hub loses portable sync hides the tab and clears state.
+    let reconnected_without = Arc::new(Net::satellite(open.fake.client(), true));
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Away);
+        cx.emit(crate::link::LinkEvent::Connected(reconnected_without));
+    });
+    open.settle();
+    assert!(!open.look(Devices::offered));
+    assert!(open.look(|devices| devices.list.is_none() && devices.open.is_none()));
+    assert!(!open.drawn("device-name"));
 }
 
 #[gpui::test]

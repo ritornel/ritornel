@@ -47,10 +47,24 @@ pub(crate) fn away(net: &Net) -> Option<Away> {
     away_of(net.hub.as_ref())
 }
 
-/// Whether the hub, away in `before`, answers in `now`: what its absence
-/// kept from being read is read again, once.
+/// Whether the hub, away in `before`, answers in `now`, or has begun a new
+/// connection (`since_at_ms`) while answering: what its absence kept from
+/// being read, or what may have changed across a fast restart or restore, is
+/// read again, once.
 pub(crate) fn back(before: &Net, now: &Net) -> bool {
-    away(before).is_some() && away(now).is_none()
+    if away(before).is_some() && away(now).is_none() {
+        return true;
+    }
+    match (&before.hub, &now.hub) {
+        (Some(was), Some(is)) => {
+            was.answers == Some(true)
+                && is.answers == Some(true)
+                && was.since_at_ms.is_some()
+                && is.since_at_ms.is_some()
+                && was.since_at_ms != is.since_at_ms
+        }
+        _ => false,
+    }
 }
 
 fn away_of(hub: Option<&HubStatus>) -> Option<Away> {
@@ -213,5 +227,13 @@ mod tests {
         assert!(!back(&session(true), &session(true)));
         assert!(!back(&session(false), &session(false)));
         assert!(!back(&session(true), &session(false)));
+
+        // A fast hub restart that supersedes the intermediate away status
+        // still advances `since_at_ms`.
+        let mut later = session(true);
+        if let Some(hub) = &mut later.hub {
+            hub.since_at_ms = Some(5_000);
+        }
+        assert!(back(&session(true), &later));
     }
 }

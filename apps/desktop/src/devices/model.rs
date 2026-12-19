@@ -877,6 +877,9 @@ pub(crate) struct Devices {
     sets: HashMap<Id, Sets>,
     /// Whether the server last known syncs devices.
     offered: bool,
+    /// Ordered `Topic::Devices` subscription state for the active session so
+    /// gaining and losing portable sync cannot reorder subscribe/unsubscribe.
+    devices_topic: Option<(Arc<Client>, tokio::sync::watch::Sender<bool>)>,
     /// Whether a folder is being added.
     pub(crate) adding: bool,
     /// How many commands are yet to be answered, of sessions that have ended
@@ -899,6 +902,7 @@ impl Devices {
                 LinkEvent::Restated(net) => devices.restated(Arc::clone(net), cx),
                 LinkEvent::Away => {
                     devices.net = None;
+                    devices.devices_topic = None;
                     devices.doing.clear();
                     devices.adding = false;
                     cx.notify();
@@ -924,6 +928,7 @@ impl Devices {
             written: HashMap::new(),
             sets: HashMap::new(),
             offered: true,
+            devices_topic: None,
             adding: false,
             #[cfg(test)]
             sent: 0,
@@ -1145,15 +1150,46 @@ impl Devices {
         icon
     }
 
-    fn connected(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
-        let devices = net.devices;
-        self.offered = devices;
-        self.net = Some(net);
-        self.doing.clear();
-        self.progress.clear();
-        self.sets.clear();
-        self.adding = false;
-        // Nothing read through the last session is taken now.
+    fn start_devices_topic(&mut self, net: &Net, initial: bool) {
+        let (tx, mut rx) = tokio::sync::watch::channel(initial);
+        let client = Arc::clone(&net.client);
+        let worker_client = Arc::clone(&client);
+        net.rt().spawn(async move {
+            let mut subscribed = initial;
+            loop {
+                let want = *rx.borrow_and_update();
+                if want != subscribed {
+                    let ok = if want {
+                        worker_client.subscribe(&[Topic::Devices]).await.is_ok()
+                    } else {
+                        worker_client.unsubscribe(&[Topic::Devices]).await.is_ok()
+                    };
+                    if ok {
+                        subscribed = want;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.devices_topic = Some((client, tx));
+    }
+
+    fn set_devices_topic(&mut self, net: &Net, want: bool) {
+        let same_client = self
+            .devices_topic
+            .as_ref()
+            .is_some_and(|(client, _)| Arc::ptr_eq(client, &net.client));
+        if !same_client {
+            self.start_devices_topic(net, !want);
+        }
+        if let Some((_, tx)) = &self.devices_topic {
+            tx.send_replace(want);
+        }
+    }
+
+    fn cancel_reads(&mut self) {
         self.list_here = false;
         self.list_reading = Reading::default();
         if let Some(open) = &mut self.open {
@@ -1173,6 +1209,31 @@ impl Devices {
             open.read_here = false;
             open.live = None;
         }
+    }
+
+    fn clear_unavailable(&mut self) {
+        self.cancel_reads();
+        self.doing.clear();
+        self.progress.clear();
+        self.sets.clear();
+        self.adding = false;
+        self.missed = false;
+        self.list = None;
+        self.list_problem = None;
+        self.open = None;
+    }
+
+    fn connected(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
+        let devices = net.devices;
+        self.offered = devices;
+        self.start_devices_topic(&net, devices);
+        self.net = Some(net);
+        self.doing.clear();
+        self.progress.clear();
+        self.sets.clear();
+        self.adding = false;
+        // Nothing read through the last session is taken now.
+        self.cancel_reads();
         if devices {
             self.read_all(cx);
         } else {
@@ -1183,30 +1244,28 @@ impl Devices {
         cx.notify();
     }
 
-    /// The same server, with what it now says of itself: one that became a
-    /// hub or a satellite syncs devices from now on, and a hub that is back
-    /// is asked again.
+    /// The same server, with what it now says of itself: its descriptor may
+    /// have gained or lost `devices` (with or without a role change), and a
+    /// hub that is back is asked again.
     fn restated(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
         let before = self.net.replace(Arc::clone(&net));
         self.offered = net.devices;
         let began = net.devices && before.as_ref().is_some_and(|before| !before.devices);
+        let ended = !net.devices && before.as_ref().is_some_and(|before| before.devices);
         let back = before
             .as_ref()
             .is_some_and(|before| crate::away::back(before, &net));
-        if began {
-            // It was not followed as the session began.
-            let client = Arc::clone(&net.client);
-            net.rt().spawn(async move {
-                let _ = client.subscribe(&[Topic::Devices]).await;
-            });
+        if began || ended {
+            self.set_devices_topic(&net, net.devices);
+        }
+        if !net.devices {
+            self.clear_unavailable();
+            cx.notify();
+            return;
         }
         if back {
             // The hub may have begun again while it was away.
-            self.list_here = false;
-            if let Some(open) = &mut self.open {
-                open.read_here = false;
-                open.live = None;
-            }
+            self.cancel_reads();
         }
         if self.hub_is_newer() {
             for sets in self.sets.values_mut() {
@@ -1223,6 +1282,9 @@ impl Devices {
 
     /// Something of a device changed.
     pub(crate) fn heard(&mut self, event: &DevicesEvent, cx: &mut Context<Self>) {
+        if self.device_net().is_none() {
+            return;
+        }
         let before = self.percent(event.device_id.into());
         match event
             .run
@@ -2104,7 +2166,7 @@ impl Devices {
                 let here = devices
                     .net
                     .as_ref()
-                    .is_some_and(|now| now.same_session(&net));
+                    .is_some_and(|now| now.same_session(&net) && now.devices);
                 if let Ok(answer) = answer
                     && here
                 {
