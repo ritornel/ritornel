@@ -143,11 +143,14 @@ pub(super) fn start(
                         (started, rendered) = (Instant::now(), 0);
                         continue;
                     }
+                    // Hold the tap across render so any event emitted during
+                    // this pass (such as `End::Drained`) cannot be observed
+                    // before its samples are appended to the tap.
+                    let tap_guard = tap.as_ref().and_then(|tap| tap.lock().ok());
                     let written = callback.render(&mut buffer);
                     handed += written as u64;
-                    if let Some(tap) = &tap
+                    if let Some(mut guard) = tap_guard
                         && let Some(frames) = buffer.get(..written * spec.channels)
-                        && let Ok(mut guard) = tap.lock()
                     {
                         guard.extend_from_slice(frames);
                     }
