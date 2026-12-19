@@ -213,10 +213,30 @@ impl Navigation {
         self.saved.take()
     }
 
-    #[cfg(test)]
+    /// Whether reopening a closed main window will land on a Library page
+    /// (and, if so, which parked visit to restore before presenting).
+    pub(crate) fn reopen_target(&self, cx: &gpui::App) -> ReopenTarget {
+        let Some(saved) = &self.saved else {
+            return ReopenTarget::Library(None);
+        };
+        match saved.pages.first_surviving(|page| !page.is_gone(cx)) {
+            Some(Page::Library { visit, .. }) => ReopenTarget::Library(Some(visit.clone())),
+            Some(_) => ReopenTarget::Other,
+            None => ReopenTarget::Library(Some(saved.library.clone())),
+        }
+    }
+
     pub(crate) fn has_saved(&self) -> bool {
         self.saved.is_some()
     }
+}
+
+/// Which page a reopened main window will show on its first frame.
+pub(crate) enum ReopenTarget {
+    /// Library (with an optional parked visit to pre-load before presenting).
+    Library(Option<Rc<crate::wall::Visit>>),
+    /// A non-Library page (Album, Artist, History, Devices) that opens at once.
+    Other,
 }
 
 impl Place for Page {
@@ -652,6 +672,8 @@ impl Shell {
         };
         // The menus' items open pages through the shell.
         let initially_ready = wall.read(cx).listed();
+        let connected = matches!(link.read(cx).state, crate::link::State::Connected(_));
+        let initial_collection = wall.read(cx).kind.name();
         let here = cx.entity().downgrade();
         cx.set_global(crate::menu::Here(here));
         cx.set_global(crate::menu::AppLink(link.clone()));
@@ -671,7 +693,7 @@ impl Shell {
             collections,
             _choice: choice,
             _song: song,
-            launch: crate::launch::Stage::new(initially_ready),
+            launch: crate::launch::Stage::new(initially_ready, connected, initial_collection),
             connection_hovered: false,
             connection_bounds: Rc::default(),
             window_id: window.window_handle().window_id(),
@@ -700,6 +722,11 @@ impl Shell {
             #[cfg(test)]
             renders: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn launch_scene(&self) -> &crate::launch::Scene {
+        self.launch.last_scene()
     }
 
     #[cfg(feature = "dev-tools")]
@@ -4871,7 +4898,7 @@ mod scrub_isolation_tests {
 }
 
 #[cfg(test)]
-mod reopen_tests {
+pub(crate) mod reopen_tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -4999,14 +5026,14 @@ mod reopen_tests {
         })
     }
 
-    struct LibraryState {
-        revision: u64,
-        artists: HashMap<Id, String>,
-        albums: HashMap<Id, (Id, String)>,
+    pub(crate) struct LibraryState {
+        pub(crate) revision: u64,
+        pub(crate) artists: HashMap<Id, String>,
+        pub(crate) albums: HashMap<Id, (Id, String)>,
         /// When set, wall-level `albums.list` (no artist predicate) returns this many albums.
-        wall_albums: Option<(Id, usize)>,
+        pub(crate) wall_albums: Option<(Id, usize)>,
         /// Index returned by `albums.locate`.
-        locate_index: Option<u64>,
+        pub(crate) locate_index: Option<u64>,
     }
 
     impl Default for LibraryState {
@@ -5024,9 +5051,9 @@ mod reopen_tests {
     /// Stateful in-memory fake library server for reopen tests, routing `Wall`,
     /// `Artist`, and `Album` RPCs by parameters against live library state.
     #[derive(Clone)]
-    struct FakeLibrary {
+    pub(crate) struct FakeLibrary {
         state: Arc<Mutex<LibraryState>>,
-        asked: Asked,
+        pub(crate) asked: Asked,
     }
 
     impl FakeLibrary {
@@ -5037,7 +5064,7 @@ mod reopen_tests {
             }
         }
 
-        fn edit(&self, f: impl FnOnce(&mut LibraryState)) {
+        pub(crate) fn edit(&self, f: impl FnOnce(&mut LibraryState)) {
             f(&mut self
                 .state
                 .lock()
@@ -5161,7 +5188,7 @@ mod reopen_tests {
 
     /// Waits for replies already sent by `FakeLibrary` to pass through the
     /// client's FIFO reader loop and settle on GPUI's foreground executor.
-    fn flush_client(client: &ritornel_client::Client, cx: &mut gpui::TestAppContext) {
+    pub(crate) fn flush_client(client: &ritornel_client::Client, cx: &mut gpui::TestAppContext) {
         crate::net::rt().block_on(async {
             let _ = client.unsubscribe(&[]).await;
         });
@@ -5183,7 +5210,7 @@ mod reopen_tests {
         net
     }
 
-    fn draw_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
+    pub(crate) fn draw_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
         let _ = cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
         });
@@ -5207,12 +5234,15 @@ mod reopen_tests {
         (handle, shell)
     }
 
-    fn close_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
+    pub(crate) fn close_window(handle: WindowHandle<MainWindow>, cx: &mut gpui::TestAppContext) {
         let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
         cx.run_until_parked();
     }
 
-    fn setup_hub(library_id: LibraryId, cx: &mut gpui::TestAppContext) -> (AppState, FakeLibrary) {
+    pub(crate) fn setup_hub(
+        library_id: LibraryId,
+        cx: &mut gpui::TestAppContext,
+    ) -> (AppState, FakeLibrary) {
         cx.executor().allow_parking();
         let fake = FakeLibrary::new();
         let net = fake.hub_net(library_id);

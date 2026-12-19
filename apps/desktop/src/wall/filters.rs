@@ -359,7 +359,12 @@ impl Wall {
         }
     }
 
-    pub(super) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn filter_panel_width(&self) -> f32 {
+        self.panel.body.value
+    }
+
+    pub(crate) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
         if self.is_stale() {
             return;
         }

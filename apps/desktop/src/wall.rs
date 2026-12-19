@@ -815,12 +815,24 @@ pub(crate) struct Wall {
     settling: Option<(Id, Instant)>,
     /// The player, which the menus play through.
     pub player: gpui::Entity<crate::player::Player>,
+    /// `(wall_id, serial)` of a parked visit already applied during pre-present
+    /// setup so `Shell::new`'s `restore()` handoff keeps the pre-loaded pages.
+    restored_from: Option<(u64, u64)>,
 }
 
 impl Wall {
     pub(crate) fn new(
         link: gpui::Entity<Link>,
         player: gpui::Entity<crate::player::Player>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_visit(link, player, None, cx)
+    }
+
+    pub(crate) fn new_with_visit(
+        link: gpui::Entity<Link>,
+        player: gpui::Entity<crate::player::Player>,
+        visit: Option<&Visit>,
         cx: &mut Context<Self>,
     ) -> Self {
         // 96 MB of pixels: at 2x about 260 covers of 300 pixels square, at
@@ -953,15 +965,21 @@ impl Wall {
             style: Style::Grid,
             order: BY_NAME,
             letters: true,
+            restored_from: None,
         };
         let remembered = crate::remember::load();
         wall.letters = crate::remember::looks(cx).letters;
-        wall.kind = WallKind::ALL
-            .into_iter()
-            .find(|k| k.name() == remembered.wall)
-            .unwrap_or(WallKind::Artists);
-        wall.style = wall.kind.saved_style(&remembered);
-        wall.order = remembered_order(wall.kind, &remembered);
+        if let Some(visit) = visit {
+            wall.apply_visit(visit);
+            wall.restored_from = Some((visit.wall_id, visit.serial));
+        } else {
+            wall.kind = WallKind::ALL
+                .into_iter()
+                .find(|k| k.name() == remembered.wall)
+                .unwrap_or(WallKind::Artists);
+            wall.style = wall.kind.saved_style(&remembered);
+            wall.order = remembered_order(wall.kind, &remembered);
+        }
         if let Some(net) = now {
             wall.start(net, cx);
         }
@@ -1062,10 +1080,19 @@ impl Wall {
             cx.notify();
             return;
         }
+        let pre_restored = self.restored_from.is_some();
+        let kept_anchor = pre_restored.then_some(self.pending_anchor).flatten();
+        let kept_selected = pre_restored.then(|| self.selected.clone()).flatten();
+        let kept_jump = pre_restored && self.pending_jump;
         self.revision = 0;
         self.library_revision = 0;
         self.visit_serial += 1;
         self.forget_asks();
+        if pre_restored {
+            self.pending_anchor = kept_anchor;
+            self.selected = kept_selected;
+            self.pending_jump = kept_jump;
+        }
         self.open = false;
         self.ever_listed = false;
         self.songs_checked = false;
@@ -1095,6 +1122,7 @@ impl Wall {
             || (crate::away::away(&net).is_none() && self.failed && self.failed_for_hub);
         if opens || switched {
             if switched {
+                self.restored_from = None;
                 self.clear_library_cache(cx);
             }
             self.start(net, cx);
@@ -1525,8 +1553,30 @@ impl Wall {
         self.visit()
     }
 
+    fn apply_visit(&mut self, visit: &Visit) {
+        self.panel.snap = true;
+        self.kind = visit.kind;
+        self.style = visit.style;
+        self.order = visit.order.clone();
+        self.rules = visit.rules;
+        self.prepare_filters();
+        self.panel_time = self.rules.instant().unwrap_or_else(crate::away::now_ms);
+        self.filters_open = visit.filters_open;
+        self.top = visit.top;
+        self.pending_anchor = visit.anchor.map(|a| Anchor {
+            settled: false,
+            ..a
+        });
+        self.selected = visit.selected.clone();
+        self.pending_jump = visit.pending_jump;
+        self.reveal = visit.reveal;
+    }
+
     /// Replaying a visit never changes the saved collection or sort.
     pub(crate) fn restore(&mut self, visit: &Visit, cx: &mut Context<Self>) {
+        if self.restored_from.take() == Some((visit.wall_id, visit.serial)) && self.net.is_some() {
+            return;
+        }
         // The wall behind this page already follows catalog changes.
         let same_wall = self.wall_id == visit.wall_id;
         if same_wall && self.visit_serial == visit.serial {
@@ -1564,18 +1614,7 @@ impl Wall {
             }
         } else {
             self.reset(visit.kind, visit.order.clone(), cx);
-            self.rules = visit.rules;
-            self.prepare_filters();
-            self.panel_time = self.rules.instant().unwrap_or_else(crate::away::now_ms);
-            self.filters_open = visit.filters_open;
-            self.top = visit.top;
-            self.pending_anchor = visit.anchor.map(|a| Anchor {
-                settled: false,
-                ..a
-            });
-            self.selected = visit.selected.clone();
-            self.pending_jump = visit.pending_jump;
-            self.reveal = visit.reveal;
+            self.apply_visit(visit);
             self.open(cx);
         }
         cx.notify();
@@ -4157,6 +4196,11 @@ impl Wall {
 
     pub(crate) fn filter_count(&self) -> usize {
         self.rules.active().count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_id(&self) -> Option<Id> {
+        self.selected.as_ref().map(|s| s.id)
     }
 
     /// A returning cover needs the restored layout before it can take aim.

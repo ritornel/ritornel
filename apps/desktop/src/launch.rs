@@ -25,8 +25,9 @@ use crate::marks::Mark;
 use crate::theme::{self, Status};
 use crate::words;
 
-/// How long initial launch waits for the first Library list before opening the
-/// window, so a fast start draws the Library on its first frame.
+/// How long initial launch and Library window reopen wait for the first Library
+/// list before opening the window, so a fast start or warm reopen draws the
+/// Library on its first frame.
 pub(crate) const PRESENT_WAIT: Duration = Duration::from_millis(250);
 
 /// Minimum dwell on "Looking for the server" before switching to "Loading ..."
@@ -147,10 +148,12 @@ pub(crate) struct Stage {
 }
 
 impl Stage {
-    pub(crate) fn new(initially_ready: bool) -> Self {
+    pub(crate) fn new(initially_ready: bool, connected: bool, collection: &'static str) -> Self {
         Self {
             last: if initially_ready {
                 Scene::Ready
+            } else if connected {
+                Scene::Loading { collection }
             } else {
                 Scene::Looking
             },
@@ -159,6 +162,11 @@ impl Stage {
             #[cfg(feature = "dev-tools")]
             held: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_scene(&self) -> &Scene {
+        &self.last
     }
 
     #[cfg(feature = "dev-tools")]
@@ -985,7 +993,7 @@ mod tests {
         let link = connected_link(net);
 
         let t0 = Instant::now();
-        let mut stage = Stage::new(false);
+        let mut stage = Stage::new(false, false, "artists");
 
         // Connected before 300 ms: still holds "Looking for the server".
         let (scene, opacity, message, needs_frame) =
@@ -1033,7 +1041,7 @@ mod tests {
         assert!(!needs_frame);
 
         // Under Reduce Motion, arrival snaps directly to Ready with no animation.
-        let mut still_stage = Stage::new(false);
+        let mut still_stage = Stage::new(false, false, "artists");
         let (scene, _, _, needs_frame) = still_stage.step(&listed, true);
         assert_eq!(scene, Scene::Ready);
         assert!(!needs_frame);
@@ -1054,7 +1062,7 @@ mod tests {
         let link = connected_link(std::sync::Arc::new(net));
 
         let t0 = Instant::now();
-        let mut stage = Stage::new(false);
+        let mut stage = Stage::new(false, false, "artists");
 
         let (scene, _, _, _) = stage.step(&test_inputs(&link, t0, went + away::QUIET_MS - 1), true);
         assert_eq!(
@@ -1098,7 +1106,7 @@ mod tests {
             crate::net::Net::test_session(std::sync::Arc::clone(&client), ServerRole::Unassigned);
         unassigned.holds = false;
         let link = connected_link(std::sync::Arc::new(unassigned));
-        let mut stage = Stage::new(false);
+        let mut stage = Stage::new(false, false, "artists");
         let t0 = Instant::now();
         let (scene, _, _, _) = stage.step(&test_inputs(&link, t0, 1000), true);
         assert_eq!(scene, Scene::Unassigned);
@@ -1135,7 +1143,7 @@ mod tests {
         let link = connected_link(std::sync::Arc::new(net));
 
         let t0 = Instant::now();
-        let mut stage = Stage::new(false);
+        let mut stage = Stage::new(false, false, "artists");
         let mut inputs = test_inputs(&link, t0, went + 100);
         inputs.wall_handles_blank = true;
         let (scene, _, _, _) = stage.step(&inputs, true);
@@ -1178,7 +1186,7 @@ mod tests {
             data_dir: None,
         };
         let t0 = Instant::now();
-        let mut stage = Stage::new(true);
+        let mut stage = Stage::new(true, true, "artists");
         let mut inputs = test_inputs(&link, t0, 1000);
         inputs.reconnecting = Some("Studio Mac");
 
@@ -1216,6 +1224,29 @@ mod tests {
         };
         let (scene, _, _, _) = stage.step(&inputs, true);
         assert!(matches!(scene, Scene::Preparing(_)));
+    }
+
+    #[tokio::test]
+    async fn connected_stage_starts_loading_never_looking() {
+        let t0 = Instant::now();
+        let (send, _calls) = tokio::sync::mpsc::channel(1);
+        let (_answers, receive) = tokio::sync::mpsc::channel(1);
+        let client = std::sync::Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = std::sync::Arc::new(crate::net::Net::satellite(client, true));
+        let link = connected_link(net);
+        let mut stage = Stage::new(false, true, "artists");
+        let inputs = test_inputs(&link, t0, 10_000);
+        let (scene, _, _, needs_frame) = stage.step(&inputs, false);
+        assert_eq!(
+            scene,
+            Scene::Loading {
+                collection: "artists",
+            }
+        );
+        assert!(
+            !needs_frame,
+            "an already-connected stage must not hold LOOKING_HOLD"
+        );
     }
 
     #[cfg(feature = "dev-tools")]

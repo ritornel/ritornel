@@ -130,6 +130,15 @@ impl<P: Place> History<P> {
         self.ahead.retain(&keep);
     }
 
+    /// The page that [`Self::prune`] would leave current without mutating
+    /// history, or `None` if `prune` would fall back.
+    pub(crate) fn first_surviving(&self, keep: impl Fn(&P) -> bool) -> Option<&P> {
+        if keep(&self.current) {
+            return Some(&self.current);
+        }
+        self.behind.iter().rev().find(|page| keep(page))
+    }
+
     /// Keeps only pages for which `keep` returns true across `behind`, `ahead`,
     /// and `current`. If `current` is dropped, replaces it with the nearest
     /// kept page in `behind` or `fallback()` (without pushing it onto `ahead`)
