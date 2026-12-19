@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use jiff::Unit;
 use jiff::civil::Date;
 use ritornel_contract::{Fact, FactKind, RecordingHistory};
+use ritornel_domain::history::{PlayDisposition, classify_play};
+use ritornel_store::HistorySnapshotToken;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::history_pages::{
@@ -122,10 +124,12 @@ fn long(date: i64) -> String {
 fn leaning(plays: &[Heard], now_ms: i64) -> Option<(usize, u64, u64)> {
     let mut parts = [0_u64; 4];
     // A play after now, by a clock that was wrong, has no time of day.
-    for heard in plays
-        .iter()
-        .filter(|heard| heard.at_ms.is_none_or(|at| at <= now_ms))
-    {
+    for heard in plays.iter().filter(|heard| {
+        matches!(
+            classify_play(true, false, heard.at_ms, heard.date, now_ms),
+            PlayDisposition::Dated { .. }
+        )
+    }) {
         if let Some(part) = heard
             .hour
             .and_then(|hour| usize::try_from(hour / 6).ok())
@@ -445,10 +449,14 @@ WHERE rel.release_group_id = ?2
 ORDER BY coalesce(srel.successor_id, rel.id) = ?3 DESC,
          ta.display_disc_number, ta.display_track_number";
 
-/// The listener's plays in each part of the day, by local hour.
+/// The listener's plays in each part of the day, by local hour, using the same
+/// `now_ms` cutoff (`?2`) as `leaning` so future-dated plays never skew the
+/// comparison population.
 const PARTS_OF_DAY: &str = "
 SELECT local_hour / 6, count(*) FROM play_event
-WHERE listener_id = ?1 AND counts = 1 AND excluded = 0 AND local_hour IS NOT NULL
+WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
+  AND local_date_ymd IS NOT NULL AND local_hour IS NOT NULL
+  AND event_at_ms IS NOT NULL AND event_at_ms <= ?2
 GROUP BY local_hour / 6";
 
 /// A count as SQLite gives it.
@@ -513,6 +521,7 @@ fn read_track(
     appearance: Id,
     today: Today,
 ) -> Result<Option<RecordingHistory>, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
     let revision: i64 =
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
@@ -548,7 +557,7 @@ fn read_track(
         .is_some_and(|record| leaning(&record.plays, today.now_ms).is_some())
     {
         let mut statement = connection.prepare_cached(PARTS_OF_DAY)?;
-        let mut rows = statement.query([listener])?;
+        let mut rows = statement.query(params![listener, today.now_ms])?;
         while let Some(row) = rows.next()? {
             let (part, plays): (i64, i64) = (row.get(0)?, row.get(1)?);
             if let Some(slot) = usize::try_from(part)

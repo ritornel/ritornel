@@ -10,6 +10,7 @@ mod device_counter_tests;
 #[cfg(feature = "portable-sync")]
 mod device_log_tests;
 mod history_facts_tests;
+mod history_foundation_tests;
 mod history_pages_tests;
 mod history_store_tests;
 mod history_stream_tests;
