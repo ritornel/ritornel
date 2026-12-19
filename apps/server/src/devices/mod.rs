@@ -1180,23 +1180,72 @@ impl Core {
         Ok(disk)
     }
 
-    /// As [`Self::device_idle`], for a caller that holds no database: what it
-    /// was set to meanwhile is planned for before it is let go.
-    fn device_done(&self, device: &Device) {
-        while device.state().unplanned {
-            let planned = self.with_library(|server, library| {
-                plan::replan(self, server, library, device).map(drop)
-            });
-            match planned {
-                Some(Ok(())) => {}
+    /// Releases `device` once any settings or conflict changes recorded while
+    /// it was busy have been replanned. Checks `unplanned` and clears
+    /// `activity` under the same state lock so a concurrent `devices.set` or
+    /// `devices.resolve` cannot leave the device idle with a stale plan.
+    fn finish_device(
+        &self,
+        device: &Device,
+        mut planned: Option<plan::Planned>,
+        mut replan: impl FnMut() -> Option<Result<plan::Planned, plan::NoPlan>>,
+    ) -> Option<plan::Planned> {
+        loop {
+            let stale = {
+                let mut state = device.state();
+                if state.unplanned {
+                    None
+                } else {
+                    state.activity = None;
+                    Some(std::mem::take(&mut state.stale))
+                }
+            };
+            if let Some(stale) = stale {
+                self.synced().changed(device, &[DeviceChange::State]);
+                if stale {
+                    self.synced().lines.library_changed();
+                }
+                return planned;
+            }
+            match replan() {
+                Some(Ok(fresh)) => planned = Some(fresh),
                 Some(Err(failed)) => {
                     log_failed(device.id, "a sync could not be planned again", &failed);
-                    break;
+                    self.device_idle(device);
+                    return None;
                 }
-                None => break,
+                None => {
+                    self.device_idle(device);
+                    return None;
+                }
             }
         }
-        self.device_idle(device);
+    }
+
+    /// As [`Self::device_idle`], for a caller that holds no database: what it
+    /// was set to meanwhile is planned for before it is let go, returning the
+    /// latest plan for unattended-sync checks.
+    fn device_done(
+        &self,
+        device: &Device,
+        planned: Option<plan::Planned>,
+    ) -> Option<plan::Planned> {
+        self.finish_device(device, planned, || {
+            self.with_library(|server, library| plan::replan(self, server, library, device))
+        })
+    }
+
+    /// As [`Self::device_done`], for a caller that already holds both
+    /// databases.
+    pub(crate) fn device_done_in(
+        &self,
+        server: &ServerStore,
+        library: &ritornel_engine::LibraryStore,
+        device: &Device,
+    ) {
+        self.finish_device(device, None, || {
+            Some(plan::replan(self, server, library, device))
+        });
     }
 
     /// Lets a device go that something was done with. What the library
@@ -1282,5 +1331,196 @@ mod tests {
         );
         lines.stop();
         assert_eq!(lines.wait(Duration::ZERO, far), None);
+    }
+
+    fn read_folder_device() -> (
+        Arc<Core>,
+        Arc<crate::session::Session>,
+        crate::testing::Scratch,
+        ritornel_contract::DeviceId,
+        Arc<Device>,
+    ) {
+        use ritornel_contract::{
+            CONTRACT_VERSION, CommandId, DeviceId, Frame, MIN_CONTRACT_VERSION, Request, RequestId,
+        };
+        use ritornel_engine::sync::FolderDriver;
+        use serde_json::json;
+
+        let (core, scratch) = crate::testing::core();
+        let session = core
+            .open_session(crate::session::SessionGrant::OWNER)
+            .unwrap();
+        let dispatch = |method: &str, params: serde_json::Value| {
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                panic!("request {method} gets a response");
+            };
+            response.outcome.unwrap_or_else(|e| panic!("{method}: {e}"))
+        };
+        dispatch(
+            "server.hello",
+            json!({
+                "name": "test",
+                "kind": "cli",
+                "version": "1",
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": MIN_CONTRACT_VERSION,
+            }),
+        );
+        dispatch(
+            "library.create",
+            json!({ "commandId": CommandId::from(Id::from_bytes([1; 16])) }),
+        );
+        let folder_path = scratch.path().join("folder");
+        std::fs::create_dir_all(&folder_path).unwrap();
+        let added = dispatch(
+            "devices.addFolder",
+            json!({
+                "commandId": CommandId::from(Id::from_bytes([2; 16])),
+                "path": folder_path,
+                "name": "folder",
+                "purpose": "plain_copy",
+            }),
+        );
+        let device_id: DeviceId =
+            serde_json::from_value(added["device"]["deviceId"].clone()).unwrap();
+        let device = core.synced().known_still(device_id.into()).unwrap();
+        device.state().here = Some(Here {
+            attachment: Attachment::Mounted(Volume {
+                root: folder_path,
+                identity: VolumeIdentity::default(),
+                filesystem: None,
+                removable: false,
+                usb: None,
+            }),
+            driver: Arc::new(FolderDriver::new(vec!["mp3"], None)),
+        });
+        (core, session, scratch, device_id, device)
+    }
+
+    #[test]
+    fn device_done_replans_unplanned_change_before_going_idle() {
+        let (core, _session, _scratch, _device_id, device) = read_folder_device();
+        assert!(device.claim(DeviceActivity::Reading));
+        assert!(read::read_and_plan(&core, &device).is_some());
+        core.device_done(&device, None);
+
+        let iterations = 2_000;
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done_round = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deferred = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let device = Arc::clone(&device);
+            let phase = Arc::clone(&phase);
+            let done_round = Arc::clone(&done_round);
+            let deferred = Arc::clone(&deferred);
+            std::thread::spawn(move || {
+                for round in 1..=iterations {
+                    while phase.load(Ordering::Acquire) < round {
+                        std::hint::spin_loop();
+                    }
+                    for _ in 0..(round % 8) {
+                        std::hint::spin_loop();
+                    }
+                    let was_busy = {
+                        let mut state = device.state();
+                        if state.activity() != DeviceActivity::Idle {
+                            state.unplanned = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    deferred.store(was_busy, Ordering::Release);
+                    done_round.store(round, Ordering::Release);
+                }
+            })
+        };
+
+        for round in 1..=iterations {
+            lock(&core.synced().lines.heard).library = None;
+            assert!(device.claim(DeviceActivity::Reading));
+            let rev_before = device.state().revision();
+            phase.store(round, Ordering::Release);
+            for _ in 0..((round / 8) % 8) {
+                std::hint::spin_loop();
+            }
+            core.device_done(&device, None);
+            while done_round.load(Ordering::Acquire) < round {
+                std::hint::spin_loop();
+            }
+            assert_eq!(device.state().activity(), DeviceActivity::Idle);
+            if deferred.load(Ordering::Acquire) {
+                assert!(
+                    lock(&core.synced().lines.heard).library.is_none(),
+                    "round {round}: device_done dropped unplanned change into library_changed"
+                );
+                assert!(
+                    device.state().revision() >= rev_before + 2,
+                    "round {round}: device_done went idle without running replan"
+                );
+            }
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn device_done_returns_fresh_plan_for_unplanned_change() {
+        use ritornel_contract::{CommandId, DeviceOnLibraryChange, Frame, Request, RequestId};
+        use serde_json::json;
+
+        let (core, session, _scratch, device_id, device) = read_folder_device();
+        assert!(device.claim(DeviceActivity::Reading));
+        let initial = read::read_and_plan(&core, &device).expect("initial plan");
+        assert_eq!(
+            initial.target.settings.on_library_change,
+            Some(DeviceOnLibraryChange::Nothing)
+        );
+
+        // Change device settings while still Reading so `devices.set` defers
+        // replanning via `state.unplanned = true`.
+        let set_request = Frame::Request(Request {
+            id: RequestId::Number(1),
+            method: "devices.set".to_owned(),
+            params: Some(json!({
+                "commandId": CommandId::from(Id::from_bytes([3; 16])),
+                "deviceId": device_id,
+                "onLibraryChange": "sync",
+            })),
+        });
+        let Some(Frame::Response(response)) = core.dispatch(&session, set_request) else {
+            panic!("devices.set gets a response");
+        };
+        response.outcome.unwrap();
+        assert!(device.state().unplanned);
+
+        lock(&core.synced().lines.heard).library = None;
+        let fresh = core
+            .device_done(&device, Some(initial))
+            .expect("replanned result");
+        assert_eq!(device.state().activity(), DeviceActivity::Idle);
+        assert!(!device.state().unplanned);
+        assert!(lock(&core.synced().lines.heard).library.is_none());
+        assert_eq!(
+            fresh.target.settings.on_library_change,
+            Some(DeviceOnLibraryChange::Sync)
+        );
+
+        // A caller that already holds both databases (such as a refused
+        // `devices.sync`) also replans before going idle.
+        assert!(device.claim(DeviceActivity::Syncing));
+        device.state().unplanned = true;
+        let rev_before = device.state().revision();
+        lock(&core.synced().lines.heard).library = None;
+        core.with_library(|server, library| core.device_done_in(server, library, &device))
+            .expect("library open");
+        assert_eq!(device.state().activity(), DeviceActivity::Idle);
+        assert!(!device.state().unplanned);
+        assert!(lock(&core.synced().lines.heard).library.is_none());
+        assert!(device.state().revision() >= rev_before + 2);
     }
 }

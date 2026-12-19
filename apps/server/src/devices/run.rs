@@ -440,7 +440,7 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     // The job ends first: a sync that is asked for as soon as the device may
     // be claimed is a job of its own.
     finish_job(core, job.id, state, failure);
-    core.device_done(&device);
+    core.device_done(&device, None);
     core.look_at_devices();
 }
 
