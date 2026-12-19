@@ -171,10 +171,10 @@ pub(crate) fn now() -> u64 {
 /// host (such as iOS) through the playback run to the audio output.
 ///
 /// While held, the output callback writes silence without consuming frames
-/// from the ring buffer so nothing is counted as heard, the output is neither
-/// marked stale nor closed at idle, and starts (`load`, `load_arriving`, and
-/// resuming a paused track via `check_unchanged`) fail with
-/// [`OutputProblemReason::TakenOver`].
+/// from the ring buffer so nothing is counted as heard, idle close does not
+/// drop the output or deactivate the session, and starts (`load`,
+/// `load_arriving`, and resuming a paused track via `check_unchanged`) fail
+/// with [`OutputProblemReason::TakenOver`].
 #[derive(Clone, Default)]
 pub struct HostAudio(Arc<HostAudioInner>);
 
@@ -190,7 +190,6 @@ struct HostAudioInner {
     hard_cut: AtomicBool,
     active: AtomicBool,
     lost: AtomicBool,
-    released_at: AtomicU64,
     activate: Option<Arc<ActivateFn>>,
     deactivate: Option<Arc<DeactivateFn>>,
 }
@@ -221,7 +220,6 @@ impl HostAudio {
             hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
             active: AtomicBool::new(self.0.active.load(Ordering::SeqCst)),
             lost: AtomicBool::new(self.is_lost()),
-            released_at: AtomicU64::new(self.released_at()),
             activate: Some(Arc::new(activate)),
             deactivate: self.0.deactivate.clone(),
         }))
@@ -234,7 +232,6 @@ impl HostAudio {
             hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
             active: AtomicBool::new(self.0.active.load(Ordering::SeqCst)),
             lost: AtomicBool::new(self.is_lost()),
-            released_at: AtomicU64::new(self.released_at()),
             activate: self.0.activate.clone(),
             deactivate: Some(Arc::new(deactivate)),
         }))
@@ -254,7 +251,6 @@ impl HostAudio {
 
     /// Clears the hold.
     pub fn release(&self) {
-        self.0.released_at.store(now(), Ordering::SeqCst);
         let _ = self
             .0
             .hold_state
@@ -270,10 +266,6 @@ impl HostAudio {
     /// Whether the host currently holds audio output.
     pub fn is_held(&self) -> bool {
         self.generation() & 1 == 1
-    }
-
-    pub(crate) fn released_at(&self) -> u64 {
-        self.0.released_at.load(Ordering::SeqCst)
     }
 
     /// Marks the active audio output as lost (for example on iOS media
@@ -329,8 +321,10 @@ impl HostAudio {
     }
 
     pub(crate) fn deactivate(&self) {
-        self.0.active.store(false, Ordering::SeqCst);
-        if let Some(deactivate) = &self.0.deactivate {
+        let was_active = self.0.active.swap(false, Ordering::SeqCst);
+        if (was_active || self.is_lost())
+            && let Some(deactivate) = &self.0.deactivate
+        {
             deactivate();
         }
     }

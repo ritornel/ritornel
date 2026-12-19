@@ -739,8 +739,7 @@ impl AudioRenderer {
     fn stalled(&self) -> bool {
         self.playing
             && !self.shared.host.is_held()
-            && self.silent_since(self.played_at.max(self.shared.host.released_at()))
-                >= self.stall_after
+            && self.silent_since(self.played_at) >= self.stall_after
     }
 
     /// How long the output has asked for no frames: since it last asked,
@@ -1306,7 +1305,7 @@ impl Renderer for AudioRenderer {
     }
 
     fn stale(&self) -> bool {
-        if self.running.is_none() || self.shared.host.is_held() {
+        if self.running.is_none() {
             return false;
         }
         if self.playing {
@@ -1318,8 +1317,7 @@ impl Renderer for AudioRenderer {
             taken < self.plays
                 && Duration::from_nanos(now.saturating_sub(self.played_at)) >= self.stale_after
         } else {
-            let since = self.opened_at.max(self.shared.host.released_at());
-            self.silent_since(since) >= self.stale_after
+            self.silent_since(self.opened_at) >= self.stale_after
         }
     }
 

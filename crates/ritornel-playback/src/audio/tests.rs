@@ -3049,9 +3049,11 @@ fn host_hold_and_release_preserve_written_taken_starvation_accounting() {
     assert_eq!(backend.cut_off().as_deref(), Some("the hub has gone"));
 }
 
-#[test]
-fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
-    use crate::Status;
+fn counted_host() -> (
+    super::HostAudio,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -3071,26 +3073,44 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
                 deactivates.fetch_add(1, Ordering::SeqCst);
             }
         });
-    let (mut backend, driver) =
-        super::LocalAudioBackend::stepped_with_host(16_000, 1, host.clone());
-    // Short stale threshold so the test exercises real elapsed silence past STALE.
-    backend.opened.as_mut().unwrap().stale_after = Duration::from_millis(100);
-    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
-    // Refresh `asked_until` after `Pipeline::new` finishes its temp-dir/SQLite setup.
-    driver.render_into(&mut []);
-    rig.play();
-    assert_eq!(activates.load(Ordering::SeqCst), 1);
-    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    (host, activates, deactivates)
+}
 
-    let mut buf = [0.0_f32; 256];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(Instant::now() < deadline, "track never produced audio");
-        if driver.render_into(&mut buf) > 0 && buf.iter().any(|sample| *sample != 0.0) {
-            break;
-        }
-        std::thread::yield_now();
-    }
+fn on_demand_held_with_host(
+    at_ms: u64,
+    stale_after: Duration,
+    host: super::HostAudio,
+) -> (
+    super::LocalAudioBackend,
+    std::sync::Arc<super::output::Shared>,
+    std::sync::Arc<super::null::Hold>,
+) {
+    use std::sync::Arc;
+
+    let hold = super::null::Hold::at(at_ms * 16);
+    let mut held = AudioRenderer::null_with_host(
+        AS_IS,
+        1,
+        super::VolumeCurve::default(),
+        host.clone(),
+        None,
+        Some(Arc::clone(&hold)),
+    )
+    .unwrap();
+    held.stall_after = Duration::from_secs(600);
+    held.stale_after = stale_after;
+    let shared = Arc::clone(&held.shared);
+    let backend = super::LocalAudioBackend {
+        opened: Some(held),
+        ..super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host)
+    };
+    (backend, shared, hold)
+}
+
+#[test]
+fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
+    use crate::Status;
+    use std::sync::Arc;
 
     let wait_ns = |ns: u64| {
         let target = super::output::now().saturating_add(ns);
@@ -3099,16 +3119,28 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
         }
     };
 
-    // Hold longer than STALE with zero callbacks running: output stays open and active
-    // session is not deactivated mid-interruption.
+    // Part 1: Hold longer than STALE with OS-suspended callbacks (`null::Hold`),
+    // then resume cleanly with a single re-activation and zero mid-hold deactivate.
+    let (host, activates, deactivates) = counted_host();
+    let (backend, device, hold) =
+        on_demand_held_with_host(200, Duration::from_millis(50), host.clone());
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    rig.until(|_| hold.waiting().is_some());
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
     host.hold();
     rig.player.host_hold(true, &rig.server).unwrap();
     assert_eq!(rig.player.state().status, Status::Paused);
-    wait_ns(150_000_000);
+    wait_ns(100_000_000);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        Arc::strong_count(&device) > 1,
+        "output closed mid-hold past STALE"
+    );
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
-    // Release with may_resume=true re-activates once without dropping the output and resumes.
     host.release();
     rig.player
         .host_release(true, &rig.server, Some(&rig.library))
@@ -3116,21 +3148,23 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     assert_eq!(rig.player.state().status, Status::Playing);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
     assert_eq!(activates.load(Ordering::SeqCst), 2);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(Instant::now() < deadline, "resumed track produced no audio");
-        if driver.render_into(&mut buf) > 0 && buf.iter().any(|sample| *sample != 0.0) {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    let pos_at_resume = rig.player.state().position_ms;
+    rig.until(|state| state.position_ms > pos_at_resume + 50);
 
-    // Hold again past STALE, then release without resuming: no deactivate during the hold,
-    // no re-activation on release(false), and once STALE elapses after release it closes cleanly.
+    // Part 2: Hold past STALE, then release without resuming: stays open during the
+    // hold, stays paused without re-activating on release(false), and closes on tick.
+    let (host, activates, deactivates) = counted_host();
+    let (backend, device, hold) =
+        on_demand_held_with_host(200, Duration::from_millis(50), host.clone());
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    rig.until(|_| hold.waiting().is_some());
+
     host.hold();
     rig.player.host_hold(true, &rig.server).unwrap();
-    wait_ns(150_000_000);
+    wait_ns(100_000_000);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(Arc::strong_count(&device) > 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
     host.release();
@@ -3138,34 +3172,17 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
         .host_release(false, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(rig.player.state().status, Status::Paused);
-    assert_eq!(activates.load(Ordering::SeqCst), 2);
-    wait_ns(150_000_000);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn host_hold_longer_than_idle_close_keeps_output_open_until_unresumed_release() {
     use crate::Status;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
 
-    let activates = Arc::new(AtomicUsize::new(0));
-    let deactivates = Arc::new(AtomicUsize::new(0));
-    let host = super::HostAudio::new()
-        .with_activate({
-            let activates = Arc::clone(&activates);
-            move || {
-                activates.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        })
-        .with_deactivate({
-            let deactivates = Arc::clone(&deactivates);
-            move || {
-                deactivates.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+    let (host, activates, deactivates) = counted_host();
     let backend =
         super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host.clone());
     // Zero idle-close delay: any paused tick while unheld closes immediately.
@@ -3206,31 +3223,78 @@ fn host_hold_longer_than_idle_close_keeps_output_open_until_unresumed_release() 
     assert_eq!(rig.player.state().status, Status::Paused);
     assert_eq!(activates.load(Ordering::SeqCst), 2);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Next explicit resume opens a fresh output (activating once) and a normal
+    // idle close deactivates it.
+    let req = rig.request("playback.resume");
+    rig.player
+        .resume(req, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(activates.load(Ordering::SeqCst), 3);
+    let req = rig.request("playback.pause");
+    rig.player.pause(req, &rig.server).unwrap();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn seek_while_held_and_after_unresumed_release_with_suspended_callbacks_succeeds() {
+    use crate::Status;
+
+    let wait_ns = |ns: u64| {
+        let target = super::output::now().saturating_add(ns);
+        while super::output::now() < target {
+            std::thread::yield_now();
+        }
+    };
+
+    for release_before_seek in [false, true] {
+        let (host, _activates, deactivates) = counted_host();
+        let (backend, _device, hold) =
+            on_demand_held_with_host(200, Duration::from_millis(50), host.clone());
+        let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+        rig.play();
+        rig.until(|_| hold.waiting().is_some());
+
+        host.hold();
+        rig.player.host_hold(true, &rig.server).unwrap();
+        wait_ns(100_000_000);
+        if release_before_seek {
+            host.release();
+            rig.player
+                .host_release(false, &rig.server, Some(&rig.library))
+                .unwrap();
+        }
+
+        let entry = rig.player.state().current.unwrap().entry_id;
+        let req = rig.request("playback.seek");
+        let started = Instant::now();
+        rig.player
+            .seek(req, entry, 3_000, &rig.server, Some(&rig.library))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "seek stalled on suspended output ({elapsed:?}, released={release_before_seek})"
+        );
+        let state = rig.player.state();
+        assert_eq!(state.status, Status::Paused);
+        assert_eq!(state.position_ms, 3_000);
+        assert_eq!(state.output_failing, None);
+        assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].ended, None);
+    }
 }
 
 #[test]
 fn host_activation_runs_once_per_active_period_and_once_after_hold() {
     use crate::{Direction, Status};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
 
-    let activates = Arc::new(AtomicUsize::new(0));
-    let deactivates = Arc::new(AtomicUsize::new(0));
-    let host = super::HostAudio::new()
-        .with_activate({
-            let activates = Arc::clone(&activates);
-            move || {
-                activates.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        })
-        .with_deactivate({
-            let deactivates = Arc::clone(&deactivates);
-            move || {
-                deactivates.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+    let (host, activates, deactivates) = counted_host();
     let backend =
         super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host.clone());
     let mut rig = Pipeline::closing_after(&[5_000, 5_000, 5_000], Box::new(backend), 0);
