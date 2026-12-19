@@ -22,8 +22,10 @@ pub struct Seen {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Each disc's status, content type and body.
+    /// Each disc's default status, content type and body.
     replies: HashMap<String, (u16, String, String)>,
+    /// Offset-specific replies, consulted before `replies`.
+    pages: HashMap<(String, usize), (u16, String, String)>,
     seen: Vec<Seen>,
 }
 
@@ -78,6 +80,15 @@ impl FakeMusicBrainz {
         );
     }
 
+    /// Answers a lookup of `disc_id` at `offset` with this status and JSON
+    /// body from now on.
+    pub fn reply_page(&self, disc_id: &str, offset: usize, status: u16, body: &str) {
+        lock(&self.state).pages.insert(
+            (disc_id.to_owned(), offset),
+            (status, "application/json".to_owned(), body.to_owned()),
+        );
+    }
+
     /// Every request answered so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         lock(&self.state).seen.clone()
@@ -107,20 +118,35 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
             user_agent = value.trim().to_owned();
         }
     }
-    let disc = path
-        .strip_prefix("/ws/2/discid/")
-        .and_then(|rest| rest.split('?').next())
-        .unwrap_or_default();
+    let (disc, offset) = match path.strip_prefix("/ws/2/discid/") {
+        Some(rest) => match rest.split_once('?') {
+            Some((disc, query)) => {
+                let offset = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("offset="))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                (disc, offset)
+            }
+            None => (rest, 0),
+        },
+        None => ("", 0),
+    };
     let (status, content_type, body) = {
         let mut state = lock(state);
         state.seen.push(Seen {
             path: path.clone(),
             user_agent,
         });
-        state.replies.get(disc).cloned().unwrap_or_else(|| {
-            let not_found = r#"{"error":"Not Found"}"#.to_owned();
-            (404, "application/json".to_owned(), not_found)
-        })
+        state
+            .pages
+            .get(&(disc.to_owned(), offset))
+            .or_else(|| state.replies.get(disc))
+            .cloned()
+            .unwrap_or_else(|| {
+                let not_found = r#"{"error":"Not Found"}"#.to_owned();
+                (404, "application/json".to_owned(), not_found)
+            })
     };
     let mut stream = stream;
     let _ = write!(
