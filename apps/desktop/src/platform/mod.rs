@@ -43,10 +43,10 @@ use fallback as system;
 
 pub(crate) use system::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, HAS_DOCK, KEYS, MONO_FONT, SERVER_APART,
-    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
-    forget_main_window, give_back, hold_appearance, install_dock_menu, key_text, locale,
-    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
-    started_here, stop_server, swiped,
+    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, discard_marked_text,
+    fit_window, footprint, forget_main_window, give_back, hold_appearance, install_dock_menu,
+    key_text, locale, main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start,
+    start_server, started_here, stop_server, swiped,
 };
 
 /// Asks for a folder with the system's picker, refusing paths that are not
@@ -472,6 +472,9 @@ mod fallback {
 
     /// The window in front without taking the keyboard from whoever is at the machine.
     pub(crate) fn bring_forward_quietly(_window: &gpui::Window) {}
+
+    /// Ends any OS-level IME composition session when a field gives up marked text.
+    pub(crate) fn discard_marked_text(_window: &gpui::Window) {}
 
     /// The process's memory as the system's own monitor counts it, in bytes.
     pub(crate) fn footprint() -> Option<u64> {

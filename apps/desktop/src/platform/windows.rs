@@ -42,8 +42,8 @@ use super::{Chrome, Feel};
 
 pub(crate) use super::fallback::{
     FITTING_SHOWS, HAS_DOCK, KEYS, THIS_COMPUTER, UI_FONT, bring_forward_quietly, choose_folder,
-    fit_window, forget_main_window, give_back, hold_appearance, install_dock_menu, key_text,
-    main_window, pop_up_menu, scroll_details, start, swiped,
+    discard_marked_text, fit_window, forget_main_window, give_back, hold_appearance,
+    install_dock_menu, key_text, main_window, pop_up_menu, scroll_details, start, swiped,
 };
 
 #[cfg(feature = "dev-tools")]

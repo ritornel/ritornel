@@ -7922,4 +7922,61 @@ mod tests {
             assert_eq!(wall.typed, "C");
         });
     }
+
+    #[gpui::test]
+    fn filter_panel_keeps_groups_while_composing_ime_preedit(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let search = cx
+            .debug_bounds("find-filter")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(search.center(), gpui::Modifiers::none());
+        let before = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+
+        wall.update_in(cx, |w, window, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "やまだ", None, window, cx);
+                assert_eq!(f.committed_text().as_ref(), "");
+            });
+        });
+        draw(&wall, &fake, 1, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(
+            fake.queries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(before..)
+                .unwrap_or_default()
+                .iter()
+                .all(|(method, _)| method != "artists.list"),
+            "composing preedit must not query artists.list"
+        );
+
+        // Committing the preedit triggers the artist query.
+        wall.update_in(cx, |w, window, cx| {
+            let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
+            field.update(cx, |f, cx| {
+                f.replace_text_in_range(None, "山田", window, cx);
+            });
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        until(&wall, &fake, cx, |w| w.panel.artist_request.is_none());
+        let queries = fake
+            .queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(queries.iter().any(|(method, params)| {
+            method == "artists.list" && params.get("text").and_then(Value::as_str) == Some("山田")
+        }));
+    }
 }

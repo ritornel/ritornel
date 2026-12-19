@@ -309,7 +309,12 @@ impl Wall {
         )
     }
 
-    pub(super) fn animate_panel(&mut self, now: Instant, window: &mut Window, cx: &Context<Self>) {
+    pub(super) fn animate_panel(
+        &mut self,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let terms = self.rules.active().next().is_some();
         let target = if !self.filters_open {
             0.
@@ -341,8 +346,12 @@ impl Wall {
         if at_start && !snap {
             self.top = self.scroll_start();
         }
-        if !self.filters_open && self.panel.body.value == 0. {
-            self.filter_search = None;
+        if !self.filters_open
+            && self.panel.body.value == 0.
+            && let Some((field, sub)) = self.filter_search.take()
+        {
+            drop(sub);
+            field.update(cx, |f, cx| f.clear(window, cx));
         }
         let dim = self.panel.veil.dim(self.panel.pending, now, instant);
         self.panel.opacity = 1.;

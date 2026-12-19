@@ -2643,8 +2643,13 @@ impl Render for Shell {
             content
         };
         let shell = cx.entity().downgrade();
-        let on_tab: frame::OnTab = std::rc::Rc::new(move |tab, _, cx| {
-            let _ = shell.update(cx, |shell, cx| shell.go(tab, cx));
+        let on_tab: frame::OnTab = std::rc::Rc::new(move |tab, window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.in_text_field(window, cx) {
+                    window.focus(&shell.focus, cx);
+                }
+                shell.go(tab, cx);
+            });
         });
 
         // The cover on its way: waiting where it was clicked, flying, then

@@ -128,15 +128,19 @@ pub(crate) enum FieldEvent {
 pub(crate) struct Field {
     focus: FocusHandle,
     content: SharedString,
+    committed: SharedString,
     placeholder: SharedString,
     pub(crate) aria_label: SharedString,
     selected: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
+    finished_on_blur: Option<Range<usize>>,
+    pending_discard: bool,
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_style: Option<(gpui::Font, Pixels)>,
     selecting: bool,
-    blur: Option<gpui::Subscription>,
+    blur: Option<(gpui::WindowId, gpui::Subscription)>,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -153,13 +157,17 @@ impl Field {
         Self {
             focus: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
+            committed: SharedString::default(),
             aria_label: placeholder.clone(),
             placeholder,
             selected: 0..0,
             reversed: false,
             marked: None,
+            finished_on_blur: None,
+            pending_discard: false,
             last_line: None,
             last_bounds: None,
+            last_style: None,
             selecting: false,
             blur: None,
         }
@@ -180,10 +188,14 @@ impl Field {
     /// Puts `text` in it, as it is before anyone types.
     pub(crate) fn fill(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
+        self.committed = self.content.clone();
         let end = self.content.len();
         self.selected = end..end;
         self.reversed = false;
-        self.marked = None;
+        if self.marked.take().is_some() {
+            self.pending_discard = true;
+        }
+        self.finished_on_blur = None;
         cx.notify();
     }
 
@@ -191,15 +203,25 @@ impl Field {
         &self.content
     }
 
+    /// Last committed text, excluding any uncommitted IME preedit.
+    pub(crate) fn committed_text(&self) -> &SharedString {
+        &self.committed
+    }
+
     /// Empties it, and says so.
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() {
+        if self.content.is_empty() && self.marked.is_none() {
             return;
         }
+        let had_marked = self.marked.take().is_some();
         self.content = SharedString::default();
+        self.committed = SharedString::default();
         self.selected = 0..0;
         self.reversed = false;
-        self.marked = None;
+        self.finished_on_blur = None;
+        if had_marked {
+            crate::platform::discard_marked_text(window);
+        }
         window.notify_text_input_changed(&self.focus);
         cx.emit(FieldEvent::Changed(self.content.clone()));
         cx.notify();
@@ -208,26 +230,33 @@ impl Field {
     /// Clears the field without emitting a change event or needing a window handle
     /// (used when an external host dismisses Search).
     pub(crate) fn clear_quiet(&mut self, cx: &mut Context<Self>) {
-        if self.content.is_empty() {
+        if self.content.is_empty() && self.marked.is_none() {
             return;
         }
+        if self.marked.take().is_some() {
+            self.pending_discard = true;
+        }
         self.content = SharedString::default();
+        self.committed = SharedString::default();
         self.selected = 0..0;
         self.reversed = false;
-        self.marked = None;
+        self.finished_on_blur = None;
         cx.notify();
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.committed = self.content.clone();
         cx.emit(FieldEvent::Changed(self.content.clone()));
         cx.notify();
     }
 
-    /// Finalizes any active IME preedit when focus leaves the field so a lost
-    /// platform commit (for example Windows dropping `ImmNotifyIME` after the
-    /// handler detaches) cannot leave `marked` stuck and block field keys.
+    /// Finalizes any active IME preedit when focus leaves the field and tells
+    /// the OS input context to discard its session so its candidate window
+    /// closes and its marked text is not committed a second time on refocus.
     fn finish_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.take().is_some() {
+        if let Some(range) = self.marked.take() {
+            self.finished_on_blur = Some(range);
+            crate::platform::discard_marked_text(window);
             window.notify_text_input_changed(&self.focus);
             self.changed(cx);
         }
@@ -237,6 +266,53 @@ impl Field {
         self.last_line
             .as_ref()
             .filter(|line| line.text == self.content)
+    }
+
+    /// Shapes the current text on demand when `bounds_for_range` runs after an
+    /// IME update before the next frame has painted.
+    fn shape_current_line(&self, window: &Window) -> ShapedLine {
+        let (font, size_px) = self.last_style.clone().unwrap_or_else(|| {
+            let style = window.text_style();
+            (style.font(), style.font_size.to_pixels(window.rem_size()))
+        });
+        let run = TextRun {
+            len: self.content.len(),
+            font,
+            color: theme::ink().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(self.content.clone(), size_px, &[run], None)
+    }
+
+    fn bounds_with_line(
+        line: &ShapedLine,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        if let Some(union) = selection_rects(line, range.clone(), bounds)
+            .into_iter()
+            .reduce(|a, b| a.union(&b))
+        {
+            return union;
+        }
+        Bounds::from_corners(
+            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
+            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+        )
+    }
+
+    /// Drops our local marked/blur state before an application-driven edit
+    /// (`backspace`, `delete`, `paste`, `cut`) so the OS input context stays
+    /// in sync and deliberate edits are never deduplicated as stale commits.
+    fn prepare_local_edit(&mut self, window: &Window) {
+        self.finished_on_blur = None;
+        if self.marked.is_some() {
+            crate::platform::discard_marked_text(window);
+        }
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,6 +394,7 @@ impl Field {
             }
             self.select_to(previous, window, cx);
         }
+        self.prepare_local_edit(window);
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -330,6 +407,7 @@ impl Field {
         if self.selected.is_empty() {
             self.select_to(self.previous_word(self.cursor()), window, cx);
         }
+        self.prepare_local_edit(window);
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -337,6 +415,7 @@ impl Field {
         if self.selected.is_empty() {
             self.select_to(0, window, cx);
         }
+        self.prepare_local_edit(window);
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -348,6 +427,7 @@ impl Field {
             }
             self.select_to(next, window, cx);
         }
+        self.prepare_local_edit(window);
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -425,6 +505,7 @@ impl Field {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.prepare_local_edit(window);
             self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
         }
     }
@@ -446,6 +527,7 @@ impl Field {
             .filter(|text| !text.is_empty())
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            self.prepare_local_edit(window);
             self.replace_text_in_range(None, "", window, cx);
         }
     }
@@ -614,6 +696,7 @@ impl EntityInputHandler for Field {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finished_on_blur = None;
         let had_marked = self.marked.take().is_some();
         window.notify_text_input_changed(&self.focus);
         if had_marked {
@@ -630,10 +713,14 @@ impl EntityInputHandler for Field {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let blur_range = self.finished_on_blur.take();
         let range = range_utf16
             .as_ref()
             .map(|range| self.range_from_utf16(range))
             .or(self.marked.clone())
+            .or_else(|| {
+                blur_range.filter(|range| self.content.get(range.clone()) == Some(new_text))
+            })
             .unwrap_or(self.selected.clone());
         self.content = self.spliced(&range, new_text);
         let at = range.start + new_text.len();
@@ -652,6 +739,7 @@ impl EntityInputHandler for Field {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finished_on_blur = None;
         let range = range_utf16
             .as_ref()
             .map(|range| self.range_from_utf16(range))
@@ -682,35 +770,39 @@ impl EntityInputHandler for Field {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.current_line()?;
         let range = self.range_from_utf16(&range_utf16);
-        if let Some(union) = selection_rects(line, range.clone(), bounds)
-            .into_iter()
-            .reduce(|a, b| a.union(&b))
-        {
-            return Some(union);
+        if let Some(line) = self.current_line() {
+            return Some(Self::bounds_with_line(line, range, bounds));
         }
-        Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
-        ))
+        if self.content.is_empty() {
+            return Some(Bounds::new(
+                bounds.origin,
+                size(px(1.5), bounds.size.height),
+            ));
+        }
+        let line = self.shape_current_line(window);
+        Some(Self::bounds_with_line(&line, range, bounds))
     }
 
     fn selection_bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        let Some(line) = self.current_line() else {
-            return Vec::new();
-        };
         let range = self.range_from_utf16(&range_utf16);
-        selection_rects(line, range, bounds)
+        if let Some(line) = self.current_line() {
+            return selection_rects(line, range, bounds);
+        }
+        if self.content.is_empty() {
+            return Vec::new();
+        }
+        let line = self.shape_current_line(window);
+        selection_rects(&line, range, bounds)
     }
 
     fn character_index_for_point(
@@ -798,6 +890,7 @@ struct Text {
 
 struct Prepainted {
     line: Option<ShapedLine>,
+    style: Option<(gpui::Font, Pixels)>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
 }
@@ -846,9 +939,10 @@ impl gpui::Element for Text {
         } else {
             (content, theme::ink().into())
         };
+        let font = style.font();
         let run = TextRun {
             len: shown.len(),
-            font: style.font(),
+            font: font.clone(),
             color,
             background_color: None,
             underline: None,
@@ -912,6 +1006,7 @@ impl gpui::Element for Text {
         };
         Prepainted {
             line: Some(line),
+            style: Some((font, size_px)),
             cursor,
             selection,
         }
@@ -955,14 +1050,22 @@ impl gpui::Element for Text {
         self.field.update(cx, |field, _| {
             field.last_line = Some(line);
             field.last_bounds = Some(bounds);
+            field.last_style = prepainted.style.take();
         });
     }
 }
 
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.blur.is_none() {
-            self.blur = Some(cx.on_blur(&self.focus, window, Self::finish_composition));
+        let window_id = window.window_handle().window_id();
+        if self.blur.as_ref().is_none_or(|(id, _)| *id != window_id) {
+            self.blur = Some((
+                window_id,
+                cx.on_blur(&self.focus, window, Self::finish_composition),
+            ));
+        }
+        if std::mem::take(&mut self.pending_discard) {
+            crate::platform::discard_marked_text(window);
         }
         if self.marked.is_some() && !self.focus.is_focused(window) {
             self.finish_composition(window, cx);
@@ -1310,5 +1413,134 @@ mod tests {
             *events.borrow(),
             vec![FieldEvent::Entered, FieldEvent::Escaped]
         );
+    }
+
+    #[gpui::test]
+    fn blur_refocus_does_not_double_committed_ime_text(cx: &mut gpui::TestAppContext) {
+        struct Host {
+            field: gpui::Entity<Field>,
+            other: FocusHandle,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(self.field.clone())
+                    .child(div().track_focus(&self.other))
+            }
+        }
+
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            field: cx.new(|cx| Field::new("Filter", cx)),
+            other: cx.focus_handle(),
+        });
+        assert!(cx.refresh().is_ok());
+
+        let (field, other) = host.read_with(cx, |h, _| (h.field.clone(), h.other.clone()));
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.replace_and_mark_text_in_range(None, "山田", None, window, cx);
+            assert_eq!(field.committed_text().as_ref(), "");
+        });
+
+        // Clicking away blurs the field and commits the preedit locally.
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "山田");
+        assert_eq!(
+            field.read_with(cx, |f, _| f.committed_text().clone()),
+            "山田"
+        );
+
+        // Refocusing and receiving a stale commit of the same text followed by
+        // the next composition must produce "山田朝", not "山田山田朝".
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.replace_text_in_range(None, "山田", window, cx);
+            field.replace_and_mark_text_in_range(None, "あさ", None, window, cx);
+            field.replace_text_in_range(None, "朝", window, cx);
+        });
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "山田朝");
+
+        // Deliberately composing the same text again after blur still appends it.
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.replace_and_mark_text_in_range(None, "あさ", None, window, cx);
+            field.replace_text_in_range(None, "朝", window, cx);
+        });
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "山田朝朝");
+    }
+
+    #[gpui::test]
+    fn ime_bounds_for_range_shapes_unpainted_marked_text(cx: &mut gpui::TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| Field::new("Search", cx));
+        assert!(cx.refresh().is_ok());
+
+        field.update_in(cx, |field, window, cx| {
+            let Some(bounds) = field.last_bounds else {
+                unreachable!("field painted on initial refresh");
+            };
+            // Empty field still returns an in-bounds caret rect rather than None.
+            let empty = field.bounds_for_range(0..0, bounds, window, cx);
+            assert!(empty.is_some_and(|rect| rect.origin == bounds.origin));
+
+            // Simulate Pinyin calling setMarkedText and immediately querying
+            // firstRectForCharacterRange before the next frame paints.
+            field.replace_and_mark_text_in_range(None, "song", None, window, cx);
+            let rect = field.bounds_for_range(0..4, bounds, window, cx);
+            let Some(rect) = rect else {
+                unreachable!("unpainted marked text must still report bounds");
+            };
+            assert!(rect.left() >= bounds.left());
+            assert!(rect.size.width > px(0.));
+            assert_eq!(rect.top(), bounds.top());
+            assert_eq!(rect.bottom(), bounds.bottom());
+        });
+    }
+
+    #[gpui::test]
+    fn korean_syllable_composition_emits_changed_only_on_commit(cx: &mut gpui::TestAppContext) {
+        let events: Rc<RefCell<Vec<FieldEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            let field = Field::new("Search", cx);
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_, _, event: &FieldEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+            field
+        });
+
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            // Composing jamo into one Hangul syllable: ㄷ -> 다 -> 달.
+            field.replace_and_mark_text_in_range(None, "ㄷ", Some(1..1), window, cx);
+            field.replace_and_mark_text_in_range(None, "다", Some(1..1), window, cx);
+            field.replace_and_mark_text_in_range(None, "달", Some(1..1), window, cx);
+            assert_eq!(field.text().as_ref(), "달");
+            assert_eq!(field.committed_text().as_ref(), "");
+        });
+        assert!(events.borrow().is_empty());
+
+        // Next syllable starts: OS commits "달" and marks "ㅂ" -> "비" -> "빛".
+        field.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, "달", window, cx);
+            field.replace_and_mark_text_in_range(None, "ㅂ", Some(1..1), window, cx);
+            field.replace_and_mark_text_in_range(None, "비", Some(1..1), window, cx);
+            field.replace_and_mark_text_in_range(None, "빛", Some(1..1), window, cx);
+            assert_eq!(field.text().as_ref(), "달빛");
+            assert_eq!(field.committed_text().as_ref(), "달");
+        });
+        assert_eq!(*events.borrow(), vec![FieldEvent::Changed("달".into())]);
+        events.borrow_mut().clear();
+
+        field.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, "빛", window, cx);
+        });
+        assert_eq!(*events.borrow(), vec![FieldEvent::Changed("달빛".into())]);
     }
 }
