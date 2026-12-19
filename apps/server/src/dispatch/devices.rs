@@ -39,7 +39,7 @@ use ritornel_sync::device::{
 use serde_json::Value;
 use tracing::warn;
 
-use super::{Core, Stores, failed, fingerprint, lock, revision, run};
+use super::{Core, StoreHandles, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
 use crate::devices::{
     Device, DiskHeld, Here, Logs, RunParams, SettledLive, Summary, description, steps,
@@ -1118,14 +1118,18 @@ fn ended_run(run: &SyncRunRecord, show_paths: bool) -> SyncRun {
     }
 }
 
+fn no_devices_hub() -> RpcError {
+    RpcError::new(
+        ErrorCode::Unsupported,
+        "this server syncs no devices: it holds no library",
+    )
+    .with_reason(ErrorReason::NoDevices)
+}
+
 impl Core {
     fn ensure_hub(&self) -> Result<(), RpcError> {
         if !self.is_hub() {
-            return Err(RpcError::new(
-                ErrorCode::Unsupported,
-                "this server syncs no devices: it holds no library",
-            )
-            .with_reason(ErrorReason::NoDevices));
+            return Err(no_devices_hub());
         }
         Ok(())
     }
@@ -1204,10 +1208,6 @@ impl Core {
             }),
             DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
                 self.devices_sync(at, stores, session, p, show_paths)
-            }),
-            DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(stores, p)),
-            DeviceMethod::Forget => self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
-                self.devices_forget(at, session, p)
             }),
         }
     }
@@ -2186,13 +2186,13 @@ impl Core {
         Ok(())
     }
 
-    fn devices_eject(
+    pub(super) fn devices_eject(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         params: DeviceCommandParams,
     ) -> Result<Receipt, RpcError> {
-        self.ensure_hub()?;
-        let server = stores.server();
+        let library = handles.library.as_deref().ok_or_else(no_devices_hub)?;
+        let server = &handles.server;
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<DevicesEject>(&params)?,
@@ -2204,22 +2204,21 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        // Hold the paired-write guard (and the cloned library handle) only
-        // around the paired `Done` + `ejected_at_ms` write, never across the
-        // slow OS eject call (`eject_claimed`), preserving
-        // `writing_both` -> topology lock ordering.
+        // Hold the paired-write guard only around the paired `Done` +
+        // `ejected_at_ms` write, never across the slow OS eject call
+        // (`eject_claimed`), preserving `writing_both` lock ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
                 let paired = matches!(came_to, Some(Eject::Done)) && stamp_at.is_some();
-                let run_end = |library: &LibraryStore| {
+                let run_end = || {
                     server
                         .end_eject(library, command, came_to, stamp_at)
                         .map_err(stored)
                 };
                 if paired {
-                    self.writing_both_in(stores, |_, library| run_end(library))
+                    self.writing_both_stores(run_end)
                 } else {
-                    self.library(stores, |library| run_end(library))
+                    run_end()
                 }
             };
         let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {
@@ -2236,12 +2235,10 @@ impl Core {
         {
             return over;
         }
-        let target = self.library(stores, |library| {
-            library
-                .sync_target(params.device_id.into())
-                .map_err(in_library)?
-                .ok_or_else(no_device)
-        })?;
+        let target = library
+            .sync_target(params.device_id.into())
+            .map_err(in_library)?
+            .ok_or_else(no_device)?;
         let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         if !target.removable {
             return Err(RpcError::new(
@@ -2380,12 +2377,18 @@ impl Core {
         session.close(Close::Eject).map_err(refused)
     }
 
-    fn devices_forget(
+    pub(super) fn devices_forget(
         &self,
-        at: &Shown<'_>,
+        handles: &StoreHandles,
         session: &Session,
         params: DeviceCommandParams,
     ) -> Result<Receipt, RpcError> {
+        let library = handles.library.as_deref().ok_or_else(no_devices_hub)?;
+        let at = Shown {
+            core: self,
+            server: &handles.server,
+            library,
+        };
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<DevicesForget>(&params)?,
@@ -2394,7 +2397,7 @@ impl Core {
         if let Some(written) = at.library.replay(&command).map_err(in_library)? {
             return Ok(done(written.revision));
         }
-        let target = self.target(at, params.device_id.into())?;
+        let target = self.target(&at, params.device_id.into())?;
         let device = self.synced().known_still(target.id).ok_or_else(no_device)?;
         if !self.synced().claim(&device, DeviceActivity::Reading) {
             return Err(busy());

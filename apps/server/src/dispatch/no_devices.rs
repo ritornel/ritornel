@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use ritornel_contract::RpcError;
 use ritornel_contract::methods::{self, Method};
+use ritornel_contract::{DeviceCommandParams, Receipt, RpcError};
 use ritornel_engine::{LibraryStore, ServerStore};
 use serde_json::Value;
 
-use super::{Core, Stores, read_params};
+use super::{Core, StoreHandles, Stores, read_params};
 use crate::session::Session;
 
 fn unavailable<M: Method>(params: Option<Value>) -> Result<Value, RpcError> {
@@ -56,8 +56,23 @@ impl Core {
             DeviceMethod::AddFolder => unavailable::<methods::DevicesAddFolder>(params),
             DeviceMethod::Resolve => unavailable::<methods::DevicesResolve>(params),
             DeviceMethod::Sync => unavailable::<methods::DevicesSync>(params),
-            DeviceMethod::Eject => unavailable::<methods::DevicesEject>(params),
-            DeviceMethod::Forget => unavailable::<methods::DevicesForget>(params),
         }
+    }
+
+    pub(super) fn devices_eject(
+        &self,
+        _handles: &StoreHandles,
+        _params: DeviceCommandParams,
+    ) -> Result<Receipt, RpcError> {
+        Err(RpcError::not_built("portable sync"))
+    }
+
+    pub(super) fn devices_forget(
+        &self,
+        _handles: &StoreHandles,
+        _session: &Session,
+        _params: DeviceCommandParams,
+    ) -> Result<Receipt, RpcError> {
+        Err(RpcError::not_built("portable sync"))
     }
 }

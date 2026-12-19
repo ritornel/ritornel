@@ -10,7 +10,7 @@ use ritornel_contract::{
 use ritornel_engine::{BackupFailed, BackupTaken, LibraryStore, ServerStore};
 use tracing::{info, warn};
 
-use super::{Core, Stores};
+use super::{Core, StoreHandles, Stores};
 use crate::backup::{About, BackupError, Backups, Taken};
 
 /// Keeps in `server.db` what a backup did: one written, or one that
@@ -125,7 +125,7 @@ impl Core {
     /// stored.
     pub(super) fn server_backup(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         params: &BackupParams,
         show_paths: bool,
     ) -> Result<BackedUp, RpcError> {
@@ -134,8 +134,9 @@ impl Core {
             .backups
             .as_ref()
             .ok_or_else(|| refused(&BackupError::NoPlace))?;
-        let library = self
-            .library_in(stores)
+        let library = handles
+            .library
+            .as_ref()
             .map(|library| (library.library_id(), library.schema_version()));
         let about = About {
             server_id: Some(self.server_id),
@@ -146,9 +147,9 @@ impl Core {
         let at_ms = self.clock.now_ms();
         let taken = backups
             .take(&self.dir, at_ms, BackupReason::OnDemand, about)
-            .map_err(|e| handle_backup_error(stores.server(), at_ms, &e, show_paths))?;
+            .map_err(|e| handle_backup_error(&handles.server, at_ms, &e, show_paths))?;
         info!(path = %taken.path.display(), "backed up");
-        record_backup(stores.server(), at_ms, Some(&taken), None);
+        record_backup(&handles.server, at_ms, Some(&taken), None);
         Ok(BackedUp {
             receipt: Receipt::done(params.command_id, None),
             backup: BackupMade {
