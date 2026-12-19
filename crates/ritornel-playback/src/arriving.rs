@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -364,12 +364,20 @@ pub(crate) enum GaveUp {
     CutOff(String),
 }
 
-/// What a decode thread shows of waiting for bytes that have not come, from
-/// when it waits until it has handed over what it waited for: until then its
-/// output runs dry for want of them, and through no fault of the pipeline's.
+/// Starvation state shared between a decode thread, its output callback, and
+/// the control thread: whether the decode thread is waiting for arriving bytes,
+/// why no more is coming, and how many frames have been written to and taken
+/// from the ring. While the decoder waits, the output runs dry for want of
+/// bytes through no fault of the pipeline's.
 #[derive(Debug, Default)]
 pub(crate) struct Starving {
     waits: AtomicBool,
+    /// Frames the decode thread has committed (or is about to commit) to the
+    /// ring, incremented before `chunk.commit_all()` so `taken <= written`
+    /// holds at every instant.
+    written: AtomicU64,
+    /// Frames the output callback has consumed from the ring.
+    taken: AtomicU64,
     cut_off: Mutex<Option<String>>,
 }
 
@@ -377,6 +385,31 @@ impl Starving {
     /// Whether it waits, or has handed nothing over since.
     pub(crate) fn waits(&self) -> bool {
         self.waits.load(Ordering::SeqCst)
+    }
+
+    /// Counts `frames` before they are committed to the ring, keeping
+    /// `taken <= written` invariant across decode and callback threads.
+    pub(crate) fn note_written(&self, frames: u64) {
+        self.written.fetch_add(frames, Ordering::SeqCst);
+    }
+
+    /// Records the total frames the output callback has read from this feed.
+    pub(crate) fn set_taken(&self, frames: u64) {
+        self.taken.store(frames, Ordering::SeqCst);
+    }
+
+    /// Whether the decoder waits for bytes and the output callback has taken
+    /// every frame the decoder wrote to the ring.
+    ///
+    /// `taken` is read first and `written` last, and neither falls while
+    /// `taken <= written` always holds (`note_written` precedes
+    /// `chunk.commit_all()`), so if they match they also matched when `waits`
+    /// was read, with no unread frames in the ring.
+    pub(crate) fn is_starved(&self) -> bool {
+        let taken = self.taken.load(Ordering::SeqCst);
+        let waits = self.waits.load(Ordering::SeqCst);
+        let written = self.written.load(Ordering::SeqCst);
+        waits && taken == written
     }
 
     /// It has handed over what it waited for, or has no more to.
@@ -396,9 +429,18 @@ impl Starving {
         }
     }
 
-    /// Why no more is coming, while it waits and none is.
+    /// Why no more is coming, if the output is starved on the wait that set it.
+    ///
+    /// Rechecking [`is_starved`](Self::is_starved) while holding `cut_off`
+    /// ensures the reason cannot come from a later wait whose frames written
+    /// to the ring have not yet been taken by the callback: leaving a wait
+    /// calls `set_cut_off(None)` under this lock before returning bytes to
+    /// decode, and the decode thread counts its frames with `note_written`
+    /// before it can enter a new wait.
     pub(crate) fn cut_off(&self) -> Option<String> {
-        self.cut_off.lock().ok().and_then(|cut_off| cut_off.clone())
+        let cut_off = self.cut_off.lock().ok()?;
+        let why = cut_off.as_deref()?;
+        self.is_starved().then(|| why.to_owned())
     }
 }
 
@@ -760,6 +802,113 @@ mod tests {
             arriving.arrived(90..100);
             assert_eq!(read.join().unwrap().unwrap(), 10);
         });
+    }
+
+    #[test]
+    fn cut_off_requires_starvation_from_the_same_wait() {
+        let (mut arriving, _scratch) = arriving(200);
+        arriving.lead = 64;
+        arriving.arrived(0..10);
+        let (starving, stop) = (Arc::new(Starving::default()), Arc::default());
+        let playing = Wait::default();
+        playing.play(Arc::clone(&starving), Arc::clone(&stop));
+
+        // Wait 1: output has drained all 1,152 frames from the initial burst.
+        starving.note_written(1_152);
+        starving.set_taken(1_152);
+        std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&stop);
+            let wait1 = scope.spawn(|| arriving.read_at(&mut [0; 64], 10, &playing));
+            while !starving.waits() {
+                std::thread::yield_now();
+            }
+            assert!(starving.is_starved());
+            assert_eq!(starving.cut_off(), None);
+
+            // Partial arrival below lead (32 < 64): decoder stays in wait 1.
+            arriving.arrived(10..42);
+            assert!(!wait1.is_finished());
+            assert!(starving.is_starved());
+
+            // Hub cuts off: wait 1 releases the partial arrival, the decoder
+            // commits another 1,152 frames, and blocks in wait 2 with the
+            // cut-off reason while those frames remain unread in the ring.
+            arriving.cut_off("the hub has gone".to_owned());
+            assert_eq!(wait1.join().unwrap().unwrap(), 32);
+            starving.note_written(1_152);
+            starving.fed();
+            let wait2 = scope.spawn(|| arriving.read_at(&mut [0; 64], 42, &playing));
+            while !arriving.waits_for_bytes(1) {
+                std::thread::yield_now();
+            }
+
+            // Wait 2's cut-off reason must not be reported while wait 2's
+            // frames have not been taken by the output callback.
+            assert!(!starving.is_starved());
+            assert_eq!(starving.cut_off(), None);
+
+            // Once the callback drains the second 1,152 frames, the reason is
+            // visible.
+            starving.set_taken(2_304);
+            assert_eq!(starving.cut_off().as_deref(), Some("the hub has gone"));
+
+            stop.store(true, Ordering::SeqCst);
+            arriving.came.notify_all();
+            assert!(wait2.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn cut_off_does_not_check_starvation_before_the_reason_lock() {
+        // Hold `cut_off` across a wait-1 -> wait-2 transition so a reader
+        // that checked `is_starved()` before taking `cut_off` passes on
+        // wait 1's empty ring, blocks on the mutex, and then reads wait 2's
+        // reason despite wait 2's unread frames. With `is_starved()` inside
+        // the lock, the reader blocks before checking and always sees `None`.
+        // (Checking `is_starved()` after releasing the lock has no blocking
+        // seam without a production hook and is guarded by `cut_off()`'s doc.)
+        let starving = Starving::default();
+        let start = std::sync::Barrier::new(2);
+        let done = std::sync::Barrier::new(2);
+        let leaked = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut seen = None;
+                for _ in 0..64 {
+                    start.wait();
+                    if seen.is_none() {
+                        seen = starving.cut_off();
+                    }
+                    done.wait();
+                }
+                seen
+            });
+            for _ in 0..64 {
+                starving.note_written(100);
+                starving.set_taken(starving.written.load(Ordering::SeqCst));
+                starving.starves(None);
+
+                let mut guard = starving.cut_off.lock().unwrap();
+                start.wait();
+                // Yield so a reader checking `is_starved()` before taking the
+                // lock reaches `cut_off.lock()` before wait 2 updates the ring.
+                // Correct code never depends on this yield to pass.
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                starving.fed();
+                starving.note_written(100);
+                starving.waits.store(true, Ordering::SeqCst);
+                *guard = Some("the hub has gone".to_owned());
+                drop(guard);
+
+                done.wait();
+            }
+            reader.join().unwrap()
+        });
+        assert_eq!(
+            leaked, None,
+            "cut_off() paired an earlier wait's starvation with a later wait's reason"
+        );
     }
 
     #[test]

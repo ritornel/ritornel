@@ -988,14 +988,6 @@ impl AudioRenderer {
         Ok(format)
     }
 
-    /// What the decoder waits for more of its file with, once the output has
-    /// taken all that it decoded.
-    fn starved(&self) -> Option<&Starving> {
-        let starving = &self.decoding.as_ref()?.decoder.starving;
-        let (_, fill) = self.shared.ring_frames();
-        (starving.waits() && fill == 0).then_some(starving)
-    }
-
     /// Whether a track can be queued to follow the one loaded.
     fn takes_next(&mut self) -> bool {
         self.collect();
@@ -1090,17 +1082,20 @@ impl RingStream {
             .wait
             .play(Arc::clone(&self.starving), Arc::clone(&self.stop));
     }
+}
 
+impl decode::Stream for RingStream {
     /// Writes frames into the ring, waiting while it is full, until all are in
     /// or `stop` is set. Only whole frames are written.
-    fn fill(&mut self, frames: &[f32]) -> bool {
+    fn write(&mut self, frames: &[f32]) -> bool {
+        let channels = self.channels.max(1);
         let mut rest = frames;
         while !rest.is_empty() {
             if self.stop.load(Ordering::SeqCst) {
                 return false;
             }
             let room = self.producer.slots().min(rest.len());
-            let room = room - room % self.channels.max(1);
+            let room = room - room % channels;
             if room == 0 {
                 std::thread::park_timeout(FILL_WAIT);
                 continue;
@@ -1115,20 +1110,15 @@ impl RingStream {
             if let Some(second) = second.get_mut(..into_second.len()) {
                 second.copy_from_slice(into_second);
             }
+            // Count before commit so `taken <= written` holds at every instant.
+            self.starving.note_written((room / channels) as u64);
             chunk.commit_all();
+            // Clear `waits` once frames enter the ring, before a later park
+            // could let the callback drain this chunk while `waits` stayed set.
+            self.starving.fed();
             rest = tail;
         }
         true
-    }
-}
-
-impl decode::Stream for RingStream {
-    fn write(&mut self, frames: &[f32]) -> bool {
-        let filled = self.fill(frames);
-        if !frames.is_empty() {
-            self.starving.fed();
-        }
-        filled
     }
 
     fn next(&mut self) -> Option<(u64, Source)> {
@@ -1262,7 +1252,11 @@ impl Renderer for AudioRenderer {
 
     fn progress(&self) -> Progress {
         let (span, frames) = self.shared.progress();
-        let starved = span != 0 && self.starved().is_some();
+        let starved = span != 0
+            && self
+                .decoding
+                .as_ref()
+                .is_some_and(|decoding| decoding.decoder.starving.is_starved());
         Progress {
             span,
             played: Played::frames(frames, self.spec.rate),
@@ -1329,7 +1323,7 @@ impl Renderer for AudioRenderer {
     }
 
     fn cut_off(&self) -> Option<String> {
-        self.starved()?.cut_off()
+        self.decoding.as_ref()?.decoder.starving.cut_off()
     }
 
     fn cancel_next(&mut self) -> bool {
