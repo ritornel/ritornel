@@ -2614,7 +2614,19 @@ impl crate::History<'_> {
         dry_run: bool,
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
-        self.rebuild_history_with_rule(request, dry_run, PlayRule::CURRENT, receipt)
+        self.rebuild_history_with_progress(request, dry_run, |_, _| {}, receipt)
+    }
+
+    /// As [`rebuild_history`](Self::rebuild_history), forwarding `(done, total)`
+    /// play counts after each committed batch when `dry_run` is false.
+    pub fn rebuild_history_with_progress(
+        &self,
+        request: WriteRequest,
+        dry_run: bool,
+        on_progress: impl FnMut(u64, u64),
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+    ) -> Result<String, Error> {
+        self.rebuild_history_with_rule(request, dry_run, PlayRule::CURRENT, on_progress, receipt)
     }
 
     fn rebuild_history_with_rule(
@@ -2622,6 +2634,7 @@ impl crate::History<'_> {
         request: WriteRequest,
         dry_run: bool,
         rule: PlayRule,
+        on_progress: impl FnMut(u64, u64),
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         let rebuild = move |write: &Write<'_>| -> Result<(Vec<String>, Vec<String>), Error> {
@@ -2656,7 +2669,7 @@ impl crate::History<'_> {
                 Ok(_) => Err(Error::Corrupt("a dry run that was kept")),
             };
         }
-        self.project_history(request, rule, receipt, |_, _, _| Ok(()))
+        self.project_history_with_progress(request, rule, receipt, |_, _, _| Ok(()), on_progress)
     }
 
     /// The zones `listener` was in, by date, as the library has them, with
@@ -3160,7 +3173,7 @@ pub fn rebuild_history_by(
     rule: PlayRule,
     receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
 ) -> Result<String, Error> {
-    history.rebuild_history_with_rule(request, dry_run, rule, receipt)
+    history.rebuild_history_with_rule(request, dry_run, rule, |_, _| {}, receipt)
 }
 
 /// As [`rebuild_history_by`], kept, running `between` after each attempt's

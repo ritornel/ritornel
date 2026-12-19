@@ -64,6 +64,7 @@ pub(super) fn project(
     res: &Resolution,
     rows: &ProjectedRows<'_>,
     after_live: &EntityMembers,
+    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<(), Error> {
     let artist_sort: HashMap<i64, &str> = res
         .artists
@@ -358,7 +359,14 @@ pub(super) fn project(
            AND (listed IS NOT ?2 OR filed_title IS NOT ?3 OR filed_album_artist IS NOT ?4
                 OR album_year IS NOT ?5 OR album_title IS NOT ?6 OR plays IS NULL)",
     )?;
-    for app in &live_apps {
+    let live_total = live_apps.len() as u64;
+    if rows.full_sync
+        && live_total > 0
+        && let Some(report) = progress
+    {
+        report(0, live_total);
+    }
+    for (idx, app) in live_apps.iter().enumerate() {
         live_app_ids.insert(app.id);
         let tile_info = app
             .release_id
@@ -394,6 +402,12 @@ pub(super) fn project(
             album_title,
             rev,
         ))?;
+        if rows.full_sync
+            && ((idx + 1) & 127 == 0 || idx + 1 == live_apps.len())
+            && let Some(report) = progress
+        {
+            report((idx + 1) as u64, live_total);
+        }
     }
     clear_stale(
         conn,

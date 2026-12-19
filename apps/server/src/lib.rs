@@ -72,7 +72,8 @@ mod uplink;
 mod watch;
 
 pub use bounds::{
-    Bounds, HEADER_WAIT, HUB_CALL_WAIT, MAX_CONNECTIONS, MAX_SESSIONS, STOP_GRACE, TICKET_LIFE,
+    Bounds, HEADER_WAIT, HUB_CALL_WAIT, MAX_CONNECTIONS, MAX_SESSIONS, PREPARING_DELAY, STOP_GRACE,
+    TICKET_LIFE,
 };
 pub use cli::run;
 pub use config::{ConfigError, Listen, Origin, Origins, TranscodeConfig};

@@ -44,7 +44,11 @@ use crate::{
 /// Contract 19 adds read-only list predicates. Both device validation and
 /// `SavedQuery::json` reject them recursively, so no new word reaches a
 /// stored rule. Every earlier rule retains its original representation.
-const EXPECTED_DIGEST: &str = "aa0ac2b614eb5adbc331055ac76e1c5522cdfd661d8bfd0482b3a82e97eed74c";
+/// Adding optional `phase`, `done`, and `total` fields to ephemeral
+/// `preparing.json` (`PreparingJson`) keeps `pid` and `step` unchanged so
+/// older local readers and writers stay compatible; unknown `phase` words
+/// deserialize as `PreparingPhase::Unrecognized`.
+const EXPECTED_DIGEST: &str = "aaa706b30e015f40d029b9eaa1bfd20753f3f430f96a01dc0c494437bc0b9793";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
