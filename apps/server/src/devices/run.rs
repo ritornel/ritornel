@@ -158,42 +158,47 @@ pub(crate) fn start_job(
     params: RunParams,
     session: Option<Id>,
 ) -> Result<(Job, Id), Error> {
-    // The worker that claims the job waits for this.
-    let _starting = super::lock(&device.starting);
-    let queued = serde_json::to_string(&params)
-        .map_err(Error::Json)
-        .and_then(|params_json| {
-            stores.server().start_job_of_its_own(
-                command,
-                JOB,
-                NewJob {
-                    kind: JOB,
-                    dedupe_key: device.id.to_string(),
-                    params_json,
-                    target_kind: "device",
-                    target: device.id,
-                    session,
-                },
-            )
-        });
-    let job = match queued {
-        Ok((job, true)) => job,
-        // Sent twice at once: it is the other's, which has ended or the claim
-        // would be its own.
-        Ok((job, false)) => {
-            core.device_idle(device);
-            let run = run_of(job.public_id);
-            return Ok((job, run));
-        }
-        Err(failed) => {
-            core.device_idle(device);
-            return Err(failed);
-        }
+    let (job, run) = {
+        // The worker that claims the job waits for this.
+        let _starting = super::lock(&device.starting);
+        let queued = serde_json::to_string(&params)
+            .map_err(Error::Json)
+            .and_then(|params_json| {
+                stores.server().start_job_of_its_own(
+                    command,
+                    JOB,
+                    NewJob {
+                        kind: JOB,
+                        dedupe_key: device.id.to_string(),
+                        params_json,
+                        target_kind: "device",
+                        target: device.id,
+                        session,
+                    },
+                )
+            });
+        let job = match queued {
+            Ok((job, true)) => job,
+            // Sent twice at once: it is the other's, which has ended or the
+            // claim would be its own.
+            Ok((job, false)) => {
+                drop(_starting);
+                core.device_done_stores(stores, device);
+                let run = run_of(job.public_id);
+                return Ok((job, run));
+            }
+            Err(failed) => {
+                drop(_starting);
+                core.device_done_stores(stores, device);
+                return Err(failed);
+            }
+        };
+        let run = run_of(job.public_id);
+        #[cfg(any(test, feature = "test-hooks"))]
+        core.synced().at(RunPoint::Queued);
+        device.state().run = Some(Live::new(run, job.public_id, params.begin_again));
+        (job, run)
     };
-    let run = run_of(job.public_id);
-    #[cfg(any(test, feature = "test-hooks"))]
-    core.synced().at(RunPoint::Queued);
-    device.state().run = Some(Live::new(run, job.public_id, params.begin_again));
     core.synced()
         .changed(device, &[DeviceChange::State, DeviceChange::Actions]);
     core.publish_stored_job(stores, &job);
@@ -202,7 +207,7 @@ pub(crate) fn start_job(
     if let Ok(Some(now)) = stores.server().job(job.public_id)
         && now.state == JobState::Canceled
     {
-        cancelled_unclaimed(core, &now);
+        cancelled_unclaimed(core, stores, &now);
     }
     Ok((job, run))
 }
@@ -328,8 +333,8 @@ fn let_go(core: &Core, device: &Device, job: Id) {
 }
 
 /// A job of a run that was cancelled before it was claimed: its device is
-/// let go.
-pub(crate) fn cancelled_unclaimed(core: &Core, job: &Job) {
+/// let go after replanning any change recorded while it was queued.
+pub(crate) fn cancelled_unclaimed(core: &Core, stores: &crate::dispatch::Stores, job: &Job) {
     let Ok(params) = serde_json::from_str::<RunParams>(&job.params_json) else {
         return;
     };
@@ -344,7 +349,7 @@ pub(crate) fn cancelled_unclaimed(core: &Core, job: &Job) {
     {
         state.run = None;
         drop(state);
-        core.device_idle(&device);
+        core.device_done_stores(stores, &device);
     }
 }
 
