@@ -370,6 +370,10 @@ fn log_audio(report: AudioDiagnostic) {
                     last_underrun_ns,
                     late_callbacks,
                     last_callback_gap_ns,
+                    last_late_prev_requested_frames,
+                    last_late_requested_frames,
+                    last_late_interval_ns,
+                    last_late_render_ns,
                     dropped_events,
                 },
         } => {
@@ -385,6 +389,10 @@ fn log_audio(report: AudioDiagnostic) {
                 last_underrun_ms = last_underrun_ns as f64 / 1_000_000.0,
                 late_callbacks,
                 last_gap_ms = last_callback_gap_ns as f64 / 1_000_000.0,
+                last_late_prev_requested_frames,
+                last_late_requested_frames,
+                last_late_interval_ms = last_late_interval_ns as f64 / 1_000_000.0,
+                last_late_render_ms = last_late_render_ns as f64 / 1_000_000.0,
                 dropped_events,
                 "audio callback glitches"
             );
@@ -936,10 +944,8 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 2,
                     underrun_frames: 512,
-                    last_underrun_ns: 0,
                     late_callbacks: 9,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -955,10 +961,7 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 1,
                     underrun_frames: 256,
-                    last_underrun_ns: 0,
-                    late_callbacks: 0,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -977,10 +980,7 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 5,
                     underrun_frames: 1024,
-                    last_underrun_ns: 0,
-                    late_callbacks: 0,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -1001,12 +1001,8 @@ mod tests {
                 rate_hz: 48_000,
                 installed_span: 1,
                 delta: CallbackGlitches {
-                    underruns: 0,
-                    underrun_frames: 0,
-                    last_underrun_ns: 0,
                     late_callbacks: 10,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },

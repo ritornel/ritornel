@@ -2720,6 +2720,9 @@ impl Player {
     /// `close_output_after_ms`, or at once if the output has gone stale.
     /// See "Audio pipeline" in docs/internals/playback.md.
     fn close_if_idle(&mut self) {
+        if self.renderer.host_held() {
+            return;
+        }
         let since = match &self.phase {
             Phase::PausedLoaded(_, since) => *since,
             Phase::Unloaded(u) => match u.output {

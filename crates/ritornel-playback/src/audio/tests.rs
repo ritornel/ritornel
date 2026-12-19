@@ -3050,53 +3050,72 @@ fn host_hold_and_release_preserve_written_taken_starvation_accounting() {
 }
 
 #[test]
-fn host_hold_without_callback_and_held_clear_stay_silent_and_unwedged() {
+fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     use crate::Status;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
-    // 1) Non-resuming hold + release with no callback in between must not leak
-    //    a 20 ms fade-out when callbacks restart on the replacement route.
-    let host = super::HostAudio::new();
-    let (backend, driver) = super::LocalAudioBackend::stepped_with_host(16_000, 1, host.clone());
+    let activates = Arc::new(AtomicUsize::new(0));
+    let deactivates = Arc::new(AtomicUsize::new(0));
+    let host = super::HostAudio::new()
+        .with_activate({
+            let activates = Arc::clone(&activates);
+            move || {
+                activates.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .with_deactivate({
+            let deactivates = Arc::clone(&deactivates);
+            move || {
+                deactivates.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let (mut backend, driver) =
+        super::LocalAudioBackend::stepped_with_host(16_000, 1, host.clone());
+    // Short stale threshold so the test exercises real elapsed silence past STALE.
+    backend.opened.as_mut().unwrap().stale_after = Duration::from_millis(100);
     let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    // Refresh `asked_until` after `Pipeline::new` finishes its temp-dir/SQLite setup.
+    driver.render_into(&mut []);
     rig.play();
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
     let mut buf = [0.0_f32; 256];
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        assert!(Instant::now() < deadline, "track never reached full gain");
-        driver.render_into(&mut buf);
-        if buf.iter().any(|sample| *sample != 0.0) {
+        assert!(Instant::now() < deadline, "track never produced audio");
+        if driver.render_into(&mut buf) > 0 && buf.iter().any(|sample| *sample != 0.0) {
             break;
         }
         std::thread::yield_now();
     }
-    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-    let played_before = rig.player.state().position_ms;
 
-    // Engage and release a non-resumable hold without running any callback.
+    let wait_ns = |ns: u64| {
+        let target = super::output::now().saturating_add(ns);
+        while super::output::now() < target {
+            std::thread::yield_now();
+        }
+    };
+
+    // Hold longer than STALE with zero callbacks running: output stays open and active
+    // session is not deactivated mid-interruption.
     host.hold();
-    rig.player.host_hold(false, &rig.server).unwrap();
+    rig.player.host_hold(true, &rig.server).unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    wait_ns(150_000_000);
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Release with may_resume=true re-activates once without dropping the output and resumes.
     host.release();
     rig.player
-        .host_release(false, &rig.server, Some(&rig.library))
-        .unwrap();
-    assert_eq!(rig.player.state().status, Status::Paused);
-
-    for _ in 0..4 {
-        buf.fill(1.0);
-        assert_eq!(driver.render_into(&mut buf), 0);
-        assert!(buf.iter().all(|sample| *sample == 0.0));
-    }
-    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-    assert_eq!(rig.player.state().position_ms, played_before);
-
-    // 2) A single-callback hold coinciding with a pending Clear/Install must
-    //    not leave `outgoing` armed and wedge later messages.
-    let req = rig.request("playback.resume");
-    rig.player
-        .resume(req, &rig.server, Some(&rig.library))
+        .host_release(true, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    assert_eq!(activates.load(Ordering::SeqCst), 2);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "resumed track produced no audio");
@@ -3106,25 +3125,189 @@ fn host_hold_without_callback_and_held_clear_stay_silent_and_unwedged() {
         std::thread::yield_now();
     }
 
+    // Hold again past STALE, then release without resuming: no deactivate during the hold,
+    // no re-activation on release(false), and once STALE elapses after release it closes cleanly.
     host.hold();
-    let req = rig.request("playback.stop");
-    rig.player.stop(req, &rig.server).unwrap();
-    assert_eq!(driver.render_into(&mut buf), 0);
-    host.release();
+    rig.player.host_hold(true, &rig.server).unwrap();
+    wait_ns(150_000_000);
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
+    host.release();
+    rig.player
+        .host_release(false, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(activates.load(Ordering::SeqCst), 2);
+    wait_ns(150_000_000);
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_hold_longer_than_idle_close_keeps_output_open_until_unresumed_release() {
+    use crate::Status;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let activates = Arc::new(AtomicUsize::new(0));
+    let deactivates = Arc::new(AtomicUsize::new(0));
+    let host = super::HostAudio::new()
+        .with_activate({
+            let activates = Arc::clone(&activates);
+            move || {
+                activates.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .with_deactivate({
+            let deactivates = Arc::clone(&deactivates);
+            move || {
+                deactivates.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let backend =
+        super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host.clone());
+    // Zero idle-close delay: any paused tick while unheld closes immediately.
+    let mut rig = Pipeline::closing_after(&[5_000], Box::new(backend), 0);
     rig.play();
-    assert_eq!(rig.player.state().status, Status::Playing);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "callback wedged after held Clear"
-        );
-        if driver.render_into(&mut buf) > 0 && buf.iter().any(|sample| *sample != 0.0) {
-            break;
-        }
-        std::thread::yield_now();
+    rig.until(|state| state.position_ms > 50);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // While held, ticks past `close_output_after_ms` never close or deactivate the output.
+    host.hold();
+    rig.player.host_hold(true, &rig.server).unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    for _ in 0..3 {
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     }
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Release with may_resume=true resumes cleanly with a single re-activation.
+    host.release();
+    rig.player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    assert_eq!(activates.load(Ordering::SeqCst), 2);
+
+    // Hold again, then release without resuming: stays paused and idle-closes on the next tick.
+    host.hold();
+    rig.player.host_hold(true, &rig.server).unwrap();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    host.release();
+    rig.player
+        .host_release(false, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(activates.load(Ordering::SeqCst), 2);
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_activation_runs_once_per_active_period_and_once_after_hold() {
+    use crate::{Direction, Status};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let activates = Arc::new(AtomicUsize::new(0));
+    let deactivates = Arc::new(AtomicUsize::new(0));
+    let host = super::HostAudio::new()
+        .with_activate({
+            let activates = Arc::clone(&activates);
+            move || {
+                activates.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .with_deactivate({
+            let deactivates = Arc::clone(&deactivates);
+            move || {
+                deactivates.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let backend =
+        super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host.clone());
+    let mut rig = Pipeline::closing_after(&[5_000, 5_000, 5_000], Box::new(backend), 0);
+
+    // Play -> skip -> pause -> resume -> skip all share one active session.
+    rig.play();
+    rig.until(|state| state.position_ms > 20);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+
+    let entry = rig.player.state().current.unwrap().entry_id;
+    let req = rig.request("playback.skip");
+    rig.player
+        .skip(req, entry, Direction::Next, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+
+    let req = rig.request("playback.pause");
+    rig.player.pause(req, &rig.server).unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+
+    let req = rig.request("playback.resume");
+    rig.player
+        .resume(req, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+
+    let entry = rig.player.state().current.unwrap().entry_id;
+    let req = rig.request("playback.skip");
+    rig.player
+        .skip(req, entry, Direction::Next, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Idle close deactivates once; resuming reopens and activates once.
+    let req = rig.request("playback.pause");
+    rig.player.pause(req, &rig.server).unwrap();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    let req = rig.request("playback.resume");
+    rig.player
+        .resume(req, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(activates.load(Ordering::SeqCst), 2);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    // Interruption hold does not deactivate; release re-activates exactly once;
+    // a subsequent skip stays on that active session.
+    host.hold();
+    rig.player.host_hold(true, &rig.server).unwrap();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    host.release();
+    rig.player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(activates.load(Ordering::SeqCst), 3);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    let entry = rig.player.state().current.unwrap().entry_id;
+    let req = rig.request("playback.skip");
+    rig.player
+        .skip(
+            req,
+            entry,
+            Direction::Previous,
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap();
+    assert_eq!(activates.load(Ordering::SeqCst), 3);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
 
 #[test]

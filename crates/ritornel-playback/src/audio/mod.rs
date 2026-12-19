@@ -186,6 +186,10 @@ pub struct CallbackGlitches {
     pub last_underrun_ns: u64,
     pub late_callbacks: u64,
     pub last_callback_gap_ns: u64,
+    pub last_late_prev_requested_frames: u64,
+    pub last_late_requested_frames: u64,
+    pub last_late_interval_ns: u64,
+    pub last_late_render_ns: u64,
     pub dropped_events: u64,
 }
 
@@ -521,7 +525,7 @@ impl std::fmt::Debug for Message {
         f.write_str(match self {
             Self::Install { .. } => "Install",
             Self::Clear => "Clear",
-            Self::Play => "Play",
+            Self::Play(_) => "Play",
             Self::Pause => "Pause",
             Self::Volume(_) => "Volume",
         })
@@ -735,7 +739,8 @@ impl AudioRenderer {
     fn stalled(&self) -> bool {
         self.playing
             && !self.shared.host.is_held()
-            && self.silent_since(self.played_at) >= self.stall_after
+            && self.silent_since(self.played_at.max(self.shared.host.released_at()))
+                >= self.stall_after
     }
 
     /// How long the output has asked for no frames: since it last asked,
@@ -909,8 +914,7 @@ impl AudioRenderer {
             };
             self.said.push(event);
         }
-        let held_paused = self.shared.host.take_held_paused();
-        if (held_paused || self.shared.host.is_held()) && self.playing {
+        if self.shared.host.is_held() && self.playing {
             self.playing = false;
             self.send(Message::Pause);
             self.said.push(Event::RemotePaused);
@@ -1215,7 +1219,8 @@ impl Renderer for AudioRenderer {
         if let Some(decoding) = &mut self.decoding {
             decoding.decoder.start();
         }
-        if self.send(Message::Play) {
+        let hold_gen = self.shared.host.generation();
+        if self.send(Message::Play(hold_gen)) {
             self.plays += 1;
         }
     }
@@ -1301,7 +1306,7 @@ impl Renderer for AudioRenderer {
     }
 
     fn stale(&self) -> bool {
-        if self.running.is_none() {
+        if self.running.is_none() || self.shared.host.is_held() {
             return false;
         }
         if self.playing {
@@ -1313,7 +1318,8 @@ impl Renderer for AudioRenderer {
             taken < self.plays
                 && Duration::from_nanos(now.saturating_sub(self.played_at)) >= self.stale_after
         } else {
-            self.silent_since(self.opened_at) >= self.stale_after
+            let since = self.opened_at.max(self.shared.host.released_at());
+            self.silent_since(since) >= self.stale_after
         }
     }
 
@@ -1670,9 +1676,7 @@ impl LocalAudioBackend {
         self.let_go_if_lost();
         let opened = match self.opened.take() {
             Some(opened) => {
-                if !opened.playing
-                    && let Err(error) = self.host.activate()
-                {
+                if let Err(error) = self.host.activate() {
                     self.opened = Some(opened);
                     return Err(error);
                 }
@@ -1878,7 +1882,7 @@ impl Renderer for LocalAudioBackend {
                 }
                 opened.check_unchanged(of)
             }
-            None => self.host.activate(),
+            None => Ok(()),
         }
     }
 
