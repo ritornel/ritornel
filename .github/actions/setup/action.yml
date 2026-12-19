@@ -82,7 +82,7 @@ runs:
     - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       with:
         # Keep CI on the same mise release until we update it here.
-        version: 2026.12.10
+        version: 2026.12.13
         cache_save: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
     # Runner images preinstall a moving stable Rust toolchain alongside the
     # version `rust-toolchain.toml` pins. Swatinem/rust-cache hashes every
