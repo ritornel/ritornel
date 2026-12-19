@@ -173,81 +173,86 @@ async fn soap(
         })
         .collect();
     assert_eq!(args["InstanceID"], "0");
-    let response = {
-        let mut f = f.lock().unwrap();
-        f.calls.push((name.into(), args.clone()));
-        if f.faults.contains(name) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
-        }
-        if name == "Pause" && f.startup_pause != StartupPauseMode::Accept {
+    if name == "Pause" {
+        let ignore = {
+            let mut f = f.lock().unwrap();
             let playing = f
                 .info
                 .get("CurrentTransportState")
                 .is_some_and(|s| s == "PLAYING");
-            if !playing {
-                match f.startup_pause {
-                    StartupPauseMode::Accept => unreachable!(),
-                    StartupPauseMode::RefuseUntilPlaying => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, FAULT_701.to_owned());
-                    }
-                    StartupPauseMode::IgnoreWithoutReplyUntilPlaying => None,
-                }
+            if !playing
+                && !f.faults.contains(name)
+                && f.startup_pause == StartupPauseMode::IgnoreWithoutReplyUntilPlaying
+            {
+                f.calls.push((name.into(), args.clone()));
+                true
             } else {
-                f.set("CurrentTransportState", "PAUSED_PLAYBACK");
-                Some(String::new())
+                false
             }
-        } else if name == "GetInfoEx" && f.bad_info {
-            return (StatusCode::OK, "invalid XML".into());
-        } else {
-            let mut fields = String::new();
-            match name {
-                "SetAVTransportURI" => f.set("TrackURI", &args["CurrentURI"]),
-                "SetNextAVTransportURI" => f.next = args["NextURI"].clone(),
-                "GetInfoEx" if f.standard => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
-                }
-                "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetMediaInfo"
-                | "GetVolume" | "GetMute" => {
-                    for (k, v) in &f.info {
-                        let include = match name {
-                            "GetInfoEx" => true,
-                            "GetPositionInfo" => matches!(
-                                k.as_str(),
-                                "RelTime" | "TrackDuration" | "TrackURI" | "TrackMetaData"
-                            ),
-                            "GetTransportInfo" => k == "CurrentTransportState",
-                            "GetMediaInfo" => k == "CurrentURI",
-                            "GetVolume" => k == "CurrentVolume",
-                            _ => k == "CurrentMute",
-                        };
-                        if include {
-                            fields += &format!(
-                                "<{k}>{}</{k}>",
-                                v.replace('&', "&amp;")
-                                    .replace('<', "&lt;")
-                                    .replace('>', "&gt;")
-                            );
-                        }
-                    }
-                }
-                "GetControlDeviceInfo" => fields = STATUS.to_owned(),
-                "Seek" => assert_eq!(args["Unit"], "REL_TIME"),
-                "Play" => assert_eq!(args["Speed"], "1"),
-                "SetVolume" | "SetMute" => assert_eq!(args["Channel"], "Master"),
-                "Stop" => {
-                    if let Some(gate) = gate {
-                        gate.stopped.notify_one();
-                    }
-                }
-                "Pause" => (),
-                _ => panic!("unexpected action {name}"),
-            }
-            Some(fields)
+        };
+        if ignore {
+            return std::future::pending().await;
         }
-    };
-    let Some(fields) = response else {
-        return std::future::pending().await;
-    };
+    }
+    let mut f = f.lock().unwrap();
+    f.calls.push((name.into(), args.clone()));
+    if f.faults.contains(name) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+    }
+    if name == "Pause" && f.startup_pause != StartupPauseMode::Accept {
+        let playing = f
+            .info
+            .get("CurrentTransportState")
+            .is_some_and(|s| s == "PLAYING");
+        if !playing {
+            return (StatusCode::INTERNAL_SERVER_ERROR, FAULT_701.to_owned());
+        }
+        f.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    }
+    if name == "GetInfoEx" && f.bad_info {
+        return (StatusCode::OK, "invalid XML".into());
+    }
+    let mut fields = String::new();
+    match name {
+        "SetAVTransportURI" => f.set("TrackURI", &args["CurrentURI"]),
+        "SetNextAVTransportURI" => f.next = args["NextURI"].clone(),
+        "GetInfoEx" if f.standard => return (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+        "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetMediaInfo" | "GetVolume"
+        | "GetMute" => {
+            for (k, v) in &f.info {
+                let include = match name {
+                    "GetInfoEx" => true,
+                    "GetPositionInfo" => matches!(
+                        k.as_str(),
+                        "RelTime" | "TrackDuration" | "TrackURI" | "TrackMetaData"
+                    ),
+                    "GetTransportInfo" => k == "CurrentTransportState",
+                    "GetMediaInfo" => k == "CurrentURI",
+                    "GetVolume" => k == "CurrentVolume",
+                    _ => k == "CurrentMute",
+                };
+                if include {
+                    fields += &format!(
+                        "<{k}>{}</{k}>",
+                        v.replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                    );
+                }
+            }
+        }
+        "GetControlDeviceInfo" => fields = STATUS.to_owned(),
+        "Seek" => assert_eq!(args["Unit"], "REL_TIME"),
+        "Play" => assert_eq!(args["Speed"], "1"),
+        "SetVolume" | "SetMute" => assert_eq!(args["Channel"], "Master"),
+        "Stop" => {
+            if let Some(gate) = gate {
+                gate.stopped.notify_one();
+            }
+        }
+        "Pause" => (),
+        _ => panic!("unexpected action {name}"),
+    }
     (
         StatusCode::OK,
         format!(

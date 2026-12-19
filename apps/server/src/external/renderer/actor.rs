@@ -260,16 +260,17 @@ impl Actor {
                     tracing::debug!(%error, "renderer declined the initial seek");
                 }
             }
-            (Some(ObserveAction::RetryPause), Some(device)) => {
-                let result = device.pause().await;
-                let mut s = lock(&self.shared);
-                if s.epoch == epoch && s.serial == self.serial {
-                    s.finish_pause_retry(result.is_ok(), now());
+            (Some(ObserveAction::RetryPause), Some(device)) => match device.pause().await {
+                Ok(()) => {
+                    let mut s = lock(&self.shared);
+                    if s.serial == self.serial {
+                        s.pause_retry_accepted(now());
+                    }
                 }
-                if let Err(error) = result {
+                Err(error) => {
                     tracing::debug!(%error, "renderer declined retried startup pause");
                 }
-            }
+            },
             _ => {}
         }
         if let Some(action) = next {
