@@ -1160,7 +1160,7 @@ impl Shell {
 
     fn save_library_visit(&mut self, cx: &mut gpui::App) {
         if let Page::Library { visit, detour } = self.pages.current_mut() {
-            *visit = self.wall.update(cx, |wall, _| wall.leave());
+            *visit = self.wall.update(cx, |wall, cx| wall.leave(cx));
             if !*detour {
                 self.collections.insert(visit.kind, visit.clone());
                 if self.library.same_view(visit) {
@@ -1261,16 +1261,19 @@ impl Shell {
         }
     }
 
-    /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
-    pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        let open = match (tab, self.pages.current()) {
+    fn is_on_tab(&self, tab: Tab) -> bool {
+        match (tab, self.pages.current()) {
             (Tab::Library, Page::Library { detour: false, .. })
             | (Tab::History, Page::History(_))
             | (Tab::Devices, Page::Devices(_)) => true,
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
-        };
-        if open {
+        }
+    }
+
+    /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
+    pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.is_on_tab(tab) {
             return;
         }
         let page = match tab {
@@ -2645,8 +2648,13 @@ impl Render for Shell {
         let shell = cx.entity().downgrade();
         let on_tab: frame::OnTab = std::rc::Rc::new(move |tab, window, cx| {
             let _ = shell.update(cx, |shell, cx| {
-                if shell.in_text_field(window, cx) {
-                    window.focus(&shell.focus, cx);
+                if !shell.is_on_tab(tab) {
+                    shell
+                        .wall
+                        .update(cx, |wall, cx| wall.close_filter_search(window, cx));
+                    if shell.in_text_field(window, cx) {
+                        window.focus(&shell.focus, cx);
+                    }
                 }
                 shell.go(tab, cx);
             });
@@ -4898,6 +4906,43 @@ mod scrub_isolation_tests {
         assert!(
             cx.debug_bounds("index-panel").is_none(),
             "letter index panel must not remain drawn after tab switch"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_tabs_while_composing_in_filter_search_discards_ime(cx: &mut gpui::TestAppContext) {
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        shell.update(cx, |s, cx| {
+            s.go(Tab::Library, cx);
+            s.leaving = None;
+        });
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        wall.update_in(cx, |w, window, cx| {
+            w.compose_filter_search_for_test("やまだ", window, cx);
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| wall.read(cx).filter_typing(window, cx)),
+            "filter search field must hold focus while composing"
+        );
+        let _ = crate::platform::take_discard_marked_text_count();
+
+        let playlists_tab = cx
+            .debug_bounds("tab-Playlists")
+            .unwrap_or_else(|| unreachable!("Playlists tab rendered"));
+        cx.simulate_click(playlists_tab.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            crate::platform::take_discard_marked_text_count() >= 1,
+            "clicking another tab while composing in filter search must discard the OS IME session"
+        );
+        assert!(
+            shell.read_with(cx, |s, _| matches!(
+                s.pages.current(),
+                Page::NotBuilt(Tab::Playlists)
+            )),
+            "tab click switched to Playlists"
         );
     }
 }

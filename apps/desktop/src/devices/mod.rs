@@ -319,6 +319,7 @@ impl DevicesPage {
 
     fn stop_typing(&mut self, cx: &mut Context<Self>) {
         if self.typing.take().is_some() {
+            self.field.update(cx, |field, cx| field.clear_quiet(cx));
             self.refocus = true;
             self.found = rules::Found::default();
             cx.notify();

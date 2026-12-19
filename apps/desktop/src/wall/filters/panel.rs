@@ -192,12 +192,21 @@ impl Wall {
         if self.is_stale() {
             return;
         }
-        self.filter_search = None;
+        self.drop_filter_search(cx);
         self.panel.artist_request = None;
         self.panel.mode_at = Some(Instant::now());
         self.count_options(cx);
         cx.emit(Choice::Focus);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_filter_search_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_group(Group::Listening, true, window, cx);
     }
 
     fn reveal_group(
@@ -385,10 +394,7 @@ impl Wall {
                                     return;
                                 }
                                 // An edited chip takes precedence over the previous search.
-                                if let Some((field, sub)) = wall.filter_search.take() {
-                                    drop(sub);
-                                    field.update(cx, |f, cx| f.clear(window, cx));
-                                }
+                                wall.close_filter_search(window, cx);
                                 wall.reveal_group(Group::of(rule), false, window, cx);
                                 if let Artist(id) = rule
                                     && let Some(name) = wall.panel.names.get(&id)
@@ -693,10 +699,7 @@ impl Wall {
             .child(icon("back", 13., theme::dim()))
             .child("Back")
             .on_click(cx.listener(|wall, _, window, cx| {
-                if let Some((field, sub)) = wall.filter_search.take() {
-                    drop(sub);
-                    field.update(cx, |f, cx| f.clear(window, cx));
-                }
+                wall.close_filter_search(window, cx);
                 wall.quick(cx);
             }));
         let search_body = if live {

@@ -140,7 +140,7 @@ pub(crate) struct Field {
     last_bounds: Option<Bounds<Pixels>>,
     last_style: Option<(gpui::Font, Pixels)>,
     selecting: bool,
-    blur: Option<(gpui::WindowId, gpui::Subscription)>,
+    blur: Option<(gpui::AnyWindowHandle, gpui::Subscription)>,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -182,6 +182,7 @@ impl Field {
         window.focus(&self.focus, cx);
         self.selected = 0..self.content.len();
         self.reversed = false;
+        self.finished_on_blur = None;
         cx.notify();
     }
 
@@ -193,7 +194,7 @@ impl Field {
         self.selected = end..end;
         self.reversed = false;
         if self.marked.take().is_some() {
-            self.pending_discard = true;
+            self.discard_on_window(cx);
         }
         self.finished_on_blur = None;
         cx.notify();
@@ -228,13 +229,13 @@ impl Field {
     }
 
     /// Clears the field without emitting a change event or needing a window handle
-    /// (used when an external host dismisses Search).
+    /// (used when an external host dismisses Search or a view drops the field).
     pub(crate) fn clear_quiet(&mut self, cx: &mut Context<Self>) {
         if self.content.is_empty() && self.marked.is_none() {
             return;
         }
         if self.marked.take().is_some() {
-            self.pending_discard = true;
+            self.discard_on_window(cx);
         }
         self.content = SharedString::default();
         self.committed = SharedString::default();
@@ -242,6 +243,30 @@ impl Field {
         self.reversed = false;
         self.finished_on_blur = None;
         cx.notify();
+    }
+
+    /// Discards the OS IME session through the window that last rendered this
+    /// field when no `&Window` is at hand (or queues a deferred update if that
+    /// window is currently borrowed).
+    fn discard_on_window(&mut self, cx: &mut Context<Self>) {
+        let Some((handle, _)) = &self.blur else {
+            self.pending_discard = true;
+            return;
+        };
+        let handle = *handle;
+        if handle
+            .update(cx, |_, window, _| {
+                crate::platform::discard_marked_text(window);
+            })
+            .is_err()
+        {
+            cx.spawn(async move |_, cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    crate::platform::discard_marked_text(window);
+                });
+            })
+            .detach();
+        }
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -270,11 +295,8 @@ impl Field {
 
     /// Shapes the current text on demand when `bounds_for_range` runs after an
     /// IME update before the next frame has painted.
-    fn shape_current_line(&self, window: &Window) -> ShapedLine {
-        let (font, size_px) = self.last_style.clone().unwrap_or_else(|| {
-            let style = window.text_style();
-            (style.font(), style.font_size.to_pixels(window.rem_size()))
-        });
+    fn shape_current_line(&self, window: &Window) -> Option<ShapedLine> {
+        let (font, size_px) = self.last_style.clone()?;
         let run = TextRun {
             len: self.content.len(),
             font,
@@ -283,9 +305,26 @@ impl Field {
             underline: None,
             strikethrough: None,
         };
-        window
-            .text_system()
-            .shape_line(self.content.clone(), size_px, &[run], None)
+        Some(
+            window
+                .text_system()
+                .shape_line(self.content.clone(), size_px, &[run], None),
+        )
+    }
+
+    fn with_current_line<R>(
+        &self,
+        window: &Window,
+        read: impl FnOnce(&ShapedLine) -> R,
+    ) -> Option<R> {
+        if let Some(line) = self.current_line() {
+            return Some(read(line));
+        }
+        if self.content.is_empty() {
+            return None;
+        }
+        let line = self.shape_current_line(window)?;
+        Some(read(&line))
     }
 
     fn bounds_with_line(
@@ -306,11 +345,12 @@ impl Field {
     }
 
     /// Drops our local marked/blur state before an application-driven edit
-    /// (`backspace`, `delete`, `paste`, `cut`) so the OS input context stays
-    /// in sync and deliberate edits are never deduplicated as stale commits.
+    /// (`backspace`, `delete`, `paste`, `cut`) so the edit acts on `selected`,
+    /// the OS input context stays in sync, and deliberate edits are never
+    /// deduplicated as stale commits.
     fn prepare_local_edit(&mut self, window: &Window) {
         self.finished_on_blur = None;
-        if self.marked.is_some() {
+        if self.marked.take().is_some() {
             crate::platform::discard_marked_text(window);
         }
     }
@@ -473,6 +513,7 @@ impl Field {
         } else if event.click_count >= 2 {
             // A double click selects all of it, as the field is short.
             self.selected = 0..self.content.len();
+            self.finished_on_blur = None;
             cx.notify();
         } else {
             self.move_to(at, window, cx);
@@ -533,6 +574,9 @@ impl Field {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.selected != (offset..offset) {
+            self.finished_on_blur = None;
+        }
         self.selected = offset..offset;
         self.reversed = false;
         window.notify_text_selection_changed(&self.focus);
@@ -565,6 +609,7 @@ impl Field {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.finished_on_blur = None;
         if self.reversed {
             self.selected.start = offset;
         } else {
@@ -774,17 +819,14 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        if let Some(line) = self.current_line() {
-            return Some(Self::bounds_with_line(line, range, bounds));
+        if let Some(rect) =
+            self.with_current_line(window, |line| Self::bounds_with_line(line, range, bounds))
+        {
+            return Some(rect);
         }
-        if self.content.is_empty() {
-            return Some(Bounds::new(
-                bounds.origin,
-                size(px(1.5), bounds.size.height),
-            ));
-        }
-        let line = self.shape_current_line(window);
-        Some(Self::bounds_with_line(&line, range, bounds))
+        self.content
+            .is_empty()
+            .then(|| Bounds::new(bounds.origin, size(px(1.5), bounds.size.height)))
     }
 
     fn selection_bounds_for_range(
@@ -795,14 +837,8 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        if let Some(line) = self.current_line() {
-            return selection_rects(line, range, bounds);
-        }
-        if self.content.is_empty() {
-            return Vec::new();
-        }
-        let line = self.shape_current_line(window);
-        selection_rects(&line, range, bounds)
+        self.with_current_line(window, |line| selection_rects(line, range, bounds))
+            .unwrap_or_default()
     }
 
     fn character_index_for_point(
@@ -1057,10 +1093,14 @@ impl gpui::Element for Text {
 
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let window_id = window.window_handle().window_id();
-        if self.blur.as_ref().is_none_or(|(id, _)| *id != window_id) {
+        let handle = window.window_handle();
+        if self
+            .blur
+            .as_ref()
+            .is_none_or(|(saved, _)| saved.window_id() != handle.window_id())
+        {
             self.blur = Some((
-                window_id,
+                handle,
                 cx.on_blur(&self.focus, window, Self::finish_composition),
             ));
         }
@@ -1444,9 +1484,11 @@ mod tests {
             assert_eq!(field.committed_text().as_ref(), "");
         });
 
-        // Clicking away blurs the field and commits the preedit locally.
+        // Clicking away blurs the field, commits locally, and discards the OS IME session.
+        let _ = crate::platform::take_discard_marked_text_count();
         cx.update(|window, cx| window.focus(&other, cx));
         assert!(cx.refresh().is_ok());
+        assert_eq!(crate::platform::take_discard_marked_text_count(), 1);
         assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "山田");
         assert_eq!(
             field.read_with(cx, |f, _| f.committed_text().clone()),
@@ -1472,6 +1514,58 @@ mod tests {
             field.replace_text_in_range(None, "朝", window, cx);
         });
         assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "山田朝朝");
+
+        // Moving the caret or selecting all after blur clears `finished_on_blur`
+        // so real typing identical to the blurred preedit is never swallowed.
+        field.update_in(cx, |field, window, cx| {
+            field.clear(window, cx);
+            field.replace_text_in_range(None, "x", window, cx);
+            field.replace_and_mark_text_in_range(None, "a", None, window, cx);
+        });
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.home(&Home, window, cx);
+            field.replace_text_in_range(None, "a", window, cx);
+        });
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "axa");
+
+        field.update_in(cx, |field, window, cx| {
+            field.clear(window, cx);
+            field.replace_text_in_range(None, "x", window, cx);
+            field.replace_and_mark_text_in_range(None, "a", None, window, cx);
+        });
+        cx.update(|window, cx| window.focus(&other, cx));
+        assert!(cx.refresh().is_ok());
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.select_all(&SelectAll, window, cx);
+            field.replace_text_in_range(None, "a", window, cx);
+        });
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "a");
+    }
+
+    #[gpui::test]
+    fn local_edit_while_marked_replaces_selection_and_discards_ime(cx: &mut gpui::TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| Field::new("Search", cx));
+        assert!(cx.refresh().is_ok());
+
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus, cx);
+            field.replace_text_in_range(None, "x", window, cx);
+            field.replace_and_mark_text_in_range(None, "a", None, window, cx);
+            field.select_all(&SelectAll, window, cx);
+            let _ = crate::platform::take_discard_marked_text_count();
+            field.cut(&Cut, window, cx);
+        });
+        assert_eq!(crate::platform::take_discard_marked_text_count(), 1);
+        assert_eq!(field.read_with(cx, |f, _| f.text().clone()), "");
+        assert_eq!(field.read_with(cx, |f, _| f.marked.clone()), None);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("xa".into())
+        );
     }
 
     #[gpui::test]

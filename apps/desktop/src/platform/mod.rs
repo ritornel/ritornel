@@ -43,11 +43,30 @@ use fallback as system;
 
 pub(crate) use system::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, HAS_DOCK, KEYS, MONO_FONT, SERVER_APART,
-    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, discard_marked_text,
-    fit_window, footprint, forget_main_window, give_back, hold_appearance, install_dock_menu,
-    key_text, locale, main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start,
-    start_server, started_here, stop_server, swiped,
+    SHOW_FOLDER, THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, fit_window, footprint,
+    forget_main_window, give_back, hold_appearance, install_dock_menu, key_text, locale,
+    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
+    started_here, stop_server, swiped,
 };
+
+#[cfg(not(test))]
+pub(crate) use system::discard_marked_text;
+
+#[cfg(test)]
+thread_local! {
+    static DISCARD_MARKED_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn discard_marked_text(window: &gpui::Window) {
+    DISCARD_MARKED_COUNT.with(|count| count.set(count.get() + 1));
+    system::discard_marked_text(window);
+}
+
+#[cfg(test)]
+pub(crate) fn take_discard_marked_text_count() -> usize {
+    DISCARD_MARKED_COUNT.with(|count| count.replace(0))
+}
 
 /// Asks for a folder with the system's picker, refusing paths that are not
 /// valid UTF-8 instead of turning invalid bytes into replacement characters.
