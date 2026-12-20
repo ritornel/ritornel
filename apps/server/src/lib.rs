@@ -84,7 +84,7 @@ pub use devices::SystemMtp;
 pub use devices::{DevicesRun, MtpHost, SystemVolumes, VolumeHost};
 #[cfg(all(feature = "portable-sync", any(test, feature = "test-hooks")))]
 pub use devices::{RunHook, RunPoint};
-pub use dispatch::NoCover;
+pub use dispatch::{LocalMediaKey, NoCover};
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;
 pub use lastfm::LastfmRun;
@@ -92,8 +92,8 @@ pub use playback::PlaybackRun;
 /// How the program reads an environment variable. It is passed in, so that a
 /// test can say what the environment holds without changing its own.
 pub use ritornel_contract::local::Env;
-/// The outputs a player can render through.
-pub use ritornel_playback::Output;
+/// The outputs a player can render through, and the host-side audio gate.
+pub use ritornel_playback::{HostAudio, Output};
 pub use server::Server;
 pub use watch::WatchRun;
 

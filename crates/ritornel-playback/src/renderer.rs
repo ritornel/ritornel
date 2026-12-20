@@ -854,11 +854,34 @@ pub trait Renderer: Debug + Send {
         false
     }
 
-    /// Whether the output's stream is stale, as one is that a sound server
-    /// restarted under: not told to play, it has stopped asking for frames,
-    /// or told to play, it has not asked once since. Playing on through it
-    /// would be heard as a stall, so the player closes it and opens it
-    /// afresh.
+    /// Like [`close`](Self::close), when the player is about to reopen the
+    /// output immediately under a playing track and wants to keep any active
+    /// host session alive across the rebuild.
+    fn close_for_reopen(&mut self) -> bool {
+        self.close()
+    }
+
+    /// Whether a host-side audio gate currently holds this renderer's output.
+    fn host_held(&self) -> bool {
+        false
+    }
+
+    /// Whether a host-side hold may have suspended callbacks on this output
+    /// (held now, or paused after a release before an unheld callback runs).
+    fn host_suspended(&self) -> bool {
+        self.host_held()
+    }
+
+    /// Notifies the renderer after a host-side audio hold has been released or
+    /// after an attempted rebuild leaves no output open, so any owed host
+    /// deactivation can run once.
+    fn host_released(&mut self) {}
+
+    /// Whether the output's stream is stale and should be rebuilt: not told to
+    /// play, it has stopped asking for frames; told to play, it has not asked
+    /// once since; or on a host-managed output, the OS invalidated the stream
+    /// (for example on a route reconfiguration). Always false once the output
+    /// has a confirmed loss so loss reporting outranks quiet recovery.
     fn stale(&self) -> bool {
         false
     }

@@ -749,6 +749,9 @@ pub struct Player {
     /// Whether the device was played on at the device, and what was taken
     /// from the player for a move has not been forgotten since.
     went_on: bool,
+    /// Whether a host-side audio hold paused playback and may resume it when
+    /// released, unless a controller command or non-resumable hold cleared it.
+    host_resume: bool,
     listener: Option<Id>,
     queue_revision: i64,
     revision: u64,
@@ -895,6 +898,7 @@ impl Player {
             resume_listen: session.resume_listen,
             taken_at: None,
             went_on: false,
+            host_resume: false,
             listener,
             queue_revision: session.queue_revision,
             revision: u64::try_from(session.state_revision).unwrap_or(0),
@@ -1375,9 +1379,13 @@ impl Player {
                 self.recorder.paused();
                 let mono = self.setup.timekeeper.mono_ms();
                 self.phase.pause_playing(mono);
+                if self.renderer.host_held() {
+                    self.host_resume = true;
+                }
                 self.changed();
             }
             Event::RemoteResumed if matches!(self.phase, Phase::PausedLoaded(..)) => {
+                self.host_resume = false;
                 self.begin_run();
                 let unsaid = self.phase.resume_loaded();
                 self.taken_at = None;
@@ -1413,6 +1421,7 @@ impl Player {
             {
                 if let Some(a) = self.phase.active_mut() {
                     a.loaded = *loaded;
+                    a.reopened_stale = false;
                 }
                 self.display = display;
                 self.current = Some(index);
@@ -1566,6 +1575,7 @@ impl Player {
         only_span: Option<u64>,
         reason: EndReason,
     ) -> LeftRunOut {
+        self.host_resume = false;
         let before = self.recorder.last_closed();
         match only_span {
             Some(span) => self.recorder.note_span(span, reason),
@@ -1789,6 +1799,7 @@ impl Player {
                     return self.lose_output(server, &failure);
                 }
                 Opened::Failed(failure) if failure.is_output() => {
+                    let _ = self.renderer.close();
                     self.output_failed(&failure);
                     // Where it waits, should it go down before it plays.
                     return save_player_place(server, self.setup.player_id, self.place());
@@ -2133,8 +2144,72 @@ impl Player {
             return Ok(done);
         }
         self.sync(server);
+        self.host_resume = false;
         self.pause_output(server, None)?;
         self.receipt(server, request)
+    }
+
+    /// Applies a host-side audio hold (interruption or route loss): pauses any
+    /// active or buffering playback, recording resume intent only when
+    /// `resumable` is true and clearing any earlier resume intent otherwise.
+    pub fn host_hold(
+        &mut self,
+        resumable: bool,
+        server: &ServerStore,
+    ) -> Result<Vec<PlayerEvent>, Error> {
+        self.sync(server);
+        let wanted_sound = self.status().wants_sound();
+        if wanted_sound {
+            self.pause_output(server, None)?;
+        }
+        if resumable {
+            if wanted_sound {
+                self.host_resume = true;
+            }
+        } else {
+            self.host_resume = false;
+        }
+        Ok(self.take_events())
+    }
+
+    /// Releases a host-side audio hold, resuming playback if `may_resume` is
+    /// true and the hold paused playback with no intervening controller command.
+    pub fn host_release(
+        &mut self,
+        may_resume: bool,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+    ) -> Result<Vec<PlayerEvent>, Error> {
+        self.sync(server);
+        let resume = std::mem::take(&mut self.host_resume) && may_resume;
+        let result = if resume {
+            self.resume_playback(server, library)
+        } else {
+            Ok(())
+        };
+        self.renderer.host_released();
+        result?;
+        Ok(self.take_events())
+    }
+
+    /// Handles a host audio-services reset: clears resume intent, closes any
+    /// open or held listen as `OutputLost`, tears down the dead audio output,
+    /// and leaves the player paused for the next explicit Play.
+    pub fn host_reset(&mut self, server: &ServerStore) -> Result<Vec<PlayerEvent>, Error> {
+        self.sync(server);
+        self.host_resume = false;
+        let had_audio = self.phase.loaded().is_some()
+            || self.recorder.held().is_some()
+            || self.status().wants_sound();
+        if had_audio {
+            let failure =
+                RenderError::output(OutputProblemReason::Lost, None, "audio services were reset");
+            self.lose_output(server, &failure)?;
+            self.changed();
+        } else {
+            let _ = self.close_output();
+        }
+        Ok(self.take_events())
     }
 
     fn pause_output(&mut self, server: &ServerStore, expected: Option<Id>) -> Result<(), Error> {
@@ -2181,9 +2256,19 @@ impl Player {
             return Ok(done);
         }
         self.sync(server);
+        self.host_resume = false;
+        self.resume_playback(server, library)?;
+        self.receipt(server, request)
+    }
+
+    fn resume_playback(
+        &mut self,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+    ) -> Result<(), Error> {
         self.taken_at = None;
         if self.status().wants_sound() || self.current.is_none() {
-            return self.receipt(server, request);
+            return Ok(());
         }
         self.begin_run();
         // A stale paused output would stall: close it so it reopens below.
@@ -2198,7 +2283,7 @@ impl Player {
                         self.fail_track(server, library, &failure, true)?;
                     }
                     self.changed();
-                    return self.receipt(server, request);
+                    return Ok(());
                 }
                 self.renderer.play();
                 let began_unsaid = self.phase.resume_loaded();
@@ -2228,7 +2313,7 @@ impl Player {
             }
             Phase::Playing(_) => {}
         }
-        self.receipt(server, request)
+        Ok(())
     }
 
     /// Stops: the listen ends as `stopped`, and play starts the entry again
@@ -2238,6 +2323,7 @@ impl Player {
             return Ok(done);
         }
         self.sync(server);
+        self.host_resume = false;
         if self.status() != Status::Stopped {
             self.leave(server, EndReason::Stopped);
             self.stop_phase(0);
@@ -2294,6 +2380,7 @@ impl Player {
             .entry()
             .is_some_and(|current| current.entry_id == entry)
         {
+            self.host_resume = false;
             self.begin_run();
             self.seek_to(position_ms, EndReason::Jump, server, library)?;
             self.changed();
@@ -2313,9 +2400,11 @@ impl Player {
     ) -> Result<(), Error> {
         self.taken_at = None;
         self.seeks += 1;
-        // A stale output, paused, would never take the seek: close it so the
-        // held arm below moves its place.
-        if matches!(self.phase, Phase::PausedLoaded(..)) && self.renderer.stale() {
+        // A stale or host-suspended output, paused, would never take the seek:
+        // close it so the held arm below moves its place.
+        if matches!(self.phase, Phase::PausedLoaded(..))
+            && (self.renderer.stale() || self.renderer.host_suspended())
+        {
             self.close_output();
         }
         let Some(loaded) = self.phase.loaded().cloned() else {
@@ -2451,6 +2540,7 @@ impl Player {
         let command = request.command;
         let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
+            self.host_resume = false;
             let library = library.ok_or(no_library())?;
             let before = match self.repeat {
                 Repeat::All => self.queue.before(index).or_else(|| self.queue.last()),
@@ -2638,6 +2728,9 @@ impl Player {
     /// `close_output_after_ms`, or at once if the output has gone stale.
     /// See "Audio pipeline" in docs/internals/playback.md.
     fn close_if_idle(&mut self) {
+        if self.renderer.host_held() {
+            return;
+        }
         let since = match &self.phase {
             Phase::PausedLoaded(_, since) => *since,
             Phase::Unloaded(u) => match u.output {
@@ -2655,7 +2748,16 @@ impl Player {
     /// let go with it, but its listen stays open, and play loads it again
     /// where it was: nothing the state says changes.
     fn close_output(&mut self) -> bool {
-        if !self.renderer.close() {
+        self.close_output_with(false)
+    }
+
+    fn close_output_with(&mut self, keep_session: bool) -> bool {
+        let closed = if keep_session {
+            self.renderer.close_for_reopen()
+        } else {
+            self.renderer.close()
+        };
+        if !closed {
             self.take_in();
             return false;
         }
@@ -2669,11 +2771,14 @@ impl Player {
         true
     }
 
-    /// An output told to play that has not asked for a frame since, its
-    /// stream gone stale, is closed and opened afresh under the track, once
-    /// a play: a second that does no better stalls, and the player waits on
-    /// it as on any output lost. See "Audio pipeline" in
-    /// docs/internals/playback.md.
+    /// A playing output whose stream has gone stale (stopped asking for frames
+    /// or, on a host-managed output, reported `StreamInvalidated`) is closed
+    /// and opened afresh under the track while keeping an active host session
+    /// intact, once per track (reset on a gapless join or a new play). While
+    /// the host gate is held, reopening waits until release. A second stale
+    /// stream in the same track is not replaced again: if its callbacks stop,
+    /// it falls to the stall rule and the player waits on it as output lost.
+    /// See "Audio pipeline" in docs/internals/playback.md.
     fn reopen_if_stale(
         &mut self,
         server: &ServerStore,
@@ -2682,17 +2787,24 @@ impl Player {
         let Phase::Playing(a) = &mut self.phase else {
             return Ok(());
         };
-        if a.reopened_stale || !self.renderer.stale() {
+        // `sync()` above already pauses a hold observed during `drain()`;
+        // checking `host_held()` here guards a concurrent `host.hold()`
+        // landing between `sync()` and this reopen.
+        if a.reopened_stale || self.renderer.host_held() || !self.renderer.stale() {
             return Ok(());
         }
-        // Before it opens again: should it move on, the next track resets it.
+        // Before it opens again: a gapless join or a new play resets it.
         let began_unsaid = a.began_unsaid;
         a.reopened_stale = true;
         let output = self.output_info();
-        if !self.close_output() {
+        if !self.close_output_with(true) {
             return Ok(());
         }
-        let reopened = self.reopen_held(Reopen::Stale { began_unsaid }, server, library)?;
+        let result = self.reopen_held(Reopen::Stale { began_unsaid }, server, library);
+        // If reopening leaves no output open (for example when cancelled before
+        // activation), pay the deactivation we deferred above when unheld.
+        self.renderer.host_released();
+        let reopened = result?;
         if !reopened || self.output_info() != output {
             self.changed();
         }
@@ -2758,6 +2870,19 @@ impl Player {
                 };
                 self.start_entry(reason, None, server, library, false)
                     .inspect_err(|_| self.phase.pause_playing(self.mono()))?;
+                return Ok(false);
+            }
+            Err(failure)
+                if matches!(how, Reopen::Stale { .. })
+                    && self.renderer.host_held()
+                    && (failure.is_cancelled() || failure.is_output()) =>
+            {
+                // Held: closes any installed replacement while deferring deactivation to release.
+                let _ = self.renderer.close();
+                self.phase = Phase::PausedHeld(copy, from_ms, next_fetch);
+                self.recorder.paused();
+                self.host_resume = true;
+                self.save(server);
                 return Ok(false);
             }
             Err(failure) => {
@@ -2851,6 +2976,7 @@ impl Player {
     /// so none is marked and the player does not move on. It waits, paused where it
     /// is, and says why until a track opens on the output again.
     fn output_failed(&mut self, failure: &RenderError) {
+        self.host_resume = false;
         let pos = self.position();
         let since_ms = self
             .phase
@@ -2885,6 +3011,7 @@ impl Player {
     /// after a restart does.
     fn lose_output(&mut self, server: &ServerStore, failure: &RenderError) -> Result<(), Error> {
         self.leave(server, EndReason::OutputLost);
+        let _ = self.renderer.close();
         self.output_failed(failure);
         save_player_place(server, self.setup.player_id, self.place())
     }

@@ -473,6 +473,7 @@ impl Player {
         }
         self.queue_changed();
         if plays {
+            self.host_resume = false;
             self.user_pick();
             self.start(StartReason::UserPick, server, library)?;
         }

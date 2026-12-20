@@ -22,9 +22,9 @@ use ritornel_engine::{
 use ritornel_playback::OutputOpener;
 use ritornel_playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, Delivered,
-    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, PendingAudioGlitches,
-    Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve, clock_boot,
-    close_crashed_listens, deliver_listens_with, forget_superseded_resumes,
+    DeliveryOutcome, Destination, HostAudio, LocalAudioBackend, MAX_BACKOFF_MS, Output,
+    PendingAudioGlitches, Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve,
+    clock_boot, close_crashed_listens, deliver_listens_with, forget_superseded_resumes,
     forget_unresumable_resumes,
 };
 use tracing::{debug, error, info, warn};
@@ -41,6 +41,9 @@ pub struct PlaybackRun {
     pub output: Option<Output>,
     /// How the player's `0..=1` volume maps to linear output amplitude.
     pub volume_curve: VolumeCurve,
+    /// Optional host-side audio gate (e.g. an iOS `AVAudioSession` bridge)
+    /// controlling output silence, session activation/deactivation, and resets.
+    pub host_audio: Option<HostAudio>,
     /// Custom audio output opener hook (for deterministic stalled-open tests).
     #[cfg(any(test, feature = "test-hooks"))]
     pub opener: Option<OutputOpener>,
@@ -300,12 +303,15 @@ pub(crate) fn restore(
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
     let diag_clock = Arc::clone(clock);
-    let renderer = LocalAudioBackend::new(output)
+    let mut renderer = LocalAudioBackend::new(output)
         .with_volume_curve(run.volume_curve)
         .with_diagnostics(move |report| {
             telemetry.record(&report, diag_clock.now_ms());
             log_audio(report);
         });
+    if let Some(host) = run.host_audio.clone() {
+        renderer = renderer.with_host_audio(host);
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     let renderer = renderer.with_opener(run.opener.clone());
     match SystemTimekeeper.boot() {
@@ -364,6 +370,10 @@ fn log_audio(report: AudioDiagnostic) {
                     last_underrun_ns,
                     late_callbacks,
                     last_callback_gap_ns,
+                    last_late_prev_requested_frames,
+                    last_late_requested_frames,
+                    last_late_interval_ns,
+                    last_late_render_ns,
                     dropped_events,
                 },
         } => {
@@ -379,6 +389,10 @@ fn log_audio(report: AudioDiagnostic) {
                 last_underrun_ms = last_underrun_ns as f64 / 1_000_000.0,
                 late_callbacks,
                 last_gap_ms = last_callback_gap_ns as f64 / 1_000_000.0,
+                last_late_prev_requested_frames,
+                last_late_requested_frames,
+                last_late_interval_ms = last_late_interval_ns as f64 / 1_000_000.0,
+                last_late_render_ms = last_late_render_ns as f64 / 1_000_000.0,
                 dropped_events,
                 "audio callback glitches"
             );
@@ -930,10 +944,8 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 2,
                     underrun_frames: 512,
-                    last_underrun_ns: 0,
                     late_callbacks: 9,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -949,10 +961,7 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 1,
                     underrun_frames: 256,
-                    last_underrun_ns: 0,
-                    late_callbacks: 0,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -971,10 +980,7 @@ mod tests {
                 delta: CallbackGlitches {
                     underruns: 5,
                     underrun_frames: 1024,
-                    last_underrun_ns: 0,
-                    late_callbacks: 0,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },
@@ -995,12 +1001,8 @@ mod tests {
                 rate_hz: 48_000,
                 installed_span: 1,
                 delta: CallbackGlitches {
-                    underruns: 0,
-                    underrun_frames: 0,
-                    last_underrun_ns: 0,
                     late_callbacks: 10,
-                    last_callback_gap_ns: 0,
-                    dropped_events: 0,
+                    ..CallbackGlitches::default()
                 },
                 total: CallbackGlitches::default(),
             },

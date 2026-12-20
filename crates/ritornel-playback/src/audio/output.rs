@@ -15,10 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use ritornel_contract::OutputProblemReason;
 use rtrb::{Consumer, Producer};
 
 use crate::arriving::Starving;
-use crate::renderer::{End, Event, Played};
+use crate::renderer::{End, Event, Played, RenderError};
 
 /// How long a fade in or out lasts.
 const RAMP_MS: u32 = 20;
@@ -145,8 +146,10 @@ pub(crate) enum Message {
     },
     /// Play nothing.
     Clear,
-    /// Hand frames to the output, fading in.
-    Play,
+    /// Hand frames to the output, fading in. Carries the host hold generation
+    /// observed when Play was issued so a held callback from an earlier hold
+    /// cannot swallow a Play issued after release.
+    Play(u64),
     /// Fade out, then hand nothing more until `Play`.
     Pause,
     /// The player's volume as linear amplitude gain, 0 to 1, ramped to.
@@ -164,9 +167,238 @@ pub(crate) fn now() -> u64 {
     u64::try_from(origin.elapsed().as_nanos()).unwrap_or(NOT_YET - 1)
 }
 
+/// Host-side audio session gate and lifecycle hooks passed from an embedded
+/// host (such as iOS) through the playback run to the audio output.
+///
+/// While held, the output callback writes silence without consuming frames
+/// from the ring buffer so nothing is counted as heard, idle close does not
+/// drop the output or deactivate the session, and starts (`load`,
+/// `load_arriving`, and resuming a paused track via `check_unchanged`) fail
+/// with [`OutputProblemReason::TakenOver`].
+#[derive(Clone, Default)]
+pub struct HostAudio(Arc<HostAudioInner>);
+
+type ActivateFn = dyn Fn() -> Result<(), String> + Send + Sync;
+type DeactivateFn = dyn Fn() + Send + Sync;
+
+#[derive(Default)]
+struct HostAudioInner {
+    /// False when created by an embedded host via `HostAudio::new()`; true for
+    /// the internal placeholder used on unmanaged desktop/hub outputs.
+    unmanaged: bool,
+    /// Even = unheld, odd = held. Advances by 1 on each hold/release edge so a
+    /// callback running under an earlier held generation cannot swallow a
+    /// `Message::Play` issued after release.
+    hold_state: AtomicU64,
+    /// Latest even `hold_state` observed by an unheld callback; when behind
+    /// `hold_state`, callbacks may still be suspended after a hold.
+    confirmed_gen: AtomicU64,
+    hard_cut: AtomicBool,
+    /// Two separate session facts: `activated` (cleared by a hold or
+    /// deactivation, set by a successful activation) says whether the next
+    /// start must activate again; `deactivate_owed` (set by a successful
+    /// activation, cleared only when the deactivate hook actually runs) keeps
+    /// every active period paired with one deactivation even after a hold.
+    activated: AtomicBool,
+    deactivate_owed: AtomicBool,
+    lost: AtomicBool,
+    activate: Option<Arc<ActivateFn>>,
+    deactivate: Option<Arc<DeactivateFn>>,
+}
+
+impl std::fmt::Debug for HostAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAudio")
+            .field("held", &self.is_held())
+            .field("lost", &self.is_lost())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostAudio {
+    /// Creates an unheld host audio gate with no hooks.
+    ///
+    /// Attaching a gate to an output opts it into rebuilding the stream on
+    /// `StreamInvalidated` (as stale) instead of reporting the output lost.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn unmanaged() -> Self {
+        Self(Arc::new(HostAudioInner {
+            unmanaged: true,
+            ..HostAudioInner::default()
+        }))
+    }
+
+    #[cfg(any(feature = "audio-output", test))]
+    pub(crate) fn is_managed(&self) -> bool {
+        !self.0.unmanaged
+    }
+
+    fn copy_inner(&self) -> HostAudioInner {
+        HostAudioInner {
+            unmanaged: self.0.unmanaged,
+            hold_state: AtomicU64::new(self.generation()),
+            confirmed_gen: AtomicU64::new(self.0.confirmed_gen.load(Ordering::SeqCst)),
+            hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
+            activated: AtomicBool::new(self.0.activated.load(Ordering::SeqCst)),
+            deactivate_owed: AtomicBool::new(self.0.deactivate_owed.load(Ordering::SeqCst)),
+            lost: AtomicBool::new(self.is_lost()),
+            activate: self.0.activate.clone(),
+            deactivate: self.0.deactivate.clone(),
+        }
+    }
+
+    /// Installs a hook called before opening or resuming the output. Returning
+    /// `Err` refuses the start with [`OutputProblemReason::TakenOver`].
+    pub fn with_activate(
+        self,
+        activate: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        let mut inner = self.copy_inner();
+        inner.activate = Some(Arc::new(activate));
+        Self(Arc::new(inner))
+    }
+
+    /// Installs a hook called after the backend closes an open output.
+    pub fn with_deactivate(self, deactivate: impl Fn() + Send + Sync + 'static) -> Self {
+        let mut inner = self.copy_inner();
+        inner.deactivate = Some(Arc::new(deactivate));
+        Self(Arc::new(inner))
+    }
+
+    /// Engages the hold immediately. Lock-free and safe to call from any thread.
+    pub fn hold(&self) {
+        let _ = self
+            .0
+            .hold_state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & 1 == 0).then_some(state + 1)
+            });
+        self.0.hard_cut.store(true, Ordering::SeqCst);
+        self.0.activated.store(false, Ordering::SeqCst);
+    }
+
+    /// Clears the hold.
+    pub fn release(&self) {
+        let _ = self
+            .0
+            .hold_state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & 1 == 1).then_some(state + 1)
+            });
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.hold_state.load(Ordering::SeqCst)
+    }
+
+    /// Whether the host currently holds audio output.
+    pub fn is_held(&self) -> bool {
+        self.generation() & 1 == 1
+    }
+
+    /// Marks the active audio output as lost (for example on iOS media
+    /// services reset) so it is torn down and reopened on the next start.
+    pub fn mark_lost(&self) {
+        self.0.lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the host has marked the active output as lost.
+    pub fn is_lost(&self) -> bool {
+        self.0.lost.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_lost(&self) {
+        self.0.lost.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_hard_cut(&self) -> bool {
+        self.0.hard_cut.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn may_be_suspended(&self) -> bool {
+        let hold_gen = self.generation();
+        hold_gen & 1 == 1 || self.0.confirmed_gen.load(Ordering::SeqCst) != hold_gen
+    }
+
+    pub(crate) fn confirm_callback(&self, hold_gen: u64) {
+        if self.0.confirmed_gen.load(Ordering::Relaxed) != hold_gen {
+            self.0.confirmed_gen.store(hold_gen, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn held_error() -> RenderError {
+        RenderError::output(
+            OutputProblemReason::TakenOver,
+            None,
+            "audio output is held by the system",
+        )
+    }
+
+    pub(crate) fn check_allowed(&self) -> Result<(), RenderError> {
+        if self.is_held() {
+            return Err(Self::held_error());
+        }
+        Ok(())
+    }
+
+    /// Ensures the host audio session is active, returning whether this call
+    /// newly activated it (rather than reusing an already-active session).
+    pub(crate) fn activate(&self) -> Result<bool, RenderError> {
+        let hold_gen = self.generation();
+        if hold_gen & 1 == 1 {
+            return Err(Self::held_error());
+        }
+        if self.0.activated.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if let Some(activate) = &self.0.activate {
+            activate().map_err(|detail| {
+                RenderError::output(OutputProblemReason::TakenOver, None, detail)
+            })?;
+        }
+        self.0.deactivate_owed.store(true, Ordering::SeqCst);
+        self.0.activated.store(true, Ordering::SeqCst);
+        if self.generation() != hold_gen {
+            self.deactivate_now();
+            return Err(Self::held_error());
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn deactivate_now(&self) {
+        self.0.activated.store(false, Ordering::SeqCst);
+        if self.0.deactivate_owed.swap(false, Ordering::SeqCst)
+            && let Some(deactivate) = &self.0.deactivate
+        {
+            deactivate();
+        }
+    }
+
+    pub(crate) fn deactivate_on_close(&self) {
+        self.0.activated.store(false, Ordering::SeqCst);
+        if !self.is_held() || self.is_lost() {
+            self.deactivate_now();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LateCallback {
+    gap_ns: u64,
+    prev_requested_frames: u64,
+    requested_frames: u64,
+    interval_ns: u64,
+    render_ns: u64,
+}
+
 /// What the callback shows the control side besides its events.
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
+    /// Host audio hold and lost flags shared with the callback.
+    pub(crate) host: HostAudio,
     /// Odd while the callback publishes progress and glitch counters.
     written: AtomicU64,
     /// The span the callback is playing; 0 for none.
@@ -190,6 +422,10 @@ pub(crate) struct Shared {
     last_underrun_ns: AtomicU64,
     late_callbacks: AtomicU64,
     last_callback_gap_ns: AtomicU64,
+    last_late_prev_requested_frames: AtomicU64,
+    last_late_requested_frames: AtomicU64,
+    last_late_interval_ns: AtomicU64,
+    last_late_render_ns: AtomicU64,
     dropped_events: AtomicU64,
     /// Capacity of the active decode-to-callback ring in frames (0 when empty).
     ring_capacity_frames: AtomicU64,
@@ -197,22 +433,43 @@ pub(crate) struct Shared {
     ring_fill_frames: AtomicU64,
     /// Errors the output's stream reported.
     pub(crate) stream_errors: AtomicU64,
-    /// Whether the stream reported an error it cannot go on from: its
-    /// device went away or its configuration is no longer valid.
+    /// Whether the stream reported an unrecoverable error (`DeviceNotAvailable`
+    /// or `HostUnavailable`, plus `StreamInvalidated` on unmanaged outputs).
     pub(crate) lost: AtomicBool,
+    /// Whether `StreamInvalidated` arrived on a host-managed output, so the
+    /// stream is treated as stale and rebuilt rather than reported as lost.
+    pub(crate) invalidated: AtomicBool,
     /// Whether the output asked for no frames for too long while told to
     /// play, which loses it as an error would.
     pub(crate) stalled: AtomicBool,
 }
 
 impl Shared {
+    pub(crate) fn with_host(host: HostAudio) -> Self {
+        Self {
+            host,
+            ..Self::default()
+        }
+    }
+
+    /// Records a stream invalidation: marks the stream stale on a host-managed
+    /// output and lost on an unmanaged output.
+    #[cfg(any(feature = "audio-output", test))]
+    pub(crate) fn record_stream_invalidation(&self) {
+        if self.host.is_managed() {
+            self.invalidated.store(true, Ordering::SeqCst);
+        } else {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn publish(
         &self,
         span: u64,
         frames: u64,
         last: u64,
         (missing, at): (usize, u64),
-        gap: Option<u64>,
+        late: Option<LateCallback>,
     ) {
         self.written.fetch_add(1, Ordering::SeqCst);
         if missing != 0 {
@@ -221,9 +478,18 @@ impl Shared {
                 .fetch_add(missing as u64, Ordering::SeqCst);
             self.last_underrun_ns.store(at, Ordering::SeqCst);
         }
-        if let Some(gap) = gap {
+        if let Some(late) = late {
             self.late_callbacks.fetch_add(1, Ordering::SeqCst);
-            self.last_callback_gap_ns.store(gap, Ordering::SeqCst);
+            self.last_callback_gap_ns
+                .store(late.gap_ns, Ordering::SeqCst);
+            self.last_late_prev_requested_frames
+                .store(late.prev_requested_frames, Ordering::SeqCst);
+            self.last_late_requested_frames
+                .store(late.requested_frames, Ordering::SeqCst);
+            self.last_late_interval_ns
+                .store(late.interval_ns, Ordering::SeqCst);
+            self.last_late_render_ns
+                .store(late.render_ns, Ordering::SeqCst);
         }
         self.installed.store(span, Ordering::SeqCst);
         self.consumed.store(frames, Ordering::SeqCst);
@@ -257,6 +523,12 @@ impl Shared {
             last_underrun_ns: self.last_underrun_ns.load(Ordering::SeqCst),
             late_callbacks: self.late_callbacks.load(Ordering::SeqCst),
             last_callback_gap_ns: self.last_callback_gap_ns.load(Ordering::SeqCst),
+            last_late_prev_requested_frames: self
+                .last_late_prev_requested_frames
+                .load(Ordering::SeqCst),
+            last_late_requested_frames: self.last_late_requested_frames.load(Ordering::SeqCst),
+            last_late_interval_ns: self.last_late_interval_ns.load(Ordering::SeqCst),
+            last_late_render_ns: self.last_late_render_ns.load(Ordering::SeqCst),
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
         })
     }
@@ -300,6 +572,9 @@ pub(crate) struct Callback {
     feed: Option<Feed>,
     /// Compare deadlines only across continuous playback.
     check_gap: bool,
+    /// Previous callback's requested frame count and start timestamp.
+    prev_requested: u64,
+    last_callback_ns: u64,
     /// Frames read from the feed's ring so far.
     read: u64,
     /// The span in hand, 0 for none, and its frames handed over.
@@ -364,6 +639,8 @@ impl Callback {
             rate: rate.max(1),
             feed: None,
             check_gap: false,
+            prev_requested: 0,
+            last_callback_ns: 0,
             read: 0,
             span: 0,
             consumed: 0,
@@ -462,9 +739,14 @@ impl Callback {
         self.seamless = None;
     }
 
-    fn take_messages(&mut self, now: u64) {
+    fn take_messages(&mut self, now: u64, held_gen: Option<u64>) {
         while self.outgoing == 0 {
             let Ok(next) = self.inbox.peek() else { return };
+            if let (Some(held_gen), Message::Play(play_gen)) = (held_gen, next)
+                && *play_gen > held_gen
+            {
+                return;
+            }
             if matches!(next, Message::Clear | Message::Install { .. })
                 && self.began
                 && !self.ended
@@ -503,7 +785,7 @@ impl Callback {
                     self.replace(now);
                     self.start(0);
                 }
-                Message::Play => {
+                Message::Play(_) => {
                     self.target = 1.0;
                     self.shared.plays.fetch_add(1, Ordering::SeqCst);
                 }
@@ -576,6 +858,29 @@ impl Callback {
         self.channels
     }
 
+    fn render_held(&mut self, held_gen: u64, out: &mut [f32]) -> usize {
+        let now = (self.clock)();
+        let _ = self.shared.host.take_hard_cut();
+        self.outgoing = 0;
+        self.target = 0.0;
+        self.gain = 0.0;
+        self.take_messages(now, Some(held_gen));
+        self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
+        let requested = out.len() / self.channels;
+        self.prev_requested = requested as u64;
+        self.last_callback_ns = now;
+        self.shared
+            .asked_until
+            .store(self.time_of(now, requested), Ordering::Relaxed);
+        self.target = 0.0;
+        self.check_gap = false;
+        self.seamless = None;
+        out.fill(0.0);
+        self.shared
+            .publish(self.span, self.consumed, self.last, (0, now), None);
+        0
+    }
+
     /// Fills `out`, interleaved in the output's channels, and returns how
     /// many frames came from the ring: they are the first of `out`, and the
     /// rest is silence.
@@ -586,10 +891,25 @@ impl Callback {
             out.fill(0.0);
             return 0;
         }
+        let hold_gen = self.shared.host.generation();
+        if hold_gen & 1 == 1 {
+            return self.render_held(hold_gen, out);
+        }
+        self.shared.host.confirm_callback(hold_gen);
         let now = (self.clock)();
-        self.take_messages(now);
+        if self.shared.host.take_hard_cut() {
+            self.outgoing = 0;
+            self.gain = 0.0;
+            self.check_gap = false;
+            self.seamless = None;
+        }
+        self.take_messages(now, None);
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
         let requested = out.len() / self.channels;
+        let prev_requested = self.prev_requested;
+        let interval_ns = now.saturating_sub(self.last_callback_ns);
+        self.prev_requested = requested as u64;
+        self.last_callback_ns = now;
         let asked_until = self.time_of(now, requested);
         // Only the time beyond the previous buffer's deadline counts.
         let gap = now.saturating_sub(self.shared.asked_until.load(Ordering::Relaxed));
@@ -710,7 +1030,7 @@ impl Callback {
             if replacing && self.outgoing == 0 {
                 // End and count the outgoing span before crossing any marker.
                 // The incoming span can start in this same callback buffer.
-                self.take_messages(self.last);
+                self.take_messages(self.last, None);
             }
         }
         if !self.ended
@@ -738,6 +1058,13 @@ impl Callback {
                 .is_some_and(|feed| !feed.ring.is_abandoned() && !feed.starving.waits());
         let missing = if starved { requested - written } else { 0 };
         let late = late && (written > 0 || starved);
+        let late_info = late.then(|| LateCallback {
+            gap_ns: gap,
+            prev_requested_frames: prev_requested,
+            requested_frames: requested as u64,
+            interval_ns,
+            render_ns: (self.clock)().saturating_sub(now),
+        });
         let (ring_capacity, ring_fill) = self.feed.as_ref().map_or((0, 0), |feed| {
             (
                 (feed.ring.buffer().capacity() / self.channels) as u64,
@@ -750,7 +1077,7 @@ impl Callback {
             self.consumed,
             self.last,
             (missing, at),
-            late.then_some(gap),
+            late_info,
         );
         written
     }
@@ -802,10 +1129,14 @@ mod tests {
 
     impl Rig {
         fn new(channels: usize) -> Self {
+            Self::with_host(channels, HostAudio::unmanaged())
+        }
+
+        fn with_host(channels: usize, host: HostAudio) -> Self {
             let (control, inbox) = rtrb::RingBuffer::new(64);
             let (retired, _) = rtrb::RingBuffer::new(64);
             let (said, events) = rtrb::RingBuffer::new(EVENTS);
-            let shared = Arc::new(Shared::default());
+            let shared = Arc::new(Shared::with_host(host));
             let mut callback =
                 Callback::new(inbox, retired, said, Arc::clone(&shared), 1000, channels);
             callback.clock = clock;
@@ -879,7 +1210,7 @@ mod tests {
         let (ring, _producer) = feed(&samples, &[Marker { at: 7, span: 4 }]);
         let gate = Arc::clone(&ring.gate);
         rig.install(3, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let mut out = [0.0; 5];
         assert_eq!(rig.render(&mut out), 5);
         // Let go with the output two frames short of it.
@@ -899,7 +1230,7 @@ mod tests {
         let (ring, _producer) = feed(&samples, &[Marker { at: 7, span: 6 }]);
         let gate = Arc::clone(&ring.gate);
         rig.install(5, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 8]), 8);
         assert!(!gate.close(6));
     }
@@ -929,7 +1260,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, mut producer, mut marks, gate) = about_to_join(4);
         rig.install(3, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 7]), 7);
         assert!(gate.close(4));
         rig.callback.meanwhile = Some(Box::new(move || {
@@ -951,7 +1282,7 @@ mod tests {
         // Not let go, that frame is the next track's, and joins to the frame.
         let (ring, mut producer, mut marks, _gate) = about_to_join(6);
         rig.install(5, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 7]), 7);
         rig.callback.meanwhile = Some(Box::new(move || {
             marks.push(Marker { at: 7, span: 6 }).unwrap();
@@ -986,7 +1317,7 @@ mod tests {
         for _ in 0..RACES {
             let (ring, producer, marks, gate) = about_to_join(4);
             rig.install(3, ring, false);
-            rig.send(Message::Play);
+            rig.send(Message::Play(0));
             rig.render(&mut [0.0; 7]);
             assert!(gate.close(4));
             let done = Arc::new(AtomicBool::new(false));
@@ -1015,7 +1346,7 @@ mod tests {
         let mut rig = Rig::new(2);
         let (ring, mut producer) = feed(&[], &[]);
         rig.install(7, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let mut out = [1.0; 8];
         assert_eq!(rig.render(&mut out), 0);
         assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
@@ -1033,7 +1364,7 @@ mod tests {
         rig.send(Message::Pause);
         rig.render(&mut out);
         drop(producer);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut out);
         assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 2);
     }
@@ -1044,7 +1375,7 @@ mod tests {
         let (feed, mut producer) = feed(&[0.5; 4], &[]);
         let starving = Arc::clone(&feed.starving);
         rig.install(1, feed, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.0; 4]);
         starving.starves(None);
         rig.render(&mut [0.0; 5]);
@@ -1064,7 +1395,7 @@ mod tests {
         let (feed, mut producer) = feed(&[0.5; 4], &[]);
         let starving = Arc::clone(&feed.starving);
         rig.install(1, feed, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.0; 4]);
         starving.starves(None);
         // The decoder hands over what came once the ring has been looked at.
@@ -1087,7 +1418,7 @@ mod tests {
         rig.install(7, ring, false);
         rig.render(&mut [0.; 32]);
         rig.wait(500);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.; 32]);
         rig.wait(20);
         rig.render(&mut [0.; 32]);
@@ -1096,7 +1427,7 @@ mod tests {
         rig.send(Message::Pause);
         rig.render(&mut [0.; 32]);
         rig.wait(500);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.; 32]);
         assert_eq!(rig.shared.late_callbacks.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -1110,7 +1441,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, producer) = feed(&[0.5], &[]);
         rig.install(7, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.; 1]);
         drop(producer);
         rig.wait(100);
@@ -1129,7 +1460,7 @@ mod tests {
         let (ring, producer) = feed(&[0.5], &[]);
         drop(producer);
         rig.install(7, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.; 2]);
         assert!(matches!(received.pop(), Ok(Event::Began { .. })));
         assert_eq!(rig.shared.dropped_events.load(Ordering::Relaxed), 1);
@@ -1158,7 +1489,7 @@ mod tests {
         });
         let (ring, _producer) = feed(&[0.5], &[]);
         rig.install(7, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let start = Instant::now();
         rig.render(&mut [0.; 3]);
         output.report_glitches(start, false);
@@ -1195,7 +1526,7 @@ mod tests {
         assert_eq!(rig.shared.progress(), (7, 0));
         assert!(rig.said().is_empty());
 
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut out), 4);
         assert_eq!(rig.shared.progress(), (7, 4));
         assert!(matches!(rig.said()[..], [Event::Began { span: 7, .. }]));
@@ -1217,7 +1548,7 @@ mod tests {
         let samples: Vec<f32> = (0..30).map(|at| at as f32 / 64.0 - 0.2).collect();
         let (ring, _producer) = feed(&samples, &[]);
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let mut out = [0.0; 30];
         assert_eq!(rig.render(&mut out), 30);
         assert_eq!(out.to_vec(), samples);
@@ -1228,7 +1559,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[0.25; 30], &[Marker { at: 25, span: 2 }]);
         rig.install(1, ring, true);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let mut out = [0.0; 10];
         rig.render(&mut out);
         rig.render(&mut out);
@@ -1249,7 +1580,7 @@ mod tests {
         let samples = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.9, 0.9, 0.9, 0.9, 0.9];
         let (ring, producer) = feed(&samples, &[Marker { at: 7, span: 4 }]);
         rig.install(3, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         drop(producer);
         let mut out = [0.0; 5];
         assert_eq!(rig.render(&mut out), 5);
@@ -1278,7 +1609,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[0.5; 8], &[Marker { at: 4, span: 9 }]);
         rig.install(8, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.render(&mut [0.0; 4]);
         rig.wait(5);
         rig.render(&mut [0.0; 4]);
@@ -1301,7 +1632,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[0.1; 100], &[Marker { at: 40, span: 2 }]);
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 20]), 20);
         // The fade out takes the last twenty frames before the join.
         rig.send(Message::Pause);
@@ -1313,7 +1644,7 @@ mod tests {
         };
         assert_eq!(ended(&said), [(1, 40, End::Joined { next: 2 })]);
         rig.wait(5);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 20]), 20);
         let [Event::Began { span: 2, at: began }] = rig.said()[..] else {
             panic!("the next began once");
@@ -1326,7 +1657,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[0.5; 100], &[Marker { at: 40, span: 2 }]);
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 30]), 30);
         // Ten frames before the join: too few for the whole fade.
         rig.send(Message::Pause);
@@ -1350,7 +1681,7 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(rig.render(&mut [0.0; 20]), 0);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 20]), 20);
         assert!(matches!(rig.said()[..], [Event::Began { span: 2, .. }]));
     }
@@ -1365,7 +1696,7 @@ mod tests {
             producer.push(0.1).unwrap();
         }
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 30]), 30);
         rig.send(Message::Pause);
         assert_eq!(rig.render(&mut [0.0; 10]), 10);
@@ -1379,7 +1710,7 @@ mod tests {
         // Or the join is the first frame of the buffer after the pause.
         let (ring, _producer) = feed(&[0.5; 100], &[Marker { at: 40, span: 4 }]);
         rig.install(3, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 40]), 40);
         rig.send(Message::Pause);
         assert_eq!(rig.render(&mut out), 0);
@@ -1399,7 +1730,7 @@ mod tests {
             ]
         );
         // Played again, the next begins from its first frame.
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 20]), 20);
         assert!(matches!(rig.said()[..], [Event::Began { span: 4, .. }]));
         assert_eq!(rig.shared.progress(), (4, 20));
@@ -1411,7 +1742,7 @@ mod tests {
         // Its decoder has nothing in the ring yet when play and pause come.
         let (ring, mut producer) = feed(&[], &[]);
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 5]), 0);
         rig.send(Message::Pause);
         for _ in 0..50 {
@@ -1423,7 +1754,7 @@ mod tests {
         // Or both come before the output's next buffer.
         let (ring, _producer) = feed(&[0.5; 50], &[]);
         rig.install(2, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         rig.send(Message::Pause);
         assert_eq!(rig.render(&mut out), 0);
         assert!(
@@ -1432,7 +1763,7 @@ mod tests {
                 .all(|event| !matches!(event, Event::Began { .. }))
         );
         // Played, each starts at full gain from its first frame.
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut out), 20);
         assert_eq!(out, [0.5; 20]);
     }
@@ -1496,7 +1827,7 @@ mod tests {
             let mut rig = Rig::new(1);
             let (ring, mut producer) = feed(&[], &[]);
             rig.install(1, ring, false);
-            rig.send(Message::Play);
+            rig.send(Message::Play(0));
             if !later {
                 rig.send(Message::Volume(0.5));
             }
@@ -1518,7 +1849,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[1.0; 200], &[]);
         rig.install(1, ring, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 5]), 5);
         rig.send(Message::Volume(0.5));
         let mut out = [0.0; 40];
@@ -1540,7 +1871,7 @@ mod tests {
             let (old, _writer) = feed(&[0.8; 100], &[]);
             let (new, _next_writer) = feed(&[-0.8; 100], &[]);
             rig.install(1, old, false);
-            rig.send(Message::Play);
+            rig.send(Message::Play(0));
             rig.render(&mut [0.0; 8]);
             if seek {
                 rig.install(2, new, true);
@@ -1574,7 +1905,7 @@ mod tests {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[1.0; 200], &[]);
         rig.install(1, ring, true);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         let mut out = [0.0; 40];
         rig.render(&mut out);
         assert_eq!(out[39], 1.0);
@@ -1722,7 +2053,7 @@ mod tests {
                         ring = None;
                         rig.send(Message::Clear);
                     }
-                    3 => rig.send(Message::Play),
+                    3 => rig.send(Message::Play(0)),
                     4 => rig.send(Message::Pause),
                     5 => rig.send(Message::Volume(0.5)),
                     _ => {}
@@ -1803,7 +2134,7 @@ mod tests {
             producer.push(sample).unwrap();
         }
         rig.install(1, feed, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         // Drain initial 5 frames so `began` is true, `gain == target`, and ring read index is 10.
         assert_eq!(rig.render(&mut [0.0; 10]), 5);
         assert_eq!(rig.said().len(), 1);
@@ -1860,7 +2191,7 @@ mod tests {
             producer.push(sample).unwrap();
         }
         rig.install(1, feed, false);
-        rig.send(Message::Play);
+        rig.send(Message::Play(0));
         assert_eq!(rig.render(&mut [0.0; 2]), 2);
         let _ = rig.said();
 
@@ -1886,5 +2217,112 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Began { span: 2, .. }))
         );
+    }
+
+    #[test]
+    fn host_non_resuming_hold_and_release_without_callback_emits_silence() {
+        let host = HostAudio::new();
+        let mut rig = Rig::with_host(1, host.clone());
+        let (ring, _producer) = feed(&[0.5; 200], &[]);
+        rig.install(1, ring, false);
+        rig.send(Message::Play(host.generation()));
+        let mut out = [0.0_f32; 50];
+        assert_eq!(rig.render(&mut out), 50);
+        assert!(out.iter().all(|sample| *sample == 0.5));
+
+        // Hold, queue Pause, and release with zero callbacks in between:
+        // `hard_cut` must suppress the normal 20 ms fade-out when callbacks return.
+        host.hold();
+        rig.send(Message::Pause);
+        host.release();
+
+        out.fill(1.0);
+        assert_eq!(rig.render(&mut out), 0);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        assert_eq!(rig.shared.progress().1, 50);
+    }
+
+    #[test]
+    fn host_held_clear_and_replacement_fade_do_not_wedge_callback() {
+        let host = HostAudio::new();
+        let mut rig = Rig::with_host(1, host.clone());
+        let (first, _p1) = feed(&[0.5; 200], &[]);
+        rig.install(1, first, false);
+        rig.send(Message::Play(host.generation()));
+        let mut out = [0.0_f32; 50];
+        assert_eq!(rig.render(&mut out), 50);
+        assert!(out.iter().all(|sample| *sample == 0.5));
+
+        // Single-callback hold with a pending Clear must zero gain before
+        // `take_messages` so `outgoing` does not arm and wedge later messages.
+        host.hold();
+        rig.send(Message::Clear);
+        out.fill(1.0);
+        assert_eq!(rig.render(&mut out), 0);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        assert_eq!(rig.callback.outgoing, 0);
+        host.release();
+
+        let (second, _p2) = feed(&[0.25; 200], &[]);
+        rig.install(2, second, false);
+        rig.send(Message::Play(host.generation()));
+        assert_eq!(rig.render(&mut out), 50);
+        assert!(out.iter().all(|sample| *sample == 0.25));
+        assert_eq!(rig.shared.progress(), (2, 50));
+    }
+
+    #[test]
+    fn host_held_callback_does_not_swallow_post_release_play() {
+        let host = HostAudio::new();
+        let mut rig = Rig::with_host(1, host.clone());
+        let (ring, _producer) = feed(&[0.5; 200], &[]);
+        rig.install(1, ring, false);
+        rig.send(Message::Play(host.generation()));
+        let mut out = [0.0_f32; 50];
+        assert_eq!(rig.render(&mut out), 50);
+
+        // Callback observes held generation `held_gen`, then release + Play
+        // arrive before the held branch drains `inbox`.
+        host.hold();
+        let held_gen = host.generation();
+        rig.send(Message::Pause);
+        host.release();
+        rig.send(Message::Play(host.generation()));
+
+        out.fill(1.0);
+        assert_eq!(rig.callback.render_held(held_gen, &mut out), 0);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+
+        // The post-release Play remains queued and starts playback on the next
+        // unheld callback.
+        assert_eq!(rig.render(&mut out), 50);
+        assert!(out.iter().any(|sample| *sample > 0.0));
+        assert_eq!(rig.shared.progress().1, 100);
+    }
+
+    #[test]
+    fn late_callback_records_buffer_period_and_render_timing() {
+        let mut rig = Rig::new(1);
+        let (ring, _producer) = feed(&[0.5; 256], &[]);
+        rig.install(7, ring, false);
+        rig.send(Message::Play(0));
+        // Previous callback: 32 frames (= 32 ms at 1000 Hz).
+        assert_eq!(rig.render(&mut [0.0; 32]), 32);
+        // Gap of 21 ms past the 32 ms deadline -> 53 ms interval between starts,
+        // with the requested period jumping from 32 to 96 frames and render
+        // taking 3 ms on the callback clock.
+        rig.wait(21);
+        rig.callback.meanwhile = Some(Box::new(|| {
+            CLOCK.with(|now| now.set(now.get() + 3_000_000));
+        }));
+        assert_eq!(rig.render(&mut [0.0; 96]), 96);
+
+        let glitches = rig.shared.glitches();
+        assert_eq!(glitches.late_callbacks, 1);
+        assert_eq!(glitches.last_callback_gap_ns, 21_000_000);
+        assert_eq!(glitches.last_late_prev_requested_frames, 32);
+        assert_eq!(glitches.last_late_requested_frames, 96);
+        assert_eq!(glitches.last_late_interval_ns, 53_000_000);
+        assert_eq!(glitches.last_late_render_ns, 3_000_000);
     }
 }
