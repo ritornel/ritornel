@@ -515,9 +515,6 @@ pub struct AudioRenderer {
     /// Why the last ring let go had stopped short, for an end of it the
     /// output says late.
     failed: Option<(u64, String)>,
-    /// True when closed to be immediately reopened under a playing track, so
-    /// dropping this stream keeps the active host session intact.
-    keep_session_on_drop: bool,
     // Dropped last: the output stops once nothing feeds it. `None` once it
     // stopped answering and was let go.
     running: Option<Box<dyn Running>>,
@@ -717,7 +714,6 @@ impl AudioRenderer {
             said: Vec::new(),
             given: Vec::new(),
             failed: None,
-            keep_session_on_drop: false,
             running: Some(running),
         }
     }
@@ -1322,7 +1318,7 @@ impl Renderer for AudioRenderer {
     }
 
     fn stale(&self) -> bool {
-        if self.running.is_none() || self.lost().is_some() {
+        if self.running.is_none() || (self.decoding.is_some() && self.lost().is_some()) {
             return false;
         }
         if self.shared.invalidated.load(Ordering::SeqCst) {
@@ -1506,9 +1502,6 @@ impl Drop for AudioRenderer {
         }
         self.running = None;
         self.report_glitches(Instant::now(), true);
-        if !self.keep_session_on_drop {
-            self.shared.host.deactivate_on_close();
-        }
     }
 }
 
@@ -1672,6 +1665,7 @@ impl LocalAudioBackend {
             self.said.extend(lost.drain());
             self.closed = None;
             drop(lost);
+            self.host.deactivate_on_close();
             self.host.clear_lost();
         }
     }
@@ -1706,17 +1700,21 @@ impl LocalAudioBackend {
                 let scope = self.cancel.enter()?;
                 self.host.clear_lost();
                 let hold_gen = self.host.generation();
-                self.host.activate()?;
+                let activated_here = self.host.activate()?;
                 let mut opened = match self.open_output(&scope) {
                     Ok(opened) => opened,
                     Err(error) => {
-                        self.host.deactivate_now();
+                        if activated_here {
+                            self.host.deactivate_now();
+                        }
                         return Err(error);
                     }
                 };
                 if self.host.generation() != hold_gen {
                     drop(opened);
-                    self.host.deactivate_now();
+                    if activated_here {
+                        self.host.deactivate_now();
+                    }
                     return Err(HostAudio::held_error());
                 }
                 opened.report = self.report.clone();
@@ -1833,9 +1831,7 @@ impl Renderer for LocalAudioBackend {
             opened.unload();
             self.said.extend(opened.drain());
         }
-        if !self.host.is_held() || self.host.is_lost() {
-            self.host.deactivate_now();
-        }
+        self.host.deactivate_on_close();
         self.host.clear_lost();
         true
     }
@@ -1843,7 +1839,6 @@ impl Renderer for LocalAudioBackend {
     fn close_for_reopen(&mut self) -> bool {
         if let Some(mut opened) = self.opened.take() {
             self.closed = Some((opened.name(), opened.rate(), opened.channels()));
-            opened.keep_session_on_drop = true;
             opened.unload();
             self.said.extend(opened.drain());
         }
@@ -1923,7 +1918,7 @@ impl Renderer for LocalAudioBackend {
         match &self.opened {
             Some(opened) => {
                 if !opened.playing {
-                    self.host.activate()?;
+                    let _ = self.host.activate()?;
                 }
                 opened.check_unchanged(of)
             }

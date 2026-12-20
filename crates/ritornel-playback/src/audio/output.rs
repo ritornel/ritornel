@@ -344,13 +344,15 @@ impl HostAudio {
         Ok(())
     }
 
-    pub(crate) fn activate(&self) -> Result<(), RenderError> {
+    /// Ensures the host audio session is active, returning whether this call
+    /// newly activated it (rather than reusing an already-active session).
+    pub(crate) fn activate(&self) -> Result<bool, RenderError> {
         let hold_gen = self.generation();
         if hold_gen & 1 == 1 {
             return Err(Self::held_error());
         }
         if self.0.activated.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(activate) = &self.0.activate {
             activate().map_err(|detail| {
@@ -363,7 +365,7 @@ impl HostAudio {
             self.deactivate_now();
             return Err(Self::held_error());
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn deactivate_now(&self) {

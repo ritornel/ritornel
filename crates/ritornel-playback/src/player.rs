@@ -2801,8 +2801,8 @@ impl Player {
             return Ok(());
         }
         let result = self.reopen_held(Reopen::Stale { began_unsaid }, server, library);
-        // If reopening leaves no output open (for example on a missing file or
-        // error that stopped the queue), pay the deactivation we deferred above.
+        // If reopening leaves no output open (for example when cancelled before
+        // activation), pay the deactivation we deferred above when unheld.
         self.renderer.host_released();
         let reopened = result?;
         if !reopened || self.output_info() != output {
@@ -2870,6 +2870,21 @@ impl Player {
                 };
                 self.start_entry(reason, None, server, library, false)
                     .inspect_err(|_| self.phase.pause_playing(self.mono()))?;
+                return Ok(false);
+            }
+            Err(failure)
+                if matches!(how, Reopen::Stale { .. })
+                    && self.renderer.host_held()
+                    && (failure.is_cancelled()
+                        || failure
+                            .fault
+                            .as_ref()
+                            .is_some_and(|f| f.reason == OutputProblemReason::TakenOver)) =>
+            {
+                self.phase = Phase::PausedHeld(copy, from_ms, next_fetch);
+                self.recorder.paused();
+                self.host_resume = true;
+                self.save(server);
                 return Ok(false);
             }
             Err(failure) => {

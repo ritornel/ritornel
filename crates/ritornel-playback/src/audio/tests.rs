@@ -3093,7 +3093,7 @@ fn on_demand_held_with_host(
     held.stale_after = stale_after;
     let shared = Arc::clone(&held.shared);
     let mut backend =
-        super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host);
+        super::LocalAudioBackend::new(Output::Null { speed: 1 }).with_host_audio(host);
     backend.opened = Some(held);
     (backend, shared, hold)
 }
@@ -4527,6 +4527,7 @@ fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick()
     enum Action {
         Resume,
         PausedSeek,
+        HeldPausedSeek,
         ResumableRelease,
     }
 
@@ -4535,7 +4536,12 @@ fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick()
         LossKind::HostLost,
         LossKind::LatchedStalled,
     ] {
-        for action in [Action::Resume, Action::PausedSeek, Action::ResumableRelease] {
+        for action in [
+            Action::Resume,
+            Action::PausedSeek,
+            Action::HeldPausedSeek,
+            Action::ResumableRelease,
+        ] {
             let (host, _activates, deactivates) = counted_host();
             let (backend, device, hold) = on_demand_held_with_host(200, super::STALE, host.clone());
             let mut rig = Pipeline::new(&[5_000], Box::new(backend));
@@ -4543,7 +4549,7 @@ fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick()
             rig.until(|_| hold.waiting().is_some());
 
             match action {
-                Action::ResumableRelease => {
+                Action::ResumableRelease | Action::HeldPausedSeek => {
                     host.hold();
                     rig.player.host_hold(true, &rig.server).unwrap();
                 }
@@ -4570,7 +4576,7 @@ fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick()
                         .unwrap();
                     let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
                 }
-                Action::PausedSeek => {
+                Action::PausedSeek | Action::HeldPausedSeek => {
                     let entry = rig.player.state().current.unwrap().entry_id;
                     let req = rig.request("playback.seek");
                     rig.player
@@ -4597,6 +4603,14 @@ fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick()
                 staged[0].ended.as_ref().unwrap().end_reason.as_str(),
                 "output_lost"
             );
+            if matches!(action, Action::HeldPausedSeek) {
+                let expected = usize::from(matches!(loss, LossKind::HostLost));
+                assert_eq!(deactivates.load(Ordering::SeqCst), expected);
+                host.release();
+                rig.player
+                    .host_release(false, &rig.server, Some(&rig.library))
+                    .unwrap();
+            }
             assert_eq!(deactivates.load(Ordering::SeqCst), 1);
             drop(rig);
             assert_eq!(deactivates.load(Ordering::SeqCst), 1);
@@ -4611,25 +4625,31 @@ fn host_managed_gapless_join_resets_stale_reopen_budget() {
 
     let (host, activates, deactivates) = counted_host();
     let opened_shared: Arc<Mutex<Vec<Arc<super::output::Shared>>>> = Arc::new(Mutex::new(vec![]));
+    let holds = [
+        super::null::Hold::at(200 * 16),
+        super::null::Hold::at(500 * 16),
+    ];
     let opener = super::OutputOpener::new({
         let host = host.clone();
         let opened_shared = Arc::clone(&opened_shared);
+        let holds = holds.clone();
         move |_, curve, _| {
-            let renderer =
-                AudioRenderer::null_with_host(AS_IS, 10, curve, host.clone(), None, None)?;
-            opened_shared
-                .lock()
-                .unwrap()
-                .push(Arc::clone(&renderer.shared));
+            let mut list = opened_shared.lock().unwrap();
+            let hold = holds.get(list.len()).cloned();
+            let speed = if hold.is_some() { 10 } else { 1 };
+            let mut renderer =
+                AudioRenderer::null_with_host(AS_IS, speed, curve, host.clone(), None, hold)?;
+            renderer.stall_after = Duration::from_secs(600);
+            list.push(Arc::clone(&renderer.shared));
             Ok(renderer)
         }
     });
-    let backend = super::LocalAudioBackend::new(Output::Null { speed: 10 })
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 1 })
         .with_host_audio(host.clone())
         .with_opener(Some(opener));
-    let mut rig = Pipeline::new(&[1_500, 5_000], Box::new(backend));
+    let mut rig = Pipeline::new(&[500, 5_000], Box::new(backend));
     rig.play();
-    rig.until(|state| state.position_ms > 50);
+    rig.until(|_| holds[0].waiting().is_some());
     let track1_entry = rig.player.state().current.unwrap().entry_id;
 
     // Track 1 invalidates and reopens once while keeping the session active.
@@ -4645,13 +4665,13 @@ fn host_managed_gapless_join_resets_stale_reopen_budget() {
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
-    // Wait for Track 1 to finish and join gaplessly into Track 2.
+    // Wait for Track 1 to finish, join gaplessly into Track 2, and pause on hold #2.
     rig.until(|state| {
-        state
-            .current
-            .as_ref()
-            .is_some_and(|c| c.entry_id != track1_entry)
-            && state.position_ms > 50
+        holds[1].waiting().is_some()
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|c| c.entry_id != track1_entry)
     });
     assert_eq!(opened_shared.lock().unwrap().len(), 2);
 
@@ -4674,4 +4694,178 @@ fn host_managed_gapless_join_resets_stale_reopen_budget() {
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
     drop(rig);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn stopped_lost_output_closes_promptly_after_stale_delay() {
+    use crate::Status;
+    use std::sync::Arc;
+
+    let wait_ns = |ns: u64| {
+        let target = super::output::now().saturating_add(ns);
+        while super::output::now() < target {
+            std::thread::yield_now();
+        }
+    };
+
+    // Default 30 s idle-close delay: only `stale()` can close a stopped lost stream promptly.
+    let (host, activates, deactivates) = counted_host();
+    let (mut backend, driver) = super::LocalAudioBackend::stepped_with_host(16_000, 1, host);
+    let device = {
+        let opened = backend.opened.as_mut().unwrap();
+        opened.stale_after = Duration::from_millis(50);
+        Arc::clone(&opened.shared)
+    };
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    driver.render_into(&mut [0.0; 1_600]);
+    let req = rig.request("playback.stop");
+    rig.player.stop(req, &rig.server).unwrap();
+    assert_eq!(rig.player.state().status, Status::Stopped);
+    assert!(rig.player.output_runtime().0.is_some());
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Output goes lost and stops asking for frames while stopped: next tick past
+    // `stale_after` closes it instead of waiting 30 s for idle close.
+    device.lost.store(true, Ordering::SeqCst);
+    wait_ns(100_000_000);
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(rig.player.output_runtime().0.is_none());
+    drop(driver);
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_stale_reopen_cancelled_before_activation_deactivates_once() {
+    use crate::Status;
+    use std::sync::Arc;
+
+    let (host, activates, deactivates) = counted_host();
+    let cancel = Arc::new(crate::OpenCancel::default());
+    let (backend, device, hold) = on_demand_held_with_host(200, super::STALE, host.clone());
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.player.set_open_cancel(Arc::clone(&cancel));
+    rig.play();
+    rig.until(|_| hold.waiting().is_some());
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Cancel any new open before activation runs (unheld), then trigger stale rebuild.
+    let _guard = cancel.begin_cancel();
+    device.record_stream_invalidation();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert!(rig.player.output_runtime().0.is_none());
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(rig.player.state().output_failing, None);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    drop(_guard);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent() {
+    use crate::{PlayerEvent, Status};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for cancel_opener in [false, true] {
+        for (resumable_hold, may_resume) in [(false, false), (true, false), (true, true)] {
+            let (host, activates, deactivates) = counted_host();
+            let cancel = Arc::new(crate::OpenCancel::default());
+            let rebuilds = Arc::new(AtomicUsize::new(0));
+            let opener = super::OutputOpener::new({
+                let host = host.clone();
+                let cancel = Arc::clone(&cancel);
+                let rebuilds = Arc::clone(&rebuilds);
+                move |_, curve, _| {
+                    if rebuilds.fetch_add(1, Ordering::SeqCst) == 0 {
+                        host.hold();
+                        if cancel_opener {
+                            let _guard = cancel.begin_cancel();
+                            return Err(RenderError::cancelled());
+                        }
+                    }
+                    AudioRenderer::null_with_host(AS_IS, 1, curve, host.clone(), None, None)
+                }
+            });
+            let (mut backend, device, hold) =
+                on_demand_held_with_host(200, super::STALE, host.clone());
+            backend = backend.with_opener(Some(opener));
+            let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+            rig.player.set_open_cancel(Arc::clone(&cancel));
+            rig.play();
+            rig.until(|_| hold.waiting().is_some());
+            assert_eq!(activates.load(Ordering::SeqCst), 1);
+            assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+            // Invalidate while playing -> rebuild hits hold inside replacement opener.
+            device.record_stream_invalidation();
+            let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+                "hold during rebuild must not fail the track: {events:?}"
+            );
+            assert_eq!(Arc::strong_count(&device), 1);
+            assert!(rig.player.output_runtime().0.is_none());
+            assert_eq!(rig.player.state().status, Status::Paused);
+            assert_eq!(rig.player.state().output_failing, None);
+            assert_eq!(activates.load(Ordering::SeqCst), 1);
+            assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1);
+            assert_eq!(staged[0].ended, None);
+
+            // Server's `host_hold` runs after acquiring the player lock: still 0 deactivates.
+            rig.player.host_hold(resumable_hold, &rig.server).unwrap();
+            assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+            // Release the hold.
+            host.release();
+            let events = rig
+                .player
+                .host_release(may_resume, &rig.server, Some(&rig.library))
+                .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PlayerEvent::Failed { .. }))
+            );
+            if resumable_hold && may_resume {
+                assert_eq!(rig.player.state().status, Status::Playing);
+                assert_eq!(rig.player.state().output_failing, None);
+                assert!(rig.player.output_runtime().0.is_some());
+                assert_eq!(activates.load(Ordering::SeqCst), 2);
+                assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+                let pos_at_resume = rig.player.state().position_ms;
+                rig.until(|state| state.position_ms > pos_at_resume + 50);
+                let staged = rig.staged();
+                assert_eq!(staged.len(), 1);
+                assert_eq!(staged[0].ended, None);
+                drop(rig);
+                assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(rig.player.state().status, Status::Paused);
+                assert_eq!(rig.player.state().output_failing, None);
+                assert!(rig.player.output_runtime().0.is_none());
+                assert_eq!(activates.load(Ordering::SeqCst), 1);
+                assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+                let staged = rig.staged();
+                assert_eq!(staged.len(), 1);
+                assert_eq!(staged[0].ended, None);
+                drop(rig);
+                assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
 }
