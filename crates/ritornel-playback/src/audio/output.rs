@@ -28,10 +28,12 @@ const RAMP_MS: u32 = 20;
 const LATE_TOLERANCE_NS: u64 = 20_000_000;
 
 /// Fraction of each buffer's duration (`1 / HORIZON_DECAY_DIVISOR`, ~15,600 ppm)
-/// subtracted from carried-over horizon lead on every callback. Drains unused
-/// credit from fast device clocks and transient jitter ratchets back to one
-/// buffer so steady outputs stay judged strictly, while costing an 8-buffer
-/// burst only ~2–3 ms (well under `LATE_TOLERANCE_NS`).
+/// subtracted from carried-over horizon lead on every callback. Early callbacks
+/// bank lead that drains at 1/64 of real time; until it drains (about a second
+/// after a 15 ms catch-up, up to about 15 seconds after a burst at the cap) a
+/// stall is judged against that lead. Because the horizon is always at least
+/// `now + buffer`, this rule never reports a late callback that a single-buffer
+/// deadline would not.
 const HORIZON_DECAY_DIVISOR: u64 = 64;
 
 /// Upper bound on how far ahead of the callback clock the cumulative audio
@@ -2498,18 +2500,18 @@ mod tests {
     }
 
     #[test]
-    fn horizon_decay_prevents_clock_drift_and_jitter_ratchet_from_masking_stalls() {
-        // 1. Steady 48 kHz / 512-frame output (10.67 ms) with device clock 100 ppm fast
-        // over ~18 minutes (100,000 callbacks, >106 ms of undecayed drift): lead stays
-        // at one buffer, so a 100 ms stall is still caught.
+    fn horizon_decay_drains_clock_drift_and_jitter_lead() {
+        // 1. Steady 48 kHz / 512-frame output (10.67 ms) with device clock 1,000 ppm
+        // fast over 10,000 callbacks (~107 ms of undecayed drift): lead stays at one
+        // buffer, so a 100 ms stall still registers.
         let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
         let (feed, mut producer) = open_feed(4096);
         rig.install(1, feed, false);
         rig.send(Message::Play(0));
         let mut out = [0.0_f32; 512];
         let buffer_ns = rig.callback.duration_ns(512);
-        let fast_period_ns = buffer_ns - buffer_ns / 10_000;
-        for _ in 0..100_000 {
+        let fast_period_ns = buffer_ns - buffer_ns / 1_000;
+        for _ in 0..10_000 {
             refill(&mut producer, 512);
             assert_eq!(rig.callback.render(&mut out), 512);
             rig.wait_ns(fast_period_ns);
@@ -2522,13 +2524,13 @@ mod tests {
         assert_eq!(rig.callback.render(&mut out), 512);
         assert_eq!(rig.shared.glitches().late_callbacks, 1);
 
-        // 2. Fast clock (100 ppm) plus alternating +/-2 ms jitter: no false alarms,
-        // and a 35 ms stall past steady playback is still caught.
+        // 2. Fast clock (1,000 ppm) plus alternating +/-2 ms jitter: no false alarms,
+        // and a 35 ms stall past steady playback still registers.
         let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
         let (feed, mut producer) = open_feed(4096);
         rig.install(2, feed, false);
         rig.send(Message::Play(0));
-        for i in 0..10_000_u64 {
+        for i in 0..2_000_u64 {
             refill(&mut producer, 512);
             assert_eq!(rig.callback.render(&mut out), 512);
             let step = if i % 2 == 0 {
@@ -2546,8 +2548,11 @@ mod tests {
         assert_eq!(rig.shared.glitches().late_callbacks, 1);
 
         // 3. Jitter ratchet on 48 kHz / 480-frame (10 ms) buffers: one callback 15 ms
-        // late (unflagged), catch-up back to the periodic grid, 50 on-schedule callbacks,
-        // then one callback 30 ms late is still flagged.
+        // late (unflagged) plus catch-up banks ~14.7 ms of lead. Decay removes
+        // 10 ms / 64 = 0.156 ms per callback (~94 callbacks / ~1 s to drain fully), so
+        // after 50 on-schedule callbacks ~6.9 ms of lead remains: a 30 ms stall yields
+        // a ~23.1 ms gap (~3 ms past the 20 ms tolerance), while a 21–25 ms stall
+        // would still fall inside the remaining lead until ~1 s has passed.
         let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
         let (feed, mut producer) = open_feed(4096);
         rig.install(3, feed, false);
@@ -2563,7 +2568,7 @@ mod tests {
         assert_eq!(rig.callback.render(&mut out_10ms), 480);
         rig.wait_ns(4_900_000);
         assert_eq!(rig.callback.render(&mut out_10ms), 480);
-        // 50 callbacks on schedule decay the ratcheted lead.
+        // 50 callbacks on schedule decay ~7.8 ms of the ~14.7 ms banked lead.
         for _ in 0..50 {
             rig.wait_ns(10_000_000);
             refill(&mut producer, 480);
@@ -2598,12 +2603,33 @@ mod tests {
         assert_eq!(rig.callback.render(&mut out_1024), 1024);
         assert_eq!(rig.shared.glitches().late_callbacks, 0);
 
-        // 2. Upper-bound pin: 20 back-to-back 32 ms buffers (~630 ms uncapped) clamp
+        // 2. Burst-side decay pin: 12 back-to-back 1024-frame buffers at 48 kHz
+        // (~256 ms) repeated at exact-rate cadence produce zero late callbacks with
+        // 1/64 decay (would fail if decay were aggressive, e.g. 1/8).
+        let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
+        let (feed, mut producer) = open_feed(16_384);
+        rig.install(2, feed, false);
+        rig.send(Message::Play(0));
+        let buffer_ns = rig.callback.duration_ns(1024);
+        let quiet_ns = 12 * buffer_ns - 11 * 100_000;
+        for _ in 0..10 {
+            refill(&mut producer, 12 * 1024);
+            for i in 0..12 {
+                assert_eq!(rig.callback.render(&mut out_1024), 1024);
+                if i < 11 {
+                    rig.wait_ns(100_000);
+                }
+            }
+            rig.wait_ns(quiet_ns);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // 3. Upper-bound pin: 20 back-to-back 32 ms buffers (~630 ms uncapped) clamp
         // to 250 ms ahead of `now`, so a literal 275 ms stall reports a 25 ms gap
         // (would fail if the cap were removed or raised to 300 ms / 1 s).
         let mut rig = Rig::new(1);
         let (feed, mut producer) = open_feed(1024);
-        rig.install(2, feed, false);
+        rig.install(3, feed, false);
         rig.send(Message::Play(0));
         let mut out_32 = [0.0_f32; 32];
         refill(&mut producer, 21 * 32);
@@ -2619,10 +2645,10 @@ mod tests {
         assert_eq!(glitches.late_callbacks, 1);
         assert_eq!(glitches.last_callback_gap_ns, 25_000_000);
 
-        // 3. A single buffer larger than `MAX_HORIZON_NS` (300 ms) is never truncated.
+        // 4. A single buffer larger than `MAX_HORIZON_NS` (300 ms) is never truncated.
         let mut rig = Rig::new(1);
         let (feed, mut producer) = open_feed(1024);
-        rig.install(3, feed, false);
+        rig.install(4, feed, false);
         rig.send(Message::Play(0));
         let mut big = [0.0_f32; 300];
         for _ in 0..5 {
@@ -2633,7 +2659,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_and_release_report_no_late_callbacks() {
+    fn hold_and_release_report_no_late_callbacks_until_stall() {
         let host = HostAudio::new();
         let mut rig = Rig::with_rate_and_host(48_000, 1, host.clone());
         let (feed, mut producer) = open_feed(16_384);
@@ -2690,7 +2716,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_report_no_late_callbacks() {
+    fn pause_and_resume_report_no_late_callbacks_until_stall() {
         let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
         let (feed, mut producer) = open_feed(16_384);
         rig.install(1, feed, false);
