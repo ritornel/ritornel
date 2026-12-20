@@ -3098,10 +3098,43 @@ fn on_demand_held_with_host(
     (backend, shared, hold)
 }
 
+fn stepped_renderer_with_host(
+    spec: super::decode::OutputSpec,
+    curve: super::VolumeCurve,
+    host: super::HostAudio,
+) -> (AudioRenderer, super::StepDriver) {
+    let shared = std::sync::Arc::new(super::output::Shared::with_host(host));
+    let (ends, callback) = super::queues(spec, &shared);
+    let (running, driver) = super::null::start_stepped(callback);
+    let mut renderer = AudioRenderer::new(
+        "null".to_owned(),
+        spec,
+        ends,
+        shared,
+        curve,
+        Box::new(running),
+    );
+    renderer.stall_after = Duration::from_secs(600);
+    (renderer, driver)
+}
+
+fn wait_for_hold(hold: &super::null::Hold) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while hold.waiting().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for null::Hold"
+        );
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
+        // sleep: polling null::Hold without ticking the player; bounded by the deadline.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     use crate::Status;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     let wait_ns = |ns: u64| {
         let target = super::output::now().saturating_add(ns);
@@ -3113,11 +3146,43 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     // Part 1: Hold longer than STALE with OS-suspended callbacks (`null::Hold`),
     // then resume cleanly with a single re-activation and zero mid-hold deactivate.
     let (host, activates, deactivates) = counted_host();
-    let (backend, device, hold) =
-        on_demand_held_with_host(200, Duration::from_millis(50), host.clone());
+    let hold = super::null::Hold::at(200 * 16);
+    let first_device_slot = Arc::new(Mutex::new(None));
+    let resumed_driver_slot = Arc::new(Mutex::new(None));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let hold = Arc::clone(&hold);
+        let first_device_slot = Arc::clone(&first_device_slot);
+        let resumed_driver_slot = Arc::clone(&resumed_driver_slot);
+        move |_, curve, _| {
+            let mut slot = first_device_slot.lock().unwrap();
+            if slot.is_none() {
+                let mut renderer = AudioRenderer::null_with_host(
+                    AS_IS,
+                    1,
+                    curve,
+                    host.clone(),
+                    None,
+                    Some(Arc::clone(&hold)),
+                )?;
+                renderer.stall_after = Duration::from_secs(600);
+                renderer.stale_after = Duration::from_millis(50);
+                *slot = Some(Arc::clone(&renderer.shared));
+                Ok(renderer)
+            } else {
+                let (renderer, driver) = stepped_renderer_with_host(AS_IS, curve, host.clone());
+                *resumed_driver_slot.lock().unwrap() = Some(driver);
+                Ok(renderer)
+            }
+        }
+    });
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 1 })
+        .with_host_audio(host.clone())
+        .with_opener(Some(opener));
     let mut rig = Pipeline::new(&[5_000], Box::new(backend));
     rig.play();
-    rig.until(|_| hold.waiting().is_some());
+    wait_for_hold(&hold);
+    let device = first_device_slot.lock().unwrap().clone().unwrap();
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
@@ -3127,7 +3192,7 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     wait_ns(100_000_000);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     assert!(
-        Arc::strong_count(&device) > 1,
+        Arc::strong_count(&device) > 2,
         "output closed mid-hold past STALE"
     );
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
@@ -3140,18 +3205,46 @@ fn host_hold_longer_than_stale_does_not_close_or_deactivate_output() {
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
     assert_eq!(activates.load(Ordering::SeqCst), 2);
     let pos_at_resume = rig.player.state().position_ms;
-    rig.until(|state| state.position_ms > pos_at_resume + 50);
+    let driver = resumed_driver_slot.lock().unwrap().take().unwrap();
+    rig.until(|state| {
+        driver.render_into(&mut [0.0; 160]);
+        state.position_ms > pos_at_resume + 50
+    });
+    drop(driver);
     drop(rig);
     assert_eq!(deactivates.load(Ordering::SeqCst), 2);
 
     // Part 2: Hold past STALE, then release without resuming: stays open during the
     // hold, stays paused without re-activating on release(false), and closes on tick.
     let (host, activates, deactivates) = counted_host();
-    let (backend, device, hold) =
-        on_demand_held_with_host(200, Duration::from_millis(50), host.clone());
+    let hold = super::null::Hold::at(200 * 16);
+    let first_device_slot = Arc::new(Mutex::new(None));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let hold = Arc::clone(&hold);
+        let first_device_slot = Arc::clone(&first_device_slot);
+        move |_, curve, _| {
+            let mut renderer = AudioRenderer::null_with_host(
+                AS_IS,
+                1,
+                curve,
+                host.clone(),
+                None,
+                Some(Arc::clone(&hold)),
+            )?;
+            renderer.stall_after = Duration::from_secs(600);
+            renderer.stale_after = Duration::from_millis(50);
+            *first_device_slot.lock().unwrap() = Some(Arc::clone(&renderer.shared));
+            Ok(renderer)
+        }
+    });
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 1 })
+        .with_host_audio(host.clone())
+        .with_opener(Some(opener));
     let mut rig = Pipeline::new(&[5_000], Box::new(backend));
     rig.play();
-    rig.until(|_| hold.waiting().is_some());
+    wait_for_hold(&hold);
+    let device = first_device_slot.lock().unwrap().take().unwrap();
 
     host.hold();
     rig.player.host_hold(true, &rig.server).unwrap();
@@ -4114,19 +4207,11 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
         let host = host.clone();
         let second_slot = Arc::clone(&second_slot);
         move |_, curve, _| {
-            let hold = super::null::Hold::at(200 * 16);
-            let mut renderer = AudioRenderer::null_with_host(
-                AS_IS,
-                1,
-                curve,
-                host.clone(),
-                None,
-                Some(Arc::clone(&hold)),
-            )?;
-            renderer.stall_after = Duration::from_millis(50);
+            let (mut renderer, driver) = stepped_renderer_with_host(AS_IS, curve, host.clone());
+            renderer.stall_after = Duration::from_millis(500);
             renderer.stale_after = super::STALE;
             let shared = Arc::clone(&renderer.shared);
-            *second_slot.lock().unwrap() = Some((shared, hold));
+            *second_slot.lock().unwrap() = Some((shared, driver));
             Ok(renderer)
         }
     });
@@ -4135,7 +4220,7 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     backend = backend.with_opener(Some(opener));
     let mut rig = Pipeline::new(&[5_000], Box::new(backend));
     rig.play();
-    rig.until(|_| first_hold.waiting().is_some());
+    wait_for_hold(&first_hold);
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
@@ -4154,19 +4239,25 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     assert_eq!(rig.player.state().output_failing, None);
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
-    let (second_device, second_hold) = second_slot.lock().unwrap().clone().unwrap();
-    rig.until(|_| second_hold.waiting().is_some());
+    let (second_device, second_driver) = second_slot.lock().unwrap().take().unwrap();
+    let pos_after_reopen = rig.player.state().position_ms;
+    rig.until(|state| {
+        second_driver.render_into(&mut [0.0; 160]);
+        state.position_ms > pos_after_reopen + 50
+    });
     let staged = rig.staged();
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0].ended, None);
 
     // Second StreamInvalidated in the same play -> once-per-play guard prevents
-    // a second reopen; because the stream stopped taking frames, it falls to
+    // a second reopen; because the stream stops taking frames, it falls to
     // the bounded stall rule and pays the single owed deactivation.
+    second_driver.render_into(&mut [0.0; 160]);
     second_device.record_stream_invalidation();
     let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    drop(second_driver);
     rig.until(|state| state.status == Status::Paused);
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
@@ -4627,7 +4718,7 @@ fn host_managed_gapless_join_resets_stale_reopen_budget() {
     let opened_shared: Arc<Mutex<Vec<Arc<super::output::Shared>>>> = Arc::new(Mutex::new(vec![]));
     let holds = [
         super::null::Hold::at(200 * 16),
-        super::null::Hold::at(500 * 16),
+        super::null::Hold::at(1_500 * 16),
     ];
     let opener = super::OutputOpener::new({
         let host = host.clone();
@@ -4647,7 +4738,7 @@ fn host_managed_gapless_join_resets_stale_reopen_budget() {
     let backend = super::LocalAudioBackend::new(Output::Null { speed: 1 })
         .with_host_audio(host.clone())
         .with_opener(Some(opener));
-    let mut rig = Pipeline::new(&[500, 5_000], Box::new(backend));
+    let mut rig = Pipeline::new(&[1_500, 5_000], Box::new(backend));
     rig.play();
     rig.until(|_| holds[0].waiting().is_some());
     let track1_entry = rig.player.state().current.unwrap().entry_id;
@@ -4713,12 +4804,14 @@ fn stopped_lost_output_closes_promptly_after_stale_delay() {
     let (mut backend, driver) = super::LocalAudioBackend::stepped_with_host(16_000, 1, host);
     let device = {
         let opened = backend.opened.as_mut().unwrap();
-        opened.stale_after = Duration::from_millis(50);
+        opened.stale_after = Duration::from_millis(500);
         Arc::clone(&opened.shared)
     };
     let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    // Refresh `asked_until` after rig setup so slow setup cannot make the output stale before play.
+    driver.render_into(&mut [0.0; 16]);
     rig.play();
-    driver.render_into(&mut [0.0; 1_600]);
+    driver.render_into(&mut [0.0; 160]);
     let req = rig.request("playback.stop");
     rig.player.stop(req, &rig.server).unwrap();
     assert_eq!(rig.player.state().status, Status::Stopped);
@@ -4729,7 +4822,7 @@ fn stopped_lost_output_closes_promptly_after_stale_delay() {
     // Output goes lost and stops asking for frames while stopped: next tick past
     // `stale_after` closes it instead of waiting 30 s for idle close.
     device.lost.store(true, Ordering::SeqCst);
-    wait_ns(100_000_000);
+    wait_ns(600_000_000);
     rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     assert!(rig.player.output_runtime().0.is_none());
     drop(driver);
@@ -4772,12 +4865,38 @@ fn host_stale_reopen_cancelled_before_activation_deactivates_once() {
 #[test]
 fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent() {
     use crate::{PlayerEvent, Status};
+    use std::cell::RefCell;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
-    for cancel_opener in [false, true] {
+    thread_local! {
+        static HOLD_BEFORE_LOAD: RefCell<Option<super::HostAudio>> = const { RefCell::new(None) };
+    }
+    fn hold_once_before_load(run: &mut dyn FnMut()) {
+        HOLD_BEFORE_LOAD.with(|slot| {
+            if let Some(host) = slot.borrow_mut().take() {
+                host.hold();
+            }
+        });
+        run();
+    }
+
+    #[derive(Clone, Copy)]
+    enum Interrupt {
+        InOpener,
+        CancelledInOpener,
+        OutputErrorInOpener,
+        BetweenOpenAndLoad,
+    }
+
+    for kind in [
+        Interrupt::InOpener,
+        Interrupt::CancelledInOpener,
+        Interrupt::OutputErrorInOpener,
+        Interrupt::BetweenOpenAndLoad,
+    ] {
         for (resumable_hold, may_resume) in [(false, false), (true, false), (true, true)] {
             let (host, activates, deactivates) = counted_host();
             let cancel = Arc::new(crate::OpenCancel::default());
@@ -4788,10 +4907,34 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
                 let rebuilds = Arc::clone(&rebuilds);
                 move |_, curve, _| {
                     if rebuilds.fetch_add(1, Ordering::SeqCst) == 0 {
-                        host.hold();
-                        if cancel_opener {
-                            let _guard = cancel.begin_cancel();
-                            return Err(RenderError::cancelled());
+                        match kind {
+                            Interrupt::InOpener => {
+                                host.hold();
+                            }
+                            Interrupt::CancelledInOpener => {
+                                host.hold();
+                                let _guard = cancel.begin_cancel();
+                                return Err(RenderError::cancelled());
+                            }
+                            Interrupt::OutputErrorInOpener => {
+                                host.hold();
+                                return Err(RenderError::new(
+                                    "output",
+                                    "failed to start audio unit",
+                                ));
+                            }
+                            Interrupt::BetweenOpenAndLoad => {
+                                // Fires `host.hold()` inside `opened.set_volume(...)`, after
+                                // `open()` checks `generation()` and installs `self.opened`,
+                                // so `AudioRenderer::load()` fails while the replacement is open.
+                                let (renderer, driver) =
+                                    stepped_renderer_with_host(AS_IS, curve, host.clone());
+                                HOLD_BEFORE_LOAD.with(|slot| {
+                                    *slot.borrow_mut() = Some(host.clone());
+                                });
+                                driver.set_render_scope(Some(hold_once_before_load));
+                                return Ok(renderer);
+                            }
                         }
                     }
                     AudioRenderer::null_with_host(AS_IS, 1, curve, host.clone(), None, None)
@@ -4803,11 +4946,11 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
             let mut rig = Pipeline::new(&[5_000], Box::new(backend));
             rig.player.set_open_cancel(Arc::clone(&cancel));
             rig.play();
-            rig.until(|_| hold.waiting().is_some());
+            wait_for_hold(&hold);
             assert_eq!(activates.load(Ordering::SeqCst), 1);
             assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
-            // Invalidate while playing -> rebuild hits hold inside replacement opener.
+            // Invalidate while playing -> rebuild hits hold inside replacement opener or load.
             device.record_stream_invalidation();
             let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
             assert!(
@@ -4825,6 +4968,7 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
             let staged = rig.staged();
             assert_eq!(staged.len(), 1);
             assert_eq!(staged[0].ended, None);
+            assert_eq!(staged[0].heard.pause_count, 1);
 
             // Server's `host_hold` runs after acquiring the player lock: still 0 deactivates.
             rig.player.host_hold(resumable_hold, &rig.server).unwrap();
@@ -4852,6 +4996,7 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
                 let staged = rig.staged();
                 assert_eq!(staged.len(), 1);
                 assert_eq!(staged[0].ended, None);
+                assert_eq!(staged[0].heard.pause_count, 1);
                 drop(rig);
                 assert_eq!(deactivates.load(Ordering::SeqCst), 1);
             } else {
@@ -4863,9 +5008,11 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
                 let staged = rig.staged();
                 assert_eq!(staged.len(), 1);
                 assert_eq!(staged[0].ended, None);
+                assert_eq!(staged[0].heard.pause_count, 1);
                 drop(rig);
                 assert_eq!(deactivates.load(Ordering::SeqCst), 1);
             }
+            HOLD_BEFORE_LOAD.with(|slot| *slot.borrow_mut() = None);
         }
     }
 }

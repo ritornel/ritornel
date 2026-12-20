@@ -2875,12 +2875,10 @@ impl Player {
             Err(failure)
                 if matches!(how, Reopen::Stale { .. })
                     && self.renderer.host_held()
-                    && (failure.is_cancelled()
-                        || failure
-                            .fault
-                            .as_ref()
-                            .is_some_and(|f| f.reason == OutputProblemReason::TakenOver)) =>
+                    && (failure.is_cancelled() || failure.is_output()) =>
             {
+                // Held: closes any installed replacement while deferring deactivation to release.
+                let _ = self.renderer.close();
                 self.phase = Phase::PausedHeld(copy, from_ms, next_fetch);
                 self.recorder.paused();
                 self.host_resume = true;
