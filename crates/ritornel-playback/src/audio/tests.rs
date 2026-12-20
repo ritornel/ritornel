@@ -4652,8 +4652,6 @@ fn host_managed_running_stream_survives_seek_after_invalidation_and_early_reopen
 
 mod teardown {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::Status;
@@ -4783,7 +4781,7 @@ mod teardown {
             .collect()
     }
 
-    fn failed_decoder_half_played(wav: &Path) -> AudioRenderer {
+    fn failed_decoder_half_played(wav: &Path, queued_span: Option<u64>) -> AudioRenderer {
         let (mut renderer, driver) =
             stepped_teardown_renderer(super::super::HostAudio::unmanaged());
         let ignore = Arc::new(AtomicBool::new(false));
@@ -4792,6 +4790,14 @@ mod teardown {
         wrap.ignore_control = Some(Arc::clone(&ignore));
         renderer.running = Some(Box::new(wrap));
         renderer.load(wav, facts(wav), &NO_META, 0, 1).unwrap();
+        if let Some(next_span) = queued_span {
+            assert!(
+                renderer
+                    .queue_next(wav, facts(wav), &NO_META, next_span)
+                    .unwrap()
+                    .is_some()
+            );
+        }
         renderer.play();
 
         let deadline = Instant::now() + WAIT_DEADLINE;
@@ -5036,7 +5042,7 @@ mod teardown {
     }
 
     #[test]
-    fn abandon_matches_main_hold_and_playing_behaviour() {
+    fn abandon_while_held_and_playing_pauses_without_queueing() {
         let scratch = crate::testing::scratch();
         let wav = scratch.path().join("track.wav");
         short_wav(&wav, 80_000);
@@ -5058,9 +5064,9 @@ mod teardown {
         }
 
         // With a hold beginning between `seek()`'s initial `collect()` and
-        // `abandon()`, the final read matches `main`: sets `playing = false`,
-        // emits `RemotePaused`, and `send(Pause)` queues nothing on the dead
-        // output.
+        // `abandon()`, the pre-drop read sets `playing = false` and emits
+        // `RemotePaused` before the span's `Ended`, while `send(Pause)`
+        // queues nothing on the dead output.
         {
             let host = super::super::HostAudio::new();
             let (mut renderer, driver) = stepped_teardown_renderer(host.clone());
@@ -5083,66 +5089,156 @@ mod teardown {
                 "send(Pause) during abandon must not queue a message on a dead output"
             );
             let events = renderer.drain();
+            let paused_at = events
+                .iter()
+                .position(|event| matches!(event, Event::RemotePaused))
+                .expect("hold before abandon must emit RemotePaused");
+            let ended_at = events
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event,
+                        Event::Ended {
+                            span: 1,
+                            end: End::Replaced,
+                            ..
+                        }
+                    )
+                })
+                .expect("abandoned seek must end span 1 as Replaced");
             assert!(
-                events
-                    .iter()
-                    .any(|event| matches!(event, Event::RemotePaused)),
-                "hold before abandon must emit RemotePaused as on main: {events:?}"
+                paused_at < ended_at,
+                "RemotePaused must precede span 1 Ended so the recorder counts the pause: \
+                 {events:?}"
+            );
+        }
+
+        // End-to-end through the player pipeline: the staged listen records
+        // `pause_count == 1` with end reason `output_lost`.
+        {
+            let host = super::super::HostAudio::new();
+            let (mut first, first_driver) = stepped_teardown_renderer(host.clone());
+            let armed = Arc::new(AtomicBool::new(false));
+            let inner = first.running.take().unwrap();
+            let mut wrap = DrainOnDrop::new(inner, first_driver.clone());
+            wrap.arm_loss_on_control = Some((Arc::clone(&armed), Arc::clone(&first.shared)));
+            wrap.hold_on_control = Some((Arc::clone(&armed), host.clone()));
+            first.running = Some(Box::new(wrap));
+
+            let mut backend = super::super::LocalAudioBackend::new(Output::Null { speed: 1 })
+                .with_host_audio(host);
+            backend.opened = Some(first);
+
+            let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+            rig.play();
+            render_until_audio(&first_driver);
+            rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+            assert_eq!(rig.player.state().status, Status::Playing);
+
+            let entry = rig.player.state().current.unwrap().entry_id;
+            armed.store(true, Ordering::SeqCst);
+            let req = rig.request("playback.seek");
+            rig.player
+                .seek(req, entry, 2_000, &rig.server, Some(&rig.library))
+                .unwrap();
+
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1, "staged: {staged:?}");
+            assert_eq!(staged[0].heard.pause_count, 1, "staged: {staged:?}");
+            assert_eq!(
+                staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+                "output_lost"
             );
         }
     }
 
     #[test]
-    fn unload_and_seek_abandon_preserve_decoder_failure_instead_of_drain() {
+    fn unload_abandon_preserves_decoder_failure_instead_of_drain() {
         let scratch = crate::testing::scratch();
         let wav = scratch.path().join("short.wav");
         short_wav(&wav, 1_600);
 
-        // Case A: `unload()`'s `send(Clear)` times out and calls `abandon()`
-        // while `DrainOnDrop` drains the failed decoder's remaining frames.
-        {
-            let mut renderer = failed_decoder_half_played(&wav);
-            renderer.unload();
-            let events = renderer.drain();
-            let ended: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Ended { span, end, .. } => Some((*span, end.clone())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                ended,
-                [(1, End::Failed("corrupt frame".to_owned()))],
-                "events: {events:?}"
-            );
-        }
+        // `unload()`'s `send(Clear)` times out and calls `abandon()` while
+        // `DrainOnDrop` drains the failed decoder's remaining frames.
+        let mut renderer = failed_decoder_half_played(&wav, None);
+        renderer.unload();
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [(1, End::Failed("corrupt frame".to_owned()))],
+            "events: {events:?}"
+        );
+    }
 
-        // Case B: `seek(1, 0, 2)`'s `send(Install)` times out and calls
-        // `abandon()` while `DrainOnDrop` drains the outgoing failed decoder's
-        // remaining frames.
-        {
-            let mut renderer = failed_decoder_half_played(&wav);
-            assert!(renderer.seek(1, 0, 2).is_err());
-            assert!(renderer.decoding.is_none());
-            assert!(renderer.retiring.is_none());
-            let events = renderer.drain();
-            let ended: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Ended { span, end, .. } => Some((*span, end.clone())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                ended,
-                [
-                    (1, End::Failed("corrupt frame".to_owned())),
-                    (2, End::Replaced),
-                ],
-                "events: {events:?}"
-            );
-        }
+    #[test]
+    fn seek_abandon_preserves_decoder_failure_instead_of_drain() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // `seek(1, 0, 2)`'s `send(Install)` times out and calls `abandon()`
+        // while `DrainOnDrop` drains the outgoing failed decoder's remaining
+        // frames.
+        let mut renderer = failed_decoder_half_played(&wav, None);
+        assert!(renderer.seek(1, 0, 2).is_err());
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.retiring.is_none());
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                (1, End::Failed("corrupt frame".to_owned())),
+                (2, End::Replaced),
+            ],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn seek_abandon_preserves_joined_queued_decoder_failure() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // Span 1 has queued span 3 on the same retiring decoder, which failed
+        // on span 3. During `seek(1, 0, 2)`'s abandon, `DrainOnDrop` joins 1
+        // into 3 and drains 3; `joined()` must advance `self.retiring` so
+        // `failure(3)` reports `Failed` rather than `Drained`.
+        let mut renderer = failed_decoder_half_played(&wav, Some(3));
+        assert!(renderer.seek(1, 0, 2).is_err());
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.retiring.is_none());
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                (1, End::Joined { next: 3 }),
+                (3, End::Failed("corrupt frame".to_owned())),
+                (2, End::Replaced),
+            ],
+            "events: {events:?}"
+        );
     }
 
     #[test]
@@ -5211,6 +5307,10 @@ mod teardown {
             }
             std::thread::yield_now();
         }
+        // One more render guarantees `settle()` has run after the producer
+        // exited, even if the exit raced between `settle()` and the later
+        // `is_abandoned()` underrun check.
+        first_driver.render_into(&mut buf);
 
         // Now invalidate before the player has drained the events.
         first_shared.record_stream_invalidation();
@@ -5282,7 +5382,7 @@ mod teardown {
         );
 
         // Path 2: seek() -> begin() -> wait_for(new_span) sees lost() -> abandon(),
-        // then seek() calls retire(old).
+        // which retires both decoders.
         let (mut renderer, driver, _armed) =
             armed_loss_renderer(&wav, super::super::HostAudio::unmanaged());
         assert!(renderer.seek(1, 2_000, 2).is_err());

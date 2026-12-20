@@ -518,10 +518,11 @@ pub struct AudioRenderer {
     /// Why the last ring let go had stopped short, for an end of it the
     /// output says late.
     failed: Option<(u64, String)>,
-    // Dropped before retiring `decoding` in `abandon` and `Drop`. If an OS
-    // callback still outlives the stream handle (CoreAudio monitor/session
-    // upgrades or a `stop_within` timeout), it may observe the abandoned ring,
-    // but `collect()` guarantees its late events are never read once `None`.
+    // Dropped before retiring `decoding` and `retiring` in `abandon` and
+    // `Drop`. If an OS callback still outlives the stream handle (CoreAudio
+    // monitor/session upgrades or a `stop_within` timeout), it may observe the
+    // abandoned ring, but `collect()` guarantees its late events are never read
+    // once `None`.
     running: Option<Box<dyn Running>>,
 }
 
@@ -831,8 +832,10 @@ impl AudioRenderer {
     /// more, and each span it had ends here with what it was seen to play.
     fn abandon(&mut self) {
         if let Some(running) = self.running.take() {
-            // Stop the output before retiring the decoder; `collect()` ignores
-            // late events once `running` is `None`.
+            // Collect before stopping so a hold noticed before teardown emits
+            // `RemotePaused` ahead of any end emitted during `drop(running)`,
+            // then stop the output before retiring the decoders.
+            self.collect_from_output();
             drop(running);
             self.collect_from_output();
         }
@@ -848,6 +851,10 @@ impl AudioRenderer {
             self.ended_at(span, frames, at);
         }
         self.shared.set_ring_frames(0, 0);
+        self.stop_decoders();
+    }
+
+    fn stop_decoders(&mut self) {
         for mut decoding in [self.decoding.take(), self.retiring.take()]
             .into_iter()
             .flatten()
@@ -907,8 +914,9 @@ impl AudioRenderer {
     }
 
     /// Reads events from the output regardless of `self.running`. Only
-    /// [`abandon`](Self::abandon) calls this directly after dropping
-    /// `self.running`; all other callers go through [`collect`](Self::collect).
+    /// [`abandon`](Self::abandon) calls this directly, immediately before and
+    /// after dropping the running handle; all other callers go through
+    /// [`collect`](Self::collect).
     fn collect_from_output(&mut self) {
         self.report_glitches(Instant::now(), false);
         if let Some(decoding) = &self.decoding {
@@ -1542,13 +1550,7 @@ impl Renderer for AudioRenderer {
 impl Drop for AudioRenderer {
     fn drop(&mut self) {
         self.running = None;
-        for mut decoding in [self.decoding.take(), self.retiring.take()]
-            .into_iter()
-            .flatten()
-        {
-            decoding.decoder.stop();
-            decoding.decoder.report_skipped(&self.report);
-        }
+        self.stop_decoders();
         self.report_glitches(Instant::now(), true);
     }
 }
