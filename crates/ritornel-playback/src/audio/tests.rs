@@ -5135,3 +5135,62 @@ fn host_held_resume_of_paused_held_track_takes_failure_path() {
     assert_eq!(rig.player.state().status, Status::Paused);
     assert_eq!(activates.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn host_held_stale_rebuild_non_output_failure_takes_failure_path() {
+    use crate::{PlayerEvent, Status};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let (host, activates, deactivates) = counted_host();
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let rebuilds = Arc::clone(&rebuilds);
+        move |_, curve, _| {
+            if rebuilds.fetch_add(1, Ordering::SeqCst) == 0 {
+                host.hold();
+                return Err(RenderError::new("unreadable", "corrupt audio file"));
+            }
+            AudioRenderer::null_with_host(AS_IS, 1, curve, host.clone(), None, None)
+        }
+    });
+    let (mut backend, device, hold) = on_demand_held_with_host(200, super::STALE, host.clone());
+    backend = backend.with_opener(Some(opener));
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    wait_for_hold(&hold);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Held stale rebuild failing with a non-output, non-cancelled error must
+    // take the ordinary track-failure path rather than deferring in `PausedHeld`
+    // with `host_resume` armed.
+    device.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+        "held non-output stale rebuild failure must emit PlayerEvent::Failed: {events:?}"
+    );
+    assert_eq!(rig.player.state().status, Status::Stopped);
+    assert_eq!(rig.player.state().output_failing, None);
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+        "error"
+    );
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Releasing the hold pays the deferred deactivation without auto-resuming.
+    host.release();
+    let _ = rig
+        .player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Stopped);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
