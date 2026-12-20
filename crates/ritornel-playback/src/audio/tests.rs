@@ -4650,6 +4650,749 @@ fn host_managed_running_stream_survives_seek_after_invalidation_and_early_reopen
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
 
+mod teardown {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::Status;
+
+    const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// Wraps a stepped output and drains buffered frames inside `Drop`, forcing
+    /// the callback to run right as `AudioRenderer::running` is dropped.
+    #[derive(Debug)]
+    struct DrainOnDrop {
+        inner: Box<dyn super::super::Running>,
+        driver: super::super::StepDriver,
+        observe_stop: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+        arm_loss_on_control: Option<(Arc<AtomicBool>, Arc<super::super::output::Shared>)>,
+        hold_on_control: Option<(Arc<AtomicBool>, super::super::HostAudio)>,
+        ignore_control: Option<Arc<AtomicBool>>,
+    }
+
+    impl DrainOnDrop {
+        fn new(inner: Box<dyn super::super::Running>, driver: super::super::StepDriver) -> Self {
+            Self {
+                inner,
+                driver,
+                observe_stop: None,
+                arm_loss_on_control: None,
+                hold_on_control: None,
+                ignore_control: None,
+            }
+        }
+    }
+
+    impl super::super::Running for DrainOnDrop {
+        fn notify_control(&self) {
+            if let Some(ignore) = &self.ignore_control
+                && ignore.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if let Some((armed, host)) = &self.hold_on_control
+                && armed.load(Ordering::SeqCst)
+            {
+                host.hold();
+            }
+            if let Some((armed, shared)) = &self.arm_loss_on_control
+                && armed.load(Ordering::SeqCst)
+            {
+                shared.lost.store(true, Ordering::SeqCst);
+                return;
+            }
+            self.inner.notify_control();
+        }
+    }
+
+    impl Drop for DrainOnDrop {
+        fn drop(&mut self) {
+            if let Some((decoder_stop, saw_stopped)) = &self.observe_stop {
+                saw_stopped.store(decoder_stop.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            let mut buf = [0.0_f32; 4_096];
+            for _ in 0..8 {
+                self.driver.render_into(&mut buf);
+            }
+        }
+    }
+
+    /// A running handle that never drains the control inbox, so 64 queued
+    /// control messages fill the ring and force `send()` to time out.
+    #[derive(Debug)]
+    struct UnresponsiveRunning;
+
+    impl super::super::Running for UnresponsiveRunning {}
+
+    fn stepped_teardown_renderer(
+        host: super::super::HostAudio,
+    ) -> (AudioRenderer, super::super::StepDriver) {
+        let (mut renderer, driver) =
+            stepped_renderer_with_host(AS_IS, super::super::VolumeCurve::default(), host);
+        renderer.stale_after = Duration::MAX;
+        (renderer, driver)
+    }
+
+    fn render_until_audio(driver: &super::super::StepDriver) {
+        let mut buf = [0.0_f32; 256];
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            assert!(Instant::now() < deadline, "track never produced audio");
+            driver.render_into(&mut buf);
+            if buf.iter().any(|sample| *sample != 0.0) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn armed_loss_renderer(
+        wav: &Path,
+        host: super::super::HostAudio,
+    ) -> (AudioRenderer, super::super::StepDriver, Arc<AtomicBool>) {
+        let (mut renderer, driver) = stepped_teardown_renderer(host);
+        let armed = Arc::new(AtomicBool::new(false));
+        let inner = renderer.running.take().unwrap();
+        let mut wrap = DrainOnDrop::new(inner, driver.clone());
+        wrap.arm_loss_on_control = Some((Arc::clone(&armed), Arc::clone(&renderer.shared)));
+        renderer.running = Some(Box::new(wrap));
+        renderer.load(wav, facts(wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        render_until_audio(&driver);
+        armed.store(true, Ordering::SeqCst);
+        (renderer, driver, armed)
+    }
+
+    fn drain_lingering_and_ended(
+        renderer: &mut AudioRenderer,
+        driver: &super::super::StepDriver,
+    ) -> Vec<(u64, End)> {
+        let mut buf = [0.0_f32; 4_096];
+        for _ in 0..8 {
+            driver.render_into(&mut buf);
+        }
+        renderer
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((span, end)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn failed_decoder_half_played(wav: &Path, queued_span: Option<u64>) -> AudioRenderer {
+        let (mut renderer, driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        let ignore = Arc::new(AtomicBool::new(false));
+        let inner = renderer.running.take().unwrap();
+        let mut wrap = DrainOnDrop::new(inner, driver.clone());
+        wrap.ignore_control = Some(Arc::clone(&ignore));
+        renderer.running = Some(Box::new(wrap));
+        renderer.load(wav, facts(wav), &NO_META, 0, 1).unwrap();
+        if let Some(next_span) = queued_span {
+            assert!(
+                renderer
+                    .queue_next(wav, facts(wav), &NO_META, next_span)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        renderer.play();
+
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while renderer
+            .decoding
+            .as_ref()
+            .and_then(|d| d.decoder.thread.as_ref())
+            .is_none_or(|t| !t.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "decoder never finished short wav"
+            );
+            std::thread::yield_now();
+        }
+        renderer.decoding.as_mut().unwrap().decoder.join();
+        renderer.decoding.as_mut().unwrap().decoder.failed = Some("corrupt frame".to_owned());
+
+        let mut half = [0.0_f32; 800];
+        assert_eq!(driver.render_into(&mut half), 800);
+
+        ignore.store(true, Ordering::SeqCst);
+        for _ in 0..64 {
+            renderer.set_volume(0.5);
+        }
+        renderer
+    }
+
+    #[test]
+    fn abandon_stops_running_output_before_retiring_decoder() {
+        // Part 1: observe the decoder's stop flag inside `running`'s drop to
+        // pin shutdown order (running dropped before decoder stop, decoder
+        // stopped afterwards) independently of `collect()`'s `running` guard.
+        {
+            let scratch = crate::testing::scratch();
+            let wav = scratch.path().join("track.wav");
+            short_wav(&wav, 80_000);
+
+            let host = super::super::HostAudio::new();
+            let (mut renderer, driver) = stepped_teardown_renderer(host);
+            renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+            renderer.play();
+            render_until_audio(&driver);
+
+            let decoder_stop = Arc::clone(&renderer.decoding.as_ref().unwrap().decoder.stop);
+            let saw_stopped_during_drop = Arc::new(AtomicBool::new(true));
+            let inner = renderer.running.take().unwrap();
+            let mut wrap = DrainOnDrop::new(inner, driver);
+            wrap.observe_stop = Some((
+                Arc::clone(&decoder_stop),
+                Arc::clone(&saw_stopped_during_drop),
+            ));
+            renderer.running = Some(Box::new(wrap));
+
+            renderer.shared.record_stream_invalidation();
+            renderer.unload();
+            assert!(
+                !saw_stopped_during_drop.load(Ordering::SeqCst),
+                "abandon must drop `running` before setting the decoder stop flag"
+            );
+            assert!(
+                decoder_stop.load(Ordering::SeqCst),
+                "abandon must stop the decoder after dropping `running`"
+            );
+            let events = renderer.drain();
+            let ended: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ended, [(1, End::Replaced)], "events: {events:?}");
+        }
+
+        // Part 2: end-to-end stale reopen keeps the single open listen instead
+        // of closing it as finished and opening a second listen.
+        let host = super::super::HostAudio::new();
+        let (mut first, first_driver) = stepped_teardown_renderer(host.clone());
+        let first_shared = Arc::clone(&first.shared);
+        let inner = first.running.take().unwrap();
+        first.running = Some(Box::new(DrainOnDrop::new(inner, first_driver.clone())));
+
+        let reopened_driver: Arc<std::sync::Mutex<Option<super::super::StepDriver>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let opener = super::super::OutputOpener::new({
+            let host = host.clone();
+            let reopened_driver = Arc::clone(&reopened_driver);
+            move |_, curve, _| {
+                let (mut renderer, driver) = stepped_renderer_with_host(AS_IS, curve, host.clone());
+                renderer.stale_after = Duration::MAX;
+                *reopened_driver.lock().unwrap() = Some(driver);
+                Ok(renderer)
+            }
+        });
+        let mut backend = super::super::LocalAudioBackend::new(Output::Null { speed: 1 })
+            .with_host_audio(host)
+            .with_opener(Some(opener));
+        backend.opened = Some(first);
+
+        let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+        assert_eq!(rig.player.state().status, Status::Playing);
+        assert_eq!(rig.staged().len(), 1);
+        assert_eq!(rig.staged()[0].ended, None);
+
+        // Invalidate while still playing mid-track: tick closes via abandon() and reopens.
+        first_shared.record_stream_invalidation();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("stale tick should reopen output");
+        render_until_audio(&second_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Playing);
+        assert_eq!(rig.player.state().output_failing, None);
+        let staged = rig.staged();
+        assert_eq!(
+            staged.len(),
+            1,
+            "teardown must not close the active listen as finished and open a second one: \
+             {staged:?}"
+        );
+        assert_eq!(staged[0].ended, None);
+    }
+
+    #[test]
+    fn lingering_callback_after_abandon_cannot_emit_spurious_drain() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        let host = super::super::HostAudio::new();
+        let (mut renderer, driver) = stepped_teardown_renderer(host);
+        renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        render_until_audio(&driver);
+
+        // Abandon while mid-track.
+        renderer.shared.record_stream_invalidation();
+        renderer.unload();
+
+        // Simulate a lingering OS callback (e.g. CoreAudio monitor holding an
+        // upgraded stream Arc, or a stream close that timed out) draining the
+        // ring after the decoder has already been stopped.
+        let ended = drain_lingering_and_ended(&mut renderer, &driver);
+        assert_eq!(ended, [(1, End::Replaced)]);
+        assert!(renderer.drain().is_empty());
+    }
+
+    #[test]
+    fn send_after_abandon_does_not_queue_messages() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        let host = super::super::HostAudio::new();
+        let (mut renderer, driver) = stepped_teardown_renderer(host);
+        renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        render_until_audio(&driver);
+
+        renderer.shared.record_stream_invalidation();
+        renderer.unload();
+        assert!(renderer.running.is_none());
+
+        let free_before = renderer.ends.control.slots();
+        let plays_before = renderer.plays;
+        renderer.play();
+        renderer.pause();
+        renderer.set_volume(0.5);
+        assert_eq!(renderer.ends.control.slots(), free_before);
+        assert_eq!(renderer.plays, plays_before);
+    }
+
+    #[test]
+    fn load_on_full_control_queue_leaves_no_orphan_decoder_or_span() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        // Full 64-slot control queue makes `load_opened`'s `pause()` time out
+        // and abandon the output; `begin()` must fail before building a
+        // decoder or recording a span.
+        let (mut renderer, _driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        renderer.running = Some(Box::new(UnresponsiveRunning));
+        for _ in 0..64 {
+            renderer.set_volume(0.5);
+        }
+        let err = renderer
+            .load(&wav, facts(&wav), &NO_META, 0, 1)
+            .unwrap_err();
+        assert!(err.is_output(), "unexpected error: {err:?}");
+        assert!(renderer.running.is_none());
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.given.is_empty());
+        assert!(renderer.output_runtime().is_none());
+        assert_eq!(renderer.shared.ring_frames(), (0, 0));
+
+        renderer.unload();
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.given.is_empty());
+        assert!(renderer.output_runtime().is_none());
+        let events = renderer.drain();
+        assert!(
+            events.is_empty(),
+            "begin() on an already-abandoned output must not create a span: {events:?}"
+        );
+    }
+
+    #[test]
+    fn abandon_with_no_running_handle_still_cleans_up_backstop() {
+        // Production `begin()` refuses to build on `running == None`; this test
+        // pins `abandon()`'s unconditional cleanup as a backstop.
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        let (mut renderer, driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        render_until_audio(&driver);
+
+        let decoder_stop = Arc::clone(&renderer.decoding.as_ref().unwrap().decoder.stop);
+        renderer.running = None;
+        renderer.abandon();
+        assert!(decoder_stop.load(Ordering::SeqCst));
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.given.is_empty());
+        assert!(renderer.output_runtime().is_none());
+        assert_eq!(renderer.shared.ring_frames(), (0, 0));
+        let ended = drain_lingering_and_ended(&mut renderer, &driver);
+        assert_eq!(ended, [(1, End::Replaced)]);
+    }
+
+    #[test]
+    fn abandon_while_held_and_playing_pauses_without_queueing() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        // Without a hold, `abandon()` during a failed seek leaves `playing`
+        // untouched and emits no `RemotePaused`.
+        {
+            let host = super::super::HostAudio::new();
+            let (mut renderer, _driver, _armed) = armed_loss_renderer(&wav, host);
+            assert!(renderer.seek(1, 2_000, 2).is_err());
+            assert!(renderer.playing);
+            let events = renderer.drain();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::RemotePaused)),
+                "unexpected RemotePaused without a hold: {events:?}"
+            );
+        }
+
+        // With a hold beginning between `seek()`'s initial `collect()` and
+        // `abandon()`, the pre-drop read sets `playing = false` and emits
+        // `RemotePaused` before the span's `Ended`, while `send(Pause)`
+        // queues nothing on the dead output.
+        {
+            let host = super::super::HostAudio::new();
+            let (mut renderer, driver) = stepped_teardown_renderer(host.clone());
+            let armed = Arc::new(AtomicBool::new(false));
+            let inner = renderer.running.take().unwrap();
+            let mut wrap = DrainOnDrop::new(inner, driver.clone());
+            wrap.arm_loss_on_control = Some((Arc::clone(&armed), Arc::clone(&renderer.shared)));
+            wrap.hold_on_control = Some((Arc::clone(&armed), host));
+            renderer.running = Some(Box::new(wrap));
+            renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+            renderer.play();
+            render_until_audio(&driver);
+            armed.store(true, Ordering::SeqCst);
+
+            assert!(renderer.seek(1, 2_000, 2).is_err());
+            assert!(!renderer.playing);
+            assert_eq!(
+                renderer.ends.control.slots(),
+                renderer.ends.control.buffer().capacity(),
+                "send(Pause) during abandon must not queue a message on a dead output"
+            );
+            let events = renderer.drain();
+            let paused_at = events
+                .iter()
+                .position(|event| matches!(event, Event::RemotePaused))
+                .expect("hold before abandon must emit RemotePaused");
+            let ended_at = events
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event,
+                        Event::Ended {
+                            span: 1,
+                            end: End::Replaced,
+                            ..
+                        }
+                    )
+                })
+                .expect("abandoned seek must end span 1 as Replaced");
+            assert!(
+                paused_at < ended_at,
+                "RemotePaused must precede span 1 Ended so the recorder counts the pause: \
+                 {events:?}"
+            );
+        }
+
+        // End-to-end through the player pipeline: the staged listen records
+        // `pause_count == 1` with end reason `output_lost`.
+        {
+            let host = super::super::HostAudio::new();
+            let (mut first, first_driver) = stepped_teardown_renderer(host.clone());
+            let armed = Arc::new(AtomicBool::new(false));
+            let inner = first.running.take().unwrap();
+            let mut wrap = DrainOnDrop::new(inner, first_driver.clone());
+            wrap.arm_loss_on_control = Some((Arc::clone(&armed), Arc::clone(&first.shared)));
+            wrap.hold_on_control = Some((Arc::clone(&armed), host.clone()));
+            first.running = Some(Box::new(wrap));
+
+            let mut backend = super::super::LocalAudioBackend::new(Output::Null { speed: 1 })
+                .with_host_audio(host);
+            backend.opened = Some(first);
+
+            let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+            rig.play();
+            render_until_audio(&first_driver);
+            rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+            assert_eq!(rig.player.state().status, Status::Playing);
+
+            let entry = rig.player.state().current.unwrap().entry_id;
+            armed.store(true, Ordering::SeqCst);
+            let req = rig.request("playback.seek");
+            rig.player
+                .seek(req, entry, 2_000, &rig.server, Some(&rig.library))
+                .unwrap();
+
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1, "staged: {staged:?}");
+            assert_eq!(staged[0].heard.pause_count, 1, "staged: {staged:?}");
+            assert_eq!(
+                staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+                "output_lost"
+            );
+        }
+    }
+
+    #[test]
+    fn unload_abandon_preserves_decoder_failure_instead_of_drain() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // `unload()`'s `send(Clear)` times out and calls `abandon()` while
+        // `DrainOnDrop` drains the failed decoder's remaining frames.
+        let mut renderer = failed_decoder_half_played(&wav, None);
+        renderer.unload();
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [(1, End::Failed("corrupt frame".to_owned()))],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn seek_abandon_preserves_decoder_failure_instead_of_drain() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // `seek(1, 0, 2)`'s `send(Install)` times out and calls `abandon()`
+        // while `DrainOnDrop` drains the outgoing failed decoder's remaining
+        // frames.
+        let mut renderer = failed_decoder_half_played(&wav, None);
+        assert!(renderer.seek(1, 0, 2).is_err());
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.retiring.is_none());
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                (1, End::Failed("corrupt frame".to_owned())),
+                (2, End::Replaced),
+            ],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn seek_abandon_preserves_joined_queued_decoder_failure() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // Span 1 has queued span 3 on the same retiring decoder, which failed
+        // on span 3. During `seek(1, 0, 2)`'s abandon, `DrainOnDrop` joins 1
+        // into 3 and drains 3; `joined()` must advance `self.retiring` so
+        // `failure(3)` reports `Failed` rather than `Drained`.
+        let mut renderer = failed_decoder_half_played(&wav, Some(3));
+        assert!(renderer.seek(1, 0, 2).is_err());
+        assert!(renderer.decoding.is_none());
+        assert!(renderer.retiring.is_none());
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                (1, End::Joined { next: 3 }),
+                (3, End::Failed("corrupt frame".to_owned())),
+                (2, End::Replaced),
+            ],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn drop_stops_running_output_before_retiring_decoder() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        let (mut renderer, driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        render_until_audio(&driver);
+
+        let decoder_stop = Arc::clone(&renderer.decoding.as_ref().unwrap().decoder.stop);
+        let saw_stopped_during_drop = Arc::new(AtomicBool::new(true));
+        let inner = renderer.running.take().unwrap();
+        let mut wrap = DrainOnDrop::new(inner, driver);
+        wrap.observe_stop = Some((
+            Arc::clone(&decoder_stop),
+            Arc::clone(&saw_stopped_during_drop),
+        ));
+        renderer.running = Some(Box::new(wrap));
+
+        drop(renderer);
+        assert!(
+            !saw_stopped_during_drop.load(Ordering::SeqCst),
+            "Drop must stop `running` before setting the decoder stop flag"
+        );
+        assert!(
+            decoder_stop.load(Ordering::SeqCst),
+            "Drop must stop the decoder after dropping `running`"
+        );
+    }
+
+    #[test]
+    fn genuine_drain_before_teardown_records_finished() {
+        // Case A: track naturally finishes and emits End::Drained before
+        // invalidation triggers teardown.
+        let host = super::super::HostAudio::new();
+        let (first, first_driver) = stepped_teardown_renderer(host.clone());
+        let first_shared = Arc::clone(&first.shared);
+        let mut backend =
+            super::super::LocalAudioBackend::new(Output::Null { speed: 1 }).with_host_audio(host);
+        backend.opened = Some(first);
+        let mut rig = Pipeline::new(&[100], Box::new(backend));
+        rig.play();
+        render_until_audio(&first_driver);
+        // Drain the entire 100 ms track naturally before invalidating.
+        let mut buf = [0.0_f32; 256];
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while first_shared.progress().1 < 1_600 {
+            assert!(Instant::now() < deadline, "track never played to end");
+            first_driver.render_into(&mut buf);
+            std::thread::yield_now();
+        }
+        // Wait for the decoder thread to exit and settle() to emit End::Drained
+        // (once drained, empty renders no longer count as underruns).
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            assert!(Instant::now() < deadline, "callback never settled drain");
+            let before = first_shared.glitches().underruns;
+            first_driver.render_into(&mut buf);
+            if first_shared.glitches().underruns == before {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // One more render guarantees `settle()` has run after the producer
+        // exited, even if the exit raced between `settle()` and the later
+        // `is_abandoned()` underrun check.
+        first_driver.render_into(&mut buf);
+
+        // Now invalidate before the player has drained the events.
+        first_shared.record_stream_invalidation();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].heard.played_ms, 100);
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "finished"
+        );
+
+        // Case B: decoder genuinely reached EOF before teardown, and the last
+        // frames finish draining during `drop(running)` inside `abandon()`.
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+        let host = super::super::HostAudio::new();
+        let (mut renderer, driver) = stepped_teardown_renderer(host);
+        let inner = renderer.running.take().unwrap();
+        renderer.running = Some(Box::new(DrainOnDrop::new(inner, driver.clone())));
+        renderer.load(&wav, facts(&wav), &NO_META, 0, 1).unwrap();
+        renderer.play();
+        // Wait for the decoder to decode all 100 ms and exit naturally.
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while renderer
+            .decoding
+            .as_ref()
+            .and_then(|d| d.decoder.thread.as_ref())
+            .is_none_or(|t| !t.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "decoder never finished short wav"
+            );
+            std::thread::yield_now();
+        }
+        // Play only the first half before teardown; DrainOnDrop finishes the rest.
+        let mut half = [0.0_f32; 800];
+        assert_eq!(driver.render_into(&mut half), 800);
+        renderer.shared.record_stream_invalidation();
+        renderer.unload();
+        let events = renderer.drain();
+        let ended: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended {
+                    span, played, end, ..
+                } => Some((*span, played.count(), end.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [(1, 1_600, End::Drained)], "events: {events:?}");
+    }
+
+    #[test]
+    fn wait_for_loss_abandon_never_emits_spurious_drain() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("track.wav");
+        short_wav(&wav, 80_000);
+
+        // Path 1: unload() -> send(Clear) -> wait_for(0) sees lost() -> abandon().
+        let (mut renderer, driver, _armed) =
+            armed_loss_renderer(&wav, super::super::HostAudio::unmanaged());
+        renderer.unload();
+        assert_eq!(
+            drain_lingering_and_ended(&mut renderer, &driver),
+            [(1, End::Replaced)]
+        );
+
+        // Path 2: seek() -> begin() -> wait_for(new_span) sees lost() -> abandon(),
+        // which retires both decoders.
+        let (mut renderer, driver, _armed) =
+            armed_loss_renderer(&wav, super::super::HostAudio::unmanaged());
+        assert!(renderer.seek(1, 2_000, 2).is_err());
+        assert_eq!(
+            drain_lingering_and_ended(&mut renderer, &driver),
+            [(1, End::Replaced), (2, End::Replaced)]
+        );
+    }
+}
+
 #[test]
 fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick() {
     use crate::Status;
