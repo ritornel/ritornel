@@ -4199,6 +4199,7 @@ fn host_managed_stream_invalidation_while_paused_closes_quietly_and_reopens_on_p
 fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat() {
     use crate::{PlayerEvent, Status};
     use ritornel_contract::OutputProblemReason;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
     let (host, activates, deactivates) = counted_host();
@@ -4278,14 +4279,24 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     drop(rig);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 
-    // Failed stale rebuild (opener error) still pays the single owed deactivation.
+    // Failed stale rebuild while unheld (opener error) takes the ordinary
+    // output-failure path, pays the single owed deactivation, and does not
+    // leave the player in `PausedHeld` with `host_resume` armed.
     let (host, activates, deactivates) = counted_host();
-    let failing_opener = super::OutputOpener::new(|_, _, _| {
-        Err(RenderError::output(
-            OutputProblemReason::Unreachable,
-            None,
-            "device unavailable on rebuild",
-        ))
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let failing_opener = super::OutputOpener::new({
+        let host = host.clone();
+        let rebuilds = Arc::clone(&rebuilds);
+        move |_, curve, _| {
+            if rebuilds.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(RenderError::output(
+                    OutputProblemReason::Unreachable,
+                    None,
+                    "device unavailable on rebuild",
+                ));
+            }
+            AudioRenderer::null_with_host(AS_IS, 1, curve, host.clone(), None, None)
+        }
     });
     let (mut backend, first_device, first_hold) =
         on_demand_held_with_host(200, super::STALE, host.clone());
@@ -4296,10 +4307,45 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
     first_device.record_stream_invalidation();
-    let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+        "unheld failed stale rebuild must report PlayerEvent::Failed: {events:?}"
+    );
     assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(
+        rig.player
+            .state()
+            .output_failing
+            .as_ref()
+            .and_then(|f| f.reason),
+        Some(OutputProblemReason::Unreachable)
+    );
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+        "output_lost"
+    );
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    // Must not have armed `host_resume`: a release must not auto-resume.
+    let _ = rig
+        .player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(
+        rig.player
+            .state()
+            .output_failing
+            .as_ref()
+            .and_then(|f| f.reason),
+        Some(OutputProblemReason::Unreachable)
+    );
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
     drop(rig);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
@@ -4858,6 +4904,13 @@ fn host_stale_reopen_cancelled_before_activation_deactivates_once() {
     assert_eq!(activates.load(Ordering::SeqCst), 1);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
     drop(_guard);
+    // Unheld cancellation must not arm `host_resume`.
+    let _ = rig
+        .player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
     drop(rig);
     assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
@@ -5015,4 +5068,129 @@ fn host_hold_during_stale_rebuild_defers_deactivate_and_preserves_resume_intent(
             HOLD_BEFORE_LOAD.with(|slot| *slot.borrow_mut() = None);
         }
     }
+}
+
+#[test]
+fn host_held_resume_of_paused_held_track_takes_failure_path() {
+    use crate::{PlayerEvent, Status};
+    use ritornel_contract::OutputProblemReason;
+
+    let (host, activates, deactivates) = counted_host();
+    let backend =
+        super::LocalAudioBackend::new(Output::Null { speed: 10 }).with_host_audio(host.clone());
+    let mut rig = Pipeline::closing_after(&[5_000], Box::new(backend), 0);
+
+    rig.play();
+    rig.until(|state| state.position_ms > 50);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Pause + tick idle-closes the output (close_output_after_ms == 0), leaving
+    // the player in `Phase::PausedHeld` with an open listen.
+    let req = rig.request("playback.pause");
+    rig.player.pause(req, &rig.server).unwrap();
+    rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(rig.player.output_runtime().0.is_none());
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.staged()[0].ended, None);
+
+    // Hold the host audio gate, then attempt a non-stale resume (`Reopen::Resume`):
+    // must take the ordinary failure path (TakenOver, PlayerEvent::Failed, listen
+    // closed as output_lost) rather than deferring with `host_resume` set.
+    host.hold();
+    let req = rig.request("playback.resume");
+    let done = rig
+        .player
+        .resume(req, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert!(
+        done.events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+        "held Reopen::Resume failure must emit PlayerEvent::Failed: {:?}",
+        done.events
+    );
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(
+        rig.player
+            .state()
+            .output_failing
+            .as_ref()
+            .and_then(|f| f.reason),
+        Some(OutputProblemReason::TakenOver)
+    );
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+        "output_lost"
+    );
+
+    // Releasing the hold must not auto-resume.
+    host.release();
+    let _ = rig
+        .player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_held_stale_rebuild_non_output_failure_takes_failure_path() {
+    use crate::{PlayerEvent, Status};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let (host, activates, deactivates) = counted_host();
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let rebuilds = Arc::clone(&rebuilds);
+        move |_, curve, _| {
+            if rebuilds.fetch_add(1, Ordering::SeqCst) == 0 {
+                host.hold();
+                return Err(RenderError::new("unreadable", "corrupt audio file"));
+            }
+            AudioRenderer::null_with_host(AS_IS, 1, curve, host.clone(), None, None)
+        }
+    });
+    let (mut backend, device, hold) = on_demand_held_with_host(200, super::STALE, host.clone());
+    backend = backend.with_opener(Some(opener));
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    wait_for_hold(&hold);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Held stale rebuild failing with a non-output, non-cancelled error must
+    // take the ordinary track-failure path rather than deferring in `PausedHeld`
+    // with `host_resume` armed.
+    device.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+        "held non-output stale rebuild failure must emit PlayerEvent::Failed: {events:?}"
+    );
+    assert_eq!(rig.player.state().status, Status::Stopped);
+    assert_eq!(rig.player.state().output_failing, None);
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+        "error"
+    );
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Releasing the hold pays the deferred deactivation without auto-resuming.
+    host.release();
+    let _ = rig
+        .player
+        .host_release(true, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Stopped);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
