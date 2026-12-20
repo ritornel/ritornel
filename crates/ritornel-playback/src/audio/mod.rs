@@ -542,7 +542,13 @@ impl AudioRenderer {
     pub fn open_with_curve(output: Output, volume_curve: VolumeCurve) -> Result<Self, RenderError> {
         let cancel = Arc::new(OpenCancel::default());
         let scope = cancel.enter()?;
-        Self::open_with_cancel(output, volume_curve, HostAudio::new(), &cancel, &scope)
+        Self::open_with_cancel(
+            output,
+            volume_curve,
+            HostAudio::unmanaged(),
+            &cancel,
+            &scope,
+        )
     }
 
     fn open_with_cancel(
@@ -577,7 +583,7 @@ impl AudioRenderer {
         tap: Option<null::Tap>,
         hold: Option<Arc<null::Hold>>,
     ) -> Result<Self, RenderError> {
-        Self::null_with_host(spec, speed, volume_curve, HostAudio::new(), tap, hold)
+        Self::null_with_host(spec, speed, volume_curve, HostAudio::unmanaged(), tap, hold)
     }
 
     fn null_with_host(
@@ -795,7 +801,10 @@ impl AudioRenderer {
     fn wait_for(&mut self, span: u64) -> Result<(), RenderError> {
         let deadline = Instant::now() + OUTPUT_WAIT;
         while self.shared.progress().0 != span {
-            if self.lost().is_some() || Instant::now() >= deadline {
+            if self.lost().is_some()
+                || self.shared.invalidated.load(Ordering::SeqCst)
+                || Instant::now() >= deadline
+            {
                 let error = RenderError::new(
                     "output",
                     format!(
@@ -1313,6 +1322,9 @@ impl Renderer for AudioRenderer {
         if self.running.is_none() {
             return false;
         }
+        if self.shared.invalidated.load(Ordering::SeqCst) {
+            return true;
+        }
         if self.playing {
             // Now first: a callback that takes the play between the two
             // reads then counts. One that ran as the play was sent, but
@@ -1572,7 +1584,7 @@ impl LocalAudioBackend {
             output,
             report: Report::default(),
             volume_curve: VolumeCurve::default(),
-            host: HostAudio::new(),
+            host: HostAudio::unmanaged(),
             #[cfg(any(test, feature = "test-support"))]
             opener: None,
             cancel: Arc::new(OpenCancel::default()),
@@ -1601,7 +1613,7 @@ impl LocalAudioBackend {
     /// output, outside `audio-output`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn stepped(rate: u32, channels: usize) -> (Self, StepDriver) {
-        Self::stepped_with_host(rate, channels, HostAudio::new())
+        Self::stepped_with_host(rate, channels, HostAudio::unmanaged())
     }
 
     /// As [`stepped`](Self::stepped), with a shared [`HostAudio`] gate.

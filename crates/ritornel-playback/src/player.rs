@@ -2774,7 +2774,7 @@ impl Player {
         let Phase::Playing(a) = &mut self.phase else {
             return Ok(());
         };
-        if a.reopened_stale || !self.renderer.stale() {
+        if a.reopened_stale || self.renderer.host_held() || !self.renderer.stale() {
             return Ok(());
         }
         // Before it opens again: should it move on, the next track resets it.

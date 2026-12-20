@@ -110,14 +110,17 @@ impl super::StreamErrors for ErrorSample {
     }
 }
 
-fn record_error(error: cpal::Error, errors: &Shared, samples: &mut rtrb::Producer<cpal::Error>) {
-    if matches!(
-        error.kind(),
-        cpal::ErrorKind::DeviceNotAvailable
-            | cpal::ErrorKind::StreamInvalidated
-            | cpal::ErrorKind::HostUnavailable
-    ) {
-        errors.lost.store(true, Ordering::SeqCst);
+pub(super) fn record_error(
+    error: cpal::Error,
+    errors: &Shared,
+    samples: &mut rtrb::Producer<cpal::Error>,
+) {
+    match error.kind() {
+        cpal::ErrorKind::StreamInvalidated => errors.record_stream_invalidation(),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable => {
+            errors.lost.store(true, Ordering::SeqCst);
+        }
+        _ => {}
     }
     let _ = samples.push(error);
     errors.stream_errors.fetch_add(1, Ordering::Release);
@@ -292,6 +295,68 @@ mod tests {
             sample.sample().unwrap().0,
             ErrorKind::DeviceNotAvailable.to_string()
         );
+    }
+
+    #[test]
+    fn stream_invalidation_marks_stale_only_with_host_gate_and_device_loss_stays_lost() {
+        use super::{Ordering, Shared, record_error};
+        use crate::audio::HostAudio;
+        use cpal::{Error, ErrorKind};
+
+        // No gate: DeviceChanged is ignored; StreamInvalidated and DeviceNotAvailable lose it.
+        let unmanaged = Shared::default();
+        let (mut sent, _received) = rtrb::RingBuffer::new(4);
+        record_error(
+            Error::with_message(ErrorKind::DeviceChanged, "Audio route changed"),
+            &unmanaged,
+            &mut sent,
+        );
+        assert!(!unmanaged.lost.load(Ordering::SeqCst));
+        assert!(!unmanaged.invalidated.load(Ordering::SeqCst));
+        record_error(
+            Error::with_message(ErrorKind::StreamInvalidated, "Audio route changed"),
+            &unmanaged,
+            &mut sent,
+        );
+        assert!(unmanaged.lost.load(Ordering::SeqCst));
+        assert!(!unmanaged.invalidated.load(Ordering::SeqCst));
+
+        // Gate attached (both unheld and held): StreamInvalidated marks invalidated (not lost),
+        // while DeviceNotAvailable and HostUnavailable still mark lost.
+        for hold in [false, true] {
+            let host = HostAudio::new();
+            if hold {
+                host.hold();
+            }
+            let managed = Shared::with_host(host);
+            let (mut sent, _received) = rtrb::RingBuffer::new(4);
+            record_error(
+                Error::with_message(ErrorKind::DeviceChanged, "Audio route changed"),
+                &managed,
+                &mut sent,
+            );
+            assert!(!managed.lost.load(Ordering::SeqCst));
+            assert!(!managed.invalidated.load(Ordering::SeqCst));
+            record_error(
+                Error::with_message(ErrorKind::StreamInvalidated, "Audio route changed"),
+                &managed,
+                &mut sent,
+            );
+            assert!(!managed.lost.load(Ordering::SeqCst));
+            assert!(managed.invalidated.load(Ordering::SeqCst));
+            record_error(
+                Error::with_message(ErrorKind::DeviceNotAvailable, "No suitable audio route"),
+                &managed,
+                &mut sent,
+            );
+            assert!(managed.lost.load(Ordering::SeqCst));
+        }
+
+        let managed = Shared::with_host(HostAudio::new());
+        let (mut sent, _received) = rtrb::RingBuffer::new(4);
+        record_error(Error::new(ErrorKind::HostUnavailable), &managed, &mut sent);
+        assert!(managed.lost.load(Ordering::SeqCst));
+        assert!(!managed.invalidated.load(Ordering::SeqCst));
     }
 
     /// Holds its thread's end, after the stream is closed, until its sender

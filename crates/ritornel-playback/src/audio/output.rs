@@ -175,14 +175,23 @@ pub(crate) fn now() -> u64 {
 /// drop the output or deactivate the session, and starts (`load`,
 /// `load_arriving`, and resuming a paused track via `check_unchanged`) fail
 /// with [`OutputProblemReason::TakenOver`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HostAudio(Arc<HostAudioInner>);
+
+impl Default for HostAudio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 type ActivateFn = dyn Fn() -> Result<(), String> + Send + Sync;
 type DeactivateFn = dyn Fn() + Send + Sync;
 
 #[derive(Default)]
 struct HostAudioInner {
+    /// True when attached by an embedded host via `HostAudio::new()`; false for
+    /// the internal placeholder used on unmanaged desktop/hub outputs.
+    managed: bool,
     /// Even = unheld, odd = held. Advances by 1 on each hold/release edge so a
     /// callback running under an earlier held generation cannot swallow a
     /// `Message::Play` issued after release.
@@ -215,11 +224,24 @@ impl std::fmt::Debug for HostAudio {
 impl HostAudio {
     /// Creates an unheld host audio gate with no hooks.
     pub fn new() -> Self {
-        Self::default()
+        Self(Arc::new(HostAudioInner {
+            managed: true,
+            ..HostAudioInner::default()
+        }))
+    }
+
+    pub(crate) fn unmanaged() -> Self {
+        Self(Arc::new(HostAudioInner::default()))
+    }
+
+    #[cfg(any(feature = "audio-output", test))]
+    pub(crate) fn is_managed(&self) -> bool {
+        self.0.managed
     }
 
     fn copy_inner(&self) -> HostAudioInner {
         HostAudioInner {
+            managed: self.0.managed,
             hold_state: AtomicU64::new(self.generation()),
             confirmed_gen: AtomicU64::new(self.0.confirmed_gen.load(Ordering::SeqCst)),
             hard_cut: AtomicBool::new(self.0.hard_cut.load(Ordering::SeqCst)),
@@ -374,7 +396,7 @@ struct LateCallback {
 }
 
 /// What the callback shows the control side besides its events.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Shared {
     /// Host audio hold and lost flags shared with the callback.
     pub(crate) host: HostAudio,
@@ -415,16 +437,58 @@ pub(crate) struct Shared {
     /// Whether the stream reported an error it cannot go on from: its
     /// device went away or its configuration is no longer valid.
     pub(crate) lost: AtomicBool,
+    /// Whether `StreamInvalidated` arrived on a host-managed output, so the
+    /// stream is treated as stale and rebuilt rather than reported as lost.
+    pub(crate) invalidated: AtomicBool,
     /// Whether the output asked for no frames for too long while told to
     /// play, which loses it as an error would.
     pub(crate) stalled: AtomicBool,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::with_host(HostAudio::unmanaged())
+    }
 }
 
 impl Shared {
     pub(crate) fn with_host(host: HostAudio) -> Self {
         Self {
             host,
-            ..Self::default()
+            written: AtomicU64::new(0),
+            installed: AtomicU64::new(0),
+            consumed: AtomicU64::new(0),
+            heard_until: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            plays: AtomicU64::new(0),
+            asked_until: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            underrun_frames: AtomicU64::new(0),
+            last_underrun_ns: AtomicU64::new(0),
+            late_callbacks: AtomicU64::new(0),
+            last_callback_gap_ns: AtomicU64::new(0),
+            last_late_prev_requested_frames: AtomicU64::new(0),
+            last_late_requested_frames: AtomicU64::new(0),
+            last_late_interval_ns: AtomicU64::new(0),
+            last_late_render_ns: AtomicU64::new(0),
+            dropped_events: AtomicU64::new(0),
+            ring_capacity_frames: AtomicU64::new(0),
+            ring_fill_frames: AtomicU64::new(0),
+            stream_errors: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            invalidated: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        }
+    }
+
+    /// Records a stream invalidation: marks the stream stale on a host-managed
+    /// output and lost on an unmanaged output.
+    #[cfg(any(feature = "audio-output", test))]
+    pub(crate) fn record_stream_invalidation(&self) {
+        if self.host.is_managed() {
+            self.invalidated.store(true, Ordering::SeqCst);
+        } else {
+            self.lost.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1094,7 +1158,7 @@ mod tests {
 
     impl Rig {
         fn new(channels: usize) -> Self {
-            Self::with_host(channels, HostAudio::new())
+            Self::with_host(channels, HostAudio::unmanaged())
         }
 
         fn with_host(channels: usize, host: HostAudio) -> Self {
