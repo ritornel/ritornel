@@ -61,7 +61,7 @@ CI runs the tests in parallel on small, busy machines, Windows' slowest of all, 
 
 ## Pull requests
 
-An agent opens a pull request when asked. The title is `type(scope): what changed`, and the body ends with the model and harness that did the work. Never add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors; enforced by `scripts/check-commit-trailers.py`). [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
+An agent opens a pull request when asked. The title is `type(scope): what changed`, and the body ends with one closing line naming the authoring model(s) and harness(es)—for example, `Written with Gemini 4 Neon (Antigravity).` or `Written with Gemini 4 Neon (Antigravity) and Claude Opus 5.5 (Claude Code).` When another model updates the PR, rewrite that line concisely instead of appending clauses; deduplicate models, omit revision history, and name any shared host or tool at most once. Never add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors; enforced by `scripts/check-commit-trailers.py`). [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
 
 Keep partial work on its branch until it works end to end rather than merging something half-built onto the trunk branch. For a feature that changes the contract or adds migrations, use one `CONTRACT_VERSION` bump and collapse migrations not yet on the trunk branch into as few files as it needs. Changes matching `.github/review-tiers.toml` (writing the library, listening history, or backups, or sending scrobbles or Now Playing) require extra review.
 
