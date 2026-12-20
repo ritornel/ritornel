@@ -24,6 +24,15 @@ use crate::renderer::{End, Event, Played, RenderError};
 /// How long a fade in or out lasts.
 const RAMP_MS: u32 = 20;
 
+/// Scheduling delay past the audio horizon that counts as a late callback.
+const LATE_TOLERANCE_NS: u64 = 20_000_000;
+
+/// Upper bound on how far ahead of the callback clock the cumulative audio
+/// horizon may sit (at least one requested buffer). Covers OS callback bursts
+/// (such as ~170 ms bursts on `AURemoteIO`) with headroom, while preventing
+/// unbounded drift when callbacks run slightly faster than the monotonic clock.
+const MAX_HORIZON_NS: u64 = 250_000_000;
+
 /// How many events the queue up holds: far more than can come between two
 /// reads of it, which are a tick apart at most.
 pub(crate) const EVENTS: usize = 1024;
@@ -572,6 +581,9 @@ pub(crate) struct Callback {
     feed: Option<Feed>,
     /// Compare deadlines only across continuous playback.
     check_gap: bool,
+    /// Cumulative deadline of audio handed to the output, on the output's clock.
+    /// Bounded ahead of `now` so slightly-early callbacks cannot mask a stall.
+    horizon_ns: u64,
     /// Previous callback's requested frame count and start timestamp.
     prev_requested: u64,
     last_callback_ns: u64,
@@ -639,6 +651,7 @@ impl Callback {
             rate: rate.max(1),
             feed: None,
             check_gap: false,
+            horizon_ns: 0,
             prev_requested: 0,
             last_callback_ns: 0,
             read: 0,
@@ -847,10 +860,28 @@ impl Callback {
         }
     }
 
+    /// Duration of `frames` frames in nanoseconds at this output's sample rate.
+    fn duration_ns(&self, frames: usize) -> u64 {
+        u64::try_from(u128::from(frames as u64) * 1_000_000_000 / u128::from(self.rate))
+            .unwrap_or(u64::MAX)
+    }
+
     /// When the frame `frame` of this buffer is handed over, in
     /// nanoseconds on the output's clock.
     fn time_of(&self, now: u64, frame: usize) -> u64 {
-        now.saturating_add(frame as u64 * 1_000_000_000 / u64::from(self.rate))
+        now.saturating_add(self.duration_ns(frame))
+    }
+
+    /// Advances the cumulative audio horizon by `requested` frames, clamped so
+    /// slightly-early callbacks cannot drift unboundedly ahead of `now`.
+    fn advance_horizon(&mut self, now: u64, requested: usize) {
+        let buffer_ns = self.duration_ns(requested);
+        let max_ahead = MAX_HORIZON_NS.max(buffer_ns);
+        self.horizon_ns = self
+            .horizon_ns
+            .max(now)
+            .saturating_add(buffer_ns)
+            .min(now.saturating_add(max_ahead));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -869,6 +900,7 @@ impl Callback {
         let requested = out.len() / self.channels;
         self.prev_requested = requested as u64;
         self.last_callback_ns = now;
+        self.advance_horizon(now, requested);
         self.shared
             .asked_until
             .store(self.time_of(now, requested), Ordering::Relaxed);
@@ -911,9 +943,10 @@ impl Callback {
         self.prev_requested = requested as u64;
         self.last_callback_ns = now;
         let asked_until = self.time_of(now, requested);
-        // Only the time beyond the previous buffer's deadline counts.
-        let gap = now.saturating_sub(self.shared.asked_until.load(Ordering::Relaxed));
-        let late = self.check_gap && gap > 20_000_000;
+        // Only the time beyond the cumulative audio horizon counts.
+        let gap = now.saturating_sub(self.horizon_ns);
+        let late = self.check_gap && gap > LATE_TOLERANCE_NS;
+        self.advance_horizon(now, requested);
         self.shared
             .asked_until
             .store(asked_until, Ordering::Relaxed);
@@ -1133,12 +1166,16 @@ mod tests {
         }
 
         fn with_host(channels: usize, host: HostAudio) -> Self {
+            Self::with_rate_and_host(1000, channels, host)
+        }
+
+        fn with_rate_and_host(rate: u32, channels: usize, host: HostAudio) -> Self {
             let (control, inbox) = rtrb::RingBuffer::new(64);
             let (retired, _) = rtrb::RingBuffer::new(64);
             let (said, events) = rtrb::RingBuffer::new(EVENTS);
             let shared = Arc::new(Shared::with_host(host));
             let mut callback =
-                Callback::new(inbox, retired, said, Arc::clone(&shared), 1000, channels);
+                Callback::new(inbox, retired, said, Arc::clone(&shared), rate, channels);
             callback.clock = clock;
             CLOCK.with(|now| now.set(1));
             Self {
@@ -1158,7 +1195,11 @@ mod tests {
         }
 
         fn wait(&mut self, ms: usize) {
-            CLOCK.with(|now| now.set(now.get() + ms as u64 * 1_000_000));
+            self.wait_ns(ms as u64 * 1_000_000);
+        }
+
+        fn wait_ns(&mut self, ns: u64) {
+            CLOCK.with(|now| now.set(now.get() + ns));
         }
 
         fn send(&mut self, message: Message) {
@@ -2324,5 +2365,263 @@ mod tests {
         assert_eq!(glitches.last_late_requested_frames, 96);
         assert_eq!(glitches.last_late_interval_ns, 53_000_000);
         assert_eq!(glitches.last_late_render_ns, 3_000_000);
+    }
+
+    fn refill(producer: &mut Producer<f32>, samples: usize) {
+        let count = samples.min(producer.slots());
+        for _ in 0..count {
+            producer.push(0.5).unwrap();
+        }
+    }
+
+    #[test]
+    fn burst_callbacks_matching_measured_pattern_report_no_late_callbacks_until_stall() {
+        let mut rig = Rig::with_rate_and_host(48_000, 2, HostAudio::unmanaged());
+        let (mut producer, ring) = rtrb::RingBuffer::new(16_384 * 2);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(1, feed, false);
+        rig.send(Message::Play(0));
+
+        // 48 kHz stereo, 1024-frame buffers (21.33 ms): bursts of 8 back-to-back
+        // callbacks (100 us apart) followed by 165 ms quiet, matching measured
+        // AURemoteIO burst cadence.
+        let mut out = vec![0.0_f32; 1024 * 2];
+        for _ in 0..30 {
+            refill(&mut producer, 8 * 1024 * 2);
+            for i in 0..8 {
+                assert_eq!(rig.callback.render(&mut out), 1024);
+                if i < 7 {
+                    rig.wait_ns(100_000);
+                }
+            }
+            rig.wait_ns(165_000_000);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+        assert_eq!(rig.shared.glitches().underruns, 0);
+
+        // Fresh exact-rate bursts (8 * 21.33 ms = 170.67 ms per cycle):
+        // zero late callbacks across bursts, then a real stall longer than the
+        // audio handed over plus the 20 ms tolerance yields exactly one.
+        let mut rig = Rig::with_rate_and_host(48_000, 2, HostAudio::unmanaged());
+        let (mut producer, ring) = rtrb::RingBuffer::new(16_384 * 2);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(2, feed, false);
+        rig.send(Message::Play(0));
+
+        for _ in 0..10 {
+            refill(&mut producer, 8 * 1024 * 2);
+            for i in 0..8 {
+                assert_eq!(rig.callback.render(&mut out), 1024);
+                if i < 7 {
+                    rig.wait_ns(100_000);
+                }
+            }
+            rig.wait_ns(170_000_000);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // Deliver one more burst of 8 (170.67 ms of audio), then stall for
+        // 195 ms (> 170.67 ms + 20 ms tolerance).
+        refill(&mut producer, 10 * 1024 * 2);
+        for i in 0..8 {
+            assert_eq!(rig.callback.render(&mut out), 1024);
+            if i < 7 {
+                rig.wait_ns(100_000);
+            }
+        }
+        rig.wait_ns(195_000_000);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        let glitches = rig.shared.glitches();
+        assert_eq!(glitches.late_callbacks, 1);
+        assert!(
+            glitches.last_callback_gap_ns > LATE_TOLERANCE_NS,
+            "expected gap > 20 ms, got {}",
+            glitches.last_callback_gap_ns
+        );
+        // Next on-time callback does not double-count the stall.
+        rig.wait_ns(21_333_333);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 1);
+    }
+
+    #[test]
+    fn steady_one_buffer_per_period_reports_no_late_callbacks_until_stall() {
+        let mut rig = Rig::with_rate_and_host(48_000, 2, HostAudio::unmanaged());
+        let (mut producer, ring) = rtrb::RingBuffer::new(4096 * 2);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(1, feed, false);
+        rig.send(Message::Play(0));
+
+        let mut out = vec![0.0_f32; 1024 * 2];
+        for _ in 0..100 {
+            refill(&mut producer, 1024 * 2);
+            assert_eq!(rig.callback.render(&mut out), 1024);
+            rig.wait_ns(21_333_333);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // Stall 21 ms past the single buffer's deadline.
+        rig.wait_ns(21_000_000);
+        refill(&mut producer, 2048 * 2);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 1);
+        assert_eq!(rig.shared.glitches().last_callback_gap_ns, 21_000_000);
+
+        // Resuming steady cadence adds no further late callback.
+        rig.wait_ns(21_333_333);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 1);
+    }
+
+    #[test]
+    fn long_run_of_slightly_early_callbacks_does_not_mask_a_real_stall() {
+        let mut rig = Rig::new(1);
+        let (mut producer, ring) = rtrb::RingBuffer::new(256);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(1, feed, false);
+        rig.send(Message::Play(0));
+
+        // 32 ms buffers arriving every 30 ms (2 ms early each) for 500 callbacks
+        // would drift 1,000 ms ahead if unbounded.
+        let mut out = [0.0_f32; 32];
+        for _ in 0..500 {
+            refill(&mut producer, 32);
+            assert_eq!(rig.callback.render(&mut out), 32);
+            assert!(
+                rig.callback.horizon_ns.saturating_sub(clock()) <= MAX_HORIZON_NS,
+                "horizon exceeded cap"
+            );
+            rig.wait(30);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // One more callback leaves the horizon pinned at `now + MAX_HORIZON_NS`.
+        refill(&mut producer, 64);
+        assert_eq!(rig.callback.render(&mut out), 32);
+        // A real stall exceeding `MAX_HORIZON_NS + LATE_TOLERANCE_NS` is still caught.
+        rig.wait_ns(MAX_HORIZON_NS + LATE_TOLERANCE_NS + 5_000_000);
+        assert_eq!(rig.callback.render(&mut out), 32);
+        let glitches = rig.shared.glitches();
+        assert_eq!(glitches.late_callbacks, 1);
+        assert_eq!(glitches.last_callback_gap_ns, LATE_TOLERANCE_NS + 5_000_000);
+
+        // A single buffer larger than `MAX_HORIZON_NS` is never falsely flagged.
+        let mut rig = Rig::new(1);
+        let (mut producer, ring) = rtrb::RingBuffer::new(1024);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(2, feed, false);
+        rig.send(Message::Play(0));
+        let mut big = [0.0_f32; 300];
+        for _ in 0..5 {
+            refill(&mut producer, 300);
+            assert_eq!(rig.render(&mut big), 300);
+        }
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+    }
+
+    #[test]
+    fn hold_release_and_pause_resume_report_no_late_callbacks() {
+        let host = HostAudio::new();
+        let mut rig = Rig::with_rate_and_host(48_000, 1, host.clone());
+        let (mut producer, ring) = rtrb::RingBuffer::new(16_384);
+        let (_marks, markers) = rtrb::RingBuffer::new(4);
+        let feed = Feed {
+            ring,
+            markers,
+            gate: Arc::new(Gate::default()),
+            starving: Arc::default(),
+        };
+        rig.install(1, feed, false);
+        rig.send(Message::Play(host.generation()));
+        let mut out = [0.0_f32; 1024];
+
+        // Steady burst before hold.
+        refill(&mut producer, 8 * 1024);
+        for i in 0..8 {
+            assert_eq!(rig.callback.render(&mut out), 1024);
+            if i < 7 {
+                rig.wait_ns(100_000);
+            }
+        }
+        rig.wait_ns(165_000_000);
+
+        // Hold with callbacks running in a burst, releasing mid-burst.
+        host.hold();
+        rig.send(Message::Pause);
+        for _ in 0..4 {
+            assert_eq!(rig.callback.render(&mut out), 0);
+            rig.wait_ns(100_000);
+        }
+        host.release();
+        rig.send(Message::Play(host.generation()));
+        refill(&mut producer, 8 * 1024);
+        for i in 0..4 {
+            assert_eq!(rig.callback.render(&mut out), 1024);
+            if i < 3 {
+                rig.wait_ns(100_000);
+            }
+        }
+        rig.wait_ns(165_000_000);
+        refill(&mut producer, 1024);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // Hold with callbacks completely suspended for 500 ms (`hard_cut` path).
+        host.hold();
+        rig.wait(500);
+        host.release();
+        rig.send(Message::Play(host.generation()));
+        refill(&mut producer, 2 * 1024);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        rig.wait_ns(21_333_333);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // Pause with silent callbacks and a long wait, then resume.
+        rig.send(Message::Pause);
+        refill(&mut producer, 8 * 1024);
+        assert_eq!(rig.callback.render(&mut out), 961);
+        rig.wait(500);
+        rig.send(Message::Play(host.generation()));
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        rig.wait_ns(21_333_333);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 0);
+
+        // A real stall after resume is still caught.
+        rig.wait(50);
+        refill(&mut producer, 1024);
+        assert_eq!(rig.callback.render(&mut out), 1024);
+        assert_eq!(rig.shared.glitches().late_callbacks, 1);
     }
 }
