@@ -487,6 +487,9 @@ pub struct AudioRenderer {
     ends: Ends,
     shared: Arc<Shared>,
     decoding: Option<Decoding>,
+    /// Outgoing decoder held while `seek` installs its replacement, so an
+    /// `abandon` mid-seek can still attribute a failure on it and stop it.
+    retiring: Option<Decoding>,
     report: Report,
     last_report: Option<Instant>,
     reported_glitches: CallbackGlitches,
@@ -515,8 +518,10 @@ pub struct AudioRenderer {
     /// Why the last ring let go had stopped short, for an end of it the
     /// output says late.
     failed: Option<(u64, String)>,
-    // Dropped last: the output stops once nothing feeds it. `None` once it
-    // stopped answering and was let go.
+    // Dropped before retiring `decoding` in `abandon` and `Drop`. If an OS
+    // callback still outlives the stream handle (CoreAudio monitor/session
+    // upgrades or a `stop_within` timeout), it may observe the abandoned ring,
+    // but `collect()` guarantees its late events are never read once `None`.
     running: Option<Box<dyn Running>>,
 }
 
@@ -699,6 +704,7 @@ impl AudioRenderer {
             ends,
             shared,
             decoding: None,
+            retiring: None,
             report: Report::default(),
             last_report: None,
             reported_glitches: CallbackGlitches::default(),
@@ -775,6 +781,9 @@ impl AudioRenderer {
     /// for the callback to read, and one that stays full is an output that
     /// stopped answering.
     fn send(&mut self, mut message: Message) -> bool {
+        if self.running.is_none() {
+            return false;
+        }
         let deadline = Instant::now() + OUTPUT_WAIT;
         loop {
             match self.ends.control.push(message) {
@@ -821,11 +830,12 @@ impl AudioRenderer {
     /// The output stopped answering: it is let go, so that it says nothing
     /// more, and each span it had ends here with what it was seen to play.
     fn abandon(&mut self) {
-        if let Some(decoding) = self.decoding.take() {
-            self.retire(decoding);
+        if let Some(running) = self.running.take() {
+            // Stop the output before retiring the decoder; `collect()` ignores
+            // late events once `running` is `None`.
+            drop(running);
+            self.collect_from_output();
         }
-        self.running = None;
-        self.collect();
         let (installed, consumed, heard) = self.shared.heard();
         // Its spans end when it last took frames, as its own ends do: for
         // one that stalled, seconds before it was let go.
@@ -836,6 +846,14 @@ impl AudioRenderer {
                 (0, self.last_taken(0))
             };
             self.ended_at(span, frames, at);
+        }
+        self.shared.set_ring_frames(0, 0);
+        for mut decoding in [self.decoding.take(), self.retiring.take()]
+            .into_iter()
+            .flatten()
+        {
+            decoding.decoder.stop();
+            decoding.decoder.report_skipped(&self.report);
         }
     }
 
@@ -879,8 +897,19 @@ impl AudioRenderer {
 
     /// Reads what the output said, in order: a span that ran into the one
     /// queued makes that the track in hand, and one whose audio ran out
-    /// because its decoder failed says so.
+    /// because its decoder failed says so. Once the output has been abandoned
+    /// (`running` is `None`), nothing more is read from it.
     fn collect(&mut self) {
+        if self.running.is_none() {
+            return;
+        }
+        self.collect_from_output();
+    }
+
+    /// Reads events from the output regardless of `self.running`. Only
+    /// [`abandon`](Self::abandon) calls this directly after dropping
+    /// `self.running`; all other callers go through [`collect`](Self::collect).
+    fn collect_from_output(&mut self) {
         self.report_glitches(Instant::now(), false);
         if let Some(decoding) = &self.decoding {
             decoding.decoder.report_skipped(&self.report);
@@ -927,18 +956,21 @@ impl AudioRenderer {
     }
 
     fn joined(&mut self, next: u64) {
-        let Some(decoding) = &mut self.decoding else {
-            return;
-        };
-        if let Some(queued) = decoding.next.take_if(|queued| queued.span == next) {
-            decoding.spans.push((
-                queued.span,
-                queued.opened,
-                queued.gain,
-                queued.source_rate_hz,
-            ));
-            if decoding.spans.len() > 2 {
-                decoding.spans.remove(0);
+        for decoding in [&mut self.decoding, &mut self.retiring]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(queued) = decoding.next.take_if(|queued| queued.span == next) {
+                decoding.spans.push((
+                    queued.span,
+                    queued.opened,
+                    queued.gain,
+                    queued.source_rate_hz,
+                ));
+                if decoding.spans.len() > 2 {
+                    decoding.spans.remove(0);
+                }
+                return;
             }
         }
     }
@@ -949,12 +981,21 @@ impl AudioRenderer {
         if let Some((_, why)) = self.failed.take_if(|(failed, _)| *failed == span) {
             return Some(why);
         }
-        let decoding = self.decoding.as_mut()?;
-        if decoding.cut || decoding.spans.last().is_none_or(|(last, ..)| *last != span) {
-            return None;
+        for decoding in [&mut self.decoding, &mut self.retiring]
+            .into_iter()
+            .flatten()
+        {
+            if !decoding.cut
+                && decoding
+                    .spans
+                    .last()
+                    .is_some_and(|(last, ..)| *last == span)
+            {
+                decoding.decoder.join();
+                return decoding.decoder.failed.clone();
+            }
         }
-        decoding.decoder.join();
-        decoding.decoder.failed.clone()
+        None
     }
 
     /// A span the output will say nothing more of ends here, if it has not
@@ -1071,6 +1112,9 @@ impl AudioRenderer {
         source: Source,
         fade_in: bool,
     ) -> Result<(), RenderError> {
+        if self.running.is_none() {
+            return Err(RenderError::new("output", "the output stopped answering"));
+        }
         let source_rate_hz = source.info.sample_rate_hz;
         let (mut decoder, feed) = Decoder::new(span, source, self.spec);
         self.shared.set_ring_frames(decoder.ring_capacity_frames, 0);
@@ -1250,9 +1294,9 @@ impl Renderer for AudioRenderer {
         // been written to since.
         opened.unchanged()?;
         let source = Self::source(&opened, position_ms, gain)?;
-        let old = self.decoding.take();
+        self.retiring = self.decoding.take();
         let begun = self.begin(span, opened, gain, source, true);
-        if let Some(old) = old {
+        if let Some(old) = self.retiring.take() {
             self.retire(old);
         }
         begun
@@ -1266,11 +1310,10 @@ impl Renderer for AudioRenderer {
         let lost = self.lost().is_some() || self.stale() || self.host_suspended();
         // With nothing loaded, nothing plays, so nothing can stall.
         self.playing = false;
-        let Some(old) = self.decoding.take() else {
+        if self.decoding.is_none() {
             return;
-        };
+        }
         if lost {
-            self.decoding = Some(old);
             self.abandon();
             return;
         }
@@ -1279,7 +1322,9 @@ impl Renderer for AudioRenderer {
             let _ = self.wait_for(0);
         }
         self.shared.set_ring_frames(0, 0);
-        self.retire(old);
+        if let Some(old) = self.decoding.take() {
+            self.retire(old);
+        }
     }
 
     fn drain(&mut self) -> Vec<Event> {
@@ -1496,11 +1541,14 @@ impl Renderer for AudioRenderer {
 
 impl Drop for AudioRenderer {
     fn drop(&mut self) {
-        if let Some(mut decoding) = self.decoding.take() {
+        self.running = None;
+        for mut decoding in [self.decoding.take(), self.retiring.take()]
+            .into_iter()
+            .flatten()
+        {
             decoding.decoder.stop();
             decoding.decoder.report_skipped(&self.report);
         }
-        self.running = None;
         self.report_glitches(Instant::now(), true);
     }
 }
