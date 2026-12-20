@@ -24,7 +24,7 @@ Pull requests targeting `main` run the full CI check across Linux, macOS, and Wi
 
 ## Using AI
 
-Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with the model and harness that did the work. Do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges; reserve `Co-Authored-By:` for human co-authors. What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
+Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with a single closing line naming the authoring model(s) and harness(es)—for example, `Written with Claude Opus 5.5 (Claude Code).` or `Written with Gemini 4 Neon (Antigravity) and Claude Opus 5.5 (Claude Code).` When another model updates the PR, rewrite that line concisely rather than appending clauses; deduplicate models, omit revision history, and name any shared host or tool at most once. Do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges; reserve `Co-Authored-By:` for human co-authors. What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
 
 ## Two rules
 
