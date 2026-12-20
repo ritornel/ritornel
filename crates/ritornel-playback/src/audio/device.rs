@@ -110,11 +110,7 @@ impl super::StreamErrors for ErrorSample {
     }
 }
 
-pub(super) fn record_error(
-    error: cpal::Error,
-    errors: &Shared,
-    samples: &mut rtrb::Producer<cpal::Error>,
-) {
+fn record_error(error: cpal::Error, errors: &Shared, samples: &mut rtrb::Producer<cpal::Error>) {
     match error.kind() {
         cpal::ErrorKind::StreamInvalidated => errors.record_stream_invalidation(),
         cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable => {
@@ -261,8 +257,9 @@ mod tests {
     fn repeated_stream_errors_keep_a_sample_and_the_full_count() {
         use super::super::StreamErrors;
         use super::{ErrorSample, Ordering, Shared, record_error};
+        use crate::audio::HostAudio;
         use cpal::{Error, ErrorKind};
-        let shared = Shared::default();
+        let shared = Shared::with_host(HostAudio::unmanaged());
         let (mut sent, received) = rtrb::RingBuffer::new(1);
         let mut sample = ErrorSample {
             received,
@@ -304,7 +301,7 @@ mod tests {
         use cpal::{Error, ErrorKind};
 
         // No gate: DeviceChanged is ignored; StreamInvalidated and DeviceNotAvailable lose it.
-        let unmanaged = Shared::default();
+        let unmanaged = Shared::with_host(HostAudio::unmanaged());
         let (mut sent, _received) = rtrb::RingBuffer::new(4);
         record_error(
             Error::with_message(ErrorKind::DeviceChanged, "Audio route changed"),

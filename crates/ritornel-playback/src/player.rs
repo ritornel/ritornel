@@ -1421,6 +1421,7 @@ impl Player {
             {
                 if let Some(a) = self.phase.active_mut() {
                     a.loaded = *loaded;
+                    a.reopened_stale = false;
                 }
                 self.display = display;
                 self.current = Some(index);
@@ -2747,7 +2748,16 @@ impl Player {
     /// let go with it, but its listen stays open, and play loads it again
     /// where it was: nothing the state says changes.
     fn close_output(&mut self) -> bool {
-        if !self.renderer.close() {
+        self.close_output_with(false)
+    }
+
+    fn close_output_with(&mut self, keep_session: bool) -> bool {
+        let closed = if keep_session {
+            self.renderer.close_for_reopen()
+        } else {
+            self.renderer.close()
+        };
+        if !closed {
             self.take_in();
             return false;
         }
@@ -2761,11 +2771,14 @@ impl Player {
         true
     }
 
-    /// An output told to play that has not asked for a frame since, its
-    /// stream gone stale, is closed and opened afresh under the track, once
-    /// a play: a second that does no better stalls, and the player waits on
-    /// it as on any output lost. See "Audio pipeline" in
-    /// docs/internals/playback.md.
+    /// A playing output whose stream has gone stale (stopped asking for frames
+    /// or, on a host-managed output, reported `StreamInvalidated`) is closed
+    /// and opened afresh under the track while keeping an active host session
+    /// intact, once per track (reset on a gapless join or a new play). While
+    /// the host gate is held, reopening waits until release. A second stale
+    /// stream in the same track is not replaced again: if its callbacks stop,
+    /// it falls to the stall rule and the player waits on it as output lost.
+    /// See "Audio pipeline" in docs/internals/playback.md.
     fn reopen_if_stale(
         &mut self,
         server: &ServerStore,
@@ -2774,17 +2787,24 @@ impl Player {
         let Phase::Playing(a) = &mut self.phase else {
             return Ok(());
         };
+        // `sync()` above already pauses a hold observed during `drain()`;
+        // checking `host_held()` here guards a concurrent `host.hold()`
+        // landing between `sync()` and this reopen.
         if a.reopened_stale || self.renderer.host_held() || !self.renderer.stale() {
             return Ok(());
         }
-        // Before it opens again: should it move on, the next track resets it.
+        // Before it opens again: a gapless join or a new play resets it.
         let began_unsaid = a.began_unsaid;
         a.reopened_stale = true;
         let output = self.output_info();
-        if !self.close_output() {
+        if !self.close_output_with(true) {
             return Ok(());
         }
-        let reopened = self.reopen_held(Reopen::Stale { began_unsaid }, server, library)?;
+        let result = self.reopen_held(Reopen::Stale { began_unsaid }, server, library);
+        // If reopening leaves no output open (for example on a missing file or
+        // error that stopped the queue), pay the deactivation we deferred above.
+        self.renderer.host_released();
+        let reopened = result?;
         if !reopened || self.output_info() != output {
             self.changed();
         }

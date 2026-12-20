@@ -4140,7 +4140,7 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     assert_eq!(deactivates.load(Ordering::SeqCst), 0);
 
     // First StreamInvalidated while playing -> reopened once under the track,
-    // listen carries on, no output problem, activations/deactivations paired.
+    // keeping the active host session intact without deactivate/re-activate.
     first_device.record_stream_invalidation();
     let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
     assert!(
@@ -4152,8 +4152,8 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
     assert_eq!(Arc::strong_count(&first_device), 1);
     assert_eq!(rig.player.state().status, Status::Playing);
     assert_eq!(rig.player.state().output_failing, None);
-    assert_eq!(activates.load(Ordering::SeqCst), 2);
-    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
     let (second_device, second_hold) = second_slot.lock().unwrap().clone().unwrap();
     rig.until(|_| second_hold.waiting().is_some());
     let staged = rig.staged();
@@ -4162,13 +4162,14 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
 
     // Second StreamInvalidated in the same play -> once-per-play guard prevents
     // a second reopen; because the stream stopped taking frames, it falls to
-    // the bounded stall rule and pairs deactivation once.
+    // the bounded stall rule and pays the single owed deactivation.
     second_device.record_stream_invalidation();
     let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-    assert_eq!(activates.load(Ordering::SeqCst), 2);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
     rig.until(|state| state.status == Status::Paused);
-    assert_eq!(activates.load(Ordering::SeqCst), 2);
-    assert_eq!(deactivates.load(Ordering::SeqCst), 2);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
     assert_eq!(
         rig.player
             .state()
@@ -4184,7 +4185,32 @@ fn host_managed_stream_invalidation_while_playing_reopens_once_and_bounds_repeat
         "output_lost"
     );
     drop(rig);
-    assert_eq!(deactivates.load(Ordering::SeqCst), 2);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    // Failed stale rebuild (opener error) still pays the single owed deactivation.
+    let (host, activates, deactivates) = counted_host();
+    let failing_opener = super::OutputOpener::new(|_, _, _| {
+        Err(RenderError::output(
+            OutputProblemReason::Unreachable,
+            None,
+            "device unavailable on rebuild",
+        ))
+    });
+    let (mut backend, first_device, first_hold) =
+        on_demand_held_with_host(200, super::STALE, host.clone());
+    backend = backend.with_opener(Some(failing_opener));
+    let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+    rig.play();
+    rig.until(|_| first_hold.waiting().is_some());
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    first_device.record_stream_invalidation();
+    let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -4369,4 +4395,283 @@ fn unmanaged_stream_invalidation_still_reports_output_lost() {
         staged[0].ended.as_ref().unwrap().end_reason.as_str(),
         "output_lost"
     );
+}
+
+#[test]
+fn host_managed_running_stream_survives_seek_after_invalidation_and_early_reopen_invalidation() {
+    use crate::{PlayerEvent, Status};
+    use std::sync::{Arc, Mutex};
+
+    // Sequence 1: running stream (no hold) -> invalidated -> reopened ->
+    // invalidated again while still calling back -> seek stays Playing with
+    // open listen and no output problem.
+    let (host, activates, deactivates) = counted_host();
+    let opened_shared: Arc<Mutex<Vec<Arc<super::output::Shared>>>> = Arc::new(Mutex::new(vec![]));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let opened_shared = Arc::clone(&opened_shared);
+        move |_, curve, _| {
+            let renderer =
+                AudioRenderer::null_with_host(AS_IS, 10, curve, host.clone(), None, None)?;
+            opened_shared
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&renderer.shared));
+            Ok(renderer)
+        }
+    });
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 10 })
+        .with_host_audio(host.clone())
+        .with_opener(Some(opener));
+    let mut rig = Pipeline::new(&[10_000], Box::new(backend));
+    rig.play();
+    rig.until(|state| state.position_ms > 50);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+
+    let first = opened_shared.lock().unwrap()[0].clone();
+    first.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. }))
+    );
+    assert_eq!(opened_shared.lock().unwrap().len(), 2);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Second invalidation on the still-running reopened stream, then seek.
+    let second = opened_shared.lock().unwrap()[1].clone();
+    second.record_stream_invalidation();
+    let entry = rig.player.state().current.unwrap().entry_id;
+    let req = rig.request("playback.seek");
+    let done = rig
+        .player
+        .seek(req, entry, 3_000, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert!(
+        !done
+            .events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. })),
+        "seek on still-running invalidated stream failed: {:?}",
+        done.events
+    );
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.player.state().output_failing, None);
+    assert!(rig.player.state().position_ms >= 3_000);
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].ended, None);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+
+    // Sequence 4: playing -> invalidated -> reopened stream invalidated before
+    // its first callback -> wait_for still lets the running callback install it
+    // so playback stays Playing with open listen and no output problem.
+    let (host, activates, deactivates) = counted_host();
+    let opened_shared: Arc<Mutex<Vec<Arc<super::output::Shared>>>> = Arc::new(Mutex::new(vec![]));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let opened_shared = Arc::clone(&opened_shared);
+        move |_, curve, _| {
+            let renderer =
+                AudioRenderer::null_with_host(AS_IS, 10, curve, host.clone(), None, None)?;
+            let mut list = opened_shared.lock().unwrap();
+            if list.len() == 1 {
+                renderer.shared.record_stream_invalidation();
+            }
+            list.push(Arc::clone(&renderer.shared));
+            Ok(renderer)
+        }
+    });
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 10 })
+        .with_host_audio(host.clone())
+        .with_opener(Some(opener));
+    let mut rig = Pipeline::new(&[10_000], Box::new(backend));
+    rig.play();
+    rig.until(|state| state.position_ms > 50);
+
+    let first = opened_shared.lock().unwrap()[0].clone();
+    first.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. }))
+    );
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.player.state().output_failing, None);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    let pos_after = rig.player.state().position_ms;
+    rig.until(|state| state.position_ms > pos_after + 50);
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].ended, None);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn confirmed_loss_outranks_invalidation_on_resume_seek_and_release_before_tick() {
+    use crate::Status;
+
+    #[derive(Clone, Copy)]
+    enum LossKind {
+        DeviceNotAvailable,
+        HostLost,
+        LatchedStalled,
+    }
+    #[derive(Clone, Copy)]
+    enum Action {
+        Resume,
+        PausedSeek,
+        ResumableRelease,
+    }
+
+    for loss in [
+        LossKind::DeviceNotAvailable,
+        LossKind::HostLost,
+        LossKind::LatchedStalled,
+    ] {
+        for action in [Action::Resume, Action::PausedSeek, Action::ResumableRelease] {
+            let (host, _activates, deactivates) = counted_host();
+            let (backend, device, hold) = on_demand_held_with_host(200, super::STALE, host.clone());
+            let mut rig = Pipeline::new(&[5_000], Box::new(backend));
+            rig.play();
+            rig.until(|_| hold.waiting().is_some());
+
+            match action {
+                Action::ResumableRelease => {
+                    host.hold();
+                    rig.player.host_hold(true, &rig.server).unwrap();
+                }
+                Action::Resume | Action::PausedSeek => {
+                    let req = rig.request("playback.pause");
+                    rig.player.pause(req, &rig.server).unwrap();
+                }
+            }
+            assert_eq!(rig.player.state().status, Status::Paused);
+
+            // Invalidation arrives alongside a confirmed loss before the next tick.
+            device.record_stream_invalidation();
+            match loss {
+                LossKind::DeviceNotAvailable => device.lost.store(true, Ordering::SeqCst),
+                LossKind::HostLost => host.mark_lost(),
+                LossKind::LatchedStalled => device.stalled.store(true, Ordering::SeqCst),
+            }
+
+            match action {
+                Action::Resume => {
+                    let req = rig.request("playback.resume");
+                    rig.player
+                        .resume(req, &rig.server, Some(&rig.library))
+                        .unwrap();
+                    let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+                }
+                Action::PausedSeek => {
+                    let entry = rig.player.state().current.unwrap().entry_id;
+                    let req = rig.request("playback.seek");
+                    rig.player
+                        .seek(req, entry, 3_000, &rig.server, Some(&rig.library))
+                        .unwrap();
+                }
+                Action::ResumableRelease => {
+                    host.release();
+                    rig.player
+                        .host_release(true, &rig.server, Some(&rig.library))
+                        .unwrap();
+                    let _ = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+                }
+            }
+
+            assert_eq!(rig.player.state().status, Status::Paused);
+            assert!(
+                rig.player.state().output_failing.is_some(),
+                "confirmed loss was masked by invalidation"
+            );
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1);
+            assert_eq!(
+                staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+                "output_lost"
+            );
+            assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+            drop(rig);
+            assert_eq!(deactivates.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[test]
+fn host_managed_gapless_join_resets_stale_reopen_budget() {
+    use crate::{PlayerEvent, Status};
+    use std::sync::{Arc, Mutex};
+
+    let (host, activates, deactivates) = counted_host();
+    let opened_shared: Arc<Mutex<Vec<Arc<super::output::Shared>>>> = Arc::new(Mutex::new(vec![]));
+    let opener = super::OutputOpener::new({
+        let host = host.clone();
+        let opened_shared = Arc::clone(&opened_shared);
+        move |_, curve, _| {
+            let renderer =
+                AudioRenderer::null_with_host(AS_IS, 10, curve, host.clone(), None, None)?;
+            opened_shared
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&renderer.shared));
+            Ok(renderer)
+        }
+    });
+    let backend = super::LocalAudioBackend::new(Output::Null { speed: 10 })
+        .with_host_audio(host.clone())
+        .with_opener(Some(opener));
+    let mut rig = Pipeline::new(&[1_500, 5_000], Box::new(backend));
+    rig.play();
+    rig.until(|state| state.position_ms > 50);
+    let track1_entry = rig.player.state().current.unwrap().entry_id;
+
+    // Track 1 invalidates and reopens once while keeping the session active.
+    let first = opened_shared.lock().unwrap()[0].clone();
+    first.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. }))
+    );
+    assert_eq!(opened_shared.lock().unwrap().len(), 2);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+
+    // Wait for Track 1 to finish and join gaplessly into Track 2.
+    rig.until(|state| {
+        state
+            .current
+            .as_ref()
+            .is_some_and(|c| c.entry_id != track1_entry)
+            && state.position_ms > 50
+    });
+    assert_eq!(opened_shared.lock().unwrap().len(), 2);
+
+    // Track 2 invalidates -> gapless join reset `reopened_stale`, so Track 2
+    // reopens cleanly as well without deactivating/re-activating the session.
+    let second = opened_shared.lock().unwrap()[1].clone();
+    second.record_stream_invalidation();
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Failed { .. }))
+    );
+    assert_eq!(opened_shared.lock().unwrap().len(), 3);
+    // Only `second` and `opened_shared[1]` still point to the dropped stream.
+    assert_eq!(Arc::strong_count(&second), 2);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.player.state().output_failing, None);
+    assert_eq!(activates.load(Ordering::SeqCst), 1);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 0);
+    drop(rig);
+    assert_eq!(deactivates.load(Ordering::SeqCst), 1);
 }

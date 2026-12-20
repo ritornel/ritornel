@@ -515,6 +515,9 @@ pub struct AudioRenderer {
     /// Why the last ring let go had stopped short, for an end of it the
     /// output says late.
     failed: Option<(u64, String)>,
+    /// True when closed to be immediately reopened under a playing track, so
+    /// dropping this stream keeps the active host session intact.
+    keep_session_on_drop: bool,
     // Dropped last: the output stops once nothing feeds it. `None` once it
     // stopped answering and was let go.
     running: Option<Box<dyn Running>>,
@@ -714,6 +717,7 @@ impl AudioRenderer {
             said: Vec::new(),
             given: Vec::new(),
             failed: None,
+            keep_session_on_drop: false,
             running: Some(running),
         }
     }
@@ -801,10 +805,7 @@ impl AudioRenderer {
     fn wait_for(&mut self, span: u64) -> Result<(), RenderError> {
         let deadline = Instant::now() + OUTPUT_WAIT;
         while self.shared.progress().0 != span {
-            if self.lost().is_some()
-                || self.shared.invalidated.load(Ordering::SeqCst)
-                || Instant::now() >= deadline
-            {
+            if self.lost().is_some() || Instant::now() >= deadline {
                 let error = RenderError::new(
                     "output",
                     format!(
@@ -1315,11 +1316,13 @@ impl Renderer for AudioRenderer {
     }
 
     fn host_suspended(&self) -> bool {
-        self.shared.host.is_held() || (!self.playing && self.shared.host.may_be_suspended())
+        self.lost().is_none()
+            && (self.shared.host.is_held()
+                || (!self.playing && self.shared.host.may_be_suspended()))
     }
 
     fn stale(&self) -> bool {
-        if self.running.is_none() {
+        if self.running.is_none() || self.lost().is_some() {
             return false;
         }
         if self.shared.invalidated.load(Ordering::SeqCst) {
@@ -1503,7 +1506,9 @@ impl Drop for AudioRenderer {
         }
         self.running = None;
         self.report_glitches(Instant::now(), true);
-        self.shared.host.deactivate_on_close();
+        if !self.keep_session_on_drop {
+            self.shared.host.deactivate_on_close();
+        }
     }
 }
 
@@ -1832,6 +1837,16 @@ impl Renderer for LocalAudioBackend {
             self.host.deactivate_now();
         }
         self.host.clear_lost();
+        true
+    }
+
+    fn close_for_reopen(&mut self) -> bool {
+        if let Some(mut opened) = self.opened.take() {
+            self.closed = Some((opened.name(), opened.rate(), opened.channels()));
+            opened.keep_session_on_drop = true;
+            opened.unload();
+            self.said.extend(opened.drain());
+        }
         true
     }
 
