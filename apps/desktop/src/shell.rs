@@ -262,7 +262,12 @@ impl Place for Page {
             ) => visit.same_view(other) && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(a), Self::History(b)) => a.what == b.what && a.when == b.when,
+            (Self::History(a), Self::History(b)) => {
+                a.what == b.what
+                    && a.when == b.when
+                    && a.expanded == b.expanded
+                    && (a.top - b.top).abs() <= 0.5
+            }
             (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
@@ -5149,8 +5154,14 @@ mod scrub_isolation_tests {
             Some((HistoryWhen::AllTime, HistorySort::MostDays, false, 0.))
         );
 
-        // Clicking History a second time at All time top 0 must be a no-op (no duplicate entry).
+        // Clicking History a second time at the exact start must be a no-op:
+        // no fade starts, Forward stack is untouched, and no duplicate visit is pushed.
+        shell.update(cx, |s, _| s.ebbing = None);
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert!(
+            shell.read_with(cx, |s, _| s.ebbing.is_none()),
+            "repeat click at exact start must not replay a fade or navigate"
+        );
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
         assert_eq!(
             visit(cx).map(|v| (v.when, v.sort, v.expanded.albums, v.top)),
@@ -5160,6 +5171,60 @@ mod scrub_isolation_tests {
         // Forward returns to the All time reset.
         shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
+
+        // B1: At All time, scrolled to 180 with Artists expanded -> click History ->
+        // resets to All time at top with nothing expanded; Back restores scrolled & expanded.
+        history.update(cx, |h, cx| {
+            h.toggle_expand(crate::history::ListKind::Artists, cx);
+            h.set_pending_top(180.);
+        });
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.artists, v.top)),
+            Some((HistoryWhen::AllTime, HistorySort::MostDays, false, 0.))
+        );
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.artists, v.top)),
+            Some((HistoryWhen::AllTime, HistorySort::MostDays, true, 180.))
+        );
+
+        // Also at All time top 0 with ONLY an expanded list -> repeat click still collapses it.
+        history.update(cx, |h, _| h.set_pending_top(0.));
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.artists, v.top)),
+            Some((HistoryWhen::AllTime, HistorySort::MostDays, false, 0.))
+        );
+        // Now Back to All time (expanded), Forward back to exact start, and verify exact-start
+        // click leaves Forward intact when we step Back once more.
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.expanded.artists)),
+            Some((HistoryWhen::AllTime, true))
+        );
+        // Go to a year, Back to exact start (so Forward is populated), then click History again.
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        history.update(cx, |h, cx| h.choose_when(HistoryWhen::Year(2015), cx));
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert!(shell.read_with(cx, |s, _| s.pages.can_move(Next)));
+        let epoch_before = history.read_with(cx, |h, _| h.view_epoch());
+        shell.update(cx, |s, _| {
+            s.ebbing = None;
+            s.move_frames.clear();
+        });
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            history.read_with(cx, |h, _| h.view_epoch()),
+            epoch_before,
+            "clicking History at exact start must not re-restore History"
+        );
+        assert!(
+            shell.read_with(cx, |s, _| s.ebbing.is_none()
+                && s.move_frames.is_empty()
+                && s.pages.can_move(Next)),
+            "clicking History at exact start must neither transition nor clear Forward"
+        );
     }
 }
 

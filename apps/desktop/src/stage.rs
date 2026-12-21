@@ -184,6 +184,16 @@ impl Freshness {
         self.behind = !shown;
         if shown { self.missed.take() } else { None }
     }
+
+    /// Whether the page is currently shown.
+    pub(crate) fn is_shown(&self) -> bool {
+        !self.behind
+    }
+
+    /// Clears a pending missed change when a background load covers it.
+    pub(crate) fn clear_missed(&mut self) {
+        self.missed = None;
+    }
 }
 
 #[cfg(test)]

@@ -267,7 +267,7 @@ pub(super) fn render_body(
     gutter: f32,
     cx: &mut Context<HistoryPage>,
 ) -> Div {
-    if let Slot::Ready(span) = &view.span
+    if let Slot::Ready(span, _) = &view.span
         && span.plays == 0
     {
         let message = match view.when {
@@ -292,9 +292,11 @@ pub(super) fn render_body(
     let (artists_el, albums_el, songs_el, songs_two_col) = {
         let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
         let artists = match &view.artists {
-            Slot::Loading => render_music_placeholders("Artists", ListKind::Artists, false),
-            Slot::Failed => render_list_failed("Artists", ListKind::Artists, cx),
-            Slot::Ready(slice) => render_artists_list(
+            Slot::Loading => {
+                render_music_placeholders("Artists", ListKind::Artists, expanded.artists, false)
+            }
+            Slot::Failed(()) => render_list_failed("Artists", ListKind::Artists, cx),
+            Slot::Ready(slice, _) => render_artists_list(
                 &slice.items,
                 slice.total,
                 sort,
@@ -305,9 +307,11 @@ pub(super) fn render_body(
             ),
         };
         let albums = match &view.albums {
-            Slot::Loading => render_music_placeholders("Albums", ListKind::Albums, false),
-            Slot::Failed => render_list_failed("Albums", ListKind::Albums, cx),
-            Slot::Ready(slice) => render_albums_list(
+            Slot::Loading => {
+                render_music_placeholders("Albums", ListKind::Albums, expanded.albums, false)
+            }
+            Slot::Failed(()) => render_list_failed("Albums", ListKind::Albums, cx),
+            Slot::Ready(slice, _) => render_albums_list(
                 &slice.items,
                 slice.total,
                 sort,
@@ -318,9 +322,11 @@ pub(super) fn render_body(
             ),
         };
         let songs = match &view.songs {
-            Slot::Loading => render_music_placeholders("Songs", ListKind::Songs, two_row_songs),
-            Slot::Failed => render_list_failed("Songs", ListKind::Songs, cx),
-            Slot::Ready(slice) => render_songs_list(
+            Slot::Loading => {
+                render_music_placeholders("Songs", ListKind::Songs, expanded.songs, two_row_songs)
+            }
+            Slot::Failed(()) => render_list_failed("Songs", ListKind::Songs, cx),
+            Slot::Ready(slice, _) => render_songs_list(
                 slice,
                 sort,
                 expanded.songs,
@@ -366,12 +372,18 @@ pub(super) fn render_body(
     };
 
     let time_section = match &view.span {
-        Slot::Ready(span) => match view.when {
+        Slot::Ready(span, _) => match view.when {
             HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
             HistoryWhen::Year(year) => render_months_section(year, span, palette, content),
         },
-        Slot::Loading => Some(render_time_placeholders(view.when, content)),
-        Slot::Failed => None,
+        Slot::Loading => Some(render_time_placeholders(view.when, calendar, content)),
+        Slot::Failed(problem) => {
+            if page.stream_problem.is_some() {
+                None
+            } else {
+                Some(render_time_failed(view.when, problem, cx))
+            }
+        }
     };
 
     div()
@@ -447,41 +459,51 @@ pub(crate) fn expand_label(total: u64, expanded: bool) -> Option<String> {
     }
 }
 
+fn row_limit(expanded: bool) -> usize {
+    if expanded {
+        EXPANDED_LIMIT as usize
+    } else {
+        COLLAPSED_LIMIT as usize
+    }
+}
+
 fn list_heading(
     title: &'static str,
-    total: u64,
+    total: Option<u64>,
     kind: Option<(ListKind, bool)>,
     cx: Option<&Context<HistoryPage>>,
 ) -> Div {
-    let right: AnyElement = match (kind, cx, expand_label(total, kind.is_some_and(|(_, e)| e))) {
-        (Some((list_kind, expanded)), Some(cx), Some(label)) => {
-            let id = match list_kind {
-                ListKind::Artists => "history-expand-artists",
-                ListKind::Albums => "history-expand-albums",
-                ListKind::Songs => "history-expand-songs",
-            };
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .keyboard_button(label.clone(), theme::focus_ring())
-                .aria_expanded(expanded)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::acc())
-                .cursor_pointer()
-                .hover(theme::hovered_ink)
-                .active(theme::pressed)
-                .on_click(cx.listener(move |page, _, _, cx| page.toggle_expand(list_kind, cx)))
-                .child(label)
-                .into_any_element()
-        }
-        _ => div()
-            .text_size(px(12.5))
-            .text_color(theme::faint())
-            .font_features(crate::bar::tabular())
-            .child(thousands(total))
-            .into_any_element(),
-    };
+    let right: Option<AnyElement> =
+        total.map(
+            |total| match (kind, cx, expand_label(total, kind.is_some_and(|(_, e)| e))) {
+                (Some((list_kind, expanded)), Some(cx), Some(label)) => {
+                    let id = SharedString::from(format!("history-expand-{}", list_kind.noun()));
+                    let sel = id.to_string();
+                    div()
+                        .id(id)
+                        .debug_selector(move || sel.clone())
+                        .keyboard_button(label.clone(), theme::focus_ring())
+                        .aria_expanded(expanded)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::acc())
+                        .cursor_pointer()
+                        .hover(theme::hovered_ink)
+                        .active(theme::pressed)
+                        .on_click(
+                            cx.listener(move |page, _, _, cx| page.toggle_expand(list_kind, cx)),
+                        )
+                        .child(label)
+                        .into_any_element()
+                }
+                _ => div()
+                    .text_size(px(12.5))
+                    .text_color(theme::faint())
+                    .font_features(crate::bar::tabular())
+                    .child(thousands(total))
+                    .into_any_element(),
+            },
+        );
 
     div()
         .flex()
@@ -496,34 +518,71 @@ fn list_heading(
                 .font_family(DISPLAY_FONT)
                 .child(theme::text::PANEL_TITLE.tracked(title, theme::ink())),
         )
-        .child(right)
+        .children(right)
 }
 
-fn list_heading_plain(title: &'static str) -> Div {
+fn list_section(
+    title: &'static str,
+    total: u64,
+    kind: ListKind,
+    expanded: bool,
+    expand_failed: bool,
+    body: Div,
+    cx: &Context<HistoryPage>,
+) -> Div {
     div()
         .flex()
-        .items_baseline()
-        .justify_between()
-        .gap(px(8.))
-        .pb(px(8.))
-        .border_b_1()
-        .border_color(theme::line())
-        .child(
-            div()
-                .font_family(DISPLAY_FONT)
-                .child(theme::text::PANEL_TITLE.tracked(title, theme::ink())),
-        )
+        .flex_col()
+        .child(list_heading(
+            title,
+            Some(total),
+            Some((kind, expanded)),
+            Some(cx),
+        ))
+        .child(body)
+        .when(expand_failed, |col| {
+            col.child(list_error_row(kind, true, cx))
+        })
 }
 
-fn render_music_placeholders(title: &'static str, kind: ListKind, two_columns: bool) -> Div {
-    let (selector, round) = match kind {
-        ListKind::Artists => ("history-placeholder-artists", true),
-        ListKind::Albums => ("history-placeholder-albums", false),
-        ListKind::Songs => ("history-placeholder-songs", false),
-    };
-    let row_h = WallStyle::List.row_height();
+fn placeholder_row(thumb_round: Option<bool>, title_w: f32, sub_w: f32, count_w: f32) -> Div {
     let shade = theme::fill();
-    let rows: Vec<Div> = (0..COLLAPSED_LIMIT as usize)
+    let mut row = div()
+        .h(px(WallStyle::List.row_height()))
+        .flex()
+        .items_center()
+        .gap(px(12.));
+    let bars = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().w(px(title_w)).h(px(12.)).rounded(px(4.)).bg(shade))
+        .child(div().w(px(sub_w)).h(px(10.)).rounded(px(4.)).bg(shade));
+    if let Some(round) = thumb_round {
+        row = row
+            .child(
+                div()
+                    .size(px(48.))
+                    .flex_none()
+                    .rounded(px(if round { 24. } else { 6. }))
+                    .bg(shade),
+            )
+            .child(bars.flex_1().min_w_0());
+    } else {
+        row = row.child(bars.w(px(120.))).child(div().flex_1().min_w_0());
+    }
+    lined_row(row.child(div().w(px(count_w)).h(px(12.)).rounded(px(4.)).bg(shade)))
+}
+
+fn render_music_placeholders(
+    title: &'static str,
+    kind: ListKind,
+    expanded: bool,
+    two_columns: bool,
+) -> Div {
+    let selector = format!("history-placeholder-{}", kind.noun());
+    let round = kind == ListKind::Artists;
+    let rows: Vec<Div> = (0..row_limit(expanded))
         .map(|idx| {
             let title_w = match idx % 3 {
                 0 => 136.,
@@ -531,29 +590,7 @@ fn render_music_placeholders(title: &'static str, kind: ListKind, two_columns: b
                 _ => 156.,
             };
             let sub_w = if idx % 2 == 0 { 88. } else { 72. };
-            let thumb = div()
-                .size(px(48.))
-                .flex_none()
-                .rounded(px(if round { 24. } else { 6. }))
-                .bg(shade);
-            let row = div()
-                .h(px(row_h))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(thumb)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(div().w(px(title_w)).h(px(12.)).rounded(px(4.)).bg(shade))
-                        .child(div().w(px(sub_w)).h(px(10.)).rounded(px(4.)).bg(shade)),
-                )
-                .child(div().w(px(36.)).h(px(12.)).rounded(px(4.)).bg(shade));
-            lined_row(row)
+            placeholder_row(Some(round), title_w, sub_w, 36.)
         })
         .collect();
 
@@ -564,43 +601,40 @@ fn render_music_placeholders(title: &'static str, kind: ListKind, two_columns: b
     };
 
     div()
-        .debug_selector(move || selector.to_owned())
+        .debug_selector(move || selector.clone())
         .flex()
         .flex_col()
-        .child(list_heading_plain(title))
+        .child(list_heading(title, None, None, None))
         .child(body)
 }
 
-fn render_time_placeholders(when: HistoryWhen, content: f32) -> Div {
-    let title = match when {
-        HistoryWhen::AllTime => "Years",
-        HistoryWhen::Year(_) => "Months",
+fn render_time_placeholders(
+    when: HistoryWhen,
+    calendar: Option<&Arc<CalendarStream>>,
+    content: f32,
+) -> Div {
+    let (title, count) = match when {
+        HistoryWhen::AllTime => (
+            "Years",
+            calendar.map_or(0, |c| c.active_years().len()).max(4),
+        ),
+        HistoryWhen::Year(year) => (
+            "Months",
+            calendar
+                .map(|c| {
+                    c.year_month_bars(year)
+                        .into_iter()
+                        .filter(|&p| p > 0)
+                        .count()
+                })
+                .filter(|&n| n > 0)
+                .unwrap_or(12),
+        ),
     };
-    let row_h = WallStyle::List.row_height();
-    let shade = theme::fill();
-    let rows: Vec<Div> = (0..4)
-        .map(|_| {
-            lined_row(
-                div()
-                    .h(px(row_h))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(div().w(px(54.)).h(px(12.)).rounded(px(4.)).bg(shade))
-                            .child(div().w(px(72.)).h(px(10.)).rounded(px(4.)).bg(shade)),
-                    )
-                    .child(div().flex_1().min_w_0())
-                    .child(div().w(px(42.)).h(px(12.)).rounded(px(4.)).bg(shade)),
-            )
-        })
+    let rows: Vec<Div> = (0..count)
+        .map(|_| placeholder_row(None, 54., 72., 42.))
         .collect();
-    let body = if content >= TIME_TWO_COLS {
+    let body = if content >= TIME_TWO_COLS && rows.len() > 1 {
         two_column_flow(rows)
     } else {
         div().flex().flex_col().children(rows)
@@ -609,54 +643,47 @@ fn render_time_placeholders(when: HistoryWhen, content: f32) -> Div {
         .debug_selector(|| "history-placeholder-times".into())
         .flex()
         .flex_col()
-        .child(list_heading_plain(title))
+        .child(list_heading(title, None, None, None))
         .child(body)
+}
+
+fn render_time_failed(
+    when: HistoryWhen,
+    problem: &crate::problem::Problem,
+    cx: &Context<HistoryPage>,
+) -> Div {
+    let (title, what) = match when {
+        HistoryWhen::AllTime => ("Years", "Could not load years."),
+        HistoryWhen::Year(_) => ("Months", "Could not load months."),
+    };
+    div()
+        .debug_selector(|| "history-span-notice".into())
+        .flex()
+        .flex_col()
+        .child(list_heading(title, None, None, None))
+        .child(
+            div()
+                .mt(px(8.))
+                .child(problem.notice(what, cx.listener(|page, _, _, cx| page.retry_span(cx)))),
+        )
 }
 
 fn render_list_failed(title: &'static str, kind: ListKind, cx: &Context<HistoryPage>) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(list_heading_plain(title))
+        .child(list_heading(title, None, None, None))
         .child(list_error_row(kind, false, cx))
 }
 
 fn list_error_row(kind: ListKind, more: bool, cx: &Context<HistoryPage>) -> Div {
-    let (id, retry_id, noun) = match (kind, more) {
-        (ListKind::Artists, true) => (
-            "history-expand-error-artists",
-            "history-expand-retry-artists",
-            "artists",
-        ),
-        (ListKind::Albums, true) => (
-            "history-expand-error-albums",
-            "history-expand-retry-albums",
-            "albums",
-        ),
-        (ListKind::Songs, true) => (
-            "history-expand-error-songs",
-            "history-expand-retry-songs",
-            "songs",
-        ),
-        (ListKind::Artists, false) => (
-            "history-list-error-artists",
-            "history-list-retry-artists",
-            "artists",
-        ),
-        (ListKind::Albums, false) => (
-            "history-list-error-albums",
-            "history-list-retry-albums",
-            "albums",
-        ),
-        (ListKind::Songs, false) => (
-            "history-list-error-songs",
-            "history-list-retry-songs",
-            "songs",
-        ),
-    };
+    let noun = kind.noun();
+    let scope = if more { "expand" } else { "list" };
+    let selector = format!("history-{scope}-error-{noun}");
+    let retry_id = SharedString::from(format!("history-{scope}-retry-{noun}"));
     let qualifier = if more { "more " } else { "" };
     div()
-        .debug_selector(move || id.to_owned())
+        .debug_selector(move || selector.clone())
         .mt(px(8.))
         .px(px(10.))
         .py(px(8.))
@@ -705,11 +732,7 @@ fn render_artists_list(
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = if expanded {
-        EXPANDED_LIMIT as usize
-    } else {
-        COLLAPSED_LIMIT as usize
-    };
+    let limit = row_limit(expanded);
     let mut rows = div().flex().flex_col();
     if artists.is_empty() {
         rows = rows.child(empty_list_note());
@@ -741,19 +764,15 @@ fn render_artists_list(
             rows = rows.child(lined_row(row));
         }
     }
-    div()
-        .flex()
-        .flex_col()
-        .child(list_heading(
-            "Artists",
-            total,
-            Some((ListKind::Artists, expanded)),
-            Some(cx),
-        ))
-        .child(rows)
-        .when(expand_failed, |col| {
-            col.child(list_error_row(ListKind::Artists, true, cx))
-        })
+    list_section(
+        "Artists",
+        total,
+        ListKind::Artists,
+        expanded,
+        expand_failed,
+        rows,
+        cx,
+    )
 }
 
 fn render_albums_list(
@@ -765,11 +784,7 @@ fn render_albums_list(
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = if expanded {
-        EXPANDED_LIMIT as usize
-    } else {
-        COLLAPSED_LIMIT as usize
-    };
+    let limit = row_limit(expanded);
     let mut rows = div().flex().flex_col();
     if albums.is_empty() {
         rows = rows.child(empty_list_note());
@@ -817,19 +832,15 @@ fn render_albums_list(
             rows = rows.child(lined_row(row));
         }
     }
-    div()
-        .flex()
-        .flex_col()
-        .child(list_heading(
-            "Albums",
-            total,
-            Some((ListKind::Albums, expanded)),
-            Some(cx),
-        ))
-        .child(rows)
-        .when(expand_failed, |col| {
-            col.child(list_error_row(ListKind::Albums, true, cx))
-        })
+    list_section(
+        "Albums",
+        total,
+        ListKind::Albums,
+        expanded,
+        expand_failed,
+        rows,
+        cx,
+    )
 }
 
 fn render_songs_list(
@@ -841,11 +852,7 @@ fn render_songs_list(
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = if expanded {
-        EXPANDED_LIMIT as usize
-    } else {
-        COLLAPSED_LIMIT as usize
-    };
+    let limit = row_limit(expanded);
     let shown: Vec<Div> = slice
         .items
         .iter()
@@ -885,19 +892,15 @@ fn render_songs_list(
         div().flex().flex_col().children(shown)
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .child(list_heading(
-            "Songs",
-            slice.total,
-            Some((ListKind::Songs, expanded)),
-            Some(cx),
-        ))
-        .child(body)
-        .when(expand_failed, |col| {
-            col.child(list_error_row(ListKind::Songs, true, cx))
-        })
+    list_section(
+        "Songs",
+        slice.total,
+        ListKind::Songs,
+        expanded,
+        expand_failed,
+        body,
+        cx,
+    )
 }
 
 fn render_years_section(
@@ -954,7 +957,7 @@ fn render_years_section(
         div()
             .flex()
             .flex_col()
-            .child(list_heading("Years", count, None, None))
+            .child(list_heading("Years", Some(count), None, None))
             .child(body),
     )
 }
@@ -1004,7 +1007,7 @@ fn render_months_section(
         div()
             .flex()
             .flex_col()
-            .child(list_heading("Months", count, None, None))
+            .child(list_heading("Months", Some(count), None, None))
             .child(body),
     )
 }
