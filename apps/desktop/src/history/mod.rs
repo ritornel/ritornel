@@ -325,10 +325,6 @@ impl ViewSnapshot {
             ListKind::Songs => self.songs.ready().map(|s| (s.total, s.loaded_limit)),
         }
     }
-
-    fn loaded_limit(&self, kind: ListKind) -> u32 {
-        self.list_meta(kind).map_or(0, |(_, limit)| limit)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -876,10 +872,8 @@ impl HistoryPage {
                 .filter(|v| v.matches(&self.what, self.when, self.sort));
             if self.reading_lists.is_refresh(kind) {
                 self.load_list(kind, EXPANDED_LIMIT, ReadKind::Refresh(EXPANDED_LIMIT), cx);
-            } else if let Some(view) = matching
-                && view.list_meta(kind).is_some()
-            {
-                if view.loaded_limit(kind) < EXPANDED_LIMIT {
+            } else if let Some((_, limit)) = matching.and_then(|v| v.list_meta(kind)) {
+                if limit < EXPANDED_LIMIT {
                     self.load_list(kind, EXPANDED_LIMIT, ReadKind::Expand, cx);
                 }
             } else if self.reading_any_view() {
@@ -938,6 +932,34 @@ impl HistoryPage {
         }
     }
 
+    /// Starts any expanded list reads missing from `view`, upgrading an in-flight
+    /// collapsed refresh or expanding an already-ready collapsed slice. Returns
+    /// whether any read was started.
+    fn start_missing_expansions(&mut self, view: &ViewSnapshot, cx: &mut Context<Self>) -> bool {
+        let mut started = false;
+        for kind in ListKind::ALL {
+            if !self.expanded.get(kind) {
+                continue;
+            }
+            match self.reading_lists.slot(kind) {
+                Some((_, ReadKind::Refresh(limit))) if *limit < EXPANDED_LIMIT => {
+                    let refresh = ReadKind::Refresh(EXPANDED_LIMIT);
+                    self.load_list(kind, EXPANDED_LIMIT, refresh, cx);
+                    started = true;
+                }
+                None if view
+                    .list_meta(kind)
+                    .is_some_and(|(_, limit)| limit < EXPANDED_LIMIT) =>
+                {
+                    self.load_list(kind, EXPANDED_LIMIT, ReadKind::Expand, cx);
+                    started = true;
+                }
+                _ => {}
+            }
+        }
+        started
+    }
+
     /// Reconciles the view with the current `(what, when, sort, expanded)`.
     /// Keeps in-flight reads that already target this view; otherwise
     /// invalidates stale view reads before applying a cache hit or loading.
@@ -950,41 +972,18 @@ impl HistoryPage {
         }
         if !self.freshness.is_stale()
             && self.reading_any_view()
-            && self
+            && let Some(view) = self
                 .view
                 .as_ref()
-                .is_some_and(|v| v.matches(&self.what, self.when, self.sort))
+                .filter(|v| v.matches(&self.what, self.when, self.sort))
+                .cloned()
         {
-            for kind in ListKind::ALL {
-                if !self.expanded.get(kind) {
-                    continue;
-                }
-                match self.reading_lists.slot(kind) {
-                    Some((_, ReadKind::Refresh(limit))) if *limit < EXPANDED_LIMIT => {
-                        let expand = ReadKind::Refresh(EXPANDED_LIMIT);
-                        self.load_list(kind, EXPANDED_LIMIT, expand, cx);
-                    }
-                    None if self
-                        .view
-                        .as_ref()
-                        .is_some_and(|v| v.loaded_limit(kind) < EXPANDED_LIMIT) =>
-                    {
-                        self.load_list(kind, EXPANDED_LIMIT, ReadKind::Expand, cx);
-                    }
-                    _ => {}
-                }
-            }
+            self.start_missing_expansions(&view, cx);
             return;
         }
         self.invalidate_view_reads();
         if let Some(cached) = self.find_cached(&self.what, self.when, self.sort) {
-            let mut expanding = false;
-            for kind in ListKind::ALL {
-                if self.expanded.get(kind) && cached.loaded_limit(kind) < EXPANDED_LIMIT {
-                    self.load_list(kind, EXPANDED_LIMIT, ReadKind::Expand, cx);
-                    expanding = true;
-                }
-            }
+            let expanding = self.start_missing_expansions(&cached, cx);
             self.view = Some(cached);
             if !expanding {
                 self.promote_pending_scroll(cx);
@@ -4529,5 +4528,327 @@ mod tests {
             p.view.as_ref().unwrap().artists.ready().unwrap().total
         });
         assert_eq!(total, 41);
+    }
+
+    #[gpui::test]
+    fn adoption_does_not_retry_failed_expanded_list_as_expand(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_span, gate_span) = oneshot::channel();
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
+                gate: Some(gate_span),
+            },
+            err_reply("history.artists", ErrorCode::Internal, "artists down"),
+            reply("history.albums", rich_albums_json(6, 10, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        // Start with Artists expanded before the load begins.
+        page.update(cx, |p, _| p.expanded.artists = true);
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "artists failed while span still in flight", |cx| {
+            page.read_with(cx, |p, _| {
+                p.reading_span.is_some()
+                    && p.reading_lists.slot(ListKind::Artists).is_none()
+                    && p.view.as_ref().is_some_and(|v| v.artists.is_failed())
+            })
+        });
+
+        let visit = page.read_with(cx, |p, cx| p.visit(cx));
+        assert!(visit.expanded.artists);
+
+        // Switch away and return while span is still in flight: adoption must NOT
+        // treat the failed expanded Artists slot as a missing expansion read.
+        page.update(cx, |p, cx| p.seen(false, cx));
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+
+        let _ = rel_span.send(());
+        wait_for(cx, "span settled", |cx| is_idle(&page, cx));
+
+        let artists_calls = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "history.artists")
+            .count();
+        assert_eq!(artists_calls, 1, "failed expanded list must be read once");
+        page.read_with(cx, |p, _| {
+            assert!(p.expanded.artists, "list must stay expanded");
+            assert!(p.view.as_ref().unwrap().artists.is_failed());
+        });
+    }
+
+    #[gpui::test]
+    fn sort_change_while_reads_in_flight_reloads_new_sort(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_old_artists, gate_old_artists) = oneshot::channel();
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            GatedReply {
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(3, 40, 1)),
+                gate: Some(gate_old_artists),
+            },
+            reply("history.albums", rich_albums_json(3, 10, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Most days reload issued while Most played artists read is still in flight:
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(3, 42, 1)),
+            reply("history.albums", rich_albums_json(3, 11, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "Most played artists parked on server", |cx| {
+            page.read_with(cx, |p, _| p.reading_lists.slot(ListKind::Artists).is_some())
+                && asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, p)| m == "history.artists" && p["order"] == "plays")
+        });
+
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostDays, cx));
+        let _ = rel_old_artists.send(());
+        wait_for(cx, "Most days loaded", |cx| is_idle(&page, cx));
+
+        let days_calls = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == "history.artists" && p["order"] == "days")
+            .count();
+        assert_eq!(days_calls, 1, "changing sort mid-load must read Most days");
+        page.read_with(cx, |p, _| {
+            let v = p.view.as_ref().unwrap();
+            assert_eq!(v.sort, HistorySort::MostDays);
+            assert_eq!(v.artists.ready().unwrap().total, 42);
+        });
+    }
+
+    #[gpui::test]
+    fn empty_library_loads_lists_after_first_plays_arrive(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::ErrorReason;
+
+        cx.executor().allow_parking();
+        let no_lib = |method: &'static str| GatedReply {
+            method,
+            outcome: Err(RpcError::new(ErrorCode::Unavailable, "no library")
+                .with_reason(ErrorReason::NoLibrary)),
+            gate: None,
+        };
+        let replies = vec![
+            no_lib("history.stream"),
+            no_lib("history.span"),
+            no_lib("history.artists"),
+            no_lib("history.albums"),
+            no_lib("history.songs"),
+            // First plays arrive on rev 1:
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(12, 4, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(3, 8, 1)),
+            reply("history.albums", rich_albums_json(3, 5, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "unheld state recorded", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.unheld)
+        });
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 1,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "lists loaded after first plays", |cx| {
+            is_idle(&page, cx)
+        });
+
+        page.read_with(cx, |p, _| {
+            assert!(!p.unheld);
+            let v = p.view.as_ref().unwrap();
+            assert_eq!(v.span_ready().unwrap().plays, 12);
+            assert_eq!(v.artists.ready().unwrap().total, 8);
+            assert_eq!(v.albums.ready().unwrap().total, 5);
+        });
+    }
+
+    #[gpui::test]
+    fn adoption_upgrades_collapsed_refresh_and_expands_ready_list(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_span, gate_span) = oneshot::channel();
+        let (rel_artists_collapsed, gate_artists_collapsed) = oneshot::channel();
+        let replies = vec![
+            // Dormant warm (collapsed): span & artists gated, albums & songs finish immediately.
+            reply("history.stream", two_year_gap_stream_json(1)),
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
+                gate: Some(gate_span),
+            },
+            GatedReply {
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(6, 40, 1)),
+                gate: Some(gate_artists_collapsed),
+            },
+            reply("history.albums", rich_albums_json(6, 20, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Adoption upgrades in-flight collapsed Artists refresh to 60 and expands ready Albums:
+            reply("history.artists", rich_artists_json(40, 40, 1)),
+            reply("history.albums", rich_albums_json(20, 20, 1)),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        cx.background_executor.advance_clock(WARM_DELAY);
+        wait_for(
+            cx,
+            "albums ready while span and artists still gated",
+            |cx| {
+                page.read_with(cx, |p, _| {
+                    p.reading_span.is_some()
+                        && p.reading_lists.is_refresh(ListKind::Artists)
+                        && p.reading_lists.slot(ListKind::Albums).is_none()
+                        && p.view.as_ref().is_some_and(|v| v.albums.is_ready())
+                })
+            },
+        );
+
+        let expanded_visit = HistoryVisit {
+            expanded: ExpandedLists {
+                artists: true,
+                albums: true,
+                songs: false,
+            },
+            ..HistoryVisit::default()
+        };
+        page.update(cx, |p, cx| p.restore(&expanded_visit, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+        let _ = rel_artists_collapsed.send(());
+        let _ = rel_span.send(());
+        wait_for(cx, "adopted and expanded lists settled", |cx| {
+            is_idle(&page, cx)
+        });
+
+        page.read_with(cx, |p, _| {
+            let v = p.view.as_ref().unwrap();
+            assert_eq!(v.artists.ready().unwrap().loaded_limit, EXPANDED_LIMIT);
+            assert_eq!(v.albums.ready().unwrap().loaded_limit, EXPANDED_LIMIT);
+        });
+        let calls = asked.lock().unwrap();
+        assert_eq!(
+            calls.iter().filter(|(m, _)| m == "history.span").count(),
+            1,
+            "span must be adopted without restarting"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| m == "history.artists" && p["limit"] == EXPANDED_LIMIT)
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| m == "history.albums" && p["limit"] == EXPANDED_LIMIT)
+        );
+    }
+
+    #[gpui::test]
+    fn incomplete_view_is_not_cached_and_placeholder_reads_total_from_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (rel_days_artists, gate_days_artists) = oneshot::channel();
+        let replies = vec![
+            // Initial Most played (8 artists) -> complete and cached:
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(6, 8, 1)),
+            reply("history.albums", rich_albums_json(6, 10, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Most days: span fails while lists succeed (incomplete snapshot):
+            err_reply("history.span", ErrorCode::Internal, "span down"),
+            GatedReply {
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(6, 8, 1)),
+                gate: Some(gate_days_artists),
+            },
+            reply("history.albums", rich_albums_json(6, 10, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "Most played cached", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostDays, cx));
+        wait_for(cx, "Most days artists loading", |cx| {
+            page.read_with(cx, |p, _| p.reading_lists.slot(ListKind::Artists).is_some())
+        });
+        // While MostDays is loading, placeholder total comes from the cached MostPlayed snapshot:
+        assert_eq!(
+            page.read_with(cx, |p, _| {
+                views::music_placeholder_rows(true, p.known_list_total(ListKind::Artists))
+            }),
+            8
+        );
+
+        let _ = rel_days_artists.send(());
+        wait_for(cx, "Most days settled with failed span", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(
+            page.read_with(cx, |p, _| p
+                .find_cached(
+                    &HistoryWhat::All,
+                    HistoryWhen::AllTime,
+                    HistorySort::MostDays
+                )
+                .is_none()),
+            "incomplete view with failed span must never be cached"
+        );
     }
 }
