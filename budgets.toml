@@ -223,8 +223,8 @@ shipped = true
 # per-bucket top subjects (artists, albums, songs) and shared song-play streaming on history.span raise it to 19,773;
 # uniform subject resolution and page-scoped album artwork/artistSubject verification raise it to 20,160;
 # distance-aware 4,096-play sessionStartPlayId invariance and start verification raise it to 20,313;
-# primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,379.
-max_loc = 20379
+# primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,380.
+max_loc = 20380
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

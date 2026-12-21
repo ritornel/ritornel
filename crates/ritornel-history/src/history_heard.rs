@@ -3168,7 +3168,8 @@ fn albums(
     };
     let album_ids: BTreeSet<i64> = tallies.keys().copied().collect();
     let meta = resolve_heard_albums_index(connection, &album_ids)?;
-    let mut records: BTreeMap<i64, Listed<(Option<i64>, Vec<i64>, HeardAlbum)>> = BTreeMap::new();
+    type ListedAlbumRow = Listed<(Option<i64>, Vec<i64>, HeardAlbum)>;
+    let mut records: BTreeMap<i64, ListedAlbumRow> = BTreeMap::new();
     let mut listed = Vec::new();
     for (id, tally) in tallies {
         let Some(info) = meta.get(&id) else {

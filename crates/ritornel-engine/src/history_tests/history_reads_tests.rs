@@ -2054,8 +2054,8 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
         emitted.push(r.clone());
     }
 
-    // Also collect subjects emitted by Checkpoint 2 (`history.span` top items
-    // and `history.plays` with `context: "sessions"` / `sessionStartPlayId`).
+    // Also collect subjects emitted by per-bucket `history.span` top items
+    // and whole-session `history.plays` (`context: "sessions"` / `sessionStartPlayId`).
     for kind in [
         SpanTopKind::Artists,
         SpanTopKind::Albums,
@@ -3799,7 +3799,8 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
     // - `comp_artist` will be credited on `comp_release` as album artist, with ZERO plays.
     // - `track_a` and `track_b` are two tracks on `comp_release`, each credited to a different
     //   artist (`artist_a`, `artist_b`).
-    let info: Vec<(i64, [u8; 16], i64, i64, String, String, String, i64, i64)> = library
+    type PickedAlbumTrack = (i64, [u8; 16], i64, i64, String, String, String, i64, i64);
+    let info: Vec<PickedAlbumTrack> = library
         .read(|c| {
             let mut stmt = c.prepare(
                 "SELECT a.id, a.public_uuid, rel.id, rel.release_group_id,

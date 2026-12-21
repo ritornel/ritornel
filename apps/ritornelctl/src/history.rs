@@ -822,10 +822,10 @@ fn render_plays(result: &HistoryPlays) -> String {
         .iter()
         .filter_map(|s| s.session_start_play_id.map(|id| (id, s)))
         .collect();
-    let fallback_session = result
-        .sessions
-        .as_deref()
-        .and_then(|list| (list.len() == 1).then(|| &list[0]));
+    let fallback_session = result.sessions.as_deref().and_then(|list| match list {
+        [only] => Some(only),
+        _ => None,
+    });
     let mut text = String::new();
     let mut last_session: Option<Option<PlayId>> = None;
     for (idx, entry) in result.plays.iter().enumerate() {
