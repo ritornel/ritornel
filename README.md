@@ -1,64 +1,87 @@
 # Ritornel
 
-A music player for a collection you own.
+A music player for a collection you own. ([ritornel.app](https://ritornel.app))
 
-Ritornel reads the music files you have, plays them, and keeps a record of everything you listen to. That record stays on your machine, and the app uses it to show you your own history: when you found a record, the years you played it most, what you were listening to on this day.
+Ritornel is the open-source, cross-platform music player I've always wished existed—built for people who own a library of music files and want a fast, modern player that respects their collection and remembers their listening life.
 
-It is a server and its clients. `ritornel-server` owns the library, the player and the history. The desktop app and the command-line client, `ritornelctl`, talk to it over a local socket, and other servers can link to it across a network. All of it is written in Rust, and the desktop app is drawn with [GPUI](https://www.gpui.rs).
+It starts with fast, gapless playback for large lossless libraries, then pairs it with a permanent local record of everything you listen to (including history imported from Last.fm and Spotify). That history shows up quietly across the app: when you first heard a record, the years an artist meant the most, what you were listening to on this day, and filtering your library by how you actually listen. There is no account, no cloud, and no lock-in—your history exports to plain JSON Lines, JSON, and CSV files.
 
-## Where it stands
+## How it works
 
-Ritornel is early. Its author uses it every day and no one else does yet. There are no published builds and nothing to download: to try it, you build it. Anything may change without notice, the database format included.
+- **A server and its clients.** `ritornel-server` owns the library, playback, queues, and listening history. The native desktop app (built with [GPUI](https://www.gpui.rs)), the command-line client (`ritornelctl`), and remote or embedded clients all talk to it over one shared contract. Closing the desktop window never stops the music.
+- **One computer or many.** On a single machine, there is no server to set up—the desktop app bundles `ritornel-server` and runs it for you. Across multiple machines, one server acts as your **hub** (holding the library and history) while other computers, a headless player on a Raspberry Pi, or an embedded iOS player link to it as **satellites** over a local network or tailnet. Satellites play from a local cache and send every listen back to the hub; from the hub or any client with playback permission, you can also control or hand off playback across linked players and UPnP/DLNA network speakers.
+- **Hands-off without permission.** Ritornel never modifies, renames, or deletes your source music folders without permission. Today it is strictly read-only on those folders, keeping recording identity and metadata fixes in its own library. Opt-in tools to fix tags or reorganize files are likely in the future, never behind your back.
 
-What works today:
+The server, CLI, and desktop app are written in Rust. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the crate map, storage model, and wire contract.
 
-- **A library from your folders.** A scan reads FLAC, ALAC, AAC, MP3, Ogg Vorbis, Opus, WAV and AIFF files, works out which files are the same recording, and then watches the folders for changes.
-- **Playback.** Gapless, with ReplayGain, shuffle and repeat, a queue, the media keys and the system's Now Playing. The server can also play to UPnP/DLNA renderers it finds on the network.
-- **A desktop app.** Walls of artists and albums, a page for each artist and album, search, a queue, a full-window view of what is playing, a page for your listening history, a page for synced players and folders, and a picker to move playback to another player.
-- **A listening history.** Every play is kept locally. A Last.fm history and a Spotify data archive can be imported, plays can be scrobbled with a Last.fm API key of your own, and the history can be exported to a folder.
-- **Hubs and satellites.** One server holds the library as its hub. Other servers link to it over TLS pinned to the hub's key, on the local network or a tailnet, play its music from a local cache, and send their listens back to it.
-- **Portable sync.** Saved selections of albums or songs sync to Rockbox players, Microsoft Zune players and plain folders, and the plays those players record are read back into the history.
-- **Corrections from MusicBrainz.** A scan keeps the CUE sheets and rip logs beside your files. Once you allow lookups, `ritornelctl curation` asks MusicBrainz about the discs of a folder or album, one at a time, and lets you accept, refuse or undo the album and edition fixes it proposes.
+## What works today
 
-The server and the desktop app run on macOS, Linux and Windows, each with the system's own sound output, media keys and background service. `mise run install` installs them on macOS and Linux; Windows has no install yet. Linux also builds a headless hub with no sound, and a headless player for a small board such as a Raspberry Pi. For iOS, the server builds as a player an app runs in process. [`docs/internals/platforms.md`](docs/internals/platforms.md) says what runs where.
+Ritornel is early and incomplete, with no published builds yet—to try it, you build from source, and things (including the database format) may still change without notice. What is already built is solid, and I use it every day:
+
+- **Library and identity.** Scans FLAC, ALAC, AAC, MP3, Ogg Vorbis, Ogg Opus, WAV, and AIFF folders read-only, matches the same recording across formats or editions while preserving identity across retagging and unambiguous moves, reads artwork and ReplayGain, and watches folders for changes.
+- **Playback.** Gapless playback with ReplayGain, shuffle, repeat, a persisted queue, native audio output, and OS media keys and Now Playing.
+- **Desktop app and CLI.** Artists and Albums in grid or list views, a Songs list, and inline filters (listening history everywhere, plus release year, release type, date added, and ratings on Albums and Songs). Artist and album pages with yearly play counts, search, a drag-and-drop Up next queue, star ratings, full-window Now Playing (Lean back), History with On this day, Devices for synced players, and a player picker—following OS light/dark appearance, accent colour, and reduced motion. `ritornelctl` drives the whole server from the terminal.
+- **Listening history.** Records every play locally alongside star ratings, imports Last.fm history/loved tracks and Spotify extended streaming history, scrobbles to Last.fm with your own API key, exports to plain JSON Lines, JSON, and CSV files, and takes local backups without stopping playback.
+- **Portable sync.** Syncs rule-based selections of albums, artists, or songs to Rockbox players (FLAC or MP3, reading back play logs), Microsoft Zune players over USB (MP3, reading back play counters and hearts), and separately chosen plain folders (FLAC, MP3, or Opus by profile), with optional on-demand transcoding.
+- **MusicBrainz curation.** Scans read CUE sheets, rip logs, and AccurateRip reports beside your audio. With lookups turned on (`ritornelctl curation musicbrainz on`), `ritornelctl curation lookup <folder>` (or `--album <release>`) looks up one folder or album at a time, and `ritornelctl curation` previews, confirms, declines, keeps apart, or undoes album and edition fixes without touching your files.
+
+Runs on macOS, Linux (Wayland and X11), and Windows, each with native audio output, media keys, Now Playing, and a background service. Linux also builds a trimmed headless hub (no audio or desktop dependencies) and a headless player for small boards like a Raspberry Pi, and `ritornel-server` builds for iOS as an embedded in-process player. [`docs/internals/platforms.md`](docs/internals/platforms.md) details what runs where.
 
 Planned:
 
-- Correction lookups for the whole library at once
 - Today and Playlists views in the desktop app
-- An install for Windows
+- Offline catalog browsing on satellites
+- Correction lookups for the whole library at once
+- Packaged releases and a Windows installer
 - Moving the hub role to another server
 
-## Building it
+## Building and running
 
-You need [mise](https://mise.jdx.dev), which installs everything else at the versions this repository pins, and on a Mac Xcode's command-line tools. On Linux the server needs ALSA's development files and the desktop app those of fontconfig, xcb and xkbcommon; [`AGENTS.md`](AGENTS.md) names the packages.
+You need [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain and build tools. Platform prerequisites:
+
+- **macOS:** Xcode Command Line Tools (full Xcode with the Metal toolchain also precompiles Metal shaders and compiles the macOS 26 app icon).
+- **Linux:** ALSA development files for the default server build, plus `pkg-config` and the development files for `fontconfig`, `xcb`, `xkbcommon`, and `xkbcommon-x11` for the desktop app; [`AGENTS.md`](AGENTS.md) lists the Arch and Debian/Ubuntu packages. A headless hub build needs none of them.
+- **Windows:** PowerShell 7+ (`pwsh`) and the MSVC build tools.
+
+Optional: `lame`, `opusenc`, or `flac` on `PATH` for on-demand transcoding (used by portable sync and `ritornelctl transcode`; lossless passthrough needs no external encoder).
 
 ```sh
 mise trust
 mise install
-mise run check         # everything CI runs
-mise run desktop:run   # the app on an invented library of 8,600 albums
-mise run install       # a release build, installed for everyday use
+mise run check         # local equivalent of pull-request CI
+mise run desktop:run   # the app on an invented library of over 8,600 albums
+mise run install       # a release build, installed for everyday use (macOS and Linux)
 ```
 
-`mise run desktop:run` touches no music or library of yours: it makes a library of invented artists and albums in `apps/desktop/.invented` and serves it silently on a port of its own. It does share the installed app's remembered view settings, such as which wall is open. The invented library has no audio. `scripts/desktop.sh tones` runs the app on a small one that plays.
+`mise run desktop:run` never touches a real library: it generates over 8,600 invented albums in `apps/desktop/.invented` and serves them silently on a local port (it does share the app's remembered local view settings). The invented library has no audio; `scripts/desktop.sh tones` (`pwsh -File scripts/desktop.ps1 tones` on Windows) runs the app against a small generated library with playable tracks. Playback is silent.
 
-`mise run install` puts `ritornel-server` and `ritornelctl` in `~/.local/bin` and `Ritornel.app` in `/Applications`. The app starts its own server and keeps its data in `~/Library/Application Support/Ritornel`. On Linux the app and its server go in `~/.local/lib/ritornel`, with a launcher entry so that Ritornel appears among the system's apps, and the data is in `~/.local/share/ritornel` by default. Without the desktop app's libraries it installs the programs alone. To add music, open Settings › Library in the app and add the folder your music is in: the first folder makes the library, in that data folder, and the music folder is only ever read. Or run `ritornelctl library create` and then `ritornelctl scan <folder>`.
+Where installs and data live:
+
+- **macOS:** `mise run install` puts `ritornel-server` and `ritornelctl` in `~/.local/bin` and `Ritornel.app` in `/Applications`. Data lives in `~/Library/Application Support/Ritornel`.
+- **Linux:** `mise run install` puts `ritornel-server` and `ritornelctl` in `~/.local/bin`, and the desktop app with its bundled server in `~/.local/lib/ritornel` (with a launcher entry and icons in `$XDG_DATA_HOME`); without the desktop libraries, it installs the CLI programs alone. Data lives in `$XDG_DATA_HOME/ritornel` (`~/.local/share/ritornel` by default).
+- **Windows:** `mise run desktop:app` builds the app and bundled server in `apps\desktop\target\release\bundle\Ritornel`. Data lives in `%LOCALAPPDATA%\Ritornel`.
+
+To add music, open **Settings › Library** in the desktop app and add a music folder—the first folder creates the library, and your music folder is only ever read. From the command line (with the desktop app or `ritornel-server serve` running), run `ritornelctl library create` and then `ritornelctl scan <folder>`.
 
 ## Last.fm
 
-Importing a history and scrobbling need a Last.fm API key of your own, which you can ask for at [last.fm/api](https://www.last.fm/api/account/create). Put the key and its secret in a file named `lastfm.env` in the data directory, readable by you alone:
+Importing a history and scrobbling require a Last.fm API key of your own from [last.fm/api](https://www.last.fm/api/account/create). Put the key and secret in `lastfm.env` in the data directory, readable only by you (`chmod 600` on Unix):
 
-```sh
-RITORNEL_LASTFM_API_KEY=your key
-RITORNEL_LASTFM_API_SECRET=your secret
+```text
+RITORNEL_LASTFM_API_KEY=your-key
+RITORNEL_LASTFM_API_SECRET=your-secret
 ```
 
-The server reads the file when it starts, so start it again: quit and reopen the app, or restart a server you run yourself. Then sign in from the app's Settings, or with `ritornelctl lastfm signin`.
+You can also pass the same two variables in the server's environment. Restart the server after writing `lastfm.env` (quit and reopen the app, or restart a server you run yourself), then sign in from **Settings › Last.fm** or with `ritornelctl lastfm signin`. Once your listening time zone is set (in **Settings › Last.fm** or with `ritornelctl history time-zones add <zone>`), imports run automatically—use **Import Now** or `ritornelctl lastfm sync` to start one right away. Scrobbling stays off until you enable **Scrobble what you play** in Settings or run `ritornelctl lastfm scrobbling on`.
 
-## What is where
+## Repository layout
 
-The programs are in `apps/` (`ritornel-server`, `ritornelctl` and the desktop app, a Cargo workspace of its own) and the libraries they share are in `crates/`. [`ARCHITECTURE.md`](ARCHITECTURE.md) maps each crate, the dependency rules, the invariants and the vocabulary, and lists the subsystem guides in `docs/internals/`. `contract/` and `schema/` hold the wire contract and the database schemas, generated from the Rust and the migrations, and `fixtures/` holds small invented files for the tests. [`AGENTS.md`](AGENTS.md) has the commands and the rules, for people and for coding agents.
+- `apps/` — `ritornel-server`, `ritornelctl`, and the GPUI desktop app (`apps/desktop`, its own Cargo workspace with `ritornel-ui` and the standalone UI control gallery `ritornel-ui-gallery`).
+- `crates/` — shared libraries for the contract, domain logic, audio, storage, catalog, history, playback, transcoding, engine, client, plugins, and portable device drivers.
+- `contract/` and `schema/` — generated client wire contracts (TypeScript, JSON Schema, Swift) and SQLite schemas.
+- `docs/internals/` and `fixtures/` — architecture guides for shipped subsystems and small invented test files.
+
+[`ARCHITECTURE.md`](ARCHITECTURE.md) maps every crate, the one-way dependency rules, the CI-checked invariants, the vocabulary, and the subsystem guides in `docs/internals/`. [`AGENTS.md`](AGENTS.md) has the workspace commands and repository rules, for people and for coding agents.
 
 ## Contributing
 
@@ -66,4 +89,4 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md). In short: open an issue before a large
 
 ## Licence
 
-MIT. See [`LICENSE`](LICENSE). A few files are adapted from WebKit and from Zed, and the desktop app bundles Inter Tight under the SIL Open Font License 1.1; [`LICENSES/README.md`](LICENSES/README.md) lists them with their notices.
+MIT. See [`LICENSE`](LICENSE). A few files are adapted from WebKit and Zed, and the desktop app bundles Inter Tight under the SIL Open Font License 1.1; [`LICENSES/README.md`](LICENSES/README.md) lists them with their notices.
