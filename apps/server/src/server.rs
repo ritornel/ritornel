@@ -442,6 +442,7 @@ impl Server {
         background.spawn(crate::awake::check(Arc::clone(&core)));
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
         background.spawn(Arc::clone(&core).run_color_fill());
+        background.spawn(crate::search_warm::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(

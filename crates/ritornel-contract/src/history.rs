@@ -1264,6 +1264,11 @@ pub struct SpanSeries {
     /// Display name of the record or song, or the four-digit cohort year
     /// (`YYYY`) for `layers: "first_played_year"`.
     pub name: String,
+    /// Four-digit cohort year for all-music cohort series
+    /// (`layers: "first_played_year"`). Omitted for album and song series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub cohort_year: Option<i32>,
     /// Cover art for this series, when the hub has one. Says nothing about
     /// whether the music is in the library (told only by `subject`). May differ
     /// between reads of the same subject (key caches on `imageId`, never on the

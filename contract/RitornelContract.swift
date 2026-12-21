@@ -8738,12 +8738,14 @@ public struct SpanLayerPlays: Codable, Hashable, Sendable {
 }
 
 public struct SpanSeries: Codable, Hashable, Sendable {
+    public var cohortYear: Int64?
     public var dominantColor: DominantColor?
     public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
     public var subject: HistorySubject?
-    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject? = nil) {
+    public init(cohortYear: Int64? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject? = nil) {
+        self.cohortYear = cohortYear
         self.dominantColor = dominantColor
         self.imageId = imageId
         self.name = name

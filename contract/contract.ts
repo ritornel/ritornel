@@ -11789,6 +11789,11 @@ export type SpanSeries = {
    */
   name: string,
   /**
+   * Four-digit cohort year for all-music cohort series
+   * (`layers: "first_played_year"`). Omitted for album and song series.
+   */
+  cohortYear?: number,
+  /**
    * Cover art for this series, when the hub has one. Says nothing about
    * whether the music is in the library (told only by `subject`). May differ
    * between reads of the same subject (key caches on `imageId`, never on the

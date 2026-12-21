@@ -979,7 +979,9 @@ impl Catalog {
             })?;
         let shown = resolved_shown || settled;
 
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         let written = self.write(scoped, move |write| {
             let connection = write.connection();
             if evidence_key(connection)?.1 != cache_key {
@@ -1163,7 +1165,9 @@ impl Catalog {
         };
         let shown = resolved_shown || settled;
 
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
@@ -1295,7 +1299,9 @@ impl Catalog {
             ..Default::default()
         };
         let proposal_id = params.proposal_id;
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         let written = self.write(scoped, move |write| {
             if evidence_key(write.connection())?.1 != cache_key {
                 return Err(Error::PlanStale);
@@ -1397,7 +1403,9 @@ impl Catalog {
             evidence: Some(evidence),
             ..Default::default()
         };
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
@@ -1566,7 +1574,9 @@ impl Catalog {
         }
         let field = field.to_owned();
         let value = value.to_owned();
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         let written = self.write(scoped, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;
@@ -1602,7 +1612,9 @@ impl Catalog {
             return Err(Error::Invalid("an edit must name a field"));
         }
         let field = field.to_owned();
-        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_clean();
         match self.write(scoped, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;

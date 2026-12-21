@@ -14646,6 +14646,11 @@
         "SpanSeries": {
           "description": "One sub-series of a [`HistorySpan`]: a record of an artist, a song of an album, or an artist first-played-year cohort (`layers: \"first_played_year\"`).",
           "properties": {
+            "cohortYear": {
+              "description": "Four-digit cohort year for all-music cohort series (`layers: \"first_played_year\"`). Omitted for album and song series.",
+              "format": "int32",
+              "type": "integer"
+            },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
               "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."

@@ -203,6 +203,7 @@ pub(crate) fn caught(
             core.publish_job(&job);
             // Changes that waited for this job to end may go now.
             core.wake_watch();
+            core.wake_search_warm();
         }
         Some(Err(failed)) => {
             error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
@@ -313,6 +314,7 @@ fn scan_with(
                 core.publish_job(&job);
                 // Changes that waited for this scan to end may go now.
                 core.wake_watch();
+                core.wake_search_warm();
             }
             Some(Err(failed)) => {
                 error!(job_id = %job_id, error = %failed, "a job's end could not be saved")

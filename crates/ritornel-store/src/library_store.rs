@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
@@ -153,22 +153,56 @@ pub struct WriteRequest {
     pub client: Option<Client>,
 }
 
+/// Whether a committed [`LibraryStore::write`] can change what `history.search`
+/// returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchImpact {
+    /// Fail-safe default: always invalidates the History search index.
+    Invalidates,
+    /// Invalidates only when the write calls [`Write::invalidate_search`]
+    /// (for example when a listen/import derives a counted play, or a scan
+    /// retires a file and re-links heard names).
+    Conditional,
+    /// Proven never to change inputs of `history.search` (unless the write
+    /// explicitly calls [`Write::invalidate_search`]).
+    Clean,
+}
+
 /// A request with the catalog inputs and visible domains its transaction can change.
 #[derive(Debug, Clone, Copy)]
 pub struct ScopedWriteRequest {
     origin: WriteRequest,
     scope: WriteScope,
     touched: InvalidationSet,
+    search_impact: SearchImpact,
+}
+
+impl ScopedWriteRequest {
+    /// Declares that this write never changes inputs read by `history.search`.
+    pub const fn search_clean(mut self) -> Self {
+        self.search_impact = SearchImpact::Clean;
+        self
+    }
+
+    /// Declares that this write changes inputs read by `history.search` only
+    /// when its transaction closure calls [`Write::invalidate_search`].
+    pub const fn search_conditional(mut self) -> Self {
+        self.search_impact = SearchImpact::Conditional;
+        self
+    }
 }
 
 impl WriteRequest {
     /// Declares the resolver inputs and initial visible changes for a library write.
     /// A transaction can add domains with [`Write::touch`] as it discovers changes.
+    /// Defaults to [`SearchImpact::Invalidates`] so any unclassified write is
+    /// fail-safe for the in-memory History search index.
     pub fn scoped(self, scope: WriteScope, touched: InvalidationSet) -> ScopedWriteRequest {
         ScopedWriteRequest {
             origin: self,
             scope,
             touched,
+            search_impact: SearchImpact::Invalidates,
         }
     }
 
@@ -221,6 +255,8 @@ pub struct Committed {
     pub method: &'static str,
     /// Library domains touched by the committed write.
     pub touched: InvalidationSet,
+    /// Whether this commit invalidated the in-memory History search index.
+    pub search_invalidated: bool,
 }
 
 /// Told of every write after it commits, on the writer thread and in the
@@ -502,6 +538,8 @@ pub struct Write<'a> {
     projected_catalog_changed: Cell<bool>,
     /// Set when catalog or identity inputs to history derivation changed.
     history_input_changed: Cell<bool>,
+    /// Set when the write changed an input read by `history.search`.
+    search_dirty: Cell<bool>,
 }
 
 impl fmt::Debug for Write<'_> {
@@ -544,6 +582,12 @@ impl Write<'_> {
     /// The resolved domains touched by this write.
     pub fn touched(&self) -> InvalidationSet {
         self.touched.get()
+    }
+
+    /// Marks that this write changed an input read by `history.search`,
+    /// invalidating the in-memory search index on commit.
+    pub fn invalidate_search(&self) {
+        self.search_dirty.set(true);
     }
 
     /// Marks that this write changed durable inputs to catalog projection
@@ -630,33 +674,122 @@ pub struct LibraryStore {
     write_revs: Arc<WriteRevs>,
     /// Set while this process rebuilds derived history.
     history_rebuild: AtomicBool,
-    /// Lazy in-memory History search index cache, dropped on every write commit
-    /// and pinned to `(listener_id, SearchIndexStamp)`.
+    /// Lazy in-memory History search index cache, invalidated only by commits
+    /// that can change `history.search` and pinned to `(listener_id, stamp)`.
     search_cache: Arc<SearchCacheSlot>,
 }
 
-/// Committed database state stamp pinning a cached in-memory History search
-/// index to one consistent SQLite snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SearchIndexStamp {
+/// Revision metadata read from `library_meta` inside a read snapshot to
+/// validate or invalidate a cached History search index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchSnapshotMeta {
+    /// `library_meta.library_uuid`
+    pub library_uuid: [u8; 16],
+    /// `library_meta.hub_epoch`
+    pub hub_epoch: i64,
     /// `library_meta.rev`
     pub rev: i64,
     /// `library_meta.history_input_revision`
     pub history_input_revision: i64,
-    /// `library_meta.catalog_revision`
-    pub catalog_revision: i64,
     /// `library_meta.projected_catalog_revision`
     pub projected_catalog_revision: i64,
 }
 
+/// Committed database state stamp pinning a cached in-memory History search
+/// index to one consistent SQLite snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchIndexStamp {
+    /// Snapshot accounted for by this `LibraryStore`'s narrow invalidation
+    /// tracker: stays constant across non-search writes (`history.deliver`,
+    /// ratings, portraits, curation, uncounted skips) and moves on every
+    /// search-invalidating commit.
+    Tracked {
+        /// `library_meta.library_uuid`
+        library_uuid: [u8; 16],
+        /// `library_meta.hub_epoch`
+        hub_epoch: i64,
+        /// Monotonic search-invalidation epoch for this store instance.
+        search_epoch: u64,
+        /// Highest `library_meta.rev` that invalidated search.
+        search_dirty_rev: i64,
+    },
+    /// Snapshot from a standalone cache, backup restore, replica apply,
+    /// external SQLite writer, or concurrent WAL snapshot behind
+    /// `search_dirty_rev`.
+    External {
+        /// `library_meta.library_uuid`
+        library_uuid: [u8; 16],
+        /// `library_meta.hub_epoch`
+        hub_epoch: i64,
+        /// `library_meta.rev`
+        rev: i64,
+        /// `library_meta.history_input_revision`
+        history_input_revision: i64,
+        /// `library_meta.projected_catalog_revision`
+        projected_catalog_revision: i64,
+    },
+}
+
+#[derive(Debug, Default)]
+struct SearchStampTracker {
+    attached: bool,
+    last_known_rev: i64,
+    last_known_history_input_rev: i64,
+    last_known_projected_catalog_rev: i64,
+    search_dirty_rev: i64,
+    search_epoch: u64,
+    commit_failed: bool,
+}
+
 type SearchCacheEntry = (SearchIndexStamp, Arc<dyn std::any::Any + Send + Sync>);
 
+/// Single-flight build serialization gate that is never held across user build
+/// closures, so a panicking build unwinds its guard and releases waiters without
+/// ever poisoning the underlying mutex.
+#[derive(Default)]
+struct BuildGate {
+    busy: Mutex<bool>,
+    ready: Condvar,
+}
+
+struct BuildGateGuard<'a>(&'a BuildGate);
+
+impl BuildGate {
+    fn acquire(&self) -> Result<BuildGateGuard<'_>, Error> {
+        let mut busy = self
+            .busy
+            .lock()
+            .map_err(|_| Error::Corrupt("search build gate lock poisoned"))?;
+        while *busy {
+            busy = self
+                .ready
+                .wait(busy)
+                .map_err(|_| Error::Corrupt("search build gate lock poisoned"))?;
+        }
+        *busy = true;
+        Ok(BuildGateGuard(self))
+    }
+}
+
+impl Drop for BuildGateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.0.busy.lock() {
+            *busy = false;
+            self.0.ready.notify_one();
+        }
+    }
+}
+
 /// Shared slot holding a lazily built, per-listener in-memory search index
-/// with single-flight construction across concurrent first readers.
+/// with single-flight construction across concurrent readers and narrow
+/// invalidation tracking.
 #[derive(Default)]
 pub struct SearchCacheSlot {
     entries: RwLock<HashMap<i64, SearchCacheEntry>>,
-    build_lock: Mutex<()>,
+    build_gate: BuildGate,
+    tracker: Mutex<SearchStampTracker>,
+    used_listeners: Mutex<BTreeSet<i64>>,
+    builds: AtomicU64,
 }
 
 impl fmt::Debug for SearchCacheSlot {
@@ -666,41 +799,235 @@ impl fmt::Debug for SearchCacheSlot {
 }
 
 impl SearchCacheSlot {
+    fn attached(rev: i64, history_input_rev: i64, projected_catalog_rev: i64) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            build_gate: BuildGate::default(),
+            tracker: Mutex::new(SearchStampTracker {
+                attached: true,
+                last_known_rev: rev,
+                last_known_history_input_rev: history_input_rev,
+                last_known_projected_catalog_rev: projected_catalog_rev,
+                search_dirty_rev: rev,
+                search_epoch: 0,
+                commit_failed: false,
+            }),
+            used_listeners: Mutex::new(BTreeSet::new()),
+            builds: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of index builds completed by this store's search cache slot.
+    pub fn build_count(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    fn record_before_commit(
+        &self,
+        rev: i64,
+        history_input_rev: i64,
+        projected_catalog_rev: i64,
+        invalidates_search: bool,
+    ) -> bool {
+        let Ok(mut tracker) = self.tracker.lock() else {
+            return true;
+        };
+        let external_gap = tracker.attached
+            && (rev > tracker.last_known_rev + 1
+                || (history_input_rev > tracker.last_known_history_input_rev
+                    && history_input_rev != rev)
+                || (projected_catalog_rev > tracker.last_known_projected_catalog_rev
+                    && projected_catalog_rev != rev));
+        tracker.last_known_rev = tracker.last_known_rev.max(rev);
+        tracker.last_known_history_input_rev =
+            tracker.last_known_history_input_rev.max(history_input_rev);
+        tracker.last_known_projected_catalog_rev = tracker
+            .last_known_projected_catalog_rev
+            .max(projected_catalog_rev);
+        let invalidated = invalidates_search || external_gap;
+        if invalidated {
+            tracker.search_dirty_rev = tracker.search_dirty_rev.max(rev);
+            tracker.search_epoch = tracker.search_epoch.wrapping_add(1);
+        }
+        invalidated
+    }
+
+    fn on_commit_failed(&self) {
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.search_epoch = tracker.search_epoch.wrapping_add(1);
+            tracker.commit_failed = true;
+        }
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+
+    fn evict_stale(&self) {
+        let Ok(mut guard) = self.entries.write() else {
+            return;
+        };
+        guard.retain(|_, (stamp, _)| !self.is_superseded(*stamp));
+    }
+
+    fn is_superseded(&self, stamp: SearchIndexStamp) -> bool {
+        let Ok(tracker) = self.tracker.lock() else {
+            return true;
+        };
+        if !tracker.attached {
+            return false;
+        }
+        match stamp {
+            SearchIndexStamp::Tracked { search_epoch, .. } => {
+                tracker.commit_failed || search_epoch < tracker.search_epoch
+            }
+            SearchIndexStamp::External { rev, .. } => rev < tracker.search_dirty_rev,
+        }
+    }
+
+    /// Computes the cache stamp and whether this snapshot's build may be stored
+    /// in the shared cache (`false` when a concurrent reader pinned a WAL
+    /// snapshot behind a newer search-invalidating commit).
+    pub fn stamp_for_snapshot(&self, meta: SearchSnapshotMeta) -> (SearchIndexStamp, bool) {
+        let Ok(tracker) = self.tracker.lock() else {
+            return (
+                SearchIndexStamp::External {
+                    library_uuid: meta.library_uuid,
+                    hub_epoch: meta.hub_epoch,
+                    rev: meta.rev,
+                    history_input_revision: meta.history_input_revision,
+                    projected_catalog_revision: meta.projected_catalog_revision,
+                },
+                false,
+            );
+        };
+        if tracker.attached
+            && !tracker.commit_failed
+            && meta.rev >= tracker.search_dirty_rev
+            && meta.rev <= tracker.last_known_rev
+            && meta.history_input_revision <= tracker.last_known_history_input_rev
+            && meta.projected_catalog_revision <= tracker.last_known_projected_catalog_rev
+        {
+            return (
+                SearchIndexStamp::Tracked {
+                    library_uuid: meta.library_uuid,
+                    hub_epoch: meta.hub_epoch,
+                    search_epoch: tracker.search_epoch,
+                    search_dirty_rev: tracker.search_dirty_rev,
+                },
+                true,
+            );
+        }
+        let cacheable = !tracker.attached || meta.rev >= tracker.search_dirty_rev;
+        (
+            SearchIndexStamp::External {
+                library_uuid: meta.library_uuid,
+                hub_epoch: meta.hub_epoch,
+                rev: meta.rev,
+                history_input_revision: meta.history_input_revision,
+                projected_catalog_revision: meta.projected_catalog_revision,
+            },
+            cacheable,
+        )
+    }
+
+    /// Records that `listener` has run `history.search` in this server run.
+    pub fn mark_used(&self, listener: i64) {
+        if let Ok(mut used) = self.used_listeners.lock() {
+            used.insert(listener);
+        }
+    }
+
+    /// Whether any listener has run `history.search` in this server run.
+    pub fn has_used_listeners(&self) -> bool {
+        self.used_listeners
+            .lock()
+            .is_ok_and(|used| !used.is_empty())
+    }
+
+    /// Snapshot of listener row IDs that have run `history.search` in this run.
+    pub fn used_listeners(&self) -> Vec<i64> {
+        self.used_listeners
+            .lock()
+            .map(|used| used.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Returns the cached index for `(listener, stamp)`, or builds it once
-    /// under a single-flight lock when missing or stale.
+    /// under a single-flight lock when missing or stale. Marks `listener` as
+    /// having used search in this server run.
     pub fn get_or_build<T, F>(
         &self,
         listener: i64,
         stamp: SearchIndexStamp,
+        cacheable: bool,
         build: F,
     ) -> Result<Arc<T>, Error>
     where
         T: Send + Sync + 'static,
         F: FnOnce() -> Result<T, Error>,
     {
+        self.mark_used(listener);
+        if !cacheable {
+            let built = Arc::new(build()?);
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            return Ok(built);
+        }
         if let Some(hit) = self.get_cached::<T>(listener, stamp)? {
             return Ok(hit);
         }
-        let _guard = self
-            .build_lock
-            .lock()
-            .map_err(|_| Error::Corrupt("search index build lock poisoned"))?;
+        let _guard = self.build_gate.acquire()?;
         if let Some(hit) = self.get_cached::<T>(listener, stamp)? {
             return Ok(hit);
         }
         let built = Arc::new(build()?);
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        if !self.is_superseded(stamp) {
+            let stored: Arc<dyn std::any::Any + Send + Sync> = Arc::<T>::clone(&built);
+            let mut guard = self
+                .entries
+                .write()
+                .map_err(|_| Error::Corrupt("search index cache lock poisoned"))?;
+            guard.insert(listener, (stamp, stored));
+        }
+        Ok(built)
+    }
+
+    /// Rebuilds the cached index for `(listener, stamp)` off the request path
+    /// if missing or stale, without marking `listener` as used. Returns `true`
+    /// when a fresh index was built and stored.
+    pub fn warm_if_stale<T, F>(
+        &self,
+        listener: i64,
+        stamp: SearchIndexStamp,
+        cacheable: bool,
+        build: F,
+    ) -> Result<bool, Error>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce() -> Result<T, Error>,
+    {
+        if !cacheable || self.is_superseded(stamp) {
+            return Ok(false);
+        }
+        if self.get_cached::<T>(listener, stamp)?.is_some() {
+            return Ok(false);
+        }
+        let _guard = self.build_gate.acquire()?;
+        if self.is_superseded(stamp) || self.get_cached::<T>(listener, stamp)?.is_some() {
+            return Ok(false);
+        }
+        let built = Arc::new(build()?);
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        if self.is_superseded(stamp) {
+            return Ok(false);
+        }
         let stored: Arc<dyn std::any::Any + Send + Sync> = Arc::<T>::clone(&built);
         let mut guard = self
             .entries
             .write()
             .map_err(|_| Error::Corrupt("search index cache lock poisoned"))?;
-        if guard
-            .get(&listener)
-            .is_none_or(|(existing, _)| *existing <= stamp)
-        {
-            guard.insert(listener, (stamp, stored));
-        }
-        Ok(built)
+        guard.insert(listener, (stamp, stored));
+        Ok(true)
     }
 
     fn get_cached<T: Send + Sync + 'static>(
@@ -733,8 +1060,14 @@ impl SearchCacheSlot {
             .and_then(|(_, val)| Arc::clone(val).downcast::<T>().ok()))
     }
 
-    /// Drops every cached search index without blocking on an in-flight build.
+    /// Drops every cached search index and advances the invalidation epoch
+    /// without blocking on an in-flight build.
     pub fn clear(&self) {
+        if let Ok(mut tracker) = self.tracker.lock()
+            && tracker.attached
+        {
+            tracker.search_epoch = tracker.search_epoch.wrapping_add(1);
+        }
         if let Ok(mut guard) = self.entries.write() {
             guard.clear();
         }
@@ -874,7 +1207,7 @@ impl LibraryStore {
                     ),
                 )?;
                 let request = request.scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE);
-                let (written, _, _) =
+                let (written, history_input_rev, projected_catalog_rev, _, _) =
                     write_in(tx.conn, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
@@ -887,10 +1220,16 @@ impl LibraryStore {
                         }))
                     })?;
                 tx.commit()?;
-                Ok((migrated, library_id, written))
+                Ok((
+                    migrated,
+                    library_id,
+                    written,
+                    history_input_rev,
+                    projected_catalog_rev,
+                ))
             })?
         };
-        let (migrated, library_id, written) = created;
+        let (migrated, library_id, written, history_input_rev, projected_catalog_rev) = created;
         let reader = Reader::open(&location);
         let store = Self {
             location,
@@ -905,7 +1244,11 @@ impl LibraryStore {
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
-            search_cache: Arc::new(SearchCacheSlot::default()),
+            search_cache: Arc::new(SearchCacheSlot::attached(
+                written.revision,
+                history_input_rev,
+                projected_catalog_rev,
+            )),
         };
         Ok((store, written))
     }
@@ -929,7 +1272,7 @@ impl LibraryStore {
         Self::check(path, server_id)?;
         let location = Location::File(path.to_owned());
         let writer = Writer::start(&location, "library.db writer", migrate::LIBRARY)?;
-        let (migrated, library_id) = {
+        let (migrated, library_id, rev, history_input_rev, projected_catalog_rev) = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| {
                 let meta = read_meta(connection)?.ok_or(Error::NoLibrary)?;
@@ -938,8 +1281,23 @@ impl LibraryStore {
                 }
                 check_runtime_versions(&meta)?;
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
+                sql_row! {
+                    struct SearchMetaRevs {
+                        rev: i64,
+                        history_input_revision: i64,
+                        projected_catalog_revision: i64,
+                    }
+                }
+                let revs =
+                    SearchMetaRevs::query_one(connection, "FROM library_meta WHERE id = 1", [])?;
                 sqlite::optimize_on_open(connection);
-                Ok((migrated, meta.library_id))
+                Ok((
+                    migrated,
+                    meta.library_id,
+                    revs.rev,
+                    revs.history_input_revision,
+                    revs.projected_catalog_revision,
+                ))
             })?
         };
         let reader = Reader::open(&location);
@@ -956,7 +1314,11 @@ impl LibraryStore {
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
-            search_cache: Arc::new(SearchCacheSlot::default()),
+            search_cache: Arc::new(SearchCacheSlot::attached(
+                rev,
+                history_input_rev,
+                projected_catalog_rev,
+            )),
         })
     }
 
@@ -1027,7 +1389,9 @@ impl LibraryStore {
     /// [`Error::LibraryExists`]. Nothing is written in any of the three.
     pub fn created_by(&self, request: WriteRequest) -> Result<Written, Error> {
         self.write(
-            request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            request
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+                .search_clean(),
             |_| Err(Error::LibraryExists),
         )
     }
@@ -1088,7 +1452,13 @@ impl LibraryStore {
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let (written, projected_catalog_revision, pending_portrait) = write_in(
+            let (
+                written,
+                history_input_revision,
+                projected_catalog_revision,
+                pending_portrait,
+                search_dirty,
+            ) = write_in(
                 tx.conn,
                 hub,
                 &request,
@@ -1097,15 +1467,28 @@ impl LibraryStore {
                 on_history_input_change.as_ref(),
                 work,
             )?;
-            // Record the scope watermark BEFORE commit so any reader whose WAL
-            // snapshot observes `written.revision` is guaranteed to observe the
-            // matching `write_revs` watermark after pinning its snapshot.
-            if !written.replayed {
+            // Record watermarks BEFORE commit so any reader whose WAL snapshot
+            // observes `written.revision` is guaranteed to observe the matching
+            // watermarks after pinning its snapshot.
+            let search_invalidated = if !written.replayed {
                 write_revs.record(request.scope, written.revision);
+                search_cache.record_before_commit(
+                    written.revision,
+                    history_input_revision,
+                    projected_catalog_revision,
+                    search_dirty,
+                )
+            } else {
+                false
+            };
+            if let Err(err) = tx.commit() {
+                if !written.replayed {
+                    search_cache.on_commit_failed();
+                }
+                return Err(err);
             }
-            tx.commit()?;
-            if !written.replayed {
-                search_cache.clear();
+            if !written.replayed && search_invalidated {
+                search_cache.evict_stale();
             }
             if !written.replayed && pending_portrait != 0 {
                 write_revs
@@ -1126,6 +1509,7 @@ impl LibraryStore {
                         projected_catalog_revision,
                         method: request.origin.method,
                         touched: written.touched,
+                        search_invalidated,
                     },
                 );
             }
@@ -1261,8 +1645,22 @@ impl LibraryStore {
                 &request,
                 &result_json,
             )?;
-            tx.commit()?;
-            search_cache.clear();
+            let history_input_revision: i64 = tx.conn.query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )?;
+            let search_invalidated = search_cache.record_before_commit(
+                rev,
+                history_input_revision,
+                current_catalog_rev,
+                true,
+            );
+            if let Err(err) = tx.commit() {
+                search_cache.on_commit_failed();
+                return Err(err);
+            }
+            search_cache.evict_stale();
             if pending_portrait != 0 && pending_portrait <= current_catalog_rev as u64 {
                 let _ = write_revs.pending_portrait_rev.compare_exchange(
                     pending_portrait,
@@ -1288,6 +1686,7 @@ impl LibraryStore {
                         projected_catalog_revision: current_catalog_rev,
                         method: request.method,
                         touched: written.touched,
+                        search_invalidated,
                     },
                 );
             }
@@ -1374,8 +1773,22 @@ impl LibraryStore {
                 &request,
                 &result_json,
             )?;
-            tx.commit()?;
-            search_cache.clear();
+            let history_input_revision: i64 = tx.conn.query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )?;
+            let search_invalidated = search_cache.record_before_commit(
+                rev,
+                history_input_revision,
+                projected_catalog_revision,
+                true,
+            );
+            if let Err(err) = tx.commit() {
+                search_cache.on_commit_failed();
+                return Err(err);
+            }
+            search_cache.evict_stale();
             let written = Written {
                 revision: rev,
                 catalog_revision,
@@ -1392,6 +1805,7 @@ impl LibraryStore {
                         projected_catalog_revision,
                         method: request.method,
                         touched: written.touched,
+                        search_invalidated,
                     },
                 );
             }
@@ -1464,6 +1878,11 @@ impl LibraryStore {
     ) -> Result<T, Error> {
         self.reader
             .call(|connection| crate::sqlite::snapshot(connection, work))
+    }
+
+    /// Whether this process currently holds [`rebuilding_history`](Self::rebuilding_history).
+    pub fn is_rebuilding_history(&self) -> bool {
+        self.history_rebuild.load(Ordering::Acquire)
     }
 
     /// Leave to rebuild derived history, held until it drops, or
@@ -2036,6 +2455,7 @@ fn flush_history_input(
                 catalog_changed: Cell::new(false),
                 projected_catalog_changed: Cell::new(false),
                 history_input_changed: Cell::new(true),
+                search_dirty: Cell::new(true),
             };
             hook(&write, inputs)?;
             meta.touched = write.touched.get();
@@ -2052,16 +2472,16 @@ fn write_in(
     entropy: &dyn Entropy,
     on_history_input_change: Option<&HistoryInputHook>,
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
-) -> Result<(Written, i64, u64), Error> {
+) -> Result<(Written, i64, i64, u64, bool), Error> {
     if let Some(command) = &request.origin.command
         && let Some(written) = stored_receipt(connection, command)?
     {
-        return Ok((written, 0, 0));
+        return Ok((written, 0, 0, 0, false));
     }
 
     let (rev, mut catalog_revision, mut projected_catalog_revision) =
         take_revision(connection, hub)?;
-    let (result_json, touched, catalog_changed, projected_catalog_changed, changed) = {
+    let (result_json, touched, catalog_changed, proj_changed, changed, search_dirty) = {
         let watch = CatalogWatch::install(connection, request.scope == WriteScope::NonCatalog)?;
         let write = Write {
             connection: watch.connection,
@@ -2072,6 +2492,7 @@ fn write_in(
             catalog_changed: Cell::new(false),
             projected_catalog_changed: Cell::new(false),
             history_input_changed: Cell::new(false),
+            search_dirty: Cell::new(false),
         };
         let result = work(&write);
         // A refused statement fails, and the write may have gone on past it.
@@ -2086,6 +2507,7 @@ fn write_in(
             write.catalog_changed.get(),
             write.projected_catalog_changed.get(),
             write.history_input_changed.get(),
+            write.search_dirty.get(),
         )
     };
     // Checked in every build: a non-catalog write that says it changed the
@@ -2103,7 +2525,7 @@ fn write_in(
         )?;
         catalog_revision = rev;
     }
-    if projected_catalog_changed && was_synced {
+    if proj_changed && was_synced {
         connection.execute(
             "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
             [rev],
@@ -2122,6 +2544,15 @@ fn write_in(
         on_history_input_change,
         None,
     )?;
+    let history_input_revision: i64 = connection.query_row(
+        "SELECT history_input_revision FROM library_meta WHERE id = 1",
+        [],
+        sql_row::scalar,
+    )?;
+    let search_invalidated = match request.search_impact {
+        SearchImpact::Invalidates => true,
+        SearchImpact::Conditional | SearchImpact::Clean => search_dirty || changed,
+    };
 
     record_revision(
         connection,
@@ -2139,12 +2570,14 @@ fn write_in(
             replayed: false,
             touched,
         },
+        history_input_revision,
         projected_catalog_revision,
-        if projected_catalog_changed && !was_synced {
+        if proj_changed && !was_synced {
             rev as u64
         } else {
             0
         },
+        search_invalidated,
     ))
 }
 
@@ -3361,6 +3794,7 @@ mod tests {
                     projected_catalog_revision: 0,
                     method: "test.touch",
                     touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
+                    search_invalidated: true,
                 }]
             );
 
@@ -3392,6 +3826,7 @@ mod tests {
                     projected_catalog_revision: 0,
                     method: "test.silent",
                     touched: InvalidationSet::NONE,
+                    search_invalidated: true,
                 })
             );
         }
@@ -4070,6 +4505,75 @@ mod tests {
                 "writer cache_size should be restored after startup optimize"
             );
             reopened.close().unwrap();
+        }
+
+        #[test]
+        fn search_cache_recovers_after_panicking_build() {
+            let slot = SearchCacheSlot::default();
+            let stamp = SearchIndexStamp::External {
+                library_uuid: [7u8; 16],
+                hub_epoch: 1,
+                rev: 1,
+                history_input_revision: 0,
+                projected_catalog_revision: 0,
+            };
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = slot.get_or_build::<u64, _>(1, stamp, true, || {
+                    panic!("simulated search index build panic");
+                });
+            }));
+            assert!(panicked.is_err());
+
+            // `build_lock` must recover from poison so the next search builds cleanly.
+            let built = slot.get_or_build(1, stamp, true, || Ok(42u64)).unwrap();
+            assert_eq!(*built, 42);
+            let cached = slot
+                .get_or_build(1, stamp, true, || -> Result<u64, Error> {
+                    panic!("cached value should be reused without rebuilding");
+                })
+                .unwrap();
+            assert_eq!(*cached, 42);
+        }
+
+        #[test]
+        fn search_cache_single_flight_waits_for_inflight_warm_build() {
+            let slot = SearchCacheSlot::default();
+            let stamp = SearchIndexStamp::External {
+                library_uuid: [9u8; 16],
+                hub_epoch: 1,
+                rev: 5,
+                history_input_revision: 5,
+                projected_catalog_revision: 1,
+            };
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let slot_ref = &slot;
+            std::thread::scope(|scope| {
+                let warm = scope.spawn(move || {
+                    slot_ref
+                        .warm_if_stale(1, stamp, true, || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            Ok(99u64)
+                        })
+                        .unwrap()
+                });
+                entered_rx.recv().unwrap();
+
+                // Interactive reader arrives while warm build holds `build_gate`:
+                // it waits for the warm build and reuses the result without a second build.
+                let reader = scope.spawn(|| {
+                    slot.get_or_build::<u64, _>(1, stamp, true, || {
+                        panic!("reader must reuse in-flight warm build instead of rebuilding");
+                    })
+                    .unwrap()
+                });
+                release_tx.send(()).unwrap();
+
+                assert!(warm.join().unwrap());
+                assert_eq!(*reader.join().unwrap(), 99);
+            });
+            assert_eq!(slot.build_count(), 1);
         }
     }
 }

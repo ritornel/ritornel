@@ -1110,7 +1110,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_conditional(),
             move |write| {
                 let mut before = None;
                 let mut all = Vec::new();
@@ -1163,7 +1164,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             move |write| {
                 to_ingest.store_baseline(write)?;
                 Ok(String::new())

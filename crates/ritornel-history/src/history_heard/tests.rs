@@ -4174,10 +4174,23 @@ fn span_cohorts_follow_merges_guest_first_year_and_unlinked_plays_matching_strea
             *acc.entry(y).or_default() += l.plays;
             acc
         });
+    for s in &span_all.series {
+        assert_eq!(
+            s.cohort_year,
+            Some(s.name.parse::<i32>().unwrap()),
+            "cohort series must carry numeric cohortYear matching name"
+        );
+    }
     let span_from_dated: std::collections::BTreeMap<i32, u64> = span_dated
         .series
         .iter()
-        .map(|s| (s.name.parse::<i32>().unwrap(), s.plays))
+        .map(|s| {
+            let y = s
+                .cohort_year
+                .expect("cohortYear must be present on cohort series");
+            assert_eq!(s.name, format!("{y:04}"));
+            (y, s.plays)
+        })
         .collect();
 
     assert_eq!(span_from_all, stream_target);

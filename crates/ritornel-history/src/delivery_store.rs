@@ -1252,7 +1252,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             move |write| {
                 let connection = write.connection();
                 // Never plan from plays a rebuild has half derived.
@@ -1385,7 +1386,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             move |write| {
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
@@ -1540,7 +1542,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_conditional(),
             move |write| {
                 let connection = write.connection();
                 for (delivery, outcome) in &settled {
@@ -1630,7 +1633,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             |write| {
                 write.connection().execute(
                     "UPDATE history_delivery
@@ -1683,7 +1687,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             cancel,
             move |write| {
                 let connection = write.connection();
@@ -2526,7 +2531,8 @@ impl crate::History<'_> {
                     command: None,
                     client: None,
                 }
-                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+                .search_clean(),
                 |write| {
                     let connection = write.connection();
                     let mut update = connection.prepare_cached(
@@ -2605,7 +2611,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             cancel,
             move |write| {
                 let connection = write.connection();

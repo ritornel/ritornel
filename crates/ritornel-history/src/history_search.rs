@@ -5,15 +5,16 @@
 //! descending and the standard History tie order.
 //!
 //! Backed by a lazily built, per-listener in-memory [`HistorySearchIndex`] held
-//! on [`ritornel_store::LibraryStore`] and dropped on every library or history
-//! write. Nothing is stored on disk and no migration or extra SQLite index is
-//! required.
+//! on [`ritornel_store::LibraryStore`], invalidated only by commits that can
+//! change search inputs and kept warm off the request path once used. Nothing
+//! is stored on disk and no migration or extra SQLite index is required.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 #[cfg(feature = "test-helpers")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ritornel_contract::{
     DEFAULT_HISTORY_SEARCH, Heard, HeardAlbum, HeardArtist, HeardSong, HistorySearchParams,
@@ -21,8 +22,10 @@ use ritornel_contract::{
 };
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, title_key};
-use ritornel_store::{HistorySnapshotToken, SearchCacheSlot, SearchIndexStamp};
-use rusqlite::{Connection, OptionalExtension};
+use ritornel_store::{
+    HistorySnapshotToken, JobStop, SearchCacheSlot, SearchIndexStamp, SearchSnapshotMeta,
+};
+use rusqlite::{Connection, InterruptHandle, OptionalExtension};
 
 use crate::history_heard::{
     ALBUM_LIFETIME_BY_IDS, ALBUM_SERIES_BY_IDS, ALBUM_TALLIES_ALL, ARTIST_LIFETIME_BY_IDS,
@@ -490,6 +493,90 @@ pub(crate) struct HistorySearchIndex {
     artistless_pes: FastHashMap<u32, Vec<i64>>,
 }
 
+/// Cancellation trigger for an off-path History search index warm-up build.
+///
+/// Calling [`cancel`](Self::cancel) sets the flag checked between build stages
+/// and interrupts any in-flight SQLite query on the warming connection so
+/// shutdown unwinds immediately.
+#[derive(Default)]
+pub struct SearchWarmCancel {
+    cancelled: AtomicBool,
+    interrupt: Mutex<Option<InterruptHandle>>,
+}
+
+impl std::fmt::Debug for SearchWarmCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchWarmCancel")
+            .field("cancelled", &self.cancelled.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl SearchWarmCancel {
+    /// Creates an uncancelled trigger.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels the build and interrupts any attached SQLite query.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(guard) = self.interrupt.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.interrupt();
+        }
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, connection: &Connection) -> WarmInterruptGuard<'_> {
+        let handle = connection.get_interrupt_handle();
+        if let Ok(mut guard) = self.interrupt.lock() {
+            *guard = Some(handle);
+            if self.is_cancelled()
+                && let Some(active) = guard.as_ref()
+            {
+                active.interrupt();
+            }
+        }
+        WarmInterruptGuard(self)
+    }
+}
+
+struct WarmInterruptGuard<'a>(&'a SearchWarmCancel);
+
+impl Drop for WarmInterruptGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.interrupt.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn check_warm_cancelled(cancel: Option<&AtomicBool>) -> Result<(), Error> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Error::JobStopped(JobStop::Shutdown));
+    }
+    Ok(())
+}
+
+fn map_interrupted(err: Error, cancel: Option<&AtomicBool>) -> Error {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        && matches!(
+            &err,
+            Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::OperationInterrupted
+        )
+    {
+        return Error::JobStopped(JobStop::Shutdown);
+    }
+    err
+}
+
 impl HistorySearchIndex {
     #[cfg(feature = "test-helpers")]
     pub(crate) fn memory_bytes(&self) -> usize {
@@ -533,18 +620,29 @@ impl HistorySearchIndex {
         }
     }
 
-    fn build(connection: &Connection, listener: i64) -> Result<Self, Error> {
+    fn build(
+        connection: &Connection,
+        listener: i64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, Error> {
+        check_warm_cancelled(cancel)?;
         #[cfg(feature = "test-helpers")]
         SEARCH_INDEX_BUILD_COUNT.fetch_add(1, Ordering::SeqCst);
 
-        let heard_artists = load_heard_artists(connection)?;
-        let successors = load_entity_successors(connection)?;
-        let merged_credits = load_merged_credit_artists(connection, &successors)?;
+        let heard_artists =
+            load_heard_artists(connection).map_err(|e| map_interrupted(e, cancel))?;
+        check_warm_cancelled(cancel)?;
+        let successors =
+            load_entity_successors(connection).map_err(|e| map_interrupted(e, cancel))?;
+        let merged_credits = load_merged_credit_artists(connection, &successors)
+            .map_err(|e| map_interrupted(e, cancel))?;
         let mut ordered_hids: Vec<i64> = heard_artists.keys().copied().collect();
         ordered_hids.sort_unstable();
 
         // ---- 1. Artists ----
-        let artist_plays = count_keyed_plays(connection, ARTIST_TALLIES_ALL, listener)?;
+        check_warm_cancelled(cancel)?;
+        let artist_plays = count_keyed_plays(connection, ARTIST_TALLIES_ALL, listener)
+            .map_err(|e| map_interrupted(e, cancel))?;
         let mut canon_artists: FastHashMap<i64, (Vec<i64>, u64)> = FastHashMap::default();
         let mut raw_artists: Vec<(Vec<i64>, String, String, i64, u64)> = Vec::new();
         for &hid in &ordered_hids {
@@ -604,8 +702,11 @@ impl HistorySearchIndex {
         let artist_by_ha_id = IdMap::from_pairs(artist_hid_pairs, NO_IDX);
 
         // ---- 2. Albums ----
-        let album_targets = load_heard_album_targets(connection)?;
-        let album_plays = count_keyed_plays(connection, ALBUM_TALLIES_ALL, listener)?;
+        check_warm_cancelled(cancel)?;
+        let album_targets =
+            load_heard_album_targets(connection).map_err(|e| map_interrupted(e, cancel))?;
+        let album_plays = count_keyed_plays(connection, ALBUM_TALLIES_ALL, listener)
+            .map_err(|e| map_interrupted(e, cancel))?;
         let mut group_albums: FastHashMap<i64, (Vec<i64>, u64)> = FastHashMap::default();
         let mut unbound_albums: Vec<(i64, u64)> = Vec::new();
         let mut target_hids: Vec<i64> = album_targets.keys().copied().collect();
@@ -731,19 +832,28 @@ impl HistorySearchIndex {
         let album_by_hid = IdMap::from_pairs(album_hid_pairs, NO_IDX);
 
         // ---- 3. Songs ----
+        check_warm_cancelled(cancel)?;
         let (row_to_artist_slot, slot_artist_is_unbound, slot_hids) =
             build_artist_slots(&heard_artists, &ordered_hids);
 
         let mut bound_plays: FastHashMap<i64, u64> = FastHashMap::default();
         {
-            let mut stmt = connection.prepare_cached(SONGS_BOUND_ALL)?;
+            let mut stmt = connection
+                .prepare_cached(SONGS_BOUND_ALL)
+                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
             let c_rec = stmt.column_index("recording_id")?;
-            let mut rows = stmt.query([listener])?;
-            while let Some(row) = rows.next()? {
+            let mut rows = stmt
+                .query([listener])
+                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_interrupted(Error::from(e), cancel))?
+            {
                 let cid = follow_successor(&successors, row.get(c_rec)?);
                 *bound_plays.entry(cid).or_default() += 1;
             }
         }
+        check_warm_cancelled(cancel)?;
         let mut played_rids: Vec<i64> = bound_plays.keys().copied().collect();
         played_rids.sort_unstable();
         let live_rids = load_live_recording_ids(connection, &played_rids)?;
@@ -773,13 +883,18 @@ impl HistorySearchIndex {
         let mut item_song: FastHashMap<i64, u64> = FastHashMap::default();
         let mut fallback_plays: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
         let mut artistless_raw: Vec<(u64, i64)> = Vec::new();
+        check_warm_cancelled(cancel)?;
         {
-            let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
+            let mut stmt = connection
+                .prepare_cached(SONGS_UNBOUND_ALL)
+                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
             let c_pe = stmt.column_index("pe_id")?;
             let c_item = stmt.column_index("source_item_id")?;
             let c_pa_id = stmt.column_index("pa_id")?;
             let c_ha_id = stmt.column_index("heard_artist_id")?;
-            let rows = stmt.query([listener])?;
+            let rows = stmt
+                .query([listener])
+                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
             for_each_grouped_play(
                 rows,
                 c_pe,
@@ -803,8 +918,10 @@ impl HistorySearchIndex {
                     }
                     Ok(())
                 },
-            )?;
+            )
+            .map_err(|e| map_interrupted(e, cancel))?;
         }
+        check_warm_cancelled(cancel)?;
 
         let mut unbound_state = UnboundBuildState {
             title_keys: &mut title_keys_vec,
@@ -2085,20 +2202,25 @@ fn hydrate_song_winners(
     Ok(out)
 }
 
-fn read_search_stamp(connection: &Connection) -> Result<SearchIndexStamp, Error> {
-    Ok(connection.query_row(
-        "SELECT rev, history_input_revision, catalog_revision, projected_catalog_revision
+fn read_search_stamp(
+    connection: &Connection,
+    cache: &SearchCacheSlot,
+) -> Result<(SearchIndexStamp, bool), Error> {
+    let meta = connection.query_row(
+        "SELECT library_uuid, hub_epoch, rev, history_input_revision, projected_catalog_revision
          FROM library_meta WHERE id = 1",
         [],
         |row| {
-            Ok(SearchIndexStamp {
+            Ok(SearchSnapshotMeta {
+                library_uuid: row.get("library_uuid")?,
+                hub_epoch: row.get("hub_epoch")?,
                 rev: row.get("rev")?,
                 history_input_revision: row.get("history_input_revision")?,
-                catalog_revision: row.get("catalog_revision")?,
                 projected_catalog_revision: row.get("projected_catalog_revision")?,
             })
         },
-    )?)
+    )?;
+    Ok(cache.stamp_for_snapshot(meta))
 }
 
 struct ScopedAlbumSongQuery<'a> {
@@ -2146,9 +2268,9 @@ fn read_search(
     }
 
     let listener = crate::history_pages::listener_key(connection, listener)?;
-    let stamp = read_search_stamp(connection)?;
-    let index: Arc<HistorySearchIndex> = cache.get_or_build(listener, stamp, || {
-        HistorySearchIndex::build(connection, listener)
+    let (stamp, cacheable) = read_search_stamp(connection, cache)?;
+    let index: Arc<HistorySearchIndex> = cache.get_or_build(listener, stamp, cacheable, || {
+        HistorySearchIndex::build(connection, listener, None)
     })?;
 
     let filter = CountedFilter {
@@ -2404,6 +2526,53 @@ impl crate::History<'_> {
             let _whole = HistorySnapshotToken::take(connection)?;
             read_search(connection, &cache, listener, &params, today)
         })
+    }
+
+    /// Rebuilds the in-memory History search index off the request path for
+    /// `listener_key` if missing or stale, under a read-only WAL snapshot and
+    /// respecting `cancel` (interrupting SQLite queries on shutdown). Does not
+    /// mark `listener_key` as having used search. Returns `true` when a fresh
+    /// index was built.
+    pub fn warm_search_index_key(
+        &self,
+        listener_key: i64,
+        cancel: &SearchWarmCancel,
+    ) -> Result<bool, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::JobStopped(JobStop::Shutdown));
+        }
+        let cache = self.search_cache();
+        self.read_snapshot(move |connection| {
+            let _interrupt = cancel.attach(connection);
+            let _whole = HistorySnapshotToken::take(connection)
+                .map_err(|e| map_interrupted(e, Some(&cancel.cancelled)))?;
+            let (stamp, cacheable) = read_search_stamp(connection, &cache)
+                .map_err(|e| map_interrupted(e, Some(&cancel.cancelled)))?;
+            cache.warm_if_stale::<HistorySearchIndex, _>(listener_key, stamp, cacheable, || {
+                HistorySearchIndex::build(connection, listener_key, Some(&cancel.cancelled))
+            })
+        })
+    }
+
+    /// Rebuilds the in-memory History search index for `listener` by public ID
+    /// (for tests and benchmarks).
+    #[cfg(feature = "test-helpers")]
+    pub fn warm_search_index(
+        &self,
+        listener: Id,
+        cancel: &SearchWarmCancel,
+    ) -> Result<bool, Error> {
+        let key = self.read_snapshot(move |connection| {
+            crate::history_pages::listener_key(connection, listener)
+        })?;
+        self.warm_search_index_key(key, cancel)
+    }
+
+    /// Reads the current [`SearchIndexStamp`] seen by `history.search` (for tests).
+    #[cfg(feature = "test-helpers")]
+    pub fn search_index_stamp(&self) -> Result<(SearchIndexStamp, bool), Error> {
+        let cache = self.search_cache();
+        self.read_snapshot(move |connection| read_search_stamp(connection, &cache))
     }
 
     /// Approximate heap bytes of the currently cached search index for

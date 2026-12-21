@@ -2383,6 +2383,48 @@ fn imported_size() {
         let res = search_call("zzz", year_2025_scope.clone());
         assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
     });
+    // Measure first keystroke after a new counted play once the keep-warm
+    // rebuild has run (plus delivery writes confirming they do not invalidate).
+    let after_play_account = store
+        .history()
+        .ensure_service_account("lastfm", "size-bench-play", None)
+        .unwrap();
+    let after_play_batch = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"bench-after-play-1".to_vec(),
+            played_at_ms: NOW - 60_000,
+            track: ritornel_source::TrackText {
+                artist: "Silver Pines".to_owned(),
+                album: Some("Love Letters".to_owned()),
+                title: "Starlight".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: NOW - 120_000,
+            to_ms: NOW,
+        },
+        cursor: r#"{"readBefore":1}"#.to_owned(),
+    };
+    store
+        .history()
+        .ingest(crate::Observations::Imports {
+            account: after_play_account,
+            batch: &after_play_batch,
+            full: false,
+        })
+        .unwrap();
+    let warm_cancel = crate::SearchWarmCancel::new();
+    let warmed = store
+        .history()
+        .warm_search_index(listener, &warm_cancel)
+        .unwrap();
+    assert!(warmed, "new counted play must trigger keep-warm rebuild");
+    let began_after_play = Instant::now();
+    let after_play_res = search_call("s", None);
+    let search_after_play_warm = began_after_play.elapsed();
+    assert!(!after_play_res.artists.is_empty() && !after_play_res.songs.is_empty());
     let span_about_bound_artist = slowest(5, || {
         let res = store
             .history()
@@ -2768,6 +2810,7 @@ fn imported_size() {
          empty landing (all-music, unmatched when over 250k plays): \
          {empty_landing_unmatched_when:?}\n\
          search cold first ('s'): {search_cold_first:?}\n\
+         search after play (keep-warm, 's'): {search_after_play_warm:?}\n\
          search all-time ('s' / 'st' / 'love' / 'silver love' / 'zzz'): \
          {search_all_1letter:?} / {search_all_2letter:?} / {search_all_word:?} / \
          {search_all_two_words:?} / {search_all_nomatch:?}\n\
@@ -2997,6 +3040,14 @@ fn imported_size() {
     assert!(
         empty_landing_unmatched_when.as_millis() < 150,
         "all-music empty landing with unmatched when too slow: {empty_landing_unmatched_when:?}"
+    );
+    assert!(
+        search_cold_first.as_millis() < 600,
+        "cold first history.search build too slow: {search_cold_first:?}"
+    );
+    assert!(
+        search_after_play_warm.as_millis() < 50,
+        "first keystroke after play (keep-warm) too slow: {search_after_play_warm:?}"
     );
     assert!(
         search_all_1letter.as_millis() < 50,

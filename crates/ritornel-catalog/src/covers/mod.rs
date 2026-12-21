@@ -660,7 +660,9 @@ impl Catalog {
             command: None,
             client: None,
         };
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean();
         match self.write(scoped, move |write| {
             let rev = write.rev();
             let mut statement = write.connection().prepare_cached(

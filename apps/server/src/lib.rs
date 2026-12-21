@@ -58,6 +58,7 @@ mod outbox;
 mod platform;
 mod playback;
 mod preparing;
+mod search_warm;
 mod serve;
 mod server;
 mod server_json;

@@ -525,7 +525,8 @@ impl LibraryStore {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             move |write| {
                 let (connection, rev) = (write.connection(), write.rev());
                 connection.execute(

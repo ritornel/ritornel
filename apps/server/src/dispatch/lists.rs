@@ -46,14 +46,29 @@ pub(crate) struct Fanout {
     /// What works out again what a sync of each device would do.
     #[cfg(feature = "portable-sync")]
     devices: Arc<crate::devices::Lines>,
+    /// Background History search index keep-warm trigger.
+    search_warm: Arc<crate::search_warm::SearchWarmer>,
 }
 
 impl Fanout {
-    /// One that tells `devices` as well.
+    /// One that tells `devices` and `search_warm` as well.
     #[cfg(feature = "portable-sync")]
-    pub(super) fn telling(devices: Arc<crate::devices::Lines>) -> Self {
+    pub(super) fn telling(
+        devices: Arc<crate::devices::Lines>,
+        search_warm: Arc<crate::search_warm::SearchWarmer>,
+    ) -> Self {
         Self {
             devices,
+            search_warm,
+            ..Self::default()
+        }
+    }
+
+    /// One that tells `search_warm` as well.
+    #[cfg(not(feature = "portable-sync"))]
+    pub(super) fn with_search_warm(search_warm: Arc<crate::search_warm::SearchWarmer>) -> Self {
+        Self {
+            search_warm,
             ..Self::default()
         }
     }
@@ -74,6 +89,9 @@ impl Fanout {
     /// `libraryRevision` and `catalogRevision` plus the kinds of changes the
     /// write declared. A write that touched nothing shown sends nothing.
     pub(crate) fn changed(&self, committed: Committed) {
+        if committed.search_invalidated {
+            self.search_warm.invalidated();
+        }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {
             return;
@@ -314,6 +332,7 @@ mod tests {
             projected_catalog_revision: 7,
             method,
             touched,
+            search_invalidated: false,
         }
     }
 

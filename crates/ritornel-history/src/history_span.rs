@@ -361,6 +361,10 @@ impl SpanAcc {
                     self.hour_days
                         .insert(i32::try_from(local_date).unwrap_or(0));
                 }
+                // No ingestion or derivation path can store a `play_event` with
+                // `local_date_ymd IS NOT NULL` and `local_hour IS NULL` (every
+                // path populates both atomically from `Option<LocalTime>`), so
+                // on ingested data `day_hour` cells always sum to `day`/`month`.
                 let key = span_bucket_key(local_date, local_hour, by)?;
                 let bucket = self
                     .buckets
@@ -946,6 +950,7 @@ fn finalize_span(
                         SpanSeries {
                             subject: Some(info.subject()),
                             name: info.name.clone(),
+                            cohort_year: None,
                             image_id: info.image_id,
                             dominant_color: info.dominant_color,
                             plays: 0,
@@ -959,6 +964,7 @@ fn finalize_span(
                         SpanSeries {
                             subject: Some(HistorySubject::song_recording(*rec_id)),
                             name: title.clone(),
+                            cohort_year: None,
                             image_id: art.map(|(img, _)| img),
                             dominant_color: art.and_then(|(_, c)| c),
                             plays: 0,
@@ -974,6 +980,7 @@ fn finalize_span(
                             .get(&(ak.clone(), tk.clone()))
                             .map(best_spelling)
                             .unwrap_or_default(),
+                        cohort_year: None,
                         image_id: scoped_album_art.map(|(img, _)| img),
                         dominant_color: scoped_album_art.and_then(|(_, c)| c),
                         plays: 0,
@@ -984,6 +991,7 @@ fn finalize_span(
                     SpanSeries {
                         subject: None,
                         name: format!("{year:04}"),
+                        cohort_year: Some(*year),
                         image_id: None,
                         dominant_color: None,
                         plays: 0,

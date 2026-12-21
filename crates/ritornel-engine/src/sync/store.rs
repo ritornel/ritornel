@@ -1569,6 +1569,7 @@ pub(super) fn request() -> ScopedWriteRequest {
         client: None,
     }
     .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+    .search_clean()
 }
 
 /// A count or a length as SQLite holds it.

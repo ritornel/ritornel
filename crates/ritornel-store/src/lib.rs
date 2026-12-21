@@ -52,8 +52,8 @@ pub use library_store::{
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, DERIVED_SCHEMA_VERSION,
     Fingerprint, HistoryInputHook, HistoryInputs, HistoryProjection, HistoryRebuildGuard,
     LibraryMeta, LibraryStore, NORMALIZER_VERSION, OWN_PLAYER, ScopedWriteRequest, SearchCacheSlot,
-    SearchIndexStamp, SubjectKind, Write, WriteRequest, WriteScope, Written, add_player_endpoint,
-    list_catalog_revisions,
+    SearchImpact, SearchIndexStamp, SearchSnapshotMeta, SubjectKind, Write, WriteRequest,
+    WriteScope, Written, add_player_endpoint, list_catalog_revisions,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{

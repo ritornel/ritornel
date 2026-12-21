@@ -463,6 +463,8 @@ pub(crate) struct Core {
     jobs: crate::playback::Wake,
     /// Who is told after a library write.
     fanout: Arc<Fanout>,
+    /// Background keep-warm trigger for the History search index.
+    search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     /// The cover cache.
@@ -580,10 +582,11 @@ impl Core {
             services.external_start.map(|(_, boot)| boot),
             u64::try_from(started_at_ms).unwrap_or(1),
         );
+        let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         #[cfg(feature = "portable-sync")]
-        let fanout = Arc::new(Fanout::telling(synced.lines()));
+        let fanout = Arc::new(Fanout::telling(synced.lines(), Arc::clone(&search_warm)));
         #[cfg(not(feature = "portable-sync"))]
-        let fanout = Arc::new(Fanout::default());
+        let fanout = Arc::new(Fanout::with_search_warm(Arc::clone(&search_warm)));
         let signer = stores
             .server
             .signer()
@@ -642,6 +645,7 @@ impl Core {
             in_flight: Arc::new(tokio_watch::Sender::new(0)),
             disposals: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
+            search_warm,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -829,6 +833,24 @@ impl Core {
         {
             self.wake_color_fill();
         }
+    }
+
+    /// Shared background History search index keep-warm trigger.
+    pub(crate) fn search_warmer(&self) -> Arc<crate::search_warm::SearchWarmer> {
+        Arc::clone(&self.search_warm)
+    }
+
+    /// Wakes the background History search keep-warm loop (e.g. when a scan ends).
+    pub(crate) fn wake_search_warm(&self) {
+        self.search_warm.wake();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_hub_for_test(&self, library: Arc<LibraryStore>) {
+        lists::hook(&library, &self.fanout);
+        let mut state = lock(&self.topology);
+        state.topology = Topology::Hub(library);
+        state.generation += 1;
     }
 
     /// Signals background server loops and media followers to wind down cleanly.

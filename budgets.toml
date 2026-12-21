@@ -67,8 +67,12 @@
 # songs_two_pass deduplication raise it to 211,536 (+818);
 # streaming session walks, deferred fallback duration, batched first-ever marks,
 # single-parse unbound play hydration, and indexing-free search index raise it to 211,759 (+223);
-# HistorySpan previousDate/nextDate adjacent-date seeks and CLI output raise it to 212,055 (+296).
-max_shipped_loc = 212055
+# HistorySpan previousDate/nextDate adjacent-date seeks and CLI output raise it to 212,055 (+296);
+# narrow search-index invalidation (SearchImpact, tracked/external SearchIndexStamp,
+# poison-free BuildGate, SearchWarmCancel, conditional counted-play/name-change detection),
+# off-path debounced keep-warm worker (search_warm.rs), and SpanSeries.cohortYear raise it
+# to 212,869 (+814).
+max_shipped_loc = 212869
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -285,8 +289,10 @@ shipped = true
 # songs_two_pass deduplication raise it to 29,475 (+686);
 # streaming session walks, deferred fallback duration, batched first-ever marks,
 # single-parse unbound play hydration, and indexing-free search index raise it to 29,698 (+223);
-# HistorySpan previousDate/nextDate adjacent-date seeks raise it to 29,972 (+274).
-max_loc = 29972
+# HistorySpan previousDate/nextDate adjacent-date seeks raise it to 29,972 (+274);
+# narrow search-index invalidation, SearchWarmCancel, warm_search_index_key, and
+# SpanSeries.cohortYear raise it to 30,163 (+191).
+max_loc = 30163
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

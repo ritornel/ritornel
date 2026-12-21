@@ -1012,7 +1012,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_conditional(),
             move |write| {
                 let done = to_ingest.store(write)?;
                 Ok(serde_json::to_string(&(

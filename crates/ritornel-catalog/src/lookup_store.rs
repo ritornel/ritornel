@@ -262,7 +262,9 @@ impl Catalog {
     where
         R: FnOnce(i64) -> String + Send + 'static,
     {
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean();
         self.write(scoped, move |write| {
             crate::resolver_task::set_setting(
                 write.connection(),
@@ -379,7 +381,9 @@ impl Catalog {
         F: FnOnce(i64, HashMap<String, Vec<CatalogAlbum>>) -> String + Send + 'static,
     {
         let asked = AskedOwned::of(asked);
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean();
         self.write(scoped, move |write| {
             let asked = asked.borrow();
             let connection = write.connection();

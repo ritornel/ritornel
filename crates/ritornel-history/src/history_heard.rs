@@ -894,7 +894,8 @@ impl<'c> Linker<'c> {
     /// when none counts; and a name made is found to be the library's or
     /// not, as is every name with the key of an artist a row of the
     /// library's that came or went may make a name.
-    pub(crate) fn finish(mut self) -> Result<(), Error> {
+    pub(crate) fn finish(mut self) -> Result<bool, Error> {
+        let mut names_changed = false;
         let mut parents = Vec::new();
         for album in &self.albums_touched {
             // An album's name that goes leaves its artist's name to be
@@ -909,10 +910,12 @@ impl<'c> Linker<'c> {
                 .query_row([album], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
             if let Some((parent, group)) = gone {
+                names_changed = true;
                 self.moved.groups.extend(group);
                 parents.extend(parent);
             } else if self.is_name("heard_album", *album)? {
-                self.connection
+                let updated = self
+                    .connection
                     .prepare_cached(
                         "UPDATE heard_album SET name = spelled.spelling, rev = ?2
                          FROM (SELECT album_spelling AS spelling FROM play_event
@@ -925,6 +928,7 @@ impl<'c> Linker<'c> {
                          WHERE id = ?1 AND name IS NOT spelled.spelling",
                     )?
                     .execute((album, self.rev))?;
+                names_changed |= updated > 0;
             }
         }
         self.artists_touched.extend(parents);
@@ -940,9 +944,11 @@ impl<'c> Linker<'c> {
                 .query_row([artist], |row| row.get(0))
                 .optional()?;
             if let Some(library) = gone {
+                names_changed = true;
                 self.moved.artists.extend(library);
             } else if self.is_name("heard_artist", *artist)? {
-                self.connection
+                let updated = self
+                    .connection
                     .prepare_cached(
                         "UPDATE heard_artist SET name = spelled.spelling, rev = ?2
                          FROM (SELECT spelling FROM play_event_artist
@@ -953,10 +959,13 @@ impl<'c> Linker<'c> {
                          WHERE id = ?1 AND name IS NOT spelled.spelling",
                     )?
                     .execute((artist, self.rev))?;
+                names_changed |= updated > 0;
             }
         }
         if self.library_moved {
-            return find_names(self.connection, self.rev, &mut self.catalog, None);
+            let before = self.connection.total_changes();
+            find_names(self.connection, self.rev, &mut self.catalog, None)?;
+            return Ok(names_changed || self.connection.total_changes() > before);
         }
         // A name with the key of an artist that may now be the library's,
         // or no longer, is found again, with the albums under it.
@@ -976,7 +985,9 @@ impl<'c> Linker<'c> {
             artists.extend(row.optional()?);
         }
         let these = Some((&artists, &self.albums_touched));
-        find_names(self.connection, self.rev, &mut self.catalog, these)
+        let before = self.connection.total_changes();
+        find_names(self.connection, self.rev, &mut self.catalog, these)?;
+        Ok(names_changed || self.connection.total_changes() > before)
     }
 
     /// Whether a row of `table` is a name's, which is spelled, rather than
@@ -1106,7 +1117,7 @@ pub(crate) fn catalog_changed(
         }
         None => linker.library_moved = true,
     }
-    linker.finish()?;
+    let _ = linker.finish()?;
     Ok(connection.total_changes() > before)
 }
 

@@ -988,12 +988,13 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
 /// Drops the plays these observations support, and every link to them,
 /// which `heard` tidies when it finishes.
 /// Drops every derived play holding any observation in `observations`,
-/// returning `(listener_id, recording_id)` pairs from dropped plays.
+/// returning `(listener_id, recording_id)` pairs from dropped plays and
+/// whether any dropped play was counted (`counts = 1 AND excluded = 0`).
 fn drop_plays_of(
     connection: &Connection,
     observations: &BTreeSet<i64>,
     heard: &mut crate::history_heard::Linker<'_>,
-) -> Result<Vec<(i64, i64)>, Error> {
+) -> Result<(Vec<(i64, i64)>, bool), Error> {
     let mut plays = BTreeSet::new();
     let mut find = connection.prepare_cached(
         "SELECT play_event_id FROM play_event_observation WHERE observation_id = ?1",
@@ -1005,13 +1006,23 @@ fn drop_plays_of(
         plays.extend(found);
     }
     let mut dropped_keys = Vec::new();
+    let mut dropped_counted = false;
     if !plays.is_empty() {
         let json = serde_json::to_string(&plays.iter().copied().collect::<Vec<_>>())?;
+        dropped_counted = connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                   SELECT 1 FROM play_event
+                   WHERE id IN (SELECT value FROM json_each(?1))
+                     AND counts = 1 AND excluded = 0
+                 )",
+            )?
+            .query_row([&json], |row| row.get(0))?;
         let mut stmt = connection.prepare_cached(
             "SELECT DISTINCT listener_id, recording_id FROM play_event
              WHERE id IN (SELECT value FROM json_each(?1)) AND recording_id IS NOT NULL",
         )?;
-        for row in stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        for row in stmt.query_map([&json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
             dropped_keys.push(row?);
         }
     }
@@ -1024,7 +1035,7 @@ fn drop_plays_of(
             .prepare_cached("DELETE FROM play_event WHERE id = ?1")?
             .execute([play])?;
     }
-    Ok(dropped_keys)
+    Ok((dropped_keys, dropped_counted))
 }
 
 /// The payload this library holds of the listen `record` is of, under its
@@ -1329,12 +1340,12 @@ pub(crate) fn rederive_new(
     write.touch(InvalidationSet::STATS);
     let around = around(write.connection(), observations)?;
     // A play that moves to another recording can take its love with it.
-    write.touch(rederive_around(
-        write.connection(),
-        write.rev(),
-        &around,
-        rule,
-    )?);
+    let (touched, search_changed) =
+        rederive_around(write.connection(), write.rev(), &around, rule)?;
+    write.touch(touched);
+    if search_changed {
+        write.invalidate_search();
+    }
     Ok(())
 }
 
@@ -1382,7 +1393,7 @@ pub(crate) fn rederive_around(
     rev: i64,
     around: &BTreeSet<i64>,
     rule: PlayRule,
-) -> Result<InvalidationSet, Error> {
+) -> Result<(InvalidationSet, bool), Error> {
     rederive_around_sync(connection, rev, around, rule, true)
 }
 
@@ -1392,11 +1403,11 @@ pub(crate) fn rederive_around_sync(
     around: &BTreeSet<i64>,
     rule: PlayRule,
     sync_totals: bool,
-) -> Result<InvalidationSet, Error> {
+) -> Result<(InvalidationSet, bool), Error> {
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
     let mut heard = crate::history_heard::Linker::new(connection, rev);
-    let dropped_keys = drop_plays_of(connection, around, &mut heard)?;
+    let (dropped_keys, dropped_counted) = drop_plays_of(connection, around, &mut heard)?;
     let listens = listens(connection, Some(around))?;
     let imports = imports(connection, Some(around))?;
     let lines = device_lines(connection, Some(around))?;
@@ -1426,12 +1437,15 @@ pub(crate) fn rederive_around_sync(
         lengths: &crate::history_streams::lengths(connection, &tracks)?,
         streams: &streams,
     });
+    let inserted_counted = plays.iter().any(|play| play.counts && !play.excluded);
     link_plays_conn(connection, rev, &plays, &mut heard)?;
-    heard.finish()?;
+    let names_changed = heard.finish()?;
+    let search_changed = dropped_counted || inserted_counted || names_changed;
     if !sync_totals {
-        return Ok(InvalidationSet::NONE);
+        return Ok((InvalidationSet::NONE, search_changed));
     }
-    crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)
+    let touched = crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)?;
+    Ok((touched, search_changed))
 }
 
 /// Every play, derived from scratch, as the rows a rebuild would write.
@@ -1463,6 +1477,7 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 /// Drops every play and derives each again by `rule`, in the write.
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
+    write.invalidate_search();
     write.touch(InvalidationSet::STATS);
     write.touch(derive_every_play_conn(
         write.connection(),
@@ -1487,7 +1502,7 @@ pub(crate) fn derive_every_play_conn(
     let plays = derive_all(connection, rule)?;
     let mut heard = crate::history_heard::Linker::new(connection, rev);
     link_plays_conn(connection, rev, &plays, &mut heard)?;
-    heard.finish()?;
+    let _ = heard.finish()?;
     if !sync_totals {
         return Ok(InvalidationSet::NONE);
     }
@@ -2747,7 +2762,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_clean(),
             move |write| {
                 let connection = write.connection();
                 match player_endpoint(connection, player)? {
@@ -2847,7 +2863,8 @@ impl crate::History<'_> {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_conditional(),
             cancel,
             move |write| {
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;

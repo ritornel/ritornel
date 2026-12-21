@@ -82,6 +82,7 @@ pub use history_plays::{
     HistoryPlayEntry, HistoryPlaysPage, HistorySessionEntry, HistorySessionPlayEntry,
     HistorySessionResult, HistorySessionsResult,
 };
+pub use history_search::SearchWarmCancel;
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{
