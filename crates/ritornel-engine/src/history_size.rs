@@ -616,6 +616,63 @@ fn imported_size() {
             30
         );
     });
+    let plays_page_500 = slowest(5, || {
+        assert_eq!(
+            store
+                .history()
+                .history_plays(
+                    listener,
+                    ritornel_contract::HistoryPlaysParams {
+                        limit: Some(500),
+                        ..ritornel_contract::HistoryPlaysParams::default()
+                    },
+                    today,
+                )
+                .unwrap()
+                .plays
+                .len(),
+            500
+        );
+    });
+    let lifetime_hours_span = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .history_span(
+                    listener,
+                    ritornel_contract::HistorySpanParams {
+                        scope: None,
+                        by: ritornel_contract::SpanGranularity::Hour,
+                    },
+                    today,
+                )
+                .unwrap()
+                .buckets
+                .len()
+                <= 24
+        );
+    });
+    eprintln!(
+        "counts of every song ({} songs): {songs:?}\n\
+         one artist's plays by year ({} years): {years:?}\n\
+         an artist's page ({} plays): {artist_page:?}\n\
+         an album's page: {album_page:?}\n\
+         Lean back's facts: {lean_back:?}\n\
+         the History tab's stream: {stream:?}\n\
+         the import report: {report:?}\n\
+         History's artists: {artists:?}\n\
+         History's albums: {albums:?}\n\
+         month artists / albums: {month_artists:?} / {month_albums:?}\n\
+         year artists / songs: {year_artists:?} / {year_songs:?}\n\
+         lifetime songs (first / warm): {first_lifetime_songs:?} / {lifetime_songs:?}\n\
+         album songs / song albums: {album_songs:?} / {song_albums:?}\n\
+         lifetime weekend artists: {lifetime_weekend_artists:?}\n\
+         lifetime per-day / per-hour span: {lifetime_days_span:?} / {lifetime_hours_span:?}\n\
+         plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}",
+        counts.len(),
+        store.artist_plays_by_year(listener, artist).unwrap().len(),
+        page.plays,
+    );
     assert!(
         month_artists.as_millis() < 100,
         "month artists too slow: {month_artists:?}"
@@ -656,6 +713,14 @@ fn imported_size() {
         around_plays.as_millis() < 50,
         "around plays too slow: {around_plays:?}"
     );
+    assert!(
+        plays_page_500.as_millis() < 200,
+        "500-play page with marks too slow: {plays_page_500:?}"
+    );
+    assert!(
+        lifetime_hours_span.as_millis() < 500,
+        "lifetime per-hour span too slow: {lifetime_hours_span:?}"
+    );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.
     let catalog = slowest(3, || {
@@ -690,29 +755,9 @@ fn imported_size() {
     let rebuild = began.elapsed();
     let matched = store.history().import_report(account, 0).unwrap();
     eprintln!(
-        "counts of every song ({} songs): {songs:?}\n\
-         one artist's plays by year ({} years): {years:?}\n\
-         an artist's page ({} plays): {artist_page:?}\n\
-         an album's page: {album_page:?}\n\
-         Lean back's facts: {lean_back:?}\n\
-         the History tab's stream: {stream:?}\n\
-         the import report: {report:?}\n\
-         History's artists: {artists:?}\n\
-         History's albums: {albums:?}\n\
-         month artists / albums: {month_artists:?} / {month_albums:?}\n\
-         year artists / songs: {year_artists:?} / {year_songs:?}\n\
-         lifetime songs (first / warm): {first_lifetime_songs:?} / {lifetime_songs:?}\n\
-         album songs / song albums: {album_songs:?} / {song_albums:?}\n\
-         lifetime weekend artists: {lifetime_weekend_artists:?}\n\
-         lifetime per-day span: {lifetime_days_span:?}\n\
-         plays around (30): {around_plays:?}\n\
-         a change to the catalog: {catalog:?}\n\
+        "a change to the catalog: {catalog:?}\n\
          a full rebuild: {rebuild:?}\n\
          plays {}, matched {}",
-        counts.len(),
-        store.artist_plays_by_year(listener, artist).unwrap().len(),
-        page.plays,
-        matched.plays,
-        matched.matched_plays,
+        matched.plays, matched.matched_plays,
     );
 }

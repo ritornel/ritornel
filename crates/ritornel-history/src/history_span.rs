@@ -13,9 +13,9 @@ use ritornel_store::HistorySnapshotToken;
 use rusqlite::Connection;
 
 use crate::history_heard::{
-    CountedFilter, PlayScope, ResolvedSubject, Tally, UnboundSongResolver, best_spelling,
-    canonical_recording, for_each_counted_play, load_recording_fallback_covers, parse_date_range,
-    parse_when, resolve_heard_albums_meta, resolve_subject, revision,
+    CountedFilter, PlayScope, ResolvedSubject, SmallDays, Tally, UnboundSongResolver,
+    best_spelling, canonical_recording, for_each_counted_play, load_recording_fallback_covers,
+    parse_date_range, parse_when, resolve_heard_albums_meta, resolve_subject, revision,
 };
 use crate::history_pages::date;
 use crate::{Error, Id, Today};
@@ -38,6 +38,7 @@ enum SeriesId {
 #[derive(Default)]
 struct BucketAcc {
     plays: u64,
+    days: SmallDays,
     layers: HashMap<LayerKey, u64>,
 }
 
@@ -50,7 +51,13 @@ struct SpanAcc {
 }
 
 impl SpanAcc {
-    fn add(&mut self, disposition: PlayDisposition, by: SpanGranularity, layer: Option<LayerKey>) {
+    fn add(
+        &mut self,
+        disposition: PlayDisposition,
+        local_hour: Option<i64>,
+        by: SpanGranularity,
+        layer: Option<LayerKey>,
+    ) {
         match disposition {
             PlayDisposition::Uncounted => {}
             PlayDisposition::Undated => {
@@ -60,13 +67,18 @@ impl SpanAcc {
             PlayDisposition::Dated { local_date, .. } => {
                 self.tally.add_dated(local_date);
                 let key = match by {
-                    SpanGranularity::Month => local_date / 100,
-                    SpanGranularity::Day => local_date,
+                    SpanGranularity::Year => Some(local_date / 10_000),
+                    SpanGranularity::Month => Some(local_date / 100),
+                    SpanGranularity::Day => Some(local_date),
+                    SpanGranularity::Hour => local_hour.filter(|&h| (0..24).contains(&h)),
                 };
-                let bucket = self.buckets.entry(key).or_default();
-                bucket.plays += 1;
-                if let Some(layer) = layer {
-                    *bucket.layers.entry(layer).or_default() += 1;
+                if let Some(key) = key {
+                    let bucket = self.buckets.entry(key).or_default();
+                    bucket.plays += 1;
+                    bucket.days.insert(local_date);
+                    if let Some(layer) = layer {
+                        *bucket.layers.entry(layer).or_default() += 1;
+                    }
                 }
             }
         }
@@ -75,8 +87,10 @@ impl SpanAcc {
 
 fn format_period(key: i64, by: SpanGranularity) -> String {
     match by {
+        SpanGranularity::Year => format!("{key:04}"),
         SpanGranularity::Month => format!("{:04}-{:02}", key / 100, key % 100),
         SpanGranularity::Day => date(key),
+        SpanGranularity::Hour => format!("{key:02}"),
     }
 }
 
@@ -180,7 +194,7 @@ fn finalize_series(
             *merged.entry(sid.clone()).or_default() += count;
             totals.entry(sid).or_insert(template).plays += count;
         }
-        merged_buckets.push((*period_key, bucket.plays, merged));
+        merged_buckets.push((*period_key, bucket.plays, bucket.days.len() as u64, merged));
     }
 
     let mut ranked: Vec<(SeriesId, SpanSeries)> = totals.into_iter().collect();
@@ -199,7 +213,7 @@ fn finalize_series(
 
     let buckets = merged_buckets
         .into_iter()
-        .map(|(period_key, plays, merged)| {
+        .map(|(period_key, plays, days, merged)| {
             let mut layers: Vec<SpanLayerPlays> = merged
                 .into_iter()
                 .filter_map(|(sid, plays)| {
@@ -213,6 +227,7 @@ fn finalize_series(
             SpanBucket {
                 period: format_period(period_key, by),
                 plays,
+                days,
                 layers,
             }
         })
@@ -262,7 +277,7 @@ fn read_span(
     {
         None => {
             for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
-                acc.add(play.disposition, by, None);
+                acc.add(play.disposition, play.local_hour, by, None);
                 Ok(())
             })?;
         }
@@ -275,6 +290,7 @@ fn read_span(
                 |play| {
                     acc.add(
                         play.disposition,
+                        play.local_hour,
                         by,
                         play.heard_album_id.map(LayerKey::HeardAlbum),
                     );
@@ -314,7 +330,7 @@ fn read_span(
                     } else {
                         None
                     };
-                    acc.add(play.disposition, by, layer);
+                    acc.add(play.disposition, play.local_hour, by, layer);
                     Ok(())
                 },
             )?;
@@ -326,7 +342,7 @@ fn read_span(
                 PlayScope::Recording(cid),
                 filter,
                 |play| {
-                    acc.add(play.disposition, by, None);
+                    acc.add(play.disposition, play.local_hour, by, None);
                     Ok(())
                 },
             )?;
@@ -343,7 +359,7 @@ fn read_span(
                         return Ok(());
                     }
                     if unbound.matches_subject(connection, play.id, &artists, &title_key)? {
-                        acc.add(play.disposition, by, None);
+                        acc.add(play.disposition, play.local_hour, by, None);
                     }
                     Ok(())
                 },

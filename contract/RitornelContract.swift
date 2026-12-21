@@ -3195,8 +3195,10 @@ public struct SourcesItemsParams: Codable, Hashable, Sendable {
 }
 
 public enum SpanGranularity: String, Codable, Hashable, Sendable {
+    case year = "year"
     case month = "month"
     case day = "day"
+    case hour = "hour"
 }
 
 public struct SpotifyStream: Codable, Hashable, Sendable {
@@ -6290,6 +6292,8 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     public var counts: Bool
     public var durationMs: Int64?
     public var excluded: Bool
+    public var firstArtistPlay: Bool
+    public var firstSongPlay: Bool
     public var localDate: String?
     public var localHour: Int64?
     public var outcome: PlayOutcome
@@ -6297,15 +6301,18 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     public var playedAtMs: Int64?
     public var playedMs: Int64?
     public var sessionStart: Bool
+    public var sessionStartPlayId: RitornelID<IDKinds.play>
     public var track: PlayedTrack
     public var utcOffsetMinutes: Int64?
     public var zoneName: String?
-    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
+    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, firstArtistPlay: Bool, firstSongPlay: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, sessionStartPlayId: RitornelID<IDKinds.play>, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
         self.captures = captures
         self.clockBasis = clockBasis
         self.counts = counts
         self.durationMs = durationMs
         self.excluded = excluded
+        self.firstArtistPlay = firstArtistPlay
+        self.firstSongPlay = firstSongPlay
         self.localDate = localDate
         self.localHour = localHour
         self.outcome = outcome
@@ -6313,6 +6320,7 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
         self.playedAtMs = playedAtMs
         self.playedMs = playedMs
         self.sessionStart = sessionStart
+        self.sessionStartPlayId = sessionStartPlayId
         self.track = track
         self.utcOffsetMinutes = utcOffsetMinutes
         self.zoneName = zoneName
@@ -8426,10 +8434,12 @@ public struct SourcesList: Codable, Hashable, Sendable {
 }
 
 public struct SpanBucket: Codable, Hashable, Sendable {
+    public var days: Int64
     public var layers: [SpanLayerPlays]
     public var period: String
     public var plays: Int64
-    public init(layers: [SpanLayerPlays], period: String, plays: Int64) {
+    public init(days: Int64, layers: [SpanLayerPlays], period: String, plays: Int64) {
+        self.days = days
         self.layers = layers
         self.period = period
         self.plays = plays

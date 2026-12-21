@@ -85,6 +85,14 @@ struct SubjectTitle<'a>(
     #[serde(borrow)] std::borrow::Cow<'a, str>,
 );
 
+/// Extracts and normalizes the song title from a `scrobble_subject`
+/// `source_item.provider_key` JSON array (`[artist, album, title]`).
+pub(crate) fn scrobble_subject_title_key(provider_key: &str) -> Option<String> {
+    let SubjectTitle(_, _, title) = serde_json::from_str::<SubjectTitle<'_>>(provider_key).ok()?;
+    let key = title_key(&title);
+    (!key.is_empty()).then_some(key)
+}
+
 /// What a play's links are worked out from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToLink {
@@ -1984,7 +1992,7 @@ pub(crate) enum SmallDays {
 }
 
 impl SmallDays {
-    fn insert(&mut self, day: i64) {
+    pub(crate) fn insert(&mut self, day: i64) {
         match self {
             Self::Empty => *self = Self::One(day),
             Self::One(a) if *a == day => {}
@@ -2101,6 +2109,7 @@ pub(crate) enum PlayScope<'a> {
 pub(crate) struct CountedPlay {
     pub(crate) id: i64,
     pub(crate) disposition: PlayDisposition,
+    pub(crate) local_hour: Option<i64>,
     pub(crate) heard_album_id: Option<i64>,
     pub(crate) recording_id: Option<i64>,
 }
@@ -2167,6 +2176,7 @@ pub(crate) fn for_each_counted_play(
                 on_play(CountedPlay {
                     id,
                     disposition,
+                    local_hour: row.get("local_hour")?,
                     heard_album_id: row.get("heard_album_id")?,
                     recording_id: row.get("recording_id")?,
                 })?;
@@ -2301,7 +2311,10 @@ impl UnboundSongResolver {
 }
 
 /// First-credited `heard_artist_id` (lowest `play_event_artist.id`) for `play_id`.
-fn primary_artist_row(connection: &Connection, play_id: i64) -> Result<Option<i64>, Error> {
+pub(crate) fn primary_artist_row(
+    connection: &Connection,
+    play_id: i64,
+) -> Result<Option<i64>, Error> {
     let mut stmt = connection.prepare_cached(PLAY_ARTISTS_LOOKUP)?;
     let mut links = stmt.query([play_id])?;
     let mut primary: Option<(i64, i64)> = None;

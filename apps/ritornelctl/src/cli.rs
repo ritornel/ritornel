@@ -724,8 +724,8 @@ pub(crate) struct SubjectArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SpanArgs {
-    /// Bucket granularity: month or day.
-    #[arg(long, value_parser = ["month", "day"], value_name = "by")]
+    /// Bucket granularity: year, month, day, or hour.
+    #[arg(long, value_parser = ["year", "month", "day", "hour"], value_name = "by")]
     pub(crate) by: Option<String>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,

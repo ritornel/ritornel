@@ -4590,7 +4590,8 @@ export type HistoryOf = {
 };
 
 /**
- * One play in `history.plays`: a [`Play`] with its session boundary flag.
+ * One play in `history.plays`: a [`Play`] with its session identity and
+ * first-ever marks.
  */
 export type HistoryPlay = {
   /**
@@ -4598,6 +4599,26 @@ export type HistoryPlay = {
    * after the previous play ended; never split at midnight).
    */
   sessionStart: boolean,
+  /**
+   * The `playId` of the play that started this play's listening session
+   * (equal to `playId` when `sessionStart` is `true`, and invariant across
+   * filters and page boundaries).
+   */
+  sessionStartPlayId: `play_${string}`,
+  /**
+   * Whether this play is the listener's earliest counted, dated play of its
+   * song across all time (`false` for uncounted, excluded, undated,
+   * zoneless, or future-dated plays, or when an earlier undated counted play
+   * of the song may exist).
+   */
+  firstSongPlay: boolean,
+  /**
+   * Whether this play is the listener's earliest counted, dated play of its
+   * primary (first-credited) artist across all time (`false` for uncounted,
+   * excluded, undated, zoneless, or future-dated plays, or when an earlier
+   * undated counted play of the artist may exist).
+   */
+  firstArtistPlay: boolean,
   /**
    * The play. Its ID is computed, and a client that meets one it does
    * not know reads again.
@@ -4839,7 +4860,7 @@ export type HistorySpan = {
    */
   undated: number,
   /**
-   * Non-empty month or day buckets, oldest first.
+   * Non-empty year, month, day, or hour buckets, in ascending order.
    */
   buckets: Array<SpanBucket>,
   /**
@@ -4863,7 +4884,7 @@ export type HistorySpanParams = {
    */
   scope?: HistoryScope,
   /**
-   * Bucket granularity: `month` or `day`.
+   * Bucket granularity: `year`, `month`, `day`, or `hour`.
    */
   by: SpanGranularity,
 };
@@ -10985,18 +11006,23 @@ export type SourcesList = {
 };
 
 /**
- * One non-empty month or day bucket in [`HistorySpan`].
+ * One non-empty year, month, day, or local hour-of-day bucket in
+ * [`HistorySpan`].
  */
 export type SpanBucket = {
   /**
-   * Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when
-   * grouped by `day`.
+   * Bucket label: `YYYY` when grouped by `year`, `YYYY-MM` by `month`,
+   * `YYYY-MM-DD` by `day`, or `00`..`23` (local hour of day) by `hour`.
    */
   period: string,
   /**
    * Total counted plays in this bucket.
    */
   plays: number,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) in this bucket.
+   */
+  days: number,
   /**
    * Breakdown by [`HistorySpan::series`] when the query has an artist or
    * album subject (empty otherwise). For an artist subject, plays with no
@@ -11008,7 +11034,7 @@ export type SpanBucket = {
 /**
  * Bucket granularity for `history.span`.
  */
-export type SpanGranularity = "month" | "day";
+export type SpanGranularity = "year" | "month" | "day" | "hour";
 
 /**
  * One series's play count inside a [`SpanBucket`].

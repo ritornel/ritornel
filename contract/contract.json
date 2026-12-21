@@ -6295,7 +6295,7 @@
           "type": "object"
         },
         "HistoryPlay": {
-          "description": "One play in `history.plays`: a [`Play`] with its session boundary flag.",
+          "description": "One play in `history.plays`: a [`Play`] with its session identity and first-ever marks.",
           "properties": {
             "captures": {
               "description": "The captures behind it, the first first.",
@@ -6320,6 +6320,14 @@
             },
             "excluded": {
               "description": "Whether it is excluded.",
+              "type": "boolean"
+            },
+            "firstArtistPlay": {
+              "description": "Whether this play is the listener's earliest counted, dated play of its primary (first-credited) artist across all time (`false` for uncounted, excluded, undated, zoneless, or future-dated plays, or when an earlier undated counted play of the artist may exist).",
+              "type": "boolean"
+            },
+            "firstSongPlay": {
+              "description": "Whether this play is the listener's earliest counted, dated play of its song across all time (`false` for uncounted, excluded, undated, zoneless, or future-dated plays, or when an earlier undated counted play of the song may exist).",
               "type": "boolean"
             },
             "localDate": {
@@ -6357,6 +6365,12 @@
               "description": "Whether this play begins a new listening session (30 minutes or more after the previous play ended; never split at midnight).",
               "type": "boolean"
             },
+            "sessionStartPlayId": {
+              "description": "The `playId` of the play that started this play's listening session (equal to `playId` when `sessionStart` is `true`, and invariant across filters and page boundaries).",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
             "track": {
               "$ref": "#/$defs/fromServer/$defs/PlayedTrack",
               "description": "What it was of."
@@ -6379,7 +6393,10 @@
             "counts",
             "excluded",
             "captures",
-            "sessionStart"
+            "sessionStart",
+            "sessionStartPlayId",
+            "firstSongPlay",
+            "firstArtistPlay"
           ],
           "type": "object"
         },
@@ -6480,7 +6497,7 @@
           "description": "The result of `history.span`.",
           "properties": {
             "buckets": {
-              "description": "Non-empty month or day buckets, oldest first.",
+              "description": "Non-empty year, month, day, or hour buckets, in ascending order.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/SpanBucket"
               },
@@ -14099,8 +14116,14 @@
           "type": "object"
         },
         "SpanBucket": {
-          "description": "One non-empty month or day bucket in [`HistorySpan`].",
+          "description": "One non-empty year, month, day, or local hour-of-day bucket in [`HistorySpan`].",
           "properties": {
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) in this bucket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "layers": {
               "description": "Breakdown by [`HistorySpan::series`] when the query has an artist or album subject (empty otherwise). For an artist subject, plays with no album contribute to `plays` and are omitted from `layers`.",
               "items": {
@@ -14109,7 +14132,7 @@
               "type": "array"
             },
             "period": {
-              "description": "Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when grouped by `day`.",
+              "description": "Bucket label: `YYYY` when grouped by `year`, `YYYY-MM` by `month`, `YYYY-MM-DD` by `day`, or `00`..`23` (local hour of day) by `hour`.",
               "type": "string"
             },
             "plays": {
@@ -14122,6 +14145,7 @@
           "required": [
             "period",
             "plays",
+            "days",
             "layers"
           ],
           "type": "object"
@@ -18182,7 +18206,7 @@
           "properties": {
             "by": {
               "$ref": "#/$defs/toServer/$defs/SpanGranularity",
-              "description": "Bucket granularity: `month` or `day`."
+              "description": "Bucket granularity: `year`, `month`, `day`, or `hour`."
             },
             "scope": {
               "anyOf": [
@@ -22327,6 +22351,11 @@
           "description": "Bucket granularity for `history.span`.",
           "oneOf": [
             {
+              "const": "year",
+              "description": "One bucket per calendar year (`YYYY`).",
+              "type": "string"
+            },
+            {
               "const": "month",
               "description": "One bucket per calendar month (`YYYY-MM`).",
               "type": "string"
@@ -22334,6 +22363,11 @@
             {
               "const": "day",
               "description": "One bucket per calendar day (`YYYY-MM-DD`).",
+              "type": "string"
+            },
+            {
+              "const": "hour",
+              "description": "One bucket per local hour of day (`00`..`23`), evaluated in each play's own zone.",
               "type": "string"
             }
           ]

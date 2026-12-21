@@ -355,9 +355,12 @@ impl Core {
             plays: page
                 .plays
                 .into_iter()
-                .map(|(row, session_start)| HistoryPlay {
-                    play: play(row),
-                    session_start,
+                .map(|entry| HistoryPlay {
+                    play: play(entry.play),
+                    session_start: entry.session_start,
+                    session_start_play_id: entry.session_start_play_id.into(),
+                    first_song_play: entry.first_song_play,
+                    first_artist_play: entry.first_artist_play,
                 })
                 .collect(),
             older: page.older.map(|c| PlayCursor {

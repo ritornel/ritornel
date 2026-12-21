@@ -994,10 +994,15 @@ fn strict_history_subject_opt<'de, D: serde::Deserializer<'de>>(
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SpanGranularity {
+    /// One bucket per calendar year (`YYYY`).
+    Year,
     /// One bucket per calendar month (`YYYY-MM`).
     Month,
     /// One bucket per calendar day (`YYYY-MM-DD`).
     Day,
+    /// One bucket per local hour of day (`00`..`23`), evaluated in each play's
+    /// own zone.
+    Hour,
 }
 
 /// The params of `history.span`.
@@ -1010,7 +1015,7 @@ pub struct HistorySpanParams {
     /// album, or song).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<HistoryScope>,
-    /// Bucket granularity: `month` or `day`.
+    /// Bucket granularity: `year`, `month`, `day`, or `hour`.
     pub by: SpanGranularity,
 }
 
@@ -1048,16 +1053,19 @@ pub struct SpanLayerPlays {
     pub plays: u64,
 }
 
-/// One non-empty month or day bucket in [`HistorySpan`].
+/// One non-empty year, month, day, or local hour-of-day bucket in
+/// [`HistorySpan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SpanBucket {
-    /// Bucket label: `YYYY-MM` when grouped by `month`, or `YYYY-MM-DD` when
-    /// grouped by `day`.
+    /// Bucket label: `YYYY` when grouped by `year`, `YYYY-MM` by `month`,
+    /// `YYYY-MM-DD` by `day`, or `00`..`23` (local hour of day) by `hour`.
     pub period: String,
     /// Total counted plays in this bucket.
     pub plays: u64,
+    /// Distinct local listening dates (`YYYY-MM-DD`) in this bucket.
+    pub days: u64,
     /// Breakdown by [`HistorySpan::series`] when the query has an artist or
     /// album subject (empty otherwise). For an artist subject, plays with no
     /// album contribute to `plays` and are omitted from `layers`.
@@ -1084,7 +1092,7 @@ pub struct HistorySpan {
     /// Counted plays without an eligible local date (undated, no zone, or
     /// stamped after now). Zero when a date bound or `when` filter is set.
     pub undated: u64,
-    /// Non-empty month or day buckets, oldest first.
+    /// Non-empty year, month, day, or hour buckets, in ascending order.
     pub buckets: Vec<SpanBucket>,
     /// Sub-series referenced by [`SpanBucket::layers`], ordered by total plays
     /// descending. Empty when there is no subject or a song subject.
@@ -1164,7 +1172,8 @@ pub struct HeardSongs {
     pub library_revision: u64,
 }
 
-/// One play in `history.plays`: a [`Play`] with its session boundary flag.
+/// One play in `history.plays`: a [`Play`] with its session identity and
+/// first-ever marks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1175,6 +1184,20 @@ pub struct HistoryPlay {
     /// Whether this play begins a new listening session (30 minutes or more
     /// after the previous play ended; never split at midnight).
     pub session_start: bool,
+    /// The `playId` of the play that started this play's listening session
+    /// (equal to `playId` when `sessionStart` is `true`, and invariant across
+    /// filters and page boundaries).
+    pub session_start_play_id: PlayId,
+    /// Whether this play is the listener's earliest counted, dated play of its
+    /// song across all time (`false` for uncounted, excluded, undated,
+    /// zoneless, or future-dated plays, or when an earlier undated counted play
+    /// of the song may exist).
+    pub first_song_play: bool,
+    /// Whether this play is the listener's earliest counted, dated play of its
+    /// primary (first-credited) artist across all time (`false` for uncounted,
+    /// excluded, undated, zoneless, or future-dated plays, or when an earlier
+    /// undated counted play of the artist may exist).
+    pub first_artist_play: bool,
 }
 
 /// The params of `history.plays`.

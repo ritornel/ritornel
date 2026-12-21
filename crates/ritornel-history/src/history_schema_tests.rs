@@ -637,9 +637,49 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_recent",
         ),
         (
-            "PLAYS_PREV_SESSION",
-            crate::history_plays::PLAYS_PREV_SESSION,
+            "PLAYS_PREV_SESSION_BATCH",
+            crate::history_plays::PLAYS_PREV_SESSION_BATCH,
             "play_event_recent",
+        ),
+        (
+            "PLAY_PRIMARY_ARTIST_KEYS_BATCH",
+            crate::history_plays::PLAY_PRIMARY_ARTIST_KEYS_BATCH,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "PLAY_CANONICAL_RECORDINGS_BATCH",
+            crate::history_plays::PLAY_CANONICAL_RECORDINGS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "FIRST_ARTIST_DATED_PLAY",
+            crate::history_plays::FIRST_ARTIST_DATED_PLAY,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_ARTIST_UNDATED_PLAY",
+            crate::history_plays::FIRST_ARTIST_UNDATED_PLAY,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_RECORDING_TIMED_PLAY",
+            crate::history_plays::FIRST_RECORDING_TIMED_PLAY,
+            "play_event_counted",
+        ),
+        (
+            "FIRST_RECORDING_UNDATED_PLAY",
+            crate::history_plays::FIRST_RECORDING_UNDATED_PLAY,
+            "play_event_counted",
+        ),
+        (
+            "FIRST_UNBOUND_SONG_DATED",
+            crate::history_plays::FIRST_UNBOUND_SONG_DATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_UNBOUND_SONG_UNDATED",
+            crate::history_plays::FIRST_UNBOUND_SONG_UNDATED,
+            "play_event_artist_listed",
         ),
         (
             "SUBJECT_ARTIST_PLAYS",

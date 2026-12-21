@@ -447,7 +447,7 @@ fn history_plays_handles_around_midnight_sessions_and_bidirectional_cursors() {
             )
             .unwrap();
         assert!(!page.plays.is_empty());
-        forward_ids.extend(page.plays.iter().map(|(p, _)| p.play_id));
+        forward_ids.extend(page.plays.iter().map(|e| e.play.play_id));
         after = page.newer.map(|c| PlayCursor {
             played_at_ms: c.at_ms,
             play_id: c.play_id.into(),
@@ -478,7 +478,7 @@ fn history_plays_handles_around_midnight_sessions_and_bidirectional_cursors() {
                 TODAY,
             )
             .unwrap();
-        let mut chunk: Vec<Id> = page.plays.iter().map(|(p, _)| p.play_id).collect();
+        let mut chunk: Vec<Id> = page.plays.iter().map(|e| e.play.play_id).collect();
         chunk.reverse();
         backward_ids.extend(chunk);
         before = page.older.map(|c| PlayCursor {
@@ -508,7 +508,7 @@ fn history_plays_handles_around_midnight_sessions_and_bidirectional_cursors() {
     assert_eq!(around.plays.len(), 4);
     assert!(around.older.is_some());
     assert!(around.newer.is_some());
-    let flags: Vec<bool> = around.plays.iter().map(|(_, s)| *s).collect();
+    let flags: Vec<bool> = around.plays.iter().map(|e| e.session_start).collect();
     // Plays 1 (23:50), 2 (00:05), 3 (00:50), 4 (00:50):
     // Play 1 continues play 0 (23:38, 12m gap) -> false!
     // Play 2 continues play 1 (23:50 -> 00:05, 15m across midnight) -> false!
@@ -534,7 +534,7 @@ fn history_plays_handles_around_midnight_sessions_and_bidirectional_cursors() {
     assert_eq!(aug4.plays.len(), 4);
     assert!(aug4.older.is_none());
     assert!(aug4.newer.is_none());
-    let aug4_flags: Vec<bool> = aug4.plays.iter().map(|(_, s)| *s).collect();
+    let aug4_flags: Vec<bool> = aug4.plays.iter().map(|e| e.session_start).collect();
     assert_eq!(aug4_flags, [false, true, false, false]);
 }
 
@@ -841,10 +841,14 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
         .unwrap();
     assert_eq!(aug3_plays.plays.len(), 1);
     assert_eq!(
-        aug3_plays.plays[0].0.title.as_deref(),
+        aug3_plays.plays[0].play.title.as_deref(),
         Some("Before Midnight")
     );
-    assert!(aug3_plays.plays[0].1);
+    assert!(aug3_plays.plays[0].session_start);
+    assert_eq!(
+        aug3_plays.plays[0].session_start_play_id,
+        aug3_plays.plays[0].play.play_id
+    );
 
     // 2026-08-04 00:01 EDT continues the 23:59 EDT session across midnight!
     let aug4_plays = history
@@ -863,10 +867,17 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
         .unwrap();
     assert_eq!(aug4_plays.plays.len(), 1);
     assert_eq!(
-        aug4_plays.plays[0].0.title.as_deref(),
+        aug4_plays.plays[0].play.title.as_deref(),
         Some("After Midnight")
     );
-    assert!(!aug4_plays.plays[0].1, "00:01 continues 23:59 session");
+    assert!(
+        !aug4_plays.plays[0].session_start,
+        "00:01 continues 23:59 session"
+    );
+    assert_eq!(
+        aug4_plays.plays[0].session_start_play_id, aug3_plays.plays[0].play.play_id,
+        "cross-midnight continuation keeps the 23:59 sessionStartPlayId"
+    );
 
     // DST spring-forward: 01:55 EST -> 03:05 EDT is 10 real minutes -> 1 session.
     let spring = history
@@ -886,7 +897,7 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
     let spring_flags: Vec<(&str, bool)> = spring
         .plays
         .iter()
-        .map(|(p, s)| (p.title.as_deref().unwrap_or(""), *s))
+        .map(|e| (e.play.title.as_deref().unwrap_or(""), e.session_start))
         .collect();
     assert_eq!(spring_flags, [("Spring 1", true), ("Spring 2", false)]);
 
@@ -914,7 +925,7 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
     let fall_flags: Vec<(&str, bool)> = fall
         .plays
         .iter()
-        .map(|(p, s)| (p.title.as_deref().unwrap_or(""), *s))
+        .map(|e| (e.play.title.as_deref().unwrap_or(""), e.session_start))
         .collect();
     assert_eq!(
         fall_flags,
@@ -1160,8 +1171,12 @@ fn history_plays_subject_filters_include_uncounted_and_cursors_stop_at_ends() {
         )
         .unwrap();
     assert_eq!(by_artist.plays.len(), 2);
-    assert!(by_artist.plays[0].0.counts);
-    assert!(!by_artist.plays[1].0.counts);
+    assert!(by_artist.plays[0].play.counts);
+    assert!(!by_artist.plays[1].play.counts);
+    assert!(by_artist.plays[0].first_artist_play);
+    assert!(by_artist.plays[0].first_song_play);
+    assert!(!by_artist.plays[1].first_artist_play);
+    assert!(!by_artist.plays[1].first_song_play);
     assert!(by_artist.older.is_none());
     assert!(by_artist.newer.is_none());
 
@@ -1183,7 +1198,7 @@ fn history_plays_subject_filters_include_uncounted_and_cursors_stop_at_ends() {
         )
         .unwrap();
     assert_eq!(by_song.plays.len(), 1);
-    assert_eq!(by_song.plays[0].0.title.as_deref(), Some("Opening"));
+    assert_eq!(by_song.plays[0].play.title.as_deref(), Some("Opening"));
 
     // `aroundPlayId` at the very first play has older = None, newer = Some;
     // at the very last play has older = Some, newer = None.
@@ -1195,7 +1210,7 @@ fn history_plays_subject_filters_include_uncounted_and_cursors_stop_at_ends() {
         .history_plays(
             listener,
             HistoryPlaysParams {
-                around_play_id: Some(all.plays[0].0.play_id.into()),
+                around_play_id: Some(all.plays[0].play.play_id.into()),
                 limit: Some(2),
                 ..HistoryPlaysParams::default()
             },
@@ -1208,7 +1223,7 @@ fn history_plays_subject_filters_include_uncounted_and_cursors_stop_at_ends() {
         .history_plays(
             listener,
             HistoryPlaysParams {
-                around_play_id: Some(all.plays[2].0.play_id.into()),
+                around_play_id: Some(all.plays[2].play.play_id.into()),
                 limit: Some(2),
                 ..HistoryPlaysParams::default()
             },
@@ -1447,21 +1462,29 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         .unwrap();
     assert_eq!(subj_day2.plays.len(), 3);
     assert!(
-        !subj_day2.plays[0].1,
+        !subj_day2.plays[0].session_start,
         "00:01 continues 23:59 session across midnight even under subject + date filter"
     );
     assert!(
-        subj_day2.plays[1].1,
+        subj_day2.plays[1].session_start,
         "00:50 is 49 minutes after 00:01 and starts a new session"
     );
+    assert_eq!(
+        subj_day2.plays[1].session_start_play_id, subj_day2.plays[1].play.play_id,
+        "session start play names itself as sessionStartPlayId"
+    );
     assert!(
-        !subj_day2.plays[2].1,
+        !subj_day2.plays[2].session_start,
         "02:00 continues the 00:50..01:30 whole-timeline session"
+    );
+    assert_eq!(
+        subj_day2.plays[2].session_start_play_id, subj_day2.plays[1].play.play_id,
+        "02:00 inherits the 00:50 sessionStartPlayId through the excluded 01:15/01:30 plays"
     );
 
     // Filtered `when` excluding hour 1 (`from_hour: 2, to_hour: 0`):
     // Page A holds [00:01, 00:50, 02:00]; Page B starts at `after = 00:50` -> [02:00].
-    // `02:00` must get `sessionStart == false` on BOTH pages!
+    // `02:00` must get `sessionStart == false` and the same `sessionStartPlayId` on BOTH pages!
     let when_excl_h1 = Some(HistoryWhen {
         weekdays: None,
         from_hour: Some(2),
@@ -1485,13 +1508,17 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         .unwrap();
     assert_eq!(page_a.plays.len(), 3);
     assert!(
-        !page_a.plays[2].1,
+        !page_a.plays[2].session_start,
         "02:00 on Page A must be sessionStart=false"
+    );
+    assert_eq!(
+        page_a.plays[2].session_start_play_id, page_a.plays[1].play.play_id,
+        "02:00 on Page A keeps 00:50 as sessionStartPlayId"
     );
 
     let cursor_0050 = ritornel_contract::PlayCursor {
-        played_at_ms: page_a.plays[1].0.at_ms,
-        play_id: page_a.plays[1].0.play_id.into(),
+        played_at_ms: page_a.plays[1].play.at_ms,
+        play_id: page_a.plays[1].play.play_id.into(),
     };
     let page_b = history
         .history_plays(
@@ -1512,8 +1539,12 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         .unwrap();
     assert_eq!(page_b.plays.len(), 1);
     assert!(
-        !page_b.plays[0].1,
+        !page_b.plays[0].session_start,
         "02:00 on Page B must match Page A (sessionStart=false)"
+    );
+    assert_eq!(
+        page_b.plays[0].session_start_play_id, page_a.plays[1].play.play_id,
+        "02:00 on Page B keeps the same sessionStartPlayId across cursor boundaries"
     );
 }
 
@@ -1568,9 +1599,9 @@ fn history_plays_around_paginates_across_undated_and_dated_plays() {
         .unwrap()
         .plays
         .into_iter()
-        .find(|(p, _)| p.at_ms.is_some())
+        .find(|e| e.play.at_ms.is_some())
         .unwrap()
-        .0
+        .play
         .play_id;
 
     // Centering on the undated play finds the dated play newer than it.
@@ -1586,8 +1617,12 @@ fn history_plays_around_paginates_across_undated_and_dated_plays() {
         )
         .unwrap();
     assert_eq!(around_undated.plays.len(), 2);
-    assert_eq!(around_undated.plays[0].0.play_id, undated_id);
-    assert_eq!(around_undated.plays[1].0.play_id, dated_id);
+    assert_eq!(around_undated.plays[0].play.play_id, undated_id);
+    assert_eq!(around_undated.plays[1].play.play_id, dated_id);
+    assert!(around_undated.plays[0].session_start);
+    assert_eq!(around_undated.plays[0].session_start_play_id, undated_id);
+    assert!(!around_undated.plays[0].first_song_play);
+    assert!(!around_undated.plays[0].first_artist_play);
 
     let around_undated_one = history
         .history_plays(
@@ -1617,8 +1652,8 @@ fn history_plays_around_paginates_across_undated_and_dated_plays() {
         )
         .unwrap();
     assert_eq!(around_dated.plays.len(), 2);
-    assert_eq!(around_dated.plays[0].0.play_id, undated_id);
-    assert_eq!(around_dated.plays[1].0.play_id, dated_id);
+    assert_eq!(around_dated.plays[0].play.play_id, undated_id);
+    assert_eq!(around_dated.plays[1].play.play_id, dated_id);
 
     let around_dated_one = history
         .history_plays(
@@ -2360,30 +2395,37 @@ fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_de
         .history_plays(listener, HistoryPlaysParams::default(), TODAY)
         .unwrap();
     assert_eq!(plays.plays.len(), 3);
-    assert_eq!(plays.plays[0].0.title.as_deref(), Some(song1_name.as_str()));
-    assert_eq!(plays.plays[1].0.title.as_deref(), Some(song2_name.as_str()));
-    assert_eq!(plays.plays[2].0.title.as_deref(), Some("Ghost Track"));
     assert_eq!(
-        plays.plays[0].0.image_id,
+        plays.plays[0].play.title.as_deref(),
+        Some(song1_name.as_str())
+    );
+    assert_eq!(
+        plays.plays[1].play.title.as_deref(),
+        Some(song2_name.as_str())
+    );
+    assert_eq!(plays.plays[2].play.title.as_deref(), Some("Ghost Track"));
+    assert_eq!(
+        plays.plays[0].play.image_id,
         Some(Id::from_bytes(*img1_uuid).into())
     );
     assert_eq!(
-        plays.plays[0].0.dominant_color,
+        plays.plays[0].play.dominant_color,
         Some(DominantColor {
             hue: 45,
             saturation: 80,
         })
     );
     assert_eq!(
-        plays.plays[1].0.image_id,
+        plays.plays[1].play.image_id,
         Some(Id::from_bytes(*img2_uuid).into())
     );
-    assert_eq!(plays.plays[1].0.dominant_color, None);
-    assert_eq!(plays.plays[2].0.image_id, None);
-    assert_eq!(plays.plays[2].0.dominant_color, None);
+    assert_eq!(plays.plays[1].play.dominant_color, None);
+    assert_eq!(plays.plays[2].play.image_id, None);
+    assert_eq!(plays.plays[2].play.dominant_color, None);
 
     // Every emitted PlayRow subject round-trips verbatim into `history.plays`.
-    for (row, _) in &plays.plays {
+    for entry in &plays.plays {
+        let row = &entry.play;
         for subject in [
             row.song_subject.clone(),
             row.artist_subject.clone(),
@@ -2406,7 +2448,7 @@ fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_de
                 )
                 .unwrap();
             assert!(
-                round.plays.iter().any(|(p, _)| p.play_id == row.play_id),
+                round.plays.iter().any(|e| e.play.play_id == row.play_id),
                 "emitted PlayedTrack subject {subject:?} did not find its play"
             );
         }
@@ -2423,4 +2465,394 @@ fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_de
         })
         .unwrap();
     assert_eq!(still_null, None);
+}
+
+#[test]
+fn history_span_supports_year_hour_and_bucket_days() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    // America/New_York (EDT = UTC-4 in July, EST = UTC-5 in December) so local
+    // hour of day differs from UTC hour.
+    set_zone(&rig.library, listener, "America/New_York");
+
+    let jul1_ny = ritornel_domain::history::start_of_day_ms(20250701, "America/New_York").unwrap();
+    let jul2_ny = ritornel_domain::history::start_of_day_ms(20250702, "America/New_York").unwrap();
+    let dec15_ny = ritornel_domain::history::start_of_day_ms(20260115, "America/New_York").unwrap();
+
+    rig.ingest(&batch(
+        vec![
+            // 2025-07-01 at 09:05 & 09:30 local (2 plays, 1 day in hour 09)
+            scrobble(jul1_ny + 9 * HOUR + 5 * MINUTE, "North", None, "A", 1),
+            scrobble(jul1_ny + 9 * HOUR + 30 * MINUTE, "North", None, "B", 2),
+            // 2025-07-02 at 09:15 local (1 play -> hour 09 now has 3 plays across 2 days)
+            scrobble(jul2_ny + 9 * HOUR + 15 * MINUTE, "North", None, "A", 3),
+            // 2026-01-15 at 22:10 local (1 play, 1 day in hour 22 and year 2026)
+            scrobble(dec15_ny + 22 * HOUR + 10 * MINUTE, "North", None, "C", 4),
+        ],
+        jul1_ny - DAY,
+        NOW,
+    ));
+
+    let by_year = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Year,
+            },
+            TODAY,
+        )
+        .unwrap();
+    let years: Vec<(&str, u64, u64)> = by_year
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays, b.days))
+        .collect();
+    assert_eq!(years, [("2025", 3, 2), ("2026", 1, 1)]);
+
+    let by_month = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Month,
+            },
+            TODAY,
+        )
+        .unwrap();
+    let months: Vec<(&str, u64, u64)> = by_month
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays, b.days))
+        .collect();
+    assert_eq!(months, [("2025-07", 3, 2), ("2026-01", 1, 1)]);
+
+    let by_day = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Day,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(by_day.buckets.iter().all(|b| b.days == 1));
+
+    let by_hour = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Hour,
+            },
+            TODAY,
+        )
+        .unwrap();
+    let hours: Vec<(&str, u64, u64)> = by_hour
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays, b.days))
+        .collect();
+    assert_eq!(hours, [("09", 3, 2), ("22", 1, 1)]);
+}
+
+#[test]
+fn first_ever_marks_handle_duets_uncounted_undated_bounds_zoneless_and_ties() {
+    use crate::invent::testing::library_drawing;
+
+    let drawn = library_drawing(2);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "tester", None)
+        .unwrap();
+
+    // Grab two bound library tracks by distinct artists.
+    let lib_tracks: Vec<(String, String, String)> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ac.display_text, rel.display_title, ta.display_title
+                 FROM track ta
+                 JOIN release rel ON rel.id = ta.release_id AND rel.listed = 1
+                 JOIN artist_credit ac ON ac.id = rel.display_artist_credit_id
+                 GROUP BY rel.display_artist_credit_id
+                 ORDER BY ta.id
+                 LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(lib_tracks.len(), 2);
+    let (bound_a1, bound_alb1, bound_s1) = &lib_tracks[0];
+    let (bound_a2, bound_alb2, bound_s2) = &lib_tracks[1];
+
+    let day1 = ritornel_domain::history::start_of_day_ms(20250501, "UTC").unwrap() + 10 * HOUR;
+    let day2 = day1 + DAY;
+    let day3 = day2 + DAY;
+
+    let records = vec![
+        // Bound artist 1: two plays of bound_s1 (first gets both marks, second gets neither).
+        scrobble(day1, bound_a1, Some(bound_alb1), bound_s1, 1),
+        scrobble(day2, bound_a1, Some(bound_alb1), bound_s1, 2),
+        // Bound artist 2: played at day2; we will add an undated play with
+        // `not_before_ms = day3` (>= day2) which MUST NOT suppress day2's marks.
+        scrobble(day2 + HOUR, bound_a2, Some(bound_alb2), bound_s2, 3),
+        // Unbound artist "Solo": song "One" at day1, song "Two" at day2,
+        // song "One" again at day3.
+        scrobble(day1 + 5 * MINUTE, "Solo", None, "One", 4),
+        scrobble(day2 + 5 * MINUTE, "Solo", None, "Two", 5),
+        scrobble(day3 + 5 * MINUTE, "Solo", None, "One", 6),
+        // Exact-ms tie for unbound artist "Twins", song "Echo" at day1 + 10m:
+        // only ONE of the two plays (lower public_uuid) gets the marks!
+        scrobble(day1 + 10 * MINUTE, "Twins", None, "Echo", 7),
+        scrobble(day1 + 10 * MINUTE, "Twins", None, "Echo", 8),
+        // Unbound artist "BlockedByUndated": played at day2, then we insert an
+        // undated counted play with `not_before_ms = NULL` -> suppresses marks!
+        scrobble(day2 + 10 * MINUTE, "BlockedByUndated", None, "Mystery", 9),
+        // Duet: primary "Lead" + secondary "Guest" at day1 + 20m, then "Guest"
+        // solo at day2 + 20m. "Lead" gets firstArtistPlay on duet; "Guest" was
+        // already heard on the duet so "Guest" solo gets firstSongPlay=true,
+        // firstArtistPlay=false!
+        scrobble(day1 + 20 * MINUTE, "Lead", None, "Collab", 10),
+        scrobble(day2 + 20 * MINUTE, "Guest", None, "Guest Solo", 11),
+        // Uncounted skip before counted play: skip at day1 + 30m (we flip counts=0),
+        // counted play at day2 + 30m -> counted play MUST still get both marks!
+        scrobble(day1 + 30 * MINUTE, "SkipFirst", None, "Retry", 12),
+        scrobble(day2 + 30 * MINUTE, "SkipFirst", None, "Retry", 13),
+        // Zoneless earlier play before dated play: at day1 + 40m (we clear local_date_ymd),
+        // dated play at day2 + 40m -> earlier zoneless play MUST suppress marks!
+        scrobble(day1 + 40 * MINUTE, "ZonelessFirst", None, "Drift", 14),
+        scrobble(day2 + 40 * MINUTE, "ZonelessFirst", None, "Drift", 15),
+    ];
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: day1 - DAY,
+                    to_ms: day3 + DAY,
+                },
+                cursor: "{}".to_owned(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // Wire up the special DB cases (secondary duet credit, uncounted skip,
+    // zoneless earlier play, undated play with not_before_ms >= day2, undated
+    // play with not_before_ms IS NULL).
+    let day1_skip_at = day1 + 30 * MINUTE;
+    let day1_zoneless_at = day1 + 40 * MINUTE;
+    let day1_collab_at = day1 + 20 * MINUTE;
+    let day2_bound2_at = day2 + HOUR;
+    let day2_blocked_at = day2 + 10 * MINUTE;
+    library
+        .write(
+            WriteRequest {
+                method: "test.first_marks_setup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                let rev = write.rev();
+                let lid: i64 = c.query_row(
+                    "SELECT id FROM listener WHERE public_uuid = ?1",
+                    [listener.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )?;
+
+                // 1) Attach "Guest" as secondary artist on "Collab".
+                let collab_pe: i64 = c.query_row(
+                    "SELECT id FROM play_event WHERE event_at_ms = ?1",
+                    [day1_collab_at],
+                    |r| r.get(0),
+                )?;
+                let guest_ha: i64 = c.query_row(
+                    "SELECT id FROM heard_artist WHERE name_key = 'guest'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20250501, ?4, ?5)",
+                    (guest_ha, collab_pe, lid, day1_collab_at, rev),
+                )?;
+
+                // 2) Mark "SkipFirst" day1 play uncounted (`counts = 0`).
+                let skip_pe: i64 = c.query_row(
+                    "SELECT id FROM play_event WHERE event_at_ms = ?1",
+                    [day1_skip_at],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE play_event SET counts = 0, outcome = 'skipped' WHERE id = ?1",
+                    [skip_pe],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0 WHERE play_event_id = ?1",
+                    [skip_pe],
+                )?;
+
+                // 3) Clear `local_date_ymd` on "ZonelessFirst" day1 play.
+                let zoneless_pe: i64 = c.query_row(
+                    "SELECT id FROM play_event WHERE event_at_ms = ?1",
+                    [day1_zoneless_at],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE play_event SET local_date_ymd = NULL, zone_basis = 'none',
+                                           calendar_basis = 'none'
+                     WHERE id = ?1",
+                    [zoneless_pe],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET local_date_ymd = NULL WHERE play_event_id = ?1",
+                    [zoneless_pe],
+                )?;
+
+                // 4) Insert an undated counted play of bound_s2 with
+                //    `not_before_ms = day3` (>= day2_bound2_at): must NOT block!
+                let (b2_rec, b2_ha): (i64, i64) = c.query_row(
+                    "SELECT pe.recording_id, pa.heard_artist_id
+                     FROM play_event pe
+                     JOIN play_event_artist pa ON pa.play_event_id = pe.id
+                     WHERE pe.event_at_ms = ?1
+                     LIMIT 1",
+                    [day2_bound2_at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, recording_id, event_at_ms, not_before_ms,
+                        time_anchor, clock_basis, zone_basis, calendar_basis, evidence_class,
+                        outcome, counts, count_basis, play_rule_version, grouper_version,
+                        excluded, is_ours, rev)
+                     VALUES (?1, ?2, ?3, NULL, ?4, 'none', 'none', 'none', 'none', 'observed',
+                             'listened', 1, 'source_verdict', 2, 7, 0, 1, ?5)",
+                    (&[0xD1_u8; 16][..], lid, b2_rec, day3, rev),
+                )?;
+                let b2_undated_pe = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, NULL, NULL, ?4)",
+                    (b2_ha, b2_undated_pe, lid, rev),
+                )?;
+
+                // 5) Insert an undated counted play of "BlockedByUndated" / "Mystery"
+                //    with `not_before_ms = NULL`: MUST suppress both marks!
+                let (blk_src, blk_ha): (i64, i64) = c.query_row(
+                    "SELECT pe.source_item_id, pa.heard_artist_id
+                     FROM play_event pe
+                     JOIN play_event_artist pa ON pa.play_event_id = pe.id
+                     WHERE pe.event_at_ms = ?1
+                     LIMIT 1",
+                    [day2_blocked_at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, source_item_id, event_at_ms, not_before_ms,
+                        time_anchor, clock_basis, zone_basis, calendar_basis, evidence_class,
+                        outcome, counts, count_basis, play_rule_version, grouper_version,
+                        excluded, is_ours, rev)
+                     VALUES (?1, ?2, ?3, NULL, NULL, 'none', 'none', 'none', 'none', 'observed',
+                             'listened', 1, 'source_verdict', 2, 7, 0, 1, ?4)",
+                    (&[0xD2_u8; 16][..], lid, blk_src, rev),
+                )?;
+                let blk_undated_pe = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, NULL, NULL, ?4)",
+                    (blk_ha, blk_undated_pe, lid, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let page = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                limit: Some(50),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+
+    let find = |title: &str, at: i64| {
+        page.plays
+            .iter()
+            .find(|e| e.play.title.as_deref() == Some(title) && e.play.at_ms == Some(at))
+            .unwrap_or_else(|| panic!("missing play {title} at {at}"))
+    };
+
+    // Bound artist 1: first gets both, second gets neither.
+    let b1_first = find(bound_s1, day1);
+    assert!((b1_first.first_song_play, b1_first.first_artist_play) == (true, true));
+    let b1_second = find(bound_s1, day2);
+    assert!((b1_second.first_song_play, b1_second.first_artist_play) == (false, false));
+
+    // Bound artist 2: undated play with not_before_ms = day3 >= day2 does NOT suppress!
+    let b2_first = find(bound_s2, day2_bound2_at);
+    assert!((b2_first.first_song_play, b2_first.first_artist_play) == (true, true));
+
+    // Unbound "Solo": One@day1 = (true, true), Two@day2 = (true, false), One@day3 = (false, false).
+    let solo1 = find("One", day1 + 5 * MINUTE);
+    assert!((solo1.first_song_play, solo1.first_artist_play) == (true, true));
+    let solo2 = find("Two", day2 + 5 * MINUTE);
+    assert!((solo2.first_song_play, solo2.first_artist_play) == (true, false));
+    let solo3 = find("One", day3 + 5 * MINUTE);
+    assert!((solo3.first_song_play, solo3.first_artist_play) == (false, false));
+
+    // Exact-ms tie for "Twins"/"Echo": first in UUID order gets (true, true),
+    // second gets (false, false).
+    let twins: Vec<_> = page
+        .plays
+        .iter()
+        .filter(|e| e.play.title.as_deref() == Some("Echo"))
+        .collect();
+    assert_eq!(twins.len(), 2);
+    assert!((twins[0].first_song_play, twins[0].first_artist_play) == (true, true));
+    assert!((twins[1].first_song_play, twins[1].first_artist_play) == (false, false));
+
+    // Undated with not_before_ms = NULL suppresses both marks.
+    let blocked = find("Mystery", day2_blocked_at);
+    assert!((blocked.first_song_play, blocked.first_artist_play) == (false, false));
+
+    // Duet ("Lead" primary, "Guest" secondary): Lead gets (true, true); Guest
+    // solo next day gets (true, false) because Guest was already heard on Collab.
+    let collab = find("Collab", day1_collab_at);
+    assert!((collab.first_song_play, collab.first_artist_play) == (true, true));
+    let guest_solo = find("Guest Solo", day2 + 20 * MINUTE);
+    assert!((guest_solo.first_song_play, guest_solo.first_artist_play) == (true, false));
+
+    // Uncounted skip does not get marks and does not block subsequent counted play.
+    let skip = find("Retry", day1_skip_at);
+    assert!((skip.first_song_play, skip.first_artist_play) == (false, false));
+    let retry_ok = find("Retry", day2 + 30 * MINUTE);
+    assert!((retry_ok.first_song_play, retry_ok.first_artist_play) == (true, true));
+
+    // Earlier zoneless timed play does not get marks AND suppresses later dated play's marks.
+    let zoneless = find("Drift", day1_zoneless_at);
+    assert!((zoneless.first_song_play, zoneless.first_artist_play) == (false, false));
+    let drift_dated = find("Drift", day2 + 40 * MINUTE);
+    assert!((drift_dated.first_song_play, drift_dated.first_artist_play) == (false, false));
 }

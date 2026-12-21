@@ -1029,7 +1029,9 @@ pub(crate) fn history(
         Some(HistoryCommand::Span(args)) => {
             let when = parse_when_args(&args.when)?;
             let by = match args.by.as_deref() {
+                Some("year") => SpanGranularity::Year,
                 Some("day") => SpanGranularity::Day,
+                Some("hour") => SpanGranularity::Hour,
                 _ => SpanGranularity::Month,
             };
             let found = server::ask(&args.server, env, async |client| {
