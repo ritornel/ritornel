@@ -168,6 +168,7 @@ impl Header {
             });
         div()
             .id("library-header")
+            .debug_selector(|| "library-header".into())
             .absolute()
             .top_0()
             .left_0()

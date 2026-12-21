@@ -5940,6 +5940,119 @@ pub(crate) mod reopen_tests {
         );
     }
 
+    fn mount_hub_window<'a>(
+        state: &AppState,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<Shell>, &'a mut gpui::VisualTestContext) {
+        let state = state.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+            MainWindow::new(state, wall, window, cx)
+        });
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
+        cx.simulate_resize(size(px(1200.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn header_quad(
+        scene: &gpui::Scene,
+        header_scaled: gpui::Bounds<gpui::ScaledPixels>,
+    ) -> Option<(usize, &gpui::Quad)> {
+        scene.quads.iter().enumerate().find(|(_, q)| {
+            (q.bounds.origin.x - header_scaled.origin.x).0.abs() < 1.
+                && (q.bounds.origin.y - header_scaled.origin.y).0.abs() < 1.
+                && (q.bounds.size.width - header_scaled.size.width).0.abs() < 1.
+                && (q.bounds.size.height - header_scaled.size.height).0.abs() < 1.
+        })
+    }
+
+    fn assert_faded_scene_clip(
+        label: &str,
+        scale: f32,
+        header_selector: &'static str,
+        clip_selector: &'static str,
+        rest_bg: gpui::Background,
+        exact: bool,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let header = cx
+            .debug_bounds(header_selector)
+            .unwrap_or_else(|| unreachable!("{label} @{scale}x: {header_selector} missing"));
+        let clip_box = cx
+            .debug_bounds(clip_selector)
+            .unwrap_or_else(|| unreachable!("{label} @{scale}x: {clip_selector} missing"));
+        let max_gap = if exact { 1e-3 } else { 1. + 1e-3 };
+        let box_gap_dp = (f32::from(clip_box.top()) - f32::from(header.bottom())) * scale;
+        assert!(
+            box_gap_dp >= -1e-3 && box_gap_dp <= max_gap,
+            "{label} @{scale}x: {clip_selector} top {:?} vs {header_selector} bottom {:?} \
+             ({box_gap_dp:.2} dp)",
+            clip_box.top(),
+            header.bottom(),
+        );
+
+        cx.update(|window, _| {
+            let scene = window.rendered_scene();
+            let header_scaled = header.scale(scale);
+            let header_bottom = header_scaled.bottom();
+            let page_top = TITLE_BAR * scale;
+            let (header_idx, hq) = header_quad(scene, header_scaled).unwrap_or_else(|| {
+                unreachable!("{label} @{scale}x: {header_selector} quad missing")
+            });
+            assert!(
+                hq.background != rest_bg,
+                "{label} @{scale}x: expected {header_selector} quad painted at partial fade opacity"
+            );
+
+            let viewport_h = f32::from(window.viewport_size().height) * scale;
+            let mut min_straddling_mask_top: Option<f32> = None;
+            for q in scene.quads.iter().take(header_idx) {
+                // Skip full-window/full-width/full-height shell layers
+                // (ground, edge_fade, veil, holds_ground).
+                if q.bounds.size.width.0 >= header_scaled.size.width.0 - 1.
+                    || q.bounds.size.height.0 >= viewport_h - 1.
+                    || q.bounds.bottom().0 <= page_top + 1.
+                {
+                    continue;
+                }
+                let visible = q.bounds.intersect(&q.content_mask.bounds);
+                assert!(
+                    visible.is_empty() || visible.top().0 >= header_bottom.0 - 1e-3,
+                    "{label} @{scale}x: scrolled quad painted inside {header_selector}: \
+                     bounds={:?}, mask={:?}, header_bottom={header_bottom:?}",
+                    q.bounds,
+                    q.content_mask.bounds,
+                );
+                if !visible.is_empty()
+                    && q.bounds.top() < header_bottom
+                    && q.bounds.bottom().0 > header_bottom.0 + 2. * scale
+                {
+                    let top = q.content_mask.bounds.top().0;
+                    min_straddling_mask_top =
+                        Some(min_straddling_mask_top.map_or(top, |m| m.min(top)));
+                }
+            }
+            assert!(
+                min_straddling_mask_top.is_some(),
+                "{label} @{scale}x: expected faded scrolled content straddling \
+                 {header_selector} bottom {header_bottom:?}"
+            );
+            let mask_top = min_straddling_mask_top.unwrap_or_default();
+            let over_dp = mask_top - header_bottom.0;
+            assert!(
+                over_dp >= -1e-3 && over_dp <= max_gap,
+                "{label} @{scale}x: straddling quad clip mismatch ({over_dp:.2} dp): \
+                 mask_top={mask_top}, header_bottom={header_bottom:?}",
+            );
+        });
+    }
+
     #[gpui::test]
     fn scrolled_wall_clips_tiles_below_pinned_header_during_fades(cx: &mut gpui::TestAppContext) {
         use std::time::Duration;
@@ -5952,112 +6065,159 @@ pub(crate) mod reopen_tests {
             s.wall_albums = Some((artist_id, 40));
         });
 
-        let (win, shell) = open_window(&state, cx);
+        let (shell, cx) = mount_hub_window(&state, cx);
         let wall = shell.read_with(cx, |s, _| s.wall.clone());
-        wall.update(cx, |_, cx| {
-            cx.set_reduce_motion(true);
-            cx.emit(Choice::Collection(WallKind::Albums));
+        wall.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Albums)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !wall.read_with(cx, |w, _| w.listed() && w.ready()) {
+            assert!(Instant::now() < deadline, "wall albums never loaded");
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        // Settle the launch stage so its temporary header does not sit over the wall.
+        shell.update(cx, |s, cx| {
+            s.launch = crate::launch::Stage::new(true, true, WallKind::Albums.name());
+            cx.notify();
         });
-        until(cx, "wall albums loaded", |cx| {
-            wall.read_with(cx, |w, _| w.listed() && w.ready())
-        });
-        draw_window(win, cx);
 
-        let check_phase = |win: WindowHandle<MainWindow>,
-                           wall: &Entity<Wall>,
-                           label: &str,
-                           cx: &mut gpui::TestAppContext| {
-            crate::frost::capture(true);
-            let _ = cx.update_window(win.into(), |_, window, cx| {
+        for scale in [1.0f32, 2.0] {
+            cx.simulate_scale_factor_change(scale);
+
+            // Verify rest and fractional mid-collapse seams before entering fades.
+            let mut rest_bg = None;
+            for (name, top, exact) in [("rest", 0., true), ("mid-collapse", 12.3, false)] {
+                wall.update(cx, |w, cx| {
+                    w.top = top;
+                    cx.notify();
+                });
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                let header = cx
+                    .debug_bounds("library-header")
+                    .unwrap_or_else(|| unreachable!("{name} @{scale}x: library-header missing"));
+                if rest_bg.is_none() {
+                    rest_bg = Some(cx.update(|window, _| {
+                        header_quad(window.rendered_scene(), header.scale(scale))
+                            .unwrap_or_else(|| unreachable!("{name} @{scale}x: rest quad missing"))
+                            .1
+                            .background
+                    }));
+                }
+                let clip_box = cx
+                    .debug_bounds("wall-scrolled")
+                    .unwrap_or_else(|| unreachable!("{name} @{scale}x: wall-scrolled missing"));
+                let gap_dp = (f32::from(clip_box.top()) - f32::from(header.bottom())) * scale;
+                let max_gap = if exact { 1e-3 } else { 1. + 1e-3 };
+                assert!(
+                    gap_dp >= -1e-3 && gap_dp <= max_gap,
+                    "{name} @{scale}x: clip top {:?} vs header bottom {:?} ({gap_dp:.2} dp)",
+                    clip_box.top(),
+                    header.bottom(),
+                );
+            }
+            let rest_bg = rest_bg.unwrap_or_else(|| unreachable!("rest_bg captured"));
+
+            // Cover collapsed (filters closed), filter drawer mid-slide, and settled open.
+            for mode in ["closed", "filters-mid-slide", "filters-open"] {
+                if mode == "filters-mid-slide" {
+                    // Opening Filters starts the 230 ms drawer slide; wait briefly so the
+                    // drawer is genuinely mid-slide (fractional height < 204 pt).
+                    wall.update(cx, |w, cx| w.toggle_filters(cx));
+                    cx.update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    });
+                    std::thread::sleep(Duration::from_millis(35));
+                } else if mode == "filters-open" {
+                    // Let the 230 ms open slide finish so the drawer settles at its full 204 pt.
+                    std::thread::sleep(Duration::from_millis(240));
+                }
+                wall.update(cx, |w, cx| {
+                    w.top = 90.;
+                    cx.notify();
+                });
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                let body_h = wall.read_with(cx, |w, _| w.filter_panel_width());
+                if mode == "closed" {
+                    assert!(
+                        body_h == 0.,
+                        "@{scale}x: expected closed drawer, got {body_h}"
+                    );
+                } else if mode == "filters-mid-slide" {
+                    assert!(
+                        body_h > 0. && body_h < 204.,
+                        "@{scale}x: expected mid-slide drawer height in (0, 204), got {body_h}"
+                    );
+                } else {
+                    assert!(
+                        (body_h - 204.).abs() < 1e-3,
+                        "@{scale}x: expected settled open drawer height 204, got {body_h}"
+                    );
+                }
+                let exact = mode != "filters-mid-slide";
+
+                // Leaving Library (fading out to History).
+                shell.update(cx, |s, cx| {
+                    s.go(Tab::History, cx);
+                    s.arrival.still = false;
+                    s.arrival.started = Instant::now() - Duration::from_millis(30);
+                    s.leaving = Some((Shown::Wall, 1.));
+                    cx.notify();
+                });
+                assert_faded_scene_clip(
+                    &format!("{mode} leaving"),
+                    scale,
+                    "library-header",
+                    "wall-scrolled",
+                    rest_bg,
+                    exact,
+                    cx,
+                );
+
+                // Arriving back on Library (fading in from History).
+                shell.update(cx, |s, cx| {
+                    s.go(Tab::Library, cx);
+                    let now = Instant::now();
+                    s.arrival.still = false;
+                    s.arrival.started = now - Duration::from_millis(120);
+                    s.arrival.ready = Some(now - Duration::from_millis(50));
+                    s.leaving = None;
+                    cx.notify();
+                });
+                assert_faded_scene_clip(
+                    &format!("{mode} arriving"),
+                    scale,
+                    "library-header",
+                    "wall-scrolled",
+                    rest_bg,
+                    exact,
+                    cx,
+                );
+            }
+
+            // Let the 175 ms close slide finish before the next scale pass.
+            wall.update(cx, |w, cx| w.toggle_filters(cx));
+            cx.update(|window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
             });
-            let pieces = crate::frost::clips();
-            crate::frost::capture(false);
-
-            let header_bottom =
-                wall.read_with(cx, |w, _| px(crate::wall::TITLE_BAR + w.strip() + 1.));
-
-            let mut saw_faded_behind = false;
-            for &(rect, clip, opacity) in &pieces {
-                // Skip full-window background solid piece (opacity 1.0).
-                if opacity <= 0.05 || opacity >= 0.95 {
-                    continue;
-                }
-                if rect.top() < header_bottom {
-                    saw_faded_behind = true;
-                }
-                assert!(
-                    clip.size.height <= px(0.) || clip.top() >= header_bottom,
-                    "{label}: scrolled tile painted inside pinned header at opacity {opacity:.2}: \
-                     rect={rect:?}, clip={clip:?}, header_bottom={header_bottom:?}"
-                );
-            }
-            assert!(
-                saw_faded_behind,
-                "{label}: expected faded tiles behind header (header_bottom={header_bottom:?})"
-            );
-        };
-
-        for filters_open in [false, true] {
-            if filters_open {
-                wall.update(cx, |w, cx| w.toggle_filters(cx));
-                // Round-trip once so `apply_visit` snaps the filter drawer open deterministically.
-                shell.update(cx, |s, cx| s.go(Tab::History, cx));
-                shell.update(cx, |s, cx| s.go(Tab::Library, cx));
-                draw_window(win, cx);
-            }
-            wall.update(cx, |w, cx| {
-                w.top = 150.;
-                cx.notify();
+            std::thread::sleep(Duration::from_millis(190));
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
             });
-            draw_window(win, cx);
-
-            // Leaving Library (fading out to History).
-            shell.update(cx, |s, cx| {
-                s.go(Tab::History, cx);
-                s.arrival.still = false;
-                s.arrival.started = Instant::now() - Duration::from_millis(30);
-                s.leaving = Some((Shown::Wall, 1.));
-                cx.notify();
-            });
-            check_phase(
-                win,
-                &wall,
-                if filters_open {
-                    "leaving with filters"
-                } else {
-                    "leaving"
-                },
-                cx,
-            );
-
-            // Arriving back on Library (fading in from History).
-            shell.update(cx, |s, cx| {
-                s.go(Tab::Library, cx);
-                let now = Instant::now();
-                s.arrival.still = false;
-                s.arrival.started = now - Duration::from_millis(120);
-                s.arrival.ready = Some(now - Duration::from_millis(50));
-                s.leaving = None;
-                cx.notify();
-            });
-            check_phase(
-                win,
-                &wall,
-                if filters_open {
-                    "arriving with filters"
-                } else {
-                    "arriving"
-                },
-                cx,
-            );
         }
     }
 
     #[gpui::test]
     fn scrolled_artist_page_clips_records_below_banner_during_fades(cx: &mut gpui::TestAppContext) {
         use std::time::Duration;
+
         let lib = LibraryId::from(Id::from_bytes([62; 16]));
         let (state, fake) = setup_hub(lib, cx);
         let artist_id = Id::from_bytes([63; 16]);
@@ -6065,8 +6225,12 @@ pub(crate) mod reopen_tests {
             s.artists.insert(artist_id, "Scrolled Banner Artist".into());
         });
 
-        let (win, shell) = open_window(&state, cx);
-        let _ = cx.update_window(win.into(), |_, window, cx| {
+        let (shell, cx) = mount_hub_window(&state, cx);
+        shell.update(cx, |s, cx| {
+            s.launch = crate::launch::Stage::new(true, true, WallKind::Artists.name());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 s.open_artist(artist_id, "Scrolled Banner Artist".into(), window, cx);
             });
@@ -6077,77 +6241,103 @@ pub(crate) mod reopen_tests {
                 _ => None,
             })
             .unwrap_or_else(|| unreachable!("artist page open"));
-        until(cx, "artist loaded", |cx| {
-            artist.read_with(cx, |a, _| a.ready())
-        });
-        draw_window(win, cx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !artist.read_with(cx, |a, _| a.ready()) {
+            assert!(Instant::now() < deadline, "artist never loaded");
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        cx.update(|window, cx| window.draw(cx).clear(cx));
 
-        // Scroll past the banner collapse so the first shelf of records sits behind the strip.
         let scroll = artist.read_with(cx, |a, _| a.scroll.clone());
-        let _ = cx.update_window(win.into(), |_, window, cx| {
-            let viewport = crate::wall::viewport_of(window).1;
-            scroll.update(cx, |s, cx| s.jump(260., viewport, cx));
-        });
-        draw_window(win, cx);
+        for scale in [1.0f32, 2.0] {
+            cx.simulate_scale_factor_change(scale);
 
-        let check_phase = |label: &str, cx: &mut gpui::TestAppContext| {
-            crate::frost::capture(true);
-            let _ = cx.update_window(win.into(), |_, window, cx| {
+            // Check expanded and fractional mid-collapse banner seams (exact 0 dp).
+            for (name, target) in [("expanded", 0.), ("mid-collapse", 80.3)] {
+                cx.update(|window, cx| {
+                    let viewport = crate::wall::viewport_of(window).1;
+                    scroll.update(cx, |s, cx| {
+                        let cur = s.top();
+                        s.jump(target - cur, viewport, cx);
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                let banner = cx
+                    .debug_bounds("banner")
+                    .unwrap_or_else(|| unreachable!("{name} @{scale}x: banner missing"));
+                let clip_box = cx
+                    .debug_bounds("artist-scrolled")
+                    .unwrap_or_else(|| unreachable!("{name} @{scale}x: artist-scrolled missing"));
+                let gap_dp = (f32::from(clip_box.top()) - f32::from(banner.bottom())) * scale;
+                assert!(
+                    gap_dp.abs() < 1e-3,
+                    "{name} @{scale}x: clip top {:?} vs banner bottom {:?} ({gap_dp:.2} dp)",
+                    clip_box.top(),
+                    banner.bottom(),
+                );
+            }
+
+            // Collapse banner so the first shelf of records straddles its bottom edge.
+            cx.update(|window, cx| {
+                let viewport = crate::wall::viewport_of(window).1;
+                scroll.update(cx, |s, cx| {
+                    let cur = s.top();
+                    s.jump(260. - cur, viewport, cx);
+                });
                 window.refresh();
                 window.draw(cx).clear(cx);
             });
-            let pieces = crate::frost::clips();
-            crate::frost::capture(false);
+            let rest_banner = cx
+                .debug_bounds("banner")
+                .unwrap_or_else(|| unreachable!("artist @{scale}x: rest banner missing"));
+            let rest_bg = cx.update(|window, _| {
+                header_quad(window.rendered_scene(), rest_banner.scale(scale))
+                    .unwrap_or_else(|| unreachable!("artist @{scale}x: rest banner quad missing"))
+                    .1
+                    .background
+            });
 
-            let banner_bottom = px(crate::wall::TITLE_BAR + crate::banner::STRIP);
-            let mut saw_faded_record_behind = false;
-            for &(rect, clip, opacity) in &pieces {
-                if opacity <= 0.05 || opacity >= 0.95 {
-                    continue;
-                }
-                // Record covers are square tiles inset from the edge (banner spans full width).
-                let is_record =
-                    rect.origin.x >= px(20.) && (rect.size.width - rect.size.height).abs() < px(2.);
-                if !is_record {
-                    continue;
-                }
-                if rect.top() < banner_bottom {
-                    saw_faded_record_behind = true;
-                }
-                assert!(
-                    clip.size.height <= px(0.) || clip.top() >= banner_bottom,
-                    "{label}: scrolled artist record painted inside collapsed banner at opacity \
-                     {opacity:.2}: rect={rect:?}, clip={clip:?}, banner_bottom={banner_bottom:?}"
-                );
-            }
-            assert!(
-                saw_faded_record_behind,
-                "{label}: expected faded record cards behind banner {banner_bottom:?}"
-            );
-        };
-
-        // Leaving Artist page.
-        shell.update(cx, |s, cx| {
-            s.go(Tab::History, cx);
-            s.arrival.still = false;
-            s.arrival.started = Instant::now() - Duration::from_millis(30);
-            s.leaving = Some((Shown::Artist(artist.clone()), 1.));
-            cx.notify();
-        });
-        check_phase("artist leaving", cx);
-
-        // Returning Back to scrolled Artist page.
-        let _ = cx.update_window(win.into(), |_, window, cx| {
+            // Leaving Artist page.
             shell.update(cx, |s, cx| {
-                s.back(window, cx);
-                let now = Instant::now();
+                s.go(Tab::History, cx);
                 s.arrival.still = false;
-                s.arrival.started = now - Duration::from_millis(120);
-                s.arrival.ready = Some(now - Duration::from_millis(50));
-                s.leaving = None;
+                s.arrival.started = Instant::now() - Duration::from_millis(30);
+                s.leaving = Some((Shown::Artist(artist.clone()), 1.));
                 cx.notify();
             });
-        });
-        check_phase("artist arriving", cx);
+            assert_faded_scene_clip(
+                "artist leaving",
+                scale,
+                "banner",
+                "artist-scrolled",
+                rest_bg,
+                true,
+                cx,
+            );
+
+            // Returning Back to scrolled Artist page.
+            cx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.back(window, cx);
+                    let now = Instant::now();
+                    s.arrival.still = false;
+                    s.arrival.started = now - Duration::from_millis(120);
+                    s.arrival.ready = Some(now - Duration::from_millis(50));
+                    s.leaving = None;
+                    cx.notify();
+                });
+            });
+            assert_faded_scene_clip(
+                "artist arriving",
+                scale,
+                "banner",
+                "artist-scrolled",
+                rest_bg,
+                true,
+                cx,
+            );
+        }
     }
 }

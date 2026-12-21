@@ -1579,6 +1579,7 @@ impl Render for Artist {
             // Only the part below the header can paint or answer input.
             let mask = (banner::HEIGHT - top).max(banner::STRIP);
             let content = div()
+                .debug_selector(|| "artist-scrolled".into())
                 .absolute()
                 .inset_0()
                 .top(px(mask))

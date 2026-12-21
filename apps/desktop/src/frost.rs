@@ -118,9 +118,6 @@ thread_local! {
     static PIECES: RefCell<Vec<Piece>> = const { RefCell::new(Vec::new()) };
     /// The opacities the pieces now noted are seen through.
     static FADES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-    /// Keeps piece recording active in tests without opening Up next.
-    #[cfg(test)]
-    static CAPTURE: Cell<bool> = const { Cell::new(false) };
     /// Each picture small, premultiplied, by its image.
     static SMALL: RefCell<HashMap<gpui::ImageId, Rc<Small>>> = RefCell::new(HashMap::new());
     /// The last frost painted: what it was made from, and the picture.
@@ -140,28 +137,8 @@ struct Made {
 /// A new frame: forgets what the last one drew. The shell calls it first,
 /// saying whether the card is shown.
 pub(crate) fn begin(wanted: bool) {
-    #[cfg(test)]
-    let wanted = wanted || CAPTURE.get();
     WANTED.set(wanted);
     PIECES.with_borrow_mut(Vec::clear);
-}
-
-#[cfg(test)]
-pub(crate) fn capture(on: bool) {
-    CAPTURE.set(on);
-    if !on {
-        PIECES.with_borrow_mut(Vec::clear);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn clips() -> Vec<(Bounds<Pixels>, Bounds<Pixels>, f32)> {
-    PIECES.with_borrow(|pieces| {
-        pieces
-            .iter()
-            .map(|piece| (piece.rect, piece.clip, piece.opacity))
-            .collect()
-    })
 }
 
 /// Whether anything need be noted.

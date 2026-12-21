@@ -2955,59 +2955,6 @@ pub(crate) fn gutter(width: f32) -> f32 {
     ((width - 2000.) / 2.).round().max(40.)
 }
 
-#[cfg(not(test))]
-fn observe_clip<E>(_: &'static str, element: E) -> E {
-    element
-}
-
-#[cfg(test)]
-fn observe_clip<E: ParentElement>(kind: &'static str, element: E) -> E {
-    element.child(
-        canvas(
-            move |bounds, window, _| {
-                tests::record_clip(
-                    kind,
-                    bounds,
-                    window.content_mask().bounds.intersect(&bounds),
-                );
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full(),
-    )
-}
-
-#[cfg(not(test))]
-fn observe_clip_any(_: &'static str, element: AnyElement) -> AnyElement {
-    element
-}
-
-#[cfg(test)]
-fn observe_clip_any(kind: &'static str, element: AnyElement) -> AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        .child(element)
-        .child(
-            canvas(
-                move |bounds, window, _| {
-                    tests::record_clip(
-                        kind,
-                        bounds,
-                        window.content_mask().bounds.intersect(&bounds),
-                    );
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        )
-        .into_any_element()
-}
-
 impl Render for Wall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_wall(window, cx)
@@ -3026,8 +2973,6 @@ impl Wall {
     }
 
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        #[cfg(test)]
-        tests::clear_clips();
         let started = Instant::now();
         self.frame += 1;
         self.animate_panel(started, window, cx);
@@ -3262,52 +3207,46 @@ impl Wall {
                             .min(group_top + group.height - 48.);
                         let color = theme::mix(theme::faint(), theme::ink(), ink);
                         children.push(
-                            observe_clip(
-                                "letter",
-                                div()
-                                    .id(SharedString::from(format!("letter-{}", group.start)))
-                                    .rounded(px(6.))
-                                    .keyboard_button(
-                                        format!("Jump to {label}"),
-                                        theme::focus_ring(),
-                                    )
-                                    .tab_index(1)
-                                    .tab_stop(self.open && y >= strip)
-                                    .absolute()
-                                    .left(px(gutter))
-                                    .top(px(y))
-                                    .cursor_pointer()
-                                    .active(theme::pressed)
-                                    .on_click(cx.listener(move |wall, _, window, cx| {
-                                        let origin = wall
-                                            .origin
-                                            .get()
-                                            .map_or_else(gpui::Point::default, |b| b.origin);
-                                        let bounds = Bounds::new(
-                                            gpui::point(origin.x + px(gutter), origin.y + px(y)),
-                                            gpui::size(px(40.), px(48.)),
-                                        );
-                                        wall.open_index(
-                                            ritornel_ui::OverlayAnchor::Bounds {
-                                                bounds,
-                                                placement: ritornel_ui::AnchorPlacement::BelowStart,
-                                                gap: 6.,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .font_family(DISPLAY_FONT)
-                                    .child(crate::tracked::tracked(
-                                        label,
-                                        40.,
-                                        48.,
-                                        FontWeight::MEDIUM,
-                                        color,
-                                        -0.02,
-                                    )),
-                            )
-                            .into_any_element(),
+                            div()
+                                .id(SharedString::from(format!("letter-{}", group.start)))
+                                .rounded(px(6.))
+                                .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
+                                .tab_index(1)
+                                .tab_stop(self.open && y >= strip)
+                                .absolute()
+                                .left(px(gutter))
+                                .top(px(y))
+                                .cursor_pointer()
+                                .active(theme::pressed)
+                                .on_click(cx.listener(move |wall, _, window, cx| {
+                                    let origin = wall
+                                        .origin
+                                        .get()
+                                        .map_or_else(gpui::Point::default, |b| b.origin);
+                                    let bounds = Bounds::new(
+                                        gpui::point(origin.x + px(gutter), origin.y + px(y)),
+                                        gpui::size(px(40.), px(48.)),
+                                    );
+                                    wall.open_index(
+                                        ritornel_ui::OverlayAnchor::Bounds {
+                                            bounds,
+                                            placement: ritornel_ui::AnchorPlacement::BelowStart,
+                                            gap: 6.,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .font_family(DISPLAY_FONT)
+                                .child(crate::tracked::tracked(
+                                    label,
+                                    40.,
+                                    48.,
+                                    FontWeight::MEDIUM,
+                                    color,
+                                    -0.02,
+                                ))
+                                .into_any_element(),
                         );
                     }
                     Shape::Headed => {
@@ -3382,16 +3321,13 @@ impl Wall {
                     if self.kind == WallKind::Songs {
                         if visible {
                             match self.entry(index) {
-                                Some(Row::Song(song)) => children.push(observe_clip_any(
-                                    "song",
-                                    self.song_row(
-                                        song,
-                                        index,
-                                        layout.width,
-                                        y,
-                                        marked.as_ref(),
-                                        cx,
-                                    ),
+                                Some(Row::Song(song)) => children.push(self.song_row(
+                                    song,
+                                    index,
+                                    layout.width,
+                                    y,
+                                    marked.as_ref(),
+                                    cx,
                                 )),
                                 _ => children.push(
                                     div()
@@ -3518,8 +3454,12 @@ impl Wall {
             children.push(veil);
         }
         // Only the part below the header can paint or answer input.
-        let mask = (header_height(top.max(self.scroll_start())) + self.panel_height() + 1.).ceil();
+        let mask = ((header_height(top.max(self.scroll_start())) + self.panel_height() + 1.)
+            * scale)
+            .ceil()
+            / scale;
         let scrolled = div()
+            .debug_selector(|| "wall-scrolled".into())
             .absolute()
             .inset_0()
             .top(px(mask))
@@ -8105,27 +8045,12 @@ mod tests {
         );
     }
 
-    type RecordedClip = (&'static str, Bounds<Pixels>, Bounds<Pixels>);
-
-    thread_local! {
-        static CLIPS: std::cell::RefCell<Vec<RecordedClip>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    pub(super) fn clear_clips() {
-        CLIPS.with_borrow_mut(Vec::clear);
-    }
-
-    pub(super) fn record_clip(kind: &'static str, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
-        CLIPS.with_borrow_mut(|clips| clips.push((kind, bounds, clip)));
-    }
-
     #[gpui::test]
-    fn scrolled_songs_and_section_letters_clip_below_pinned_header(cx: &mut gpui::TestAppContext) {
+    fn scrolled_clip_matches_painted_header_across_states_and_scales(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-
-        // 1. Artists with sticky section letters scrolled so group 0's letter climbs behind header.
         until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
         wall.update(cx, |w, _| {
             w.letters = true;
@@ -8133,72 +8058,185 @@ mod tests {
             w.layout = None;
         });
         draw(&wall, &fake, 1, cx);
-        let top_for_letter = wall.read_with(cx, |w, _| {
-            let group = w
-                .layout
-                .as_ref()
-                .and_then(|l| l.groups.first())
-                .unwrap_or_else(|| unreachable!("expected letter group"));
-            // Place group bottom 24 pt below the header so the 48 pt letter extends behind it.
-            HEADER + group.top + group.height - STRIP - 24.
-        });
-        wall.update(cx, |w, _| w.top = top_for_letter);
-        draw(&wall, &fake, 1, cx);
-        let row = cx
-            .debug_bounds("library-header-row")
-            .unwrap_or_else(|| unreachable!("header row drawn"));
-        let header_bottom = row.bottom() + px(wall.read_with(cx, |w, _| w.panel_height()) + 1.);
-        let letters: Vec<_> = CLIPS.with_borrow(|clips| {
-            clips
-                .iter()
-                .filter(|(kind, _, _)| *kind == "letter")
-                .copied()
-                .collect()
-        });
-        assert!(
-            letters
-                .iter()
-                .any(|(_, bounds, _)| bounds.top() < header_bottom),
-            "expected a section letter behind header {header_bottom:?}"
-        );
-        for (_, _, clip) in letters {
-            assert!(
-                clip.size.height <= px(0.) || clip.top() >= header_bottom,
-                "section letter painted inside pinned header: \
-                 clip={clip:?}, header={header_bottom:?}"
-            );
-        }
 
-        // 2. Songs scrolled so a rendered song row sits behind the header + column strip.
-        wall.update(cx, |w, cx| w.collection(WallKind::Songs, cx));
-        until(&wall, &fake, cx, |w| {
-            w.open && w.kind == WallKind::Songs && read(w) > 0
-        });
-        wall.update(cx, |w, _| w.top = 200.);
-        draw(&wall, &fake, 1, cx);
-        let row = cx
-            .debug_bounds("library-header-row")
-            .unwrap_or_else(|| unreachable!("songs header row drawn"));
-        let header_bottom = row.bottom() + px(wall.read_with(cx, |w, _| w.panel_height()) + 1.);
-        let songs: Vec<_> = CLIPS.with_borrow(|clips| {
-            clips
-                .iter()
-                .filter(|(kind, _, _)| *kind == "song")
-                .copied()
-                .collect()
-        });
-        assert!(!songs.is_empty(), "expected painted song rows");
-        assert!(
-            ["song-0", "song-1", "song-2", "song-3", "song-4", "song-5"]
-                .into_iter()
-                .any(|id| cx.debug_bounds(id).is_some_and(|b| b.top() < header_bottom)),
-            "expected a song row positioned behind the pinned header"
-        );
-        for (_, _, clip) in songs {
+        let assert_seam = |label: &str,
+                           scale: f32,
+                           exact: bool,
+                           expect_straddling: bool,
+                           cx: &mut gpui::VisualTestContext| {
+            let header = cx
+                .debug_bounds("library-header")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: library-header missing"));
+            let clip = cx
+                .debug_bounds("wall-scrolled")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: wall-scrolled missing"));
+            let gap_dp = (f32::from(clip.top()) - f32::from(header.bottom())) * scale;
+            let max_gap = if exact { 1e-3 } else { 1. + 1e-3 };
             assert!(
-                clip.size.height <= px(0.) || clip.top() >= header_bottom,
-                "song row painted inside pinned header: clip={clip:?}, header={header_bottom:?}"
+                gap_dp >= -1e-3 && gap_dp <= max_gap,
+                "{label} @{scale}x: clip top {:?} vs header bottom {:?} (diff {gap_dp:.3} dp)",
+                clip.top(),
+                header.bottom(),
             );
+            if !expect_straddling {
+                return;
+            }
+            cx.update(|window, _| {
+                let scene = window.rendered_scene();
+                let header_scaled = header.scale(scale);
+                let header_bottom = header_scaled.bottom();
+                let header_idx = scene
+                    .quads
+                    .iter()
+                    .position(|q| {
+                        (q.bounds.origin.x - header_scaled.origin.x).0.abs() < 1.
+                            && (q.bounds.origin.y - header_scaled.origin.y).0.abs() < 1.
+                            && (q.bounds.size.width - header_scaled.size.width).0.abs() < 1.
+                            && (q.bounds.size.height - header_scaled.size.height).0.abs() < 1.
+                    })
+                    .unwrap_or_else(|| unreachable!("{label} @{scale}x: header quad missing"));
+
+                let mut min_straddling_mask_top: Option<f32> = None;
+                for q in scene.quads.iter().take(header_idx) {
+                    if q.bounds.size.width.0 >= header_scaled.size.width.0 - 1. {
+                        continue;
+                    }
+                    let visible = q.bounds.intersect(&q.content_mask.bounds);
+                    assert!(
+                        visible.is_empty() || visible.top().0 >= header_bottom.0 - 1e-3,
+                        "{label} @{scale}x: scrolled quad painted inside header: \
+                         bounds={:?}, mask={:?}, header_bottom={header_bottom:?}",
+                        q.bounds,
+                        q.content_mask.bounds,
+                    );
+                    if !visible.is_empty()
+                        && q.bounds.top() < header_bottom
+                        && q.bounds.bottom().0 > header_bottom.0 + 2. * scale
+                    {
+                        let top = q.content_mask.bounds.top().0;
+                        min_straddling_mask_top =
+                            Some(min_straddling_mask_top.map_or(top, |m| m.min(top)));
+                    }
+                }
+                assert!(
+                    min_straddling_mask_top.is_some(),
+                    "{label} @{scale}x: expected scrolled content straddling header bottom \
+                     {header_bottom:?}"
+                );
+                let mask_top = min_straddling_mask_top.unwrap_or_default();
+                let over_dp = mask_top - header_bottom.0;
+                assert!(
+                    over_dp >= -1e-3 && over_dp <= max_gap,
+                    "{label} @{scale}x: straddling quad clip mismatch ({over_dp:.2} dp): \
+                     mask_top={mask_top}, header_bottom={header_bottom:?}",
+                );
+            });
+        };
+
+        for scale in [1.0f32, 2.0] {
+            cx.simulate_scale_factor_change(scale);
+
+            // Artists: at rest, fractional mid-collapse heights, and collapsed.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(true);
+                w.collection(WallKind::Artists, cx);
+                w.panel.lists = ritornel_contract::ListSupport::all();
+            });
+            until(&wall, &fake, cx, |w| {
+                w.open && w.kind == WallKind::Artists && read(w) > 0
+            });
+            for top in [0., 0.3, 5.25, 12.3, 12.7, 19.6, 23.9, 90.] {
+                wall.update(cx, |w, _| w.top = top);
+                draw(&wall, &fake, 1, cx);
+                let exact = top == 0. || top >= 24.;
+                assert_seam(&format!("artists top={top}"), scale, exact, top >= 90., cx);
+            }
+
+            // Filter drawer settled open (reduce motion snaps to QUICK = 204).
+            wall.update(cx, |w, cx| {
+                if !w.filters_open {
+                    w.toggle_filters(cx);
+                }
+            });
+            draw(&wall, &fake, 1, cx);
+            let open_h = wall.read_with(cx, |w, _| w.panel_height());
+            assert!(
+                (open_h - 204.).abs() < 1e-3,
+                "@{scale}x: expected settled open panel height 204, got {open_h}"
+            );
+            assert_seam("artists filters open", scale, true, true, cx);
+
+            // Filter drawer mid-slide with both terms chip row and drawer body sliding.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(false);
+                if w.filters_open {
+                    w.toggle_filters(cx);
+                }
+                w.rules = w.rules.toggle(filters::Rule::Heard(true), 0);
+                w.top = 90.;
+            });
+            draw(&wall, &fake, 1, cx);
+            std::thread::sleep(Duration::from_millis(40));
+            draw(&wall, &fake, 1, cx);
+            let mid_h = wall.read_with(cx, |w, _| w.panel_height());
+            assert!(
+                mid_h > 0. && mid_h < 204. + 38. && mid_h.fract().abs() > 1e-3,
+                "@{scale}x: expected fractional mid-slide panel height, got {mid_h}"
+            );
+            assert_seam("artists filters mid-slide", scale, false, true, cx);
+
+            // Close filters before testing Songs with its column header strip.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(true);
+                w.rules = filters::Rules::default();
+                if w.filters_open {
+                    w.toggle_filters(cx);
+                }
+                w.collection(WallKind::Songs, cx);
+            });
+            until(&wall, &fake, cx, |w| {
+                w.open && w.kind == WallKind::Songs && read(w) > 0
+            });
+            for top in [0., 12.3, 200.] {
+                wall.update(cx, |w, _| w.top = top);
+                draw(&wall, &fake, 1, cx);
+                let exact = top == 0. || top >= 24.;
+                assert_seam(&format!("songs top={top}"), scale, exact, false, cx);
+            }
+            let header = cx
+                .debug_bounds("library-header")
+                .unwrap_or_else(|| unreachable!("songs library-header missing"));
+            let straddling = [
+                "song-0", "song-1", "song-2", "song-3", "song-4", "song-5", "song-6", "song-7",
+            ]
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, id)| {
+                cx.debug_bounds(id)
+                    .filter(|b| b.top() < header.bottom() && b.bottom() > header.bottom() + px(2.))
+                    .map(|_| i)
+            });
+            assert!(
+                straddling.is_some(),
+                "@{scale}x: expected a song row straddling behind the pinned header"
+            );
+            let straddling = straddling.unwrap_or_default();
+            // Select the straddling song row so it paints a quad across the seam.
+            wall.update(cx, |w, _| {
+                if let Some(Row::Song(song)) = w.entry(straddling) {
+                    let track = song.track_id;
+                    w.selected = Some(Selected {
+                        id: track.into(),
+                        subject: Subject::Song(track),
+                        index: straddling,
+                        epoch: w.epoch,
+                        revision: w.revision,
+                    });
+                }
+            });
+            draw(&wall, &fake, 1, cx);
+            assert_seam("songs straddling row", scale, true, true, cx);
+            wall.update(cx, |w, _| w.selected = None);
         }
     }
 }
