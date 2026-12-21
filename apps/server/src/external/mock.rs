@@ -49,9 +49,11 @@ pub(crate) struct Firmware {
     pub(crate) faults: std::collections::HashSet<String>,
     pub(crate) startup_pause: StartupPauseMode,
     pub(crate) bad_info: bool,
+    pub(crate) bad_info_remaining: usize,
+    pub(crate) ignore_info: bool,
     pub(crate) generic: bool,
     pub(crate) play_gate: Option<Arc<PlayGate>>,
-    pub(crate) stop_gate: Option<Arc<PlayGate>>,
+    pub(crate) info_gate: Option<Arc<PlayGate>>,
 }
 #[derive(Default)]
 pub(crate) struct PlayGate {
@@ -146,9 +148,9 @@ async fn soap(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    let (play_gate, stop_gate) = {
+    let (play_gate, info_gate) = {
         let f = f.lock().unwrap();
-        (f.play_gate.clone(), f.stop_gate.clone())
+        (f.play_gate.clone(), f.info_gate.clone())
     };
     let soap_action = headers["soapaction"].to_str().unwrap();
     if let Some(gate) = &play_gate
@@ -157,8 +159,8 @@ async fn soap(
         gate.entered.notify_one();
         gate.release.notified().await;
     }
-    if let Some(gate) = &stop_gate
-        && soap_action.ends_with("#Stop\"")
+    if let Some(gate) = &info_gate
+        && soap_action.ends_with("#GetInfoEx\"")
     {
         gate.entered.notify_one();
         gate.release.notified().await;
@@ -205,6 +207,20 @@ async fn soap(
             return std::future::pending().await;
         }
     }
+    if name == "GetInfoEx" {
+        let ignore = {
+            let mut f = f.lock().unwrap();
+            if f.ignore_info {
+                f.calls.push((name.into(), args.clone()));
+                true
+            } else {
+                false
+            }
+        };
+        if ignore {
+            return std::future::pending().await;
+        }
+    }
     let mut f = f.lock().unwrap();
     f.calls.push((name.into(), args.clone()));
     if f.faults.contains(name) {
@@ -220,7 +236,10 @@ async fn soap(
         }
         f.set("CurrentTransportState", "PAUSED_PLAYBACK");
     }
-    if name == "GetInfoEx" && f.bad_info {
+    if name == "GetInfoEx" && (f.bad_info || f.bad_info_remaining > 0) {
+        if f.bad_info_remaining > 0 {
+            f.bad_info_remaining -= 1;
+        }
         return (StatusCode::OK, "invalid XML".into());
     }
     let mut fields = String::new();

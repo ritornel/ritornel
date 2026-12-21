@@ -349,6 +349,13 @@ impl Info {
             slave_list: take("SlaveList"),
         }
     }
+    /// Positive check for gating server-initiated `Stop`/`Pause`: only empty
+    /// (standard UPnP without `GetInfoEx`) or `THIRD-DLNA` (`Linkplay2020/wiim`,
+    /// `src/wiim/consts.py`). Unrecognised values fail closed for sending.
+    pub(crate) fn is_dlna_medium(&self) -> bool {
+        let medium = self.medium.trim();
+        medium.is_empty() || medium.eq_ignore_ascii_case("THIRD-DLNA")
+    }
     pub(crate) fn external_source(&self) -> Option<String> {
         if let Some(name) = input_name(&self.medium).or_else(|| input_name(&self.track_source)) {
             return Some(name.to_owned());
@@ -382,18 +389,26 @@ fn input_name(value: &str) -> Option<&'static str> {
         .replace([' ', '_', '-'], "")
         .as_str()
     {
+        // Known inputs plus LinkPlay PlayMedium values attested in
+        // Linkplay2020/wiim (`src/wiim/consts.py`).
         "airplay" | "airplay2" => Some("AirPlay"),
         "bluetooth" | "bt" => Some("Bluetooth"),
-        "linein" | "aux" | "lineinput" => Some("Line In"),
+        "linein" | "aux" | "auxin" | "lineinput" => Some("Line In"),
+        "phono" => Some("Phono"),
+        "rca" => Some("RCA"),
         "optical" | "spdif" => Some("Optical"),
         "coax" | "coaxial" => Some("Coax"),
         "hdmi" | "hdmiarc" => Some("HDMI"),
         "spotify" => Some("Spotify"),
-        "radio" | "internetradio" => Some("Radio"),
+        "radio" | "internetradio" | "radionetwork" => Some("Radio"),
         "tunein" => Some("TuneIn"),
         "tidal" | "tidalconnect" => Some("Tidal"),
         "qobuz" | "qobuzconnect" => Some("Qobuz"),
         "amazon" | "amazonmusic" => Some("Amazon Music"),
+        "songlistnetwork" => Some("Network"),
+        "songlistlocal" | "songlistlocaltf" => Some("Local"),
+        "qplay" => Some("QPlay"),
+        "samba" => Some("Samba"),
         _ => None,
     }
 }

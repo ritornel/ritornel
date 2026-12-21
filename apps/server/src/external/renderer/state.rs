@@ -3,9 +3,6 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-const CLOCK_SLACK_MS: u64 = 1500;
-pub(super) const MAX_PAUSE_RETRIES: u8 = 3;
-
 /// Unmet startup pause waiting for the renderer to enter `PLAYING` before retrying `Pause`.
 #[derive(Clone, Copy)]
 pub(super) struct PendingPause {
@@ -20,166 +17,43 @@ pub(super) enum ObserveAction {
     RetryPause,
 }
 
-/// Progress of an idle-close check before releasing a loaded UPnP session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CloseState {
-    #[default]
-    Idle,
-    Checking,
-    Ready,
+/// Current and advertised gapless-next stream URIs for ownership checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OurUris {
+    pub(super) current: String,
+    pub(super) next: Option<String>,
 }
 
-/// Classification of a fresh UPnP sample shared by [`State::observe`] and
-/// guarded `Stop`/`Pause` commands so both follow one ownership decision.
-pub(super) enum SampleVerdict {
-    /// Renderer holds our media and `observe` processes it normally.
-    Ours,
-    /// Unconfirmed startup tolerating a non-ready sample. Guarded commands
-    /// still go out only while `our_uri` is true.
-    Starting { our_uri: bool },
-    /// Unconfirmed startup past its deadline (`Unreachable` or `Lost`).
-    StartupFailed(RenderError),
-    /// Natural end-of-track (`STOPPED` within 2 s of duration while playing).
-    Drained(u64),
-    /// Renderer is no longer ours (`TakenOver`).
-    TakenOver(RenderError),
-}
-
-impl SampleVerdict {
-    pub(super) fn allows_command(&self) -> bool {
-        matches!(self, Self::Ours | Self::Starting { our_uri: true })
-    }
-}
-
-/// Session ownership state classified against a fresh UPnP sample.
-#[derive(Clone)]
-pub(super) struct Ownership {
-    current_uri: String,
-    next_uri: Option<String>,
-    endpoint: SocketAddr,
-    relocated_from: Option<String>,
-    stage: LoadedStage,
-    fetching: bool,
-    position_ms: u64,
-    duration_ms: Option<u64>,
-}
-
-impl Ownership {
+impl OurUris {
     fn owned(&self, info: &upnp::Info) -> bool {
-        info.uri == self.current_uri
+        info.uri == self.current
     }
-
     fn joining(&self, info: &upnp::Info) -> bool {
-        self.next_uri.as_deref() == Some(info.uri.as_str())
+        self.next.as_deref() == Some(info.uri.as_str())
     }
+    /// Deny-list + URI check used by `observe()` so an unrecognised `PlayMedium`
+    /// never ends a playing session while the URI is still ours.
+    pub(super) fn is_foreign(&self, info: &upnp::Info) -> bool {
+        info.external_source().is_some() || (!self.owned(info) && !self.joining(info))
+    }
+    /// Positive gate for server-initiated `Stop`/`Pause`: requires exact URI,
+    /// `THIRD-DLNA` or empty `PlayMedium`, no known external source, and
+    /// `PLAYING` or `TRANSITIONING`.
+    pub(super) fn allows_guarded_send(&self, info: &upnp::Info) -> bool {
+        info.is_dlna_medium()
+            && !self.is_foreign(info)
+            && matches!(info.state.as_str(), "PLAYING" | "TRANSITIONING")
+    }
+}
 
-    fn is_foreign(&self, info: &upnp::Info) -> bool {
-        info.external_source().is_some() || (!self.joining(info) && !self.owned(info))
-    }
-
-    fn startup_error(&self, timing: Timing, now: Instant) -> Option<RenderError> {
-        let at = self.stage.startup_deadline()?;
-        let limit = if self.fetching {
-            timing.buffering
-        } else {
-            timing.startup
-        };
-        if now.saturating_duration_since(at) < limit {
-            return None;
-        }
-        Some(if self.fetching {
-            RenderError::output(
-                OutputProblemReason::Lost,
-                None,
-                "the renderer fetched audio but did not start playback",
-            )
-        } else {
-            unreachable(format!(
-                "the renderer did not fetch audio from http://{}; \
-                 check the hub listener, firewall and LAN route",
-                self.endpoint
-            ))
-        })
-    }
-
-    /// While startup has no running deadline (paused or URI-only reload) and
-    /// our URI has not been confirmed yet, tolerate stale STOPPED/NO_MEDIA_PRESENT/
-    /// TRANSITIONING samples and stale URIs from prior stream grants while still
-    /// recognizing another source actively playing or paused.
-    fn confirmed_startup_takeover(&self, info: &upnp::Info) -> bool {
-        if !matches!(info.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK") {
-            return false;
-        }
-        let stale_own_uri = !self.owned(info)
-            && (info
-                .uri
-                .starts_with(&format!("http://{}/v1/stream/", self.endpoint))
-                || self.relocated_from.as_deref() == Some(info.uri.as_str()));
-        info.external_source().is_some()
-            || (self.is_foreign(info) && !info.uri.is_empty() && !stale_own_uri)
-    }
-
-    fn eof_end(&self, info: &upnp::Info) -> Option<u64> {
-        if info.state != "STOPPED" || !self.stage.is_playing() || !self.owned(info) {
-            return None;
-        }
-        let duration = info.duration_ms.filter(|d| *d > 0).or(self.duration_ms)?;
-        [info.position_ms, Some(self.position_ms)]
-            .into_iter()
-            .flatten()
-            .any(|p| duration.abs_diff(p) <= 2000)
-            .then_some(duration)
-    }
-
-    pub(super) fn classify(
-        &self,
-        info: &upnp::Info,
-        timing: Timing,
-        now: Instant,
-    ) -> SampleVerdict {
-        let playing = info.state == "PLAYING";
-        let paused = info.state == "PAUSED_PLAYBACK";
-        let owned = self.owned(info);
-        if let LoadedStage::Starting {
-            activated,
-            deadline,
-            restart_at,
-            confirmed,
-            ..
-        } = self.stage
-            // `confirmed` counts only while no startup deadline is running.
-            && !(confirmed && deadline.is_none())
-        {
-            let ready = activated && owned && (playing || (restart_at.is_none() && paused));
-            if !ready && !(deadline.is_none() && self.confirmed_startup_takeover(info)) {
-                return match self.startup_error(timing, now) {
-                    Some(error) => SampleVerdict::StartupFailed(error),
-                    None => SampleVerdict::Starting {
-                        our_uri: !self.is_foreign(info),
-                    },
-                };
-            }
-        }
-        if self.is_foreign(info) {
-            return SampleVerdict::TakenOver(RenderError::output(
-                OutputProblemReason::TakenOver,
-                info.external_source()
-                    .or_else(|| upnp::source_label(&info.track_source).map(str::to_owned)),
-                "playback changed at the renderer",
-            ));
-        }
-        if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
-            return match self.eof_end(info) {
-                Some(end) => SampleVerdict::Drained(end),
-                None => SampleVerdict::TakenOver(RenderError::output(
-                    OutputProblemReason::TakenOver,
-                    None,
-                    "playback stopped at the renderer",
-                )),
-            };
-        }
-        SampleVerdict::Ours
-    }
+/// Classification of a fresh UPnP sample against a loaded session.
+#[derive(Debug)]
+pub(super) enum SampleVerdict {
+    Ours,
+    Settling,
+    StartupFailed(RenderError),
+    Drained(u64),
+    TakenOver(RenderError),
 }
 
 pub(super) struct Track {
@@ -216,12 +90,12 @@ impl Track {
         file.audio_hits = Default::default();
         Ok(())
     }
-    pub(super) fn set_uri(&self, next: bool) -> DirectAction {
+    pub(super) fn set_uri(&self, next: bool) -> Action {
         let cover = self
             .meta
             .art_id
             .map(|_| self.lease.url(self.endpoint, "cover.jpg"));
-        DirectAction::Uri {
+        Action::Uri {
             next,
             uri: self.uri.clone(),
             metadata: upnp::didl(&self.meta, &self.uri, cover.as_deref()),
@@ -309,7 +183,7 @@ pub(super) enum PlaybackClock {
     Priming,
     /// Normal playback or pause; playhead advances freely.
     Steady,
-    /// Explicit `DirectAction::Seek` queued and awaiting its SOAP reply.
+    /// Explicit `Action::Seek` queued and awaiting its SOAP reply.
     SeekPending { serial: u64, from_rel: Option<u64> },
     /// Seek succeeded; ignoring stale positions until `until` or arrival.
     Settling {
@@ -329,8 +203,6 @@ pub(super) enum LoadedStage {
         deadline: Option<Instant>,
         /// Target position when relocating after a device IP change.
         restart_at: Option<u64>,
-        /// Bounded retry state when a startup `Pause` was refused or unanswered.
-        pause_retry: Option<PendingPause>,
         /// Whether the renderer already confirmed holding this track's URI in
         /// `PAUSED_PLAYBACK`, so a later `STOPPED` or foreign sample is no
         /// longer a stale startup artefact.
@@ -360,15 +232,6 @@ impl LoadedStage {
             Self::Active { .. } => None,
         }
     }
-    pub(super) fn has_pending_pause(self) -> bool {
-        matches!(
-            self,
-            Self::Starting {
-                pause_retry: Some(_),
-                ..
-            }
-        )
-    }
 }
 
 /// Active UPnP track session owning its stream grant(s) and transport tracking.
@@ -378,12 +241,12 @@ pub(super) struct LoadedSession {
     pub(super) previous: Option<(u64, Arc<StreamFile>, TrackMeta)>,
     pub(super) stage: LoadedStage,
     pub(super) transport: Setting<bool>,
+    /// Bounded retry when `Pause` is refused/unanswered during startup or post-seek settle.
+    pub(super) pause_retry: Option<PendingPause>,
     pub(super) last_rel: Option<u64>,
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
     pub(super) relocated_from: Option<String>,
-    /// State of an in-flight or completed idle-close verification.
-    pub(super) close: CloseState,
 }
 
 impl LoadedSession {
@@ -396,32 +259,150 @@ impl LoadedSession {
                 activated: false,
                 deadline: None,
                 restart_at: None,
-                pause_retry: None,
                 confirmed: false,
             },
             transport: Setting::default(),
+            pause_retry: None,
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
-            close: CloseState::Idle,
         }
     }
 
-    pub(super) fn ownership(&self) -> Ownership {
-        Ownership {
-            current_uri: self.current.uri.clone(),
-            next_uri: self
+    pub(super) fn our_uris(&self) -> OurUris {
+        OurUris {
+            current: self.current.uri.clone(),
+            next: self
                 .next
                 .as_ref()
                 .filter(|n| n.advertised)
                 .map(|n| n.track.uri.clone()),
-            endpoint: self.current.endpoint,
-            relocated_from: self.relocated_from.clone(),
-            stage: self.stage,
-            fetching: self.current.file.audio_hits.load(Ordering::Relaxed) > 0,
-            position_ms: self.current.position,
-            duration_ms: self.current.meta.duration_ms,
         }
+    }
+
+    pub(super) fn startup_error(&self, timing: Timing, now: Instant) -> Option<RenderError> {
+        let at = self.stage.startup_deadline()?;
+        let fetching = self.current.file.audio_hits.load(Ordering::Relaxed) > 0;
+        let limit = if fetching {
+            timing.buffering
+        } else {
+            timing.startup
+        };
+        if now.saturating_duration_since(at) < limit {
+            return None;
+        }
+        Some(if fetching {
+            RenderError::output(
+                OutputProblemReason::Lost,
+                None,
+                "the renderer fetched audio but did not start playback",
+            )
+        } else {
+            unreachable(format!(
+                "the renderer did not fetch audio from http://{}; \
+                 check the hub listener, firewall and LAN route",
+                self.current.endpoint
+            ))
+        })
+    }
+
+    fn confirmed_startup_takeover(&self, uris: &OurUris, info: &upnp::Info) -> bool {
+        if !matches!(info.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK") {
+            return false;
+        }
+        let stale_own_uri = !uris.owned(info)
+            && (info
+                .uri
+                .starts_with(&format!("http://{}/v1/stream/", self.current.endpoint))
+                || self.relocated_from.as_deref() == Some(info.uri.as_str()));
+        info.external_source().is_some()
+            || (uris.is_foreign(info) && !info.uri.is_empty() && !stale_own_uri)
+    }
+
+    fn eof_end(&self, uris: &OurUris, info: &upnp::Info) -> Option<u64> {
+        if info.state != "STOPPED" || !self.stage.is_playing() || !uris.owned(info) {
+            return None;
+        }
+        let duration = info
+            .duration_ms
+            .filter(|d| *d > 0)
+            .or(self.current.meta.duration_ms)?;
+        [info.position_ms, Some(self.current.position)]
+            .into_iter()
+            .flatten()
+            .any(|p| duration.abs_diff(p) <= EOF_MARGIN_MS)
+            .then_some(duration)
+    }
+
+    pub(super) fn classify(
+        &self,
+        info: &upnp::Info,
+        timing: Timing,
+        now: Instant,
+    ) -> SampleVerdict {
+        let uris = self.our_uris();
+        let playing = info.state == "PLAYING";
+        let paused = info.state == "PAUSED_PLAYBACK";
+
+        if let LoadedStage::Starting {
+            activated,
+            deadline,
+            restart_at,
+            confirmed,
+        } = self.stage
+            // `confirmed` counts only while no startup deadline is running.
+            && !(confirmed && deadline.is_none())
+        {
+            let ready = activated
+                && info.external_source().is_none()
+                && uris.owned(info)
+                && (playing || (restart_at.is_none() && paused));
+            if !ready && !(deadline.is_none() && self.confirmed_startup_takeover(&uris, info)) {
+                return match self.startup_error(timing, now) {
+                    Some(error) => SampleVerdict::StartupFailed(error),
+                    None => SampleVerdict::Settling,
+                };
+            }
+        }
+
+        if let LoadedStage::Active { clock, .. } = self.stage {
+            let settling = matches!(clock, PlaybackClock::SeekPending { .. })
+                || matches!(clock, PlaybackClock::Settling { until, .. } if now < until)
+                || self.transport.settle_until(false).is_some_and(|u| now < u);
+            if settling && info.external_source().is_none() {
+                let empty_uri = ALLOW_EMPTY_URI_DURING_SETTLE && info.uri.is_empty();
+                let transient_state = (uris.owned(info) || uris.joining(info))
+                    && matches!(
+                        info.state.as_str(),
+                        "STOPPED" | "NO_MEDIA_PRESENT" | "TRANSITIONING"
+                    );
+                if empty_uri || transient_state {
+                    return SampleVerdict::Settling;
+                }
+            }
+        }
+
+        if uris.is_foreign(info) {
+            return SampleVerdict::TakenOver(RenderError::output(
+                OutputProblemReason::TakenOver,
+                info.external_source()
+                    .or_else(|| upnp::source_label(&info.track_source).map(str::to_owned)),
+                "playback changed at the renderer",
+            ));
+        }
+
+        if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+            return match self.eof_end(&uris, info) {
+                Some(end) => SampleVerdict::Drained(end),
+                None => SampleVerdict::TakenOver(RenderError::output(
+                    OutputProblemReason::TakenOver,
+                    None,
+                    "playback stopped at the renderer",
+                )),
+            };
+        }
+
+        SampleVerdict::Ours
     }
 }
 
@@ -449,6 +430,11 @@ impl<T: Copy + Eq> Setting<T> {
     pub(super) fn command(&mut self, value: T, until: Instant) {
         self.value = Some(value);
         self.until = Some(until);
+    }
+    fn settle_until(&self, expected: T) -> Option<Instant> {
+        (self.value == Some(expected))
+            .then_some(self.until)
+            .flatten()
     }
     fn observe(&mut self, value: Option<T>, now: Instant) -> bool {
         let Some(value) = value else { return false };
@@ -545,14 +531,6 @@ impl State {
         self.events.push(event);
         self.wake.notify_one();
     }
-    pub(super) fn finish_close_check(&mut self, next: CloseState) {
-        if let Some(session) = self.loaded_mut()
-            && session.close == CloseState::Checking
-        {
-            session.close = next;
-            self.wake.notify_one();
-        }
-    }
     pub(super) fn finish_seek(&mut self, serial: Option<u64>, ok: bool, now: Instant) {
         let settle = self.timing.seek_settle;
         let Some(session) = self.loaded_mut() else {
@@ -586,11 +564,8 @@ impl State {
     }
     pub(super) fn pause_retry_accepted(&mut self, now: Instant) {
         let settle = self.timing.control_settle;
-        let Some(session) = self.loaded_mut() else {
-            return;
-        };
-        if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
-            *pause_retry = None;
+        if let Some(session) = self.loaded_mut() {
+            session.pause_retry = None;
             session.transport.command(false, now + settle);
         }
     }
@@ -637,7 +612,7 @@ impl State {
     pub(super) fn startup_failed(&mut self, now: Instant) -> bool {
         let Some(error) = self
             .loaded()
-            .and_then(|s| s.ownership().startup_error(self.timing, now))
+            .and_then(|s| s.startup_error(self.timing, now))
         else {
             return false;
         };
@@ -651,7 +626,7 @@ impl State {
         tokens: &StreamTokens,
         endpoint: SocketAddr,
         ip: std::net::IpAddr,
-    ) -> Result<Vec<DirectAction>, RenderError> {
+    ) -> Result<Vec<Action>, RenderError> {
         let Some(s) = self.loaded_mut() else {
             return Ok(Vec::new());
         };
@@ -668,18 +643,17 @@ impl State {
             activated: false,
             deadline: None,
             restart_at: Some(s.current.position),
-            pause_retry: None,
             confirmed: false,
         };
-        s.close = CloseState::Idle;
+        s.pause_retry = None;
         s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
         if play {
-            actions.push(DirectAction::Play);
+            actions.push(Action::Play);
         }
         Ok(actions)
     }
-    pub(super) fn take_deferred_next(&mut self) -> Option<DirectAction> {
+    pub(super) fn take_deferred_next(&mut self) -> Option<Action> {
         let next = self
             .loaded_mut()
             .filter(|s| s.stage.is_playing())?
@@ -693,13 +667,13 @@ impl State {
         let active = self.loaded().is_some_and(|s| {
             s.stage.is_playing()
                 || s.stage.startup_deadline().is_some()
-                || s.stage.has_pending_pause()
+                || s.pause_retry.is_some()
                 || s.transport.value == Some(true)
         });
         if active {
             self.timing.poll
         } else {
-            self.timing.poll.saturating_mul(5)
+            self.timing.poll.saturating_mul(PAUSED_POLL_MULTIPLIER)
         }
     }
     pub(super) fn forget_volume(&mut self) {
@@ -723,17 +697,17 @@ impl State {
         let playing = info.state == "PLAYING";
         let paused = info.state == "PAUSED_PLAYBACK";
         if let Some(s) = self.loaded_mut()
-            && let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
-            && let Some(retry) = *pause_retry
+            && let Some(retry) = s.pause_retry
             && (now >= retry.until || (s.current.uri == info.uri && paused))
         {
-            *pause_retry = None;
+            s.pause_retry = None;
         }
-        let owner = self.loaded()?.ownership();
-        let owned = owner.owned(info);
-        let joining = owner.joining(info);
-        match owner.classify(info, self.timing, now) {
-            SampleVerdict::Starting { .. } => return None,
+        let session = self.loaded()?;
+        let uris = session.our_uris();
+        let owned = uris.owned(info);
+        let joining = uris.joining(info);
+        match session.classify(info, self.timing, now) {
+            SampleVerdict::Settling => return None,
             SampleVerdict::StartupFailed(error) | SampleVerdict::TakenOver(error) => {
                 self.fail(error);
                 return None;
@@ -761,15 +735,12 @@ impl State {
         let TrackPhase::Loaded(s) = &mut self.phase else {
             return None;
         };
-        if let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
-            && playing
-            && let Some(retry) = pause_retry
-        {
+        if playing && let Some(retry) = &mut s.pause_retry {
             if retry.remaining > 0 {
                 retry.remaining -= 1;
                 return Some(ObserveAction::RetryPause);
             }
-            *pause_retry = None;
+            s.pause_retry = None;
         }
         let mut emit = |event: Event| {
             self.events.push(event);

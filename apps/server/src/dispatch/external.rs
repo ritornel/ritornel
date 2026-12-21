@@ -1517,6 +1517,7 @@ mod tests {
             // sleep: wait for the UPnP device task to deliver `Action::Play`.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        hub.mock.set("CurrentTransportState", "PLAYING");
         lock(&hub.mock.firmware).calls.clear();
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1574,6 +1575,7 @@ mod tests {
             // sleep: wait for the UPnP device task to deliver `Action::Play`.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        hub.mock.set("CurrentTransportState", "PLAYING");
         lock(&hub.mock.firmware).calls.clear();
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1636,6 +1638,7 @@ mod tests {
             // sleep: wait for the UPnP device task to deliver `Action::Play`.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        hub.mock.set("CurrentTransportState", "PLAYING");
         lock(&hub.mock.firmware).calls.clear();
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1724,6 +1727,7 @@ mod tests {
         if let Some(actor) = ext_slot.stop_actor() {
             actor.await.unwrap();
         }
+        hub.mock.set("CurrentTransportState", "PLAYING");
         lock(&hub.mock.firmware).calls.clear();
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

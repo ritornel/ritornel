@@ -27,9 +27,38 @@ use tokio::{
 mod actor;
 mod state;
 use state::{
-    CloseState, LoadedSession, LoadedStage, ObserveAction, Ownership, PendingPause, PlaybackClock,
-    QueuedNext, SampleVerdict, State, Track, TrackPhase,
+    LoadedSession, LoadedStage, ObserveAction, OurUris, PendingPause, PlaybackClock, QueuedNext,
+    State, Track, TrackPhase,
 };
+
+// External-renderer timing and settle constants (conservative defaults; tunable
+// from real-speaker observation logs):
+/// Active playback/startup/pending-pause poll cadence; drives remote event & EOF latency.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Scales `Timing::poll` while paused or idle (5 s default); bounds paused traffic & takeover lag.
+pub(super) const PAUSED_POLL_MULTIPLIER: u32 = 5;
+/// Startup wait before first audio fetch (HA / MA LinkPlay 5 s); triggers `Unreachable`.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Startup wait after first fetch & pause-retry lifetime (Jellyfin 30 s); triggers `Lost`.
+const BUFFERING_TIMEOUT: Duration = Duration::from_secs(30);
+/// Post-seek settle window (MA WiiM 0.1–0.5 s / pywiim 0.5 s + margin); ignores stale pos/STOPPED.
+const SEEK_SETTLE: Duration = Duration::from_secs(3);
+/// Treat empty `TrackURI` during seek/load/pause settle as unknown (live log to confirm).
+pub(super) const ALLOW_EMPTY_URI_DURING_SETTLE: bool = true;
+/// Post-command echo suppression & post-pause settle window (MA DLNA 1–5 s refresh window).
+const CONTROL_SETTLE: Duration = Duration::from_secs(4);
+/// Post-gapless-join window ignoring trailing `RelTime` from the prior track.
+const CARRY_SETTLE: Duration = Duration::from_millis(2500);
+/// Consecutive poll failures tolerated before faulting active/paused playback.
+const POLL_GRACE: Duration = Duration::from_secs(18);
+/// Single retry delay for a failed pre-command ownership probe before failing closed.
+const GUARD_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Margin from track duration within which `STOPPED` drains instead of faulting `TakenOver`.
+pub(super) const EOF_MARGIN_MS: u64 = 2_000;
+/// Whole-second `RelTime` rounding slack for playhead credit and remote seeks.
+pub(super) const CLOCK_SLACK_MS: u64 = 1_500;
+/// Maximum `Pause` retries during startup if refused, unanswered, or deferred while connecting.
+pub(super) const MAX_PAUSE_RETRIES: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
@@ -40,22 +69,24 @@ pub(crate) struct Timing {
     pub poll_grace: Duration,
     pub control_settle: Duration,
     pub carry_settle: Duration,
+    pub guard_retry: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            poll: Duration::from_secs(1),
-            buffering: Duration::from_secs(30),
-            poll_grace: Duration::from_secs(18),
-            control_settle: Duration::from_secs(4),
-            carry_settle: Duration::from_millis(2500),
-            startup: Duration::from_secs(5),
-            seek_settle: Duration::from_secs(3),
+            poll: POLL_INTERVAL,
+            buffering: BUFFERING_TIMEOUT,
+            poll_grace: POLL_GRACE,
+            control_settle: CONTROL_SETTLE,
+            carry_settle: CARRY_SETTLE,
+            startup: STARTUP_TIMEOUT,
+            seek_settle: SEEK_SETTLE,
+            guard_retry: GUARD_RETRY_DELAY,
         }
     }
 }
 
-enum DirectAction {
+enum Action {
     Uri {
         next: bool,
         uri: String,
@@ -73,12 +104,9 @@ enum DirectAction {
 }
 
 enum Guarded {
-    /// `unload` / `Drop`: verify against the unloaded snapshot before sending `Stop`.
-    Stop(Ownership),
-    /// Idle close (`close`): verify against the live session before sending `Stop`.
-    Close,
-    /// Handoff `Take` (`pause_for_handoff`): verify against the live session
-    /// before sending `Pause`.
+    /// `unload` / `Drop`: verify the speaker is still playing our URI before `Stop`.
+    Stop(OurUris),
+    /// Handoff `Take` (`pause_for_handoff`): verify against the live session before `Pause`.
     Pause,
 }
 
@@ -87,7 +115,7 @@ enum Command {
     Direct {
         epoch: u64,
         serial: u64,
-        action: DirectAction,
+        action: Action,
     },
     Guarded {
         epoch: u64,
@@ -230,7 +258,7 @@ impl UpnpBackend {
             .cloned()
             .ok_or_else(|| unreachable("the external player is offline"))
     }
-    fn send(&self, s: &mut State, action: DirectAction) {
+    fn send(&self, s: &mut State, action: Action) {
         s.serial = s.serial.wrapping_add(1);
         if self
             .commands
@@ -267,7 +295,7 @@ impl UpnpBackend {
         span: u64,
         start: u64,
         next: bool,
-    ) -> Result<(Track, Format, DirectAction), RenderError> {
+    ) -> Result<(Track, Format, Action), RenderError> {
         let device = self.device()?;
         let ip = device.control.device.renderer_ip;
         let endpoint = stream_endpoint(self.listener, ip)?;
@@ -316,6 +344,25 @@ impl UpnpBackend {
         };
         let action = track.set_uri(next);
         Ok((track, format, action))
+    }
+
+    fn pause_with(&mut self, guarded: bool) {
+        let mut s = lock(&self.shared);
+        let settle = s.timing.control_settle;
+        if let Some(session) = s.loaded_mut() {
+            session.transport.command(false, Instant::now() + settle);
+            session.pause_retry = None;
+            // An intentional pause can leave a buffering device at STOPPED.
+            // Keep observing its URI while the startup deadline is suspended.
+            if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
+                *deadline = None;
+            }
+            if guarded {
+                self.send_guarded(&mut s, Guarded::Pause);
+            } else {
+                self.send(&mut s, Action::Pause);
+            }
+        }
     }
 }
 /// Where a device at `ip` fetches audio from a hub listening at `listener`.
@@ -405,7 +452,7 @@ impl Renderer for UpnpBackend {
         s.reset();
         s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
-            self.send(&mut s, DirectAction::StopExternal);
+            self.send(&mut s, Action::StopExternal);
         }
         self.send(&mut s, action);
         Ok(format)
@@ -440,51 +487,16 @@ impl Renderer for UpnpBackend {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::Idle;
             session.transport.command(true, Instant::now() + settle);
-            if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
-                *pause_retry = None;
-            }
-            self.send(&mut s, DirectAction::Play);
+            session.pause_retry = None;
+            self.send(&mut s, Action::Play);
         }
     }
     fn pause(&mut self) {
-        let mut s = lock(&self.shared);
-        let settle = s.timing.control_settle;
-        if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::Idle;
-            session.transport.command(false, Instant::now() + settle);
-            // An intentional pause can leave a buffering device at STOPPED.
-            // Keep observing its URI while the startup deadline is suspended.
-            if let LoadedStage::Starting {
-                deadline,
-                pause_retry,
-                ..
-            } = &mut session.stage
-            {
-                *deadline = None;
-                *pause_retry = None;
-            }
-            self.send(&mut s, DirectAction::Pause);
-        }
+        self.pause_with(false);
     }
     fn pause_for_handoff(&mut self) {
-        let mut s = lock(&self.shared);
-        let settle = s.timing.control_settle;
-        if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::Idle;
-            session.transport.command(false, Instant::now() + settle);
-            if let LoadedStage::Starting {
-                deadline,
-                pause_retry,
-                ..
-            } = &mut session.stage
-            {
-                *deadline = None;
-                *pause_retry = None;
-            }
-            self.send_guarded(&mut s, Guarded::Pause);
-        }
+        self.pause_with(true);
     }
     fn pause_for_shutdown(&mut self) {}
     fn seek(&mut self, of: u64, ms: u64, span: u64) -> Result<(), RenderError> {
@@ -531,7 +543,7 @@ impl Renderer for UpnpBackend {
             s.phase = TrackPhase::Loaded(Box::new(session));
             self.send(&mut s, load);
             if play {
-                self.send(&mut s, DirectAction::Play);
+                self.send(&mut s, Action::Play);
             }
             return Ok(());
         }
@@ -546,7 +558,6 @@ impl Renderer for UpnpBackend {
                 ));
             };
             let ended = session.current.end(at, End::Replaced);
-            session.close = CloseState::Idle;
             session.current.span = span;
             session.current.start = ms;
             session.current.position = ms;
@@ -573,7 +584,7 @@ impl Renderer for UpnpBackend {
         s.events.push(ended);
         let clear_next = s.discard_next();
         if seek_now {
-            self.send(&mut s, DirectAction::Seek { ms, clear_next });
+            self.send(&mut s, Action::Seek { ms, clear_next });
         } else if clear_next {
             self.send(&mut s, clear_uri());
         }
@@ -600,33 +611,23 @@ impl Renderer for UpnpBackend {
     }
     fn unload(&mut self) {
         let mut s = lock(&self.shared);
-        let guard = s
-            .loaded()
-            .filter(|session| session.close != CloseState::Ready)
-            .map(LoadedSession::ownership);
+        let uris = s.loaded().map(LoadedSession::our_uris);
         s.reset();
-        if let Some(guard) = guard {
-            self.send_guarded(&mut s, Guarded::Stop(guard));
+        if let Some(uris) = uris {
+            self.send_guarded(&mut s, Guarded::Stop(uris));
         }
     }
     fn close(&mut self) -> bool {
         let mut s = lock(&self.shared);
-        match &mut s.phase {
-            TrackPhase::Idle => true,
-            TrackPhase::Faulted { .. } => false,
-            TrackPhase::Loaded(session) => match session.close {
-                CloseState::Ready => {
-                    s.reset();
-                    true
-                }
-                CloseState::Checking => false,
-                CloseState::Idle => {
-                    session.close = CloseState::Checking;
-                    self.send_guarded(&mut s, Guarded::Close);
-                    false
-                }
-            },
+        // Preserve an unreported fault so Player::tick delivers it instead of
+        // silently resetting the session on idle close.
+        if matches!(s.phase, TrackPhase::Faulted { .. }) {
+            return false;
         }
+        // Idle close runs only when paused or unloaded: release server state
+        // and stream leases without sending any transport command to the speaker.
+        s.reset();
+        true
     }
     fn drain(&mut self) -> Vec<Event> {
         std::mem::take(&mut lock(&self.shared).events)
@@ -702,8 +703,8 @@ impl Drop for UpnpBackend {
     }
 }
 
-fn clear_uri() -> DirectAction {
-    DirectAction::Uri {
+fn clear_uri() -> Action {
+    Action::Uri {
         next: true,
         uri: String::new(),
         metadata: String::new(),
