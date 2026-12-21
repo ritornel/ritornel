@@ -593,23 +593,26 @@ fn read_plays(
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
+    let scope = params.scope.as_ref();
     if params.before.is_some() && params.after.is_some() {
         return Err(Error::Invalid("give before or after, not both"));
     }
     if params.around_play_id.is_some()
         && (params.before.is_some()
             || params.after.is_some()
-            || params.from_date.is_some()
-            || params.to_date.is_some()
-            || params.when.is_some())
+            || scope
+                .is_some_and(|s| s.from_date.is_some() || s.to_date.is_some() || s.when.is_some()))
     {
         return Err(Error::Invalid(
             "aroundPlayId cannot be combined with date bounds, when, or cursors",
         ));
     }
 
-    let (from, to) = parse_date_range(params.from_date.as_deref(), params.to_date.as_deref())?;
-    let when = parse_when(params.when.as_ref())?;
+    let (from, to) = parse_date_range(
+        scope.and_then(|s| s.from_date.as_deref()),
+        scope.and_then(|s| s.to_date.as_deref()),
+    )?;
+    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let dated_only = from.is_some() || to.is_some() || when.is_some();
     let utc_start =
         |d| start_of_day_ms(d, "UTC").ok_or(Error::Invalid("that calendar date does not exist"));
@@ -641,7 +644,7 @@ fn read_plays(
     let before = params.before.map(to_cursor);
     let after = params.after.map(to_cursor);
 
-    if let Some(subject) = &params.subject {
+    if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
         let all = load_subject_plays(connection, listener, subject, bounds)?;
         let cursor_key = |c: PlayCursor| (c.at_ms.is_some(), c.at_ms, *c.play_id.as_bytes());
         let (start, end) = if let Some(around) = params.around_play_id {

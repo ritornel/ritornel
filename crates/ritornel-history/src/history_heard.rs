@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
     ArtistId, DEFAULT_HEARD, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
-    HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryWhen, MAX_HEARD, SongAlbum, TrackId,
+    HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryScope, HistorySubject, HistoryWhen,
+    MAX_HEARD, SongAlbum, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -1333,6 +1334,23 @@ pub(crate) const SONGS_ARTIST_DATED: &str = songs_plays_sql!(
      AND pa.local_date_ymd >= ?3 AND pa.local_date_ymd <= ?4"
 );
 
+/// Album-scoped counted plays for `history.songs` (dated and undated), joining
+/// unbound plays' primary observation and primary artist in one pass via
+/// `play_event_album_listed`.
+pub(crate) const SONGS_ALBUM_ALL: &str = songs_plays_sql!(
+    "FROM play_event pe",
+    "pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.heard_album_id = ?2"
+);
+
+/// Album-scoped dated counted plays for `history.songs`, joining unbound plays'
+/// primary observation and primary artist in one pass via
+/// `play_event_album_listed`.
+pub(crate) const SONGS_ALBUM_DATED: &str = songs_plays_sql!(
+    "FROM play_event pe",
+    "pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.heard_album_id = ?2 \
+     AND pe.local_date_ymd >= ?3 AND pe.local_date_ymd <= ?4"
+);
+
 /// Counted plays linked to one `heard_artist_id` (dated and undated), seeking
 /// `play_event_artist_listed`.
 pub(crate) const ARTIST_SCOPED_PLAYS_ALL: &str = counted_plays_sql!(
@@ -1461,6 +1479,19 @@ pub(crate) struct ResolvedHeardArtist {
     pub(crate) artist_id: Option<ArtistId>,
     pub(crate) key: String,
     pub(crate) name: String,
+}
+
+impl ResolvedHeardArtist {
+    /// Canonical History reference (library `artistId` when linked, else `key`).
+    pub(crate) fn subject(&self) -> Option<HistorySubject> {
+        if let Some(id) = self.artist_id {
+            Some(HistorySubject::artist_id(id))
+        } else if !self.key.is_empty() {
+            Some(HistorySubject::artist_key(self.key.clone()))
+        } else {
+            None
+        }
+    }
 }
 
 /// Loads every `heard_artist` row mapped to its canonical library artist (if
@@ -1655,38 +1686,37 @@ pub(crate) enum ResolvedSubject {
     },
 }
 
-/// Validates and resolves a [`ritornel_contract::HistorySubject`] into its
-/// database row IDs, returning `Error::NotFound` or `Error::Invalid` on miss.
-pub(crate) fn resolve_subject(
+/// Validates and resolves a [`HistorySubject`] into its database row IDs,
+/// returning `Ok(None)` on miss and `Err(Error::Invalid)` if malformed.
+pub(crate) fn resolve_subject_opt(
     connection: &Connection,
-    subject: &ritornel_contract::HistorySubject,
-) -> Result<ResolvedSubject, Error> {
+    subject: &HistorySubject,
+) -> Result<Option<ResolvedSubject>, Error> {
     match subject {
-        ritornel_contract::HistorySubject::Artist { artist_id, key } => {
-            let ids = resolve_artist_heard_ids(connection, *artist_id, key.as_deref())?
-                .ok_or(Error::NotFound("no such artist was heard"))?;
-            Ok(ResolvedSubject::Artists(ids))
+        HistorySubject::Artist { artist_id, key } => {
+            Ok(
+                resolve_artist_heard_ids(connection, *artist_id, key.as_deref())?
+                    .filter(|ids| !ids.is_empty())
+                    .map(ResolvedSubject::Artists),
+            )
         }
-        ritornel_contract::HistorySubject::Album {
+        HistorySubject::Album {
             album,
             artist_key,
             key,
         } => {
-            let ids =
+            Ok(
                 resolve_album_heard_ids(connection, *album, artist_key.as_deref(), key.as_deref())?
-                    .ok_or(Error::NotFound("no such album was heard"))?;
-            Ok(ResolvedSubject::Albums(ids))
+                    .filter(|ids| !ids.is_empty())
+                    .map(ResolvedSubject::Albums),
+            )
         }
-        ritornel_contract::HistorySubject::Song {
+        HistorySubject::Song {
             recording_id: Some(rec_id),
             artist_key: None,
             title_key: None,
-        } => {
-            let cid = resolve_recording_id(connection, *rec_id)?
-                .ok_or(Error::NotFound("no such recording"))?;
-            Ok(ResolvedSubject::Recording(cid))
-        }
-        ritornel_contract::HistorySubject::Song {
+        } => Ok(resolve_recording_id(connection, *rec_id)?.map(ResolvedSubject::Recording)),
+        HistorySubject::Song {
             recording_id: None,
             artist_key: Some(akey),
             title_key: Some(tkey),
@@ -1697,17 +1727,34 @@ pub(crate) fn resolve_subject(
                 .collect();
             artists.sort_unstable();
             if artists.is_empty() {
-                return Err(Error::NotFound("no such song was heard"));
+                return Ok(None);
             }
-            Ok(ResolvedSubject::UnboundSong {
+            Ok(Some(ResolvedSubject::UnboundSong {
                 artists,
                 title_key: tkey.clone(),
-            })
+            }))
         }
-        ritornel_contract::HistorySubject::Song { .. } => Err(Error::Invalid(
+        HistorySubject::Song { .. } => Err(Error::Invalid(
             "name the song by its recordingId, or by its artistKey and titleKey",
         )),
     }
+}
+
+/// Validates and resolves a [`HistorySubject`] into its database row IDs,
+/// returning `Error::NotFound` or `Error::Invalid` on miss.
+pub(crate) fn resolve_subject(
+    connection: &Connection,
+    subject: &HistorySubject,
+) -> Result<ResolvedSubject, Error> {
+    resolve_subject_opt(connection, subject)?.ok_or_else(|| match subject {
+        HistorySubject::Artist { .. } => Error::NotFound("no such artist was heard"),
+        HistorySubject::Album { .. } => Error::NotFound("no such album was heard"),
+        HistorySubject::Song {
+            recording_id: Some(_),
+            ..
+        } => Error::NotFound("no such recording"),
+        HistorySubject::Song { .. } => Error::NotFound("no such song was heard"),
+    })
 }
 
 /// Resolves a display title from an observation's `(kind, record)` JSON,
@@ -2208,10 +2255,21 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
 pub(crate) struct ResolvedAlbum {
     pub(crate) canonical_group: Option<i64>,
     pub(crate) release_group_id: Option<ritornel_contract::ReleaseGroupId>,
+    pub(crate) artist_subject: Option<HistorySubject>,
     pub(crate) artist_key: String,
     pub(crate) key: String,
     pub(crate) artist_name: String,
     pub(crate) name: String,
+}
+
+impl ResolvedAlbum {
+    /// Canonical History reference (library `ref` when linked, else `(artistKey, key)`).
+    pub(crate) fn subject(&self) -> HistorySubject {
+        match self.release_group_id {
+            Some(id) => HistorySubject::album_group(id),
+            None => HistorySubject::album_keys(self.artist_key.clone(), self.key.clone()),
+        }
+    }
 }
 
 /// Hydrates a set of `heard_album.id`s into their resolved library or unbound
@@ -2229,7 +2287,8 @@ pub(crate) fn resolve_heard_albums_meta(
         "SELECT h.id AS hid,
                 coalesce(sg.successor_id, h.release_group_id, h.library_group_id) AS gid,
                 h.name_key AS nkey, h.name AS nname,
-                ha.name_key AS akey, ha.name AS aname, ca.display_name AS cname
+                ha.name_key AS akey, ha.name AS aname,
+                ca.public_uuid AS cuuid, ca.display_name AS cname
          FROM heard_album h
          LEFT JOIN entity_successor sg
            ON sg.entity_id = coalesce(h.release_group_id, h.library_group_id)
@@ -2252,6 +2311,16 @@ pub(crate) fn resolve_heard_albums_meta(
         let akey: String = row.get("akey")?;
         let spelled: String = row.get("aname")?;
         let artist_name = row.get::<_, Option<String>>("cname")?.unwrap_or(spelled);
+        let artist_id: Option<ArtistId> = row
+            .get::<_, Option<[u8; 16]>>("cuuid")?
+            .map(|b| Id::from_bytes(b).into());
+        let artist_subject = if let Some(id) = artist_id {
+            Some(HistorySubject::artist_id(id))
+        } else if !akey.is_empty() {
+            Some(HistorySubject::artist_key(akey.clone()))
+        } else {
+            None
+        };
         let key: String = row.get("nkey")?;
         let name: String = row.get("nname")?;
         out.insert(
@@ -2259,6 +2328,7 @@ pub(crate) fn resolve_heard_albums_meta(
             ResolvedAlbum {
                 canonical_group: None,
                 release_group_id: None,
+                artist_subject,
                 artist_key: akey,
                 key,
                 artist_name,
@@ -2269,7 +2339,8 @@ pub(crate) fn resolve_heard_albums_meta(
     if !groups.is_empty() {
         let mut record = connection.prepare_cached(
             "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,
-                    credit.display_text AS credit_text, first.display_name AS first_artist
+                    credit.display_text AS credit_text,
+                    first.public_uuid AS first_uuid, first.display_name AS first_artist
              FROM release_group rg
              LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
                (SELECT r.id FROM release r WHERE r.release_group_id = rg.id
@@ -2294,13 +2365,24 @@ pub(crate) fn resolve_heard_albums_meta(
                 .get::<_, Option<String>>("credit_text")?
                 .unwrap_or_default();
             let first: Option<String> = row.get("first_artist")?;
+            let first_id: Option<ArtistId> = row
+                .get::<_, Option<[u8; 16]>>("first_uuid")?
+                .map(|b| Id::from_bytes(b).into());
             let akey = artist_key(first.as_deref().unwrap_or(&artist_name));
+            let artist_subject = if let Some(aid) = first_id {
+                Some(HistorySubject::artist_id(aid))
+            } else if !akey.is_empty() {
+                Some(HistorySubject::artist_key(akey.clone()))
+            } else {
+                None
+            };
             let key = album_key(&name);
             by_group.insert(
                 gid,
                 ResolvedAlbum {
                     canonical_group: Some(gid),
                     release_group_id: Some(id),
+                    artist_subject,
                     artist_key: akey,
                     key,
                     artist_name,
@@ -2317,26 +2399,29 @@ pub(crate) fn resolve_heard_albums_meta(
     Ok(out)
 }
 
-/// Parsed list filter and optional matched `heard_artist.id` list.
+/// Parsed list scope: counted-play date/when filter and optional resolved subject.
 struct HeardScope {
     filter: CountedFilter,
-    artist_ids: Option<Vec<i64>>,
+    subject: Option<ResolvedSubject>,
 }
 
-/// Parses list filters and resolves any `artist` filter; returns `Ok(None)`
-/// when the named artist matched no `heard_artist` rows (empty list).
+/// Parses a shared [`HistoryScope`] for ranked lists; returns `Ok(None)` when
+/// the named subject matched no heard rows (empty list).
 fn parse_heard_scope(
     connection: &Connection,
-    params: &HeardListParams,
+    scope: Option<&HistoryScope>,
     today: Today,
 ) -> Result<Option<HeardScope>, Error> {
-    let (from, to) = parse_date_range(params.from_date.as_deref(), params.to_date.as_deref())?;
-    let when = parse_when(params.when.as_ref())?;
-    let artist_ids = match params.artist.as_ref() {
+    let (from, to) = parse_date_range(
+        scope.and_then(|s| s.from_date.as_deref()),
+        scope.and_then(|s| s.to_date.as_deref()),
+    )?;
+    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    let subject = match scope.and_then(|s| s.subject.as_ref()) {
         None => None,
-        Some(a) => match resolve_artist_heard_ids(connection, a.artist_id, a.key.as_deref())? {
-            Some(ids) if !ids.is_empty() => Some(ids),
-            _ => return Ok(None),
+        Some(subject) => match resolve_subject_opt(connection, subject)? {
+            Some(resolved) => Some(resolved),
+            None => return Ok(None),
         },
     };
     Ok(Some(HeardScope {
@@ -2346,8 +2431,60 @@ fn parse_heard_scope(
             when,
             today,
         },
-        artist_ids,
+        subject,
     }))
+}
+
+/// Streams counted plays matching `subject` and `filter`.
+fn for_each_subject_play(
+    connection: &Connection,
+    listener: i64,
+    subject: Option<&ResolvedSubject>,
+    filter: CountedFilter,
+    mut on_play: impl FnMut(CountedPlay) -> Result<(), Error>,
+) -> Result<(), Error> {
+    match subject {
+        None => for_each_counted_play(connection, listener, PlayScope::All, filter, on_play),
+        Some(ResolvedSubject::Artists(ids)) => for_each_counted_play(
+            connection,
+            listener,
+            PlayScope::Artists(ids),
+            filter,
+            on_play,
+        ),
+        Some(ResolvedSubject::Albums(ids)) => for_each_counted_play(
+            connection,
+            listener,
+            PlayScope::Albums(ids),
+            filter,
+            on_play,
+        ),
+        Some(ResolvedSubject::Recording(cid)) => for_each_counted_play(
+            connection,
+            listener,
+            PlayScope::Recording(*cid),
+            filter,
+            on_play,
+        ),
+        Some(ResolvedSubject::UnboundSong { artists, title_key }) => {
+            let mut unbound = UnboundSongResolver::default();
+            for_each_counted_play(
+                connection,
+                listener,
+                PlayScope::Artists(artists),
+                filter,
+                |play| {
+                    if play.recording_id.is_some() {
+                        return Ok(());
+                    }
+                    if unbound.matches_subject(connection, play.id, artists, title_key)? {
+                        on_play(play)?;
+                    }
+                    Ok(())
+                },
+            )
+        }
+    }
 }
 
 /// Every artist heard, as asked. The library's artist gathers the rows of
@@ -2358,7 +2495,8 @@ fn artists(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardArtists, Error> {
-    let Some(HeardScope { filter, artist_ids }) = parse_heard_scope(connection, params, today)?
+    let Some(HeardScope { filter, subject }) =
+        parse_heard_scope(connection, params.scope.as_ref(), today)?
     else {
         return Ok(HeardArtists {
             artists: Vec::new(),
@@ -2366,25 +2504,21 @@ fn artists(
             library_revision: revision(connection)?,
         });
     };
-    let tallies: HashMap<i64, Tally> = if let Some(ids) = artist_ids {
-        let mut tally = Tally::default();
-        for_each_counted_play(
-            connection,
-            listener,
-            PlayScope::Artists(&ids),
-            filter,
-            |play| {
-                tally.add_disposition(play.disposition);
-                Ok(())
-            },
-        )?;
-        let mut out = HashMap::new();
-        if tally.plays > 0
-            && let Some(&first_id) = ids.first()
-        {
-            out.insert(first_id, tally);
-        }
-        out
+    let tallies: HashMap<i64, Tally> = if let Some(subject) = subject.as_ref() {
+        let mut by_artist: HashMap<i64, Tally> = HashMap::new();
+        for_each_subject_play(connection, listener, Some(subject), filter, |play| {
+            let mut stmt = connection.prepare_cached(PLAY_ARTISTS_LOOKUP)?;
+            let mut rows = stmt.query([play.id])?;
+            while let Some(row) = rows.next()? {
+                let ha_id: i64 = row.get("artist_row")?;
+                by_artist
+                    .entry(ha_id)
+                    .or_default()
+                    .add_disposition(play.disposition);
+            }
+            Ok(())
+        })?;
+        by_artist
     } else if !filter.dated_only() {
         lifetime_tallies(connection, ARTIST_TALLIES_ALL, listener, today)?
     } else {
@@ -2414,6 +2548,7 @@ fn artists(
             key: info.key.clone(),
             name: info.name.clone(),
             artist_id: info.artist_id,
+            subject: info.subject(),
             heard: Heard::default(),
         };
         match info.canonical_artist {
@@ -2456,7 +2591,8 @@ fn albums(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardAlbums, Error> {
-    let Some(HeardScope { filter, artist_ids }) = parse_heard_scope(connection, params, today)?
+    let Some(HeardScope { filter, subject }) =
+        parse_heard_scope(connection, params.scope.as_ref(), today)?
     else {
         return Ok(HeardAlbums {
             albums: Vec::new(),
@@ -2464,14 +2600,11 @@ fn albums(
             library_revision: revision(connection)?,
         });
     };
-    let tallies: HashMap<i64, Tally> = if !filter.dated_only() && artist_ids.is_none() {
+    let tallies: HashMap<i64, Tally> = if !filter.dated_only() && subject.is_none() {
         lifetime_tallies(connection, ALBUM_TALLIES_ALL, listener, today)?
     } else {
         let mut by_album: HashMap<i64, Tally> = HashMap::new();
-        let scope = artist_ids
-            .as_deref()
-            .map_or(PlayScope::All, PlayScope::Artists);
-        for_each_counted_play(connection, listener, scope, filter, |play| {
+        for_each_subject_play(connection, listener, subject.as_ref(), filter, |play| {
             if let Some(album_id) = play.heard_album_id {
                 by_album
                     .entry(album_id)
@@ -2497,6 +2630,8 @@ fn albums(
             artist_name: info.artist_name.clone(),
             name: info.name.clone(),
             release_group_id: info.release_group_id,
+            subject: Some(info.subject()),
+            artist: info.artist_subject.clone(),
             heard: Heard::default(),
         };
         match info.canonical_group {
@@ -2676,8 +2811,8 @@ fn build_song_albums(
     counts: &SmallCounts<i64>,
     meta: &HashMap<i64, ResolvedAlbum>,
 ) -> Vec<SongAlbum> {
-    let mut by_group: BTreeMap<i64, SongAlbum> = BTreeMap::new();
-    let mut out: Vec<SongAlbum> = Vec::new();
+    let mut by_group: BTreeMap<i64, (String, SongAlbum)> = BTreeMap::new();
+    let mut out: Vec<(String, SongAlbum)> = Vec::new();
     counts.for_each(|ha_id, plays| {
         let Some(info) = meta.get(&ha_id) else {
             return;
@@ -2685,32 +2820,37 @@ fn build_song_albums(
         if let Some(group) = info.canonical_group {
             by_group
                 .entry(group)
-                .or_insert_with(|| SongAlbum {
-                    name: info.name.clone(),
-                    release_group_id: info.release_group_id,
-                    artist_key: info.artist_key.clone(),
-                    key: info.key.clone(),
-                    plays: 0,
+                .or_insert_with(|| {
+                    (
+                        info.key.clone(),
+                        SongAlbum {
+                            subject: info.subject(),
+                            name: info.name.clone(),
+                            plays: 0,
+                        },
+                    )
                 })
+                .1
                 .plays += plays;
         } else {
-            out.push(SongAlbum {
-                name: info.name.clone(),
-                release_group_id: None,
-                artist_key: info.artist_key.clone(),
-                key: info.key.clone(),
-                plays,
-            });
+            out.push((
+                info.key.clone(),
+                SongAlbum {
+                    subject: info.subject(),
+                    name: info.name.clone(),
+                    plays,
+                },
+            ));
         }
     });
     out.extend(by_group.into_values());
     out.sort_by(|a, b| {
-        b.plays
-            .cmp(&a.plays)
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.key.cmp(&b.key))
+        b.1.plays
+            .cmp(&a.1.plays)
+            .then_with(|| a.1.name.cmp(&b.1.name))
+            .then_with(|| a.0.cmp(&b.0))
     });
-    out
+    out.into_iter().map(|(_, album)| album).collect()
 }
 
 /// Interner for unbound song titles and primary artist keys used by `history.songs`,
@@ -3037,7 +3177,8 @@ fn songs(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardSongs, Error> {
-    let Some(HeardScope { filter, artist_ids }) = parse_heard_scope(connection, params, today)?
+    let Some(HeardScope { filter, subject }) =
+        parse_heard_scope(connection, params.scope.as_ref(), today)?
     else {
         return Ok(HeardSongs {
             songs: Vec::new(),
@@ -3048,58 +3189,125 @@ fn songs(
     let mut interner = SongInterner::new(connection)?;
     let mut tallies = SongTallies::new(connection)?;
 
-    if artist_ids.is_none() && !filter.dated_only() {
-        scan_lifetime_songs(connection, listener, today, &mut interner, &mut tallies)?;
-    } else {
-        let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
-        let sql = match (artist_ids.is_some(), filter.dated_only()) {
-            (false, _) => SONGS_DATED_ALL,
-            (true, true) => SONGS_ARTIST_DATED,
-            (true, false) => SONGS_ARTIST_ALL,
-        };
-        let mut stmt = connection.prepare_cached(sql)?;
-        let c_pe = stmt.column_index("pe_id")?;
-        let c_album = stmt.column_index("heard_album_id")?;
-        let c_rec = stmt.column_index("recording_id")?;
-        let obs_cols = ObsCols {
-            kind: stmt.column_index("obs_kind")?,
-            record: stmt.column_index("obs_record")?,
-        };
-        let c_primary = stmt.column_index("primary_artist")?;
-        let mut drain = |mut rows: rusqlite::Rows<'_>,
-                         mut seen: Option<&mut HashSet<i64>>|
-         -> Result<(), Error> {
-            while let Some(row) = rows.next()? {
-                if let Some(seen) = seen.as_deref_mut()
-                    && !seen.insert(row.get(c_pe)?)
-                {
-                    continue;
+    match subject.as_ref() {
+        None if !filter.dated_only() => {
+            scan_lifetime_songs(connection, listener, today, &mut interner, &mut tallies)?;
+        }
+        Some(ResolvedSubject::Recording(cid)) => {
+            for_each_counted_play(
+                connection,
+                listener,
+                PlayScope::Recording(*cid),
+                filter,
+                |play| {
+                    tallies.record_bound(*cid, play.disposition, play.heard_album_id);
+                    Ok(())
+                },
+            )?;
+        }
+        other => {
+            let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
+            let sql = match (other, filter.dated_only()) {
+                (None, _) => SONGS_DATED_ALL,
+                (Some(ResolvedSubject::Artists(_) | ResolvedSubject::UnboundSong { .. }), true) => {
+                    SONGS_ARTIST_DATED
                 }
-                let Some(disposition) = filter.classify_row(row)? else {
-                    continue;
-                };
-                let heard_album_id: Option<i64> = row.get(c_album)?;
-                if let Some(rec) = row.get::<_, Option<i64>>(c_rec)? {
-                    tallies.record_bound(rec, disposition, heard_album_id);
-                } else if let Some(ids) = interner.resolve_obs_row(connection, row, &obs_cols)? {
-                    let (slot, artist_row) = interner.artist_ref(row.get(c_primary)?);
-                    tallies.record_unbound(slot, artist_row, ids, disposition, heard_album_id);
+                (
+                    Some(ResolvedSubject::Artists(_) | ResolvedSubject::UnboundSong { .. }),
+                    false,
+                ) => SONGS_ARTIST_ALL,
+                (Some(ResolvedSubject::Albums(_)), true) => SONGS_ALBUM_DATED,
+                (Some(ResolvedSubject::Albums(_)), false) => SONGS_ALBUM_ALL,
+                (Some(ResolvedSubject::Recording(_)), _) => unreachable!(),
+            };
+            let unbound_filter = match other {
+                Some(ResolvedSubject::UnboundSong { artists, title_key }) => {
+                    Some((artists.as_slice(), title_key.as_str()))
                 }
-            }
-            Ok(())
-        };
-        match artist_ids.as_deref() {
-            None => drain(stmt.query((listener, lo, hi))?, None)?,
-            Some(ids) => {
-                let mut seen = HashSet::new();
-                for &hid in ids {
-                    let rows = if filter.dated_only() {
-                        stmt.query((listener, hid, lo, hi))?
-                    } else {
-                        stmt.query((listener, hid))?
+                _ => None,
+            };
+            let mut stmt = connection.prepare_cached(sql)?;
+            let c_pe = stmt.column_index("pe_id")?;
+            let c_album = stmt.column_index("heard_album_id")?;
+            let c_rec = stmt.column_index("recording_id")?;
+            let obs_cols = ObsCols {
+                kind: stmt.column_index("obs_kind")?,
+                record: stmt.column_index("obs_record")?,
+            };
+            let c_primary = stmt.column_index("primary_artist")?;
+            let mut drain = |mut rows: rusqlite::Rows<'_>,
+                             mut seen: Option<&mut HashSet<i64>>|
+             -> Result<(), Error> {
+                while let Some(row) = rows.next()? {
+                    if let Some(seen) = seen.as_deref_mut()
+                        && !seen.insert(row.get(c_pe)?)
+                    {
+                        continue;
+                    }
+                    let Some(disposition) = filter.classify_row(row)? else {
+                        continue;
                     };
-                    drain(rows, Some(&mut seen))?;
+                    let heard_album_id: Option<i64> = row.get(c_album)?;
+                    let rec: Option<i64> = row.get(c_rec)?;
+                    if let Some((allowed_artists, want_title)) = unbound_filter {
+                        if rec.is_some() {
+                            continue;
+                        }
+                        let primary: Option<i64> = row.get(c_primary)?;
+                        if !primary.is_some_and(|p| allowed_artists.contains(&p)) {
+                            continue;
+                        }
+                        if let Some(ids) = interner.resolve_obs_row(connection, row, &obs_cols)?
+                            && interner.title_keys.get(ids.1).map(String::as_str)
+                                == Some(want_title)
+                        {
+                            let (slot, artist_row) = interner.artist_ref(primary);
+                            tallies.record_unbound(
+                                slot,
+                                artist_row,
+                                ids,
+                                disposition,
+                                heard_album_id,
+                            );
+                        }
+                    } else if let Some(rec) = rec {
+                        tallies.record_bound(rec, disposition, heard_album_id);
+                    } else if let Some(ids) =
+                        interner.resolve_obs_row(connection, row, &obs_cols)?
+                    {
+                        let (slot, artist_row) = interner.artist_ref(row.get(c_primary)?);
+                        tallies.record_unbound(slot, artist_row, ids, disposition, heard_album_id);
+                    }
                 }
+                Ok(())
+            };
+            match other {
+                None => drain(stmt.query((listener, lo, hi))?, None)?,
+                Some(
+                    ResolvedSubject::Artists(ids)
+                    | ResolvedSubject::UnboundSong { artists: ids, .. },
+                ) => {
+                    let mut seen = HashSet::new();
+                    for &hid in ids {
+                        let rows = if filter.dated_only() {
+                            stmt.query((listener, hid, lo, hi))?
+                        } else {
+                            stmt.query((listener, hid))?
+                        };
+                        drain(rows, Some(&mut seen))?;
+                    }
+                }
+                Some(ResolvedSubject::Albums(ids)) => {
+                    for &hid in ids {
+                        let rows = if filter.dated_only() {
+                            stmt.query((listener, hid, lo, hi))?
+                        } else {
+                            stmt.query((listener, hid))?
+                        };
+                        drain(rows, None)?;
+                    }
+                }
+                Some(ResolvedSubject::Recording(_)) => unreachable!(),
             }
         }
     }
@@ -3207,16 +3415,21 @@ fn hydrate_song_window(
                 let Some(meta) = bound_meta.get(&rid) else {
                     continue;
                 };
+                let artist = if let Some(id) = meta.artist_id {
+                    Some(HistorySubject::artist_id(id))
+                } else if !meta.artist_key.is_empty() {
+                    Some(HistorySubject::artist_key(meta.artist_key.clone()))
+                } else {
+                    None
+                };
                 listed.push(Listed {
                     key: format!("{}\u{0}{}", meta.title_key, meta.artist_key),
                     tie: rid,
                     tally: acc.tally,
                     item: (
                         HeardSong {
-                            recording_id: Some(meta.recording_id),
-                            artist_id: meta.artist_id,
-                            artist_key: meta.artist_key.clone(),
-                            title_key: meta.title_key.clone(),
+                            subject: HistorySubject::song_recording(meta.recording_id),
+                            artist,
                             title: meta.title.clone(),
                             artist_name: meta.artist_name.clone(),
                             albums: Vec::new(),
@@ -3242,10 +3455,8 @@ fn hydrate_song_window(
                     tally: acc.tally,
                     item: (
                         HeardSong {
-                            recording_id: None,
-                            artist_id: artist.artist_id,
-                            artist_key: artist.key.clone(),
-                            title_key: tkey,
+                            subject: HistorySubject::song_keys(artist.key.clone(), tkey),
+                            artist: artist.subject(),
                             title: interner.best_spelling(&acc.spellings),
                             artist_name: artist.name.clone(),
                             albums: Vec::new(),

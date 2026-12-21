@@ -497,6 +497,16 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_artist_listed",
         ),
         (
+            "SONGS_ALBUM_ALL",
+            crate::history_heard::SONGS_ALBUM_ALL,
+            "play_event_album_listed",
+        ),
+        (
+            "SONGS_ALBUM_DATED",
+            crate::history_heard::SONGS_ALBUM_DATED,
+            "play_event_album_listed",
+        ),
+        (
             "ARTIST_SCOPED_PLAYS_ALL",
             crate::history_heard::ARTIST_SCOPED_PLAYS_ALL,
             "play_event_artist_listed",

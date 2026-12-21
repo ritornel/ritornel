@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{
-    HistorySpan, HistorySpanParams, RecordingId, SpanBucket, SpanGranularity, SpanLayerPlays,
-    SpanSeries,
+    HistorySpan, HistorySpanParams, HistorySubject, RecordingId, SpanBucket, SpanGranularity,
+    SpanLayerPlays, SpanSeries,
 };
 use ritornel_domain::history::PlayDisposition;
 use ritornel_store::HistorySnapshotToken;
@@ -132,12 +132,9 @@ fn finalize_series(
                     (
                         sid,
                         SpanSeries {
+                            subject: info.subject(),
                             name: info.name.clone(),
                             plays: 0,
-                            release_group_id: info.release_group_id,
-                            recording_id: None,
-                            artist_key: Some(info.artist_key.clone()),
-                            key: Some(info.key.clone()),
                         },
                     )
                 }),
@@ -145,28 +142,22 @@ fn finalize_series(
                     (
                         SeriesId::Recording(*rid),
                         SpanSeries {
+                            subject: HistorySubject::song_recording(*rec_id),
                             name: title.clone(),
                             plays: 0,
-                            release_group_id: None,
-                            recording_id: Some(*rec_id),
-                            artist_key: None,
-                            key: None,
                         },
                     )
                 }),
                 LayerKey::UnboundSong(ak, tk) => Some((
                     SeriesId::UnboundSong(ak.clone(), tk.clone()),
                     SpanSeries {
+                        subject: HistorySubject::song_keys(ak.clone(), tk.clone()),
                         name: acc
                             .unbound_titles
                             .get(&(ak.clone(), tk.clone()))
                             .map(best_spelling)
                             .unwrap_or_default(),
                         plays: 0,
-                        release_group_id: None,
-                        recording_id: None,
-                        artist_key: Some(ak.clone()),
-                        key: Some(tk.clone()),
                     },
                 )),
             }) else {
@@ -183,7 +174,6 @@ fn finalize_series(
         b.1.plays
             .cmp(&a.1.plays)
             .then_with(|| a.1.name.cmp(&b.1.name))
-            .then_with(|| a.1.key.cmp(&b.1.key))
             .then_with(|| a.0.cmp(&b.0))
     });
     let mut index_of: HashMap<SeriesId, u32> = HashMap::with_capacity(ranked.len());
@@ -235,8 +225,12 @@ fn read_span(
     let _whole = HistorySnapshotToken::take(connection)?;
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
-    let (from, to) = parse_date_range(params.from_date.as_deref(), params.to_date.as_deref())?;
-    let when = parse_when(params.when.as_ref())?;
+    let scope = params.scope.as_ref();
+    let (from, to) = parse_date_range(
+        scope.and_then(|s| s.from_date.as_deref()),
+        scope.and_then(|s| s.to_date.as_deref()),
+    )?;
+    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let filter = CountedFilter {
         from,
         to,
@@ -246,9 +240,8 @@ fn read_span(
     let by = params.by;
     let mut acc = SpanAcc::default();
 
-    match params
-        .subject
-        .as_ref()
+    match scope
+        .and_then(|s| s.subject.as_ref())
         .map(|s| resolve_subject(connection, s))
         .transpose()?
     {

@@ -701,9 +701,8 @@ pub(crate) struct HeardArgs {
     /// How many to skip first.
     #[arg(long, value_name = "n")]
     pub(crate) offset: Option<u32>,
-    /// Narrow to one artist, by ID, name, or heard key.
-    #[arg(long, value_name = "artist")]
-    pub(crate) artist: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
     #[command(flatten)]
     pub(crate) when: WhenArgs,
     #[command(flatten)]

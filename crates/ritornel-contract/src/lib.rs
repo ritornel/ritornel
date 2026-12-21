@@ -99,11 +99,11 @@ pub use history::{
     DEFAULT_HEARD, Fact, FactKind, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
     HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
     HistoryExportParams, HistoryExported, HistoryOf, HistoryPlay, HistoryPlays, HistoryPlaysParams,
-    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySpan, HistorySpanParams,
-    HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase,
-    Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
-    RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket, SpanGranularity,
-    SpanLayerPlays, SpanSeries, StreamArtistRef, StreamLayer, Weekday, YearPlays, YearSpan,
+    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySpan,
+    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, OnThisDay,
+    OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack,
+    RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket,
+    SpanGranularity, SpanLayerPlays, SpanSeries, StreamLayer, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,

@@ -4136,6 +4136,16 @@ export type HeardAlbum = {
    */
   releaseGroupId?: `releasegroup_${string}`,
   /**
+   * Canonical History reference for this album, accepted verbatim as
+   * `scope.subject`. Left out by servers before contract 20.
+   */
+  subject?: HistorySubject,
+  /**
+   * Canonical History reference for this album's primary artist, accepted
+   * verbatim as `scope.subject`. Left out by servers before contract 20.
+   */
+  artist?: HistorySubject,
+  /**
    * The plays.
    */
   plays: number,
@@ -4190,6 +4200,11 @@ export type HeardArtist = {
    * The library's artist, when they are one.
    */
   artistId?: `artist_${string}`,
+  /**
+   * Canonical History reference, accepted verbatim as `scope.subject`.
+   * Left out by servers before contract 20.
+   */
+  subject?: HistorySubject,
   /**
    * The plays.
    */
@@ -4246,22 +4261,10 @@ export type HeardListParams = {
    */
   offset?: number,
   /**
-   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   * Shared time and music scope (dates, time-of-week, and optional artist,
+   * album, or song).
    */
-  fromDate?: string,
-  /**
-   * Last local date to include, as `YYYY-MM-DD` (inclusive).
-   */
-  toDate?: string,
-  /**
-   * Narrow to plays crediting one artist (by library `artistId` or heard
-   * `key`, never both).
-   */
-  artist?: HistoryArtistParams,
-  /**
-   * Narrow by local weekday and/or hour of day.
-   */
-  when?: HistoryWhen,
+  scope?: HistoryScope,
 };
 
 /**
@@ -4276,21 +4279,15 @@ export type HeardOrder = "plays" | "first" | "last" | "days";
  */
 export type HeardSong = {
   /**
-   * The library's recording, when this song is bound.
+   * Canonical History reference for this song, accepted verbatim as
+   * `scope.subject`.
    */
-  recordingId?: `recording_${string}`,
+  subject: HistorySubject,
   /**
-   * The library's primary artist, when known.
+   * Canonical History reference for the song's primary artist, when known,
+   * accepted verbatim as `scope.subject`.
    */
-  artistId?: `artist_${string}`,
-  /**
-   * The song's primary artist key, which `HistorySubject::Song` takes.
-   */
-  artistKey: string,
-  /**
-   * Normalized folded title key under `artistKey`.
-   */
-  titleKey: string,
+  artist?: HistorySubject,
   /**
    * Display title (library recording title, or most-played spelling).
    */
@@ -4653,25 +4650,15 @@ export type HistoryPlays = {
 export type HistoryPlaysParams = {
   /**
    * Open a chronological window centered on this play. Cannot be combined
-   * with `fromDate`, `toDate`, `when`, `before`, or `after`.
+   * with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or
+   * `after` (may be combined with `scope.subject`).
    */
   aroundPlayId?: `play_${string}`,
   /**
-   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   * Shared time and music scope (dates, time-of-week, and optional artist,
+   * album, or song).
    */
-  fromDate?: string,
-  /**
-   * Last local date to include, as `YYYY-MM-DD` (inclusive).
-   */
-  toDate?: string,
-  /**
-   * Narrow to one artist, album, or song.
-   */
-  subject?: HistorySubject,
-  /**
-   * Narrow by local weekday and/or hour of day.
-   */
-  when?: HistoryWhen,
+  scope?: HistoryScope,
   /**
    * Load plays strictly older than this cursor (cannot be combined with
    * `after` or `aroundPlayId`).
@@ -4764,6 +4751,29 @@ export type HistoryRecentParams = {
 };
 
 /**
+ * Shared time and music scope for History reads (`history.artists`,
+ * `history.albums`, `history.songs`, `history.span`, and `history.plays`).
+ */
+export type HistoryScope = {
+  /**
+   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  fromDate?: string,
+  /**
+   * Last local date to include, as `YYYY-MM-DD` (inclusive).
+   */
+  toDate?: string,
+  /**
+   * Narrow by local weekday and/or hour of day.
+   */
+  when?: HistoryWhen,
+  /**
+   * Narrow to one artist, album, or song.
+   */
+  subject?: HistorySubject,
+};
+
+/**
  * The result of `history.span`.
  */
 export type HistorySpan = {
@@ -4809,25 +4819,14 @@ export type HistorySpan = {
  */
 export type HistorySpanParams = {
   /**
-   * Optional artist, album, or song to narrow the span to.
+   * Shared time and music scope (dates, time-of-week, and optional artist,
+   * album, or song).
    */
-  subject?: HistorySubject,
-  /**
-   * First local date to include, as `YYYY-MM-DD` (inclusive).
-   */
-  fromDate?: string,
-  /**
-   * Last local date to include, as `YYYY-MM-DD` (inclusive).
-   */
-  toDate?: string,
+  scope?: HistoryScope,
   /**
    * Bucket granularity: `month` or `day`.
    */
   by: SpanGranularity,
-  /**
-   * Narrow by local weekday and/or hour of day.
-   */
-  when?: HistoryWhen,
 };
 
 /**
@@ -4864,10 +4863,11 @@ export type HistoryStream = {
    */
   artists: Array<string>,
   /**
-   * Addressable reference for each entry in [`Self::artists`], in the same
-   * order. Left out by servers before contract 20.
+   * Canonical History reference for each entry in [`Self::artists`], in the
+   * same order (`null` for unattributed plays), accepted verbatim as
+   * `scope.subject`. Left out by servers before contract 20.
    */
-  artistRefs?: Array<StreamArtistRef>,
+  artistRefs?: Array<HistorySubject | null>,
   /**
    * Always zero because no day is omitted for its play count.
    * Retained for clients that require this field.
@@ -4880,7 +4880,12 @@ export type HistoryStream = {
 };
 
 /**
- * What a `history.span` or `history.plays` call is narrowed to.
+ * Canonical reference to an artist, album, or song in History.
+ *
+ * Returned by History reads and accepted verbatim as `scope.subject`. When
+ * emitted by the server, only the authoritative identifier is set (library
+ * ID or `ref` when linked to the library; opaque heard key(s) only when
+ * unbound), never both.
  */
 export type HistorySubject = { "type": "artist",
   /**
@@ -10752,21 +10757,14 @@ export type SocketTicket = {
  */
 export type SongAlbum = {
   /**
+   * Canonical History reference for this album, accepted verbatim as
+   * `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
    * The album's display title.
    */
   name: string,
-  /**
-   * The library's release group, when heard from a library record.
-   */
-  releaseGroupId?: `releasegroup_${string}`,
-  /**
-   * Artist key under which this album is addressed.
-   */
-  artistKey: string,
-  /**
-   * Album key under its artist.
-   */
-  key: string,
   /**
    * Counted plays of this song from this album in the queried period.
    */
@@ -10954,6 +10952,10 @@ export type SpanLayerPlays = {
  */
 export type SpanSeries = {
   /**
+   * Canonical History reference, accepted verbatim as `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
    * Display name of the record or song.
    */
   name: string,
@@ -10961,22 +10963,6 @@ export type SpanSeries = {
    * Total dated plays of this series within the span.
    */
   plays: number,
-  /**
-   * Library release group, when this series is a library record.
-   */
-  releaseGroupId?: `releasegroup_${string}`,
-  /**
-   * Library recording, when this series is a bound song.
-   */
-  recordingId?: `recording_${string}`,
-  /**
-   * Artist key for an unbound album or song series.
-   */
-  artistKey?: string,
-  /**
-   * Album key (for an unbound album) or title key (for an unbound song).
-   */
-  key?: string,
 };
 
 /**
@@ -11097,23 +11083,6 @@ export type StorageStatus = {
    * file.
    */
   truncated: boolean,
-};
-
-/**
- * Identity of one artist named by [`HistoryStream::artists`], so a client can
- * open any river artist in `history.artist` or `history.span`. Both fields are
- * absent for unattributed plays.
- */
-export type StreamArtistRef = {
-  /**
-   * The library's artist, when this river artist resolves to one.
-   */
-  artistId?: `artist_${string}`,
-  /**
-   * The artist's heard key, which `history.artist` and `history.span` take.
-   * Opaque and not to be stored long-term when `artistId` is present.
-   */
-  key?: string,
 };
 
 /**

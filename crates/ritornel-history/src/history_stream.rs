@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::{HistoryStream, StreamArtistRef, StreamLayer};
+use ritornel_contract::{HistoryStream, HistorySubject, StreamLayer};
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_domain::normalize::{artist_key, artist_spelling};
 use ritornel_store::HistorySnapshotToken;
@@ -98,11 +98,11 @@ fn pick_layer_artist(credits: &[(i64, usize)], _first_month: &[i64]) -> Option<u
 /// Registers a canonical river artist, returning its index.
 fn intern_artist(
     index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    entries: &mut Vec<(String, StreamArtistRef)>,
+    entries: &mut Vec<(String, Option<HistorySubject>)>,
     first_month: &mut Vec<i64>,
     key: RiverArtistKey,
     name: &str,
-    artist_ref: StreamArtistRef,
+    artist_ref: Option<HistorySubject>,
     month: i64,
 ) -> usize {
     match index_by_key.get(&key) {
@@ -168,7 +168,7 @@ fn fallback_unlinked_plays(
     heard_artists: &HashMap<i64, ResolvedHeardArtist>,
     play_months: &mut HashMap<i64, (i64, PlayCredits)>,
     index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    entries: &mut Vec<(String, StreamArtistRef)>,
+    entries: &mut Vec<(String, Option<HistorySubject>)>,
     first_month: &mut Vec<i64>,
 ) -> Result<(), Error> {
     let json = serde_json::to_string(unlinked)?;
@@ -234,10 +234,7 @@ fn fallback_unlinked_plays(
             .collect::<Result<_, _>>()?;
         if !library_artists.is_empty() {
             for (pos, (cid, cuuid, name)) in library_artists.into_iter().enumerate() {
-                let artist_ref = StreamArtistRef {
-                    artist_id: Some(Id::from_bytes(cuuid).into()),
-                    key: Some(artist_key(&name)),
-                };
+                let artist_ref = Some(HistorySubject::artist_id(Id::from_bytes(cuuid).into()));
                 let idx = intern_artist(
                     index_by_key,
                     entries,
@@ -273,19 +270,12 @@ fn fallback_unlinked_plays(
                         Some(cid) => RiverArtistKey::Library(cid),
                         None => RiverArtistKey::Named(ha_id),
                     };
-                    let artist_ref = StreamArtistRef {
-                        artist_id: info.artist_id,
-                        key: Some(info.key.clone()),
-                    };
-                    (key_id, info.name.as_str(), artist_ref)
+                    (key_id, info.name.as_str(), info.subject())
                 }
                 None => (
                     RiverArtistKey::Fallback(key.clone()),
                     spelling.as_str(),
-                    StreamArtistRef {
-                        artist_id: None,
-                        key: Some(key),
-                    },
+                    Some(HistorySubject::artist_key(key)),
                 ),
             };
             let idx = intern_artist(
@@ -343,7 +333,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
 
     let heard_artists = load_heard_artists(connection)?;
     let mut index_by_key: HashMap<RiverArtistKey, usize> = HashMap::new();
-    let mut entries: Vec<(String, StreamArtistRef)> = Vec::new();
+    let mut entries: Vec<(String, Option<HistorySubject>)> = Vec::new();
     let mut first_month: Vec<i64> = Vec::new();
 
     {
@@ -363,17 +353,13 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                 Some(cid) => RiverArtistKey::Library(cid),
                 None => RiverArtistKey::Named(ha_id),
             };
-            let artist_ref = StreamArtistRef {
-                artist_id: info.artist_id,
-                key: Some(info.key.clone()),
-            };
             let artist_idx = intern_artist(
                 &mut index_by_key,
                 &mut entries,
                 &mut first_month,
                 key,
                 &info.name,
-                artist_ref,
+                info.subject(),
                 *month,
             );
             credits.push((link_id, artist_idx));
@@ -414,7 +400,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                 &mut first_month,
                 RiverArtistKey::Nobody,
                 "",
-                StreamArtistRef::default(),
+                None,
                 *month,
             );
         }
@@ -449,7 +435,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     // Only the artists a layer names are sent, each once, with parallel refs.
     let mut sent: HashMap<usize, u32> = HashMap::new();
     let mut artists: Vec<String> = Vec::new();
-    let mut artist_refs: Vec<StreamArtistRef> = Vec::new();
+    let mut artist_refs: Vec<Option<HistorySubject>> = Vec::new();
     let layers = layers
         .into_iter()
         .map(|(year, (plays, most))| StreamLayer {

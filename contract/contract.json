@@ -5864,6 +5864,10 @@
         "HeardAlbum": {
           "description": "One album heard, with files or not.",
           "properties": {
+            "artist": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this album's primary artist, accepted verbatim as `scope.subject`. Left out by servers before contract 20."
+            },
             "artistKey": {
               "description": "Its artist's key, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
               "type": "string"
@@ -5904,6 +5908,10 @@
               "pattern": "^releasegroup_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "releasegroup"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this album, accepted verbatim as `scope.subject`. Left out by servers before contract 20."
             }
           },
           "required": [
@@ -5981,6 +5989,10 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference, accepted verbatim as `scope.subject`. Left out by servers before contract 20."
             }
           },
           "required": [
@@ -6030,15 +6042,9 @@
               },
               "type": "array"
             },
-            "artistId": {
-              "description": "The library's primary artist, when known.",
-              "pattern": "^artist_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "artist"
-            },
-            "artistKey": {
-              "description": "The song's primary artist key, which `HistorySubject::Song` takes.",
-              "type": "string"
+            "artist": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for the song's primary artist, when known, accepted verbatim as `scope.subject`."
             },
             "artistName": {
               "description": "Display artist name.",
@@ -6064,24 +6070,17 @@
               "minimum": 0,
               "type": "integer"
             },
-            "recordingId": {
-              "description": "The library's recording, when this song is bound.",
-              "pattern": "^recording_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "recording"
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this song, accepted verbatim as `scope.subject`."
             },
             "title": {
               "description": "Display title (library recording title, or most-played spelling).",
               "type": "string"
-            },
-            "titleKey": {
-              "description": "Normalized folded title key under `artistKey`.",
-              "type": "string"
             }
           },
           "required": [
-            "artistKey",
-            "titleKey",
+            "subject",
             "title",
             "artistName",
             "albums",
@@ -6507,9 +6506,16 @@
           "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays with an eligible local date in that month (instant at or before now). The chart runs through the server's current month or the first month of listening if later. Artists are resolved through `heard_artist` links, and each play contributes once to its first-credited artist's first-heard layer.",
           "properties": {
             "artistRefs": {
-              "description": "Addressable reference for each entry in [`Self::artists`], in the same order. Left out by servers before contract 20.",
+              "description": "Canonical History reference for each entry in [`Self::artists`], in the same order (`null` for unattributed plays), accepted verbatim as `scope.subject`. Left out by servers before contract 20.",
               "items": {
-                "$ref": "#/$defs/fromServer/$defs/StreamArtistRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/fromServer/$defs/HistorySubject"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "type": "array"
             },
@@ -6568,6 +6574,86 @@
             "libraryRevision"
           ],
           "type": "object"
+        },
+        "HistorySubject": {
+          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both.",
+          "oneOf": [
+            {
+              "description": "One artist, by library `artistId` or heard `key` (never both).",
+              "properties": {
+                "artistId": {
+                  "description": "The library's artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "key": {
+                  "description": "An artist heard, by their name's key.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "artist",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One album, by library `ref` or by `(artistKey, key)` (never both).",
+              "properties": {
+                "artistKey": {
+                  "description": "An album heard: its artist's key.",
+                  "type": "string"
+                },
+                "key": {
+                  "description": "An album heard: its own key, under its artist.",
+                  "type": "string"
+                },
+                "ref": {
+                  "$ref": "#/$defs/fromServer/$defs/AlbumRef",
+                  "description": "The library's album."
+                },
+                "type": {
+                  "const": "album",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One song, by library `recordingId` or by `(artistKey, titleKey)` (never both).",
+              "properties": {
+                "artistKey": {
+                  "description": "An unbound song heard: its artist's key.",
+                  "type": "string"
+                },
+                "recordingId": {
+                  "description": "The library's recording.",
+                  "pattern": "^recording_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "recording"
+                },
+                "titleKey": {
+                  "description": "An unbound song heard: its normalized title key.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "song",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "HubCopy": {
           "description": "One master a hub holds of a track.",
@@ -13738,14 +13824,6 @@
         "SongAlbum": {
           "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
           "properties": {
-            "artistKey": {
-              "description": "Artist key under which this album is addressed.",
-              "type": "string"
-            },
-            "key": {
-              "description": "Album key under its artist.",
-              "type": "string"
-            },
             "name": {
               "description": "The album's display title.",
               "type": "string"
@@ -13756,17 +13834,14 @@
               "minimum": 0,
               "type": "integer"
             },
-            "releaseGroupId": {
-              "description": "The library's release group, when heard from a library record.",
-              "pattern": "^releasegroup_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "releasegroup"
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this album, accepted verbatim as `scope.subject`."
             }
           },
           "required": [
+            "subject",
             "name",
-            "artistKey",
-            "key",
             "plays"
           ],
           "type": "object"
@@ -14010,14 +14085,6 @@
         "SpanSeries": {
           "description": "One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a song of an album.",
           "properties": {
-            "artistKey": {
-              "description": "Artist key for an unbound album or song series.",
-              "type": "string"
-            },
-            "key": {
-              "description": "Album key (for an unbound album) or title key (for an unbound song).",
-              "type": "string"
-            },
             "name": {
               "description": "Display name of the record or song.",
               "type": "string"
@@ -14028,20 +14095,13 @@
               "minimum": 0,
               "type": "integer"
             },
-            "recordingId": {
-              "description": "Library recording, when this series is a bound song.",
-              "pattern": "^recording_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "recording"
-            },
-            "releaseGroupId": {
-              "description": "Library release group, when this series is a library record.",
-              "pattern": "^releasegroup_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "releasegroup"
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference, accepted verbatim as `scope.subject`."
             }
           },
           "required": [
+            "subject",
             "name",
             "plays"
           ],
@@ -14104,22 +14164,6 @@
             "logsBytes",
             "truncated"
           ],
-          "type": "object"
-        },
-        "StreamArtistRef": {
-          "description": "Identity of one artist named by [`HistoryStream::artists`], so a client can open any river artist in `history.artist` or `history.span`. Both fields are absent for unattributed plays.",
-          "properties": {
-            "artistId": {
-              "description": "The library's artist, when this river artist resolves to one.",
-              "pattern": "^artist_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "artist"
-            },
-            "key": {
-              "description": "The artist's heard key, which `history.artist` and `history.span` take. Opaque and not to be stored long-term when `artistId` is present.",
-              "type": "string"
-            }
-          },
           "type": "object"
         },
         "StreamLayer": {
@@ -17713,26 +17757,6 @@
           "additionalProperties": false,
           "description": "The params of `history.artists`, `history.albums`, and `history.songs`.",
           "properties": {
-            "artist": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/HistoryArtistParams"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Narrow to plays crediting one artist (by library `artistId` or heard `key`, never both).",
-              "x-ritornel-since": 20
-            },
-            "fromDate": {
-              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-since": 20
-            },
             "limit": {
               "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
               "format": "uint32",
@@ -17762,24 +17786,16 @@
               ],
               "description": "The order. Played most first when left out."
             },
-            "toDate": {
-              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-since": 20
-            },
-            "when": {
+            "scope": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
+                  "$ref": "#/$defs/toServer/$defs/HistoryScope"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Narrow by local weekday and/or hour of day.",
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song).",
               "x-ritornel-since": 20
             }
           },
@@ -17951,7 +17967,7 @@
               "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
             },
             "aroundPlayId": {
-              "description": "Open a chronological window centered on this play. Cannot be combined with `fromDate`, `toDate`, `when`, `before`, or `after`.",
+              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -17970,13 +17986,6 @@
               ],
               "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
             },
-            "fromDate": {
-              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "limit": {
               "description": "How many plays to return, at most 500. Defaults to 50.",
               "format": "uint32",
@@ -17986,34 +17995,16 @@
                 "null"
               ]
             },
-            "subject": {
+            "scope": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/toServer/$defs/HistorySubject"
+                  "$ref": "#/$defs/toServer/$defs/HistoryScope"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Narrow to one artist, album, or song."
-            },
-            "toDate": {
-              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "when": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Narrow by local weekday and/or hour of day."
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
             }
           },
           "type": "object"
@@ -18066,14 +18057,10 @@
           },
           "type": "object"
         },
-        "HistorySpanParams": {
+        "HistoryScope": {
           "additionalProperties": false,
-          "description": "The params of `history.span`.",
+          "description": "Shared time and music scope for History reads (`history.artists`, `history.albums`, `history.songs`, `history.span`, and `history.plays`).",
           "properties": {
-            "by": {
-              "$ref": "#/$defs/toServer/$defs/SpanGranularity",
-              "description": "Bucket granularity: `month` or `day`."
-            },
             "fromDate": {
               "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
               "type": [
@@ -18090,7 +18077,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional artist, album, or song to narrow the span to."
+              "description": "Narrow to one artist, album, or song."
             },
             "toDate": {
               "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
@@ -18111,13 +18098,35 @@
               "description": "Narrow by local weekday and/or hour of day."
             }
           },
+          "type": "object"
+        },
+        "HistorySpanParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.span`.",
+          "properties": {
+            "by": {
+              "$ref": "#/$defs/toServer/$defs/SpanGranularity",
+              "description": "Bucket granularity: `month` or `day`."
+            },
+            "scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
+            }
+          },
           "required": [
             "by"
           ],
           "type": "object"
         },
         "HistorySubject": {
-          "description": "What a `history.span` or `history.plays` call is narrowed to.",
+          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both.",
           "oneOf": [
             {
               "additionalProperties": false,
@@ -18151,7 +18160,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "One album, by library `ref` or by `(artistKey, key)`.",
+              "description": "One album, by library `ref` or by `(artistKey, key)` (never both).",
               "properties": {
                 "artistKey": {
                   "description": "An album heard: its artist's key.",
@@ -18190,7 +18199,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "One song, by library `recordingId` or by `(artistKey, titleKey)`.",
+              "description": "One song, by library `recordingId` or by `(artistKey, titleKey)` (never both).",
               "properties": {
                 "artistKey": {
                   "description": "An unbound song heard: its artist's key.",

@@ -439,8 +439,11 @@ fn imported_size() {
     });
     // Period and time-of-week reads at 250,000 plays, with latency bounds.
     let month_params = ritornel_contract::HeardListParams {
-        from_date: Some("2026-08-01".into()),
-        to_date: Some("2026-08-31".into()),
+        scope: Some(ritornel_contract::HistoryScope {
+            from_date: Some("2026-08-01".into()),
+            to_date: Some("2026-08-31".into()),
+            ..ritornel_contract::HistoryScope::default()
+        }),
         ..ritornel_contract::HeardListParams::default()
     };
     let month_artists = slowest(5, || {
@@ -464,8 +467,11 @@ fn imported_size() {
         );
     });
     let year_params = ritornel_contract::HeardListParams {
-        from_date: Some("2025-01-01".into()),
-        to_date: Some("2025-12-31".into()),
+        scope: Some(ritornel_contract::HistoryScope {
+            from_date: Some("2025-01-01".into()),
+            to_date: Some("2025-12-31".into()),
+            ..ritornel_contract::HistoryScope::default()
+        }),
         ..ritornel_contract::HeardListParams::default()
     };
     let year_artists = slowest(5, || {
@@ -502,14 +508,63 @@ fn imported_size() {
     read_lifetime_songs();
     let first_lifetime_songs = began_first_lifetime_songs.elapsed();
     let lifetime_songs = slowest(3, read_lifetime_songs);
+    let album_songs_params = ritornel_contract::HeardListParams {
+        scope: Some(ritornel_contract::HistoryScope {
+            subject: Some(ritornel_contract::HistorySubject::Album {
+                album: Some(album),
+                artist_key: None,
+                key: None,
+            }),
+            ..ritornel_contract::HistoryScope::default()
+        }),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let album_songs = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_songs(listener, album_songs_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
+    let top_song = store
+        .history()
+        .heard_songs(listener, album_songs_params.clone(), today)
+        .unwrap()
+        .songs
+        .into_iter()
+        .next()
+        .unwrap();
+    let song_albums_params = ritornel_contract::HeardListParams {
+        scope: Some(ritornel_contract::HistoryScope {
+            subject: Some(top_song.subject),
+            ..ritornel_contract::HistoryScope::default()
+        }),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let song_albums = slowest(5, || {
+        assert!(
+            store
+                .history()
+                .heard_albums(listener, song_albums_params.clone(), today)
+                .unwrap()
+                .total
+                > 0
+        );
+    });
     let weekend_params = ritornel_contract::HeardListParams {
-        when: Some(ritornel_contract::HistoryWhen {
-            weekdays: Some(vec![
-                ritornel_contract::Weekday::Saturday,
-                ritornel_contract::Weekday::Sunday,
-            ]),
-            from_hour: None,
-            to_hour: None,
+        scope: Some(ritornel_contract::HistoryScope {
+            when: Some(ritornel_contract::HistoryWhen {
+                weekdays: Some(vec![
+                    ritornel_contract::Weekday::Saturday,
+                    ritornel_contract::Weekday::Sunday,
+                ]),
+                from_hour: None,
+                to_hour: None,
+            }),
+            ..ritornel_contract::HistoryScope::default()
         }),
         ..ritornel_contract::HeardListParams::default()
     };
@@ -530,11 +585,8 @@ fn imported_size() {
                 .history_span(
                     listener,
                     ritornel_contract::HistorySpanParams {
-                        subject: None,
-                        from_date: None,
-                        to_date: None,
+                        scope: None,
                         by: ritornel_contract::SpanGranularity::Day,
-                        when: None,
                     },
                     today,
                 )
@@ -583,6 +635,14 @@ fn imported_size() {
     assert!(
         lifetime_songs.as_millis() < 300,
         "lifetime songs too slow: {lifetime_songs:?}"
+    );
+    assert!(
+        album_songs.as_millis() < 50,
+        "album songs too slow: {album_songs:?}"
+    );
+    assert!(
+        song_albums.as_millis() < 50,
+        "song albums too slow: {song_albums:?}"
     );
     assert!(
         lifetime_weekend_artists.as_millis() < 500,
@@ -642,6 +702,7 @@ fn imported_size() {
          month artists / albums: {month_artists:?} / {month_albums:?}\n\
          year artists / songs: {year_artists:?} / {year_songs:?}\n\
          lifetime songs (first / warm): {first_lifetime_songs:?} / {lifetime_songs:?}\n\
+         album songs / song albums: {album_songs:?} / {song_albums:?}\n\
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day span: {lifetime_days_span:?}\n\
          plays around (30): {around_plays:?}\n\

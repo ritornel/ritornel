@@ -103,8 +103,7 @@ static HANDOFF_SNAPSHOT: Shape = Object(&[
 ]);
 
 static HEARD_LIST_PARAMS: Shape = Object(&[
-    ("artist", &Nullable(&OBJECT)),
-    ("when", &Nullable(&OBJECT)),
+    ("scope", &Nullable(&HISTORY_SCOPE)),
 ]);
 
 static HELLO_PARAMS: Shape = Object(&[
@@ -118,17 +117,20 @@ static HISTORY_ALBUM_PARAMS: Shape = Object(&[
 static HISTORY_PLAYS_PARAMS: Shape = Object(&[
     ("after", &Nullable(&OBJECT)),
     ("before", &Nullable(&OBJECT)),
-    ("subject", &Nullable(&HISTORY_SUBJECT)),
-    ("when", &Nullable(&OBJECT)),
+    ("scope", &Nullable(&HISTORY_SCOPE)),
 ]);
 
 static HISTORY_RECENT_PARAMS: Shape = Object(&[
     ("before", &Nullable(&OBJECT)),
 ]);
 
-static HISTORY_SPAN_PARAMS: Shape = Object(&[
+static HISTORY_SCOPE: Shape = Object(&[
     ("subject", &Nullable(&HISTORY_SUBJECT)),
     ("when", &Nullable(&OBJECT)),
+]);
+
+static HISTORY_SPAN_PARAMS: Shape = Object(&[
+    ("scope", &Nullable(&HISTORY_SCOPE)),
 ]);
 
 static HISTORY_SUBJECT: Shape = Tagged("type", &[

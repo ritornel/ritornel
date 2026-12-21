@@ -1905,8 +1905,11 @@ fn lifetime_songs_top_k_paging_matches_full_list_across_all_orders_and_ties() {
             .heard_songs(
                 rig.listener,
                 HeardListParams {
-                    from_date: Some("2020-01-01".to_owned()),
-                    to_date: Some("2030-01-01".to_owned()),
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2020-01-01".to_owned()),
+                        to_date: Some("2030-01-01".to_owned()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
                     order: Some(order),
                     limit: Some(100),
                     ..HeardListParams::default()
@@ -2063,8 +2066,11 @@ fn lifetime_songs_handles_observation_fallback_duets_and_merged_recordings() {
         .heard_songs(
             rig.listener,
             HeardListParams {
-                from_date: Some("2020-01-01".to_owned()),
-                to_date: Some("2030-01-01".to_owned()),
+                scope: Some(ritornel_contract::HistoryScope {
+                    from_date: Some("2020-01-01".to_owned()),
+                    to_date: Some("2030-01-01".to_owned()),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
                 ..HeardListParams::default()
             },
             rig.today(),
@@ -2077,9 +2083,11 @@ fn lifetime_songs_handles_observation_fallback_duets_and_merged_recordings() {
         .heard_songs(
             rig.listener,
             HeardListParams {
-                artist: Some(ritornel_contract::HistoryArtistParams {
-                    artist_id: None,
-                    key: Some("beta solo".to_owned()),
+                scope: Some(ritornel_contract::HistoryScope {
+                    subject: Some(ritornel_contract::HistorySubject::artist_key(
+                        "beta solo".to_owned(),
+                    )),
+                    ..ritornel_contract::HistoryScope::default()
                 }),
                 ..HeardListParams::default()
             },
@@ -2089,7 +2097,16 @@ fn lifetime_songs_handles_observation_fallback_duets_and_merged_recordings() {
     let beta_summary: Vec<(&str, &str, u64)> = beta_scoped
         .songs
         .iter()
-        .map(|s| (s.artist_key.as_str(), s.title.as_str(), s.heard.plays))
+        .map(|s| {
+            let key = match &s.subject {
+                ritornel_contract::HistorySubject::Song {
+                    artist_key: Some(k),
+                    ..
+                } => k.as_str(),
+                other => panic!("expected unbound song subject: {other:?}"),
+            };
+            (key, s.title.as_str(), s.heard.plays)
+        })
         .collect();
     assert_eq!(
         beta_summary,
@@ -2103,15 +2120,15 @@ fn lifetime_songs_handles_observation_fallback_duets_and_merged_recordings() {
     let summary: Vec<(&str, &str, u64)> = songs
         .songs
         .iter()
-        .map(|s| (s.artist_key.as_str(), s.title.as_str(), s.heard.plays))
+        .map(|s| (s.artist_name.as_str(), s.title.as_str(), s.heard.plays))
         .collect();
     assert_eq!(
         summary,
         [
-            ("calla brandt", "Low Tide", 2),
-            ("beta solo", "Fallback Stream", 1),
-            ("alpha duo", "Joint Track", 1),
-            ("beta solo", "Joint Track", 1),
+            ("Calla Brandt", "Low Tide", 2),
+            ("Beta Solo", "Fallback Stream", 1),
+            ("Alpha Duo", "Joint Track", 1),
+            ("Beta Solo", "Joint Track", 1),
         ]
     );
 }
@@ -2241,8 +2258,11 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
         .heard_songs(
             rig.listener,
             HeardListParams {
-                from_date: Some("2020-01-01".to_owned()),
-                to_date: Some("2030-01-01".to_owned()),
+                scope: Some(ritornel_contract::HistoryScope {
+                    from_date: Some("2020-01-01".to_owned()),
+                    to_date: Some("2030-01-01".to_owned()),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
                 ..HeardListParams::default()
             },
             rig.today(),
@@ -2255,7 +2275,13 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
             .iter()
             .find(|s| s.title == "Ambiguous Song")
             .unwrap_or_else(|| panic!("{label}: missing Ambiguous Song: {list:?}"));
-        assert_eq!(ambiguous.artist_id, None, "{label}: {ambiguous:?}");
+        assert_eq!(
+            ambiguous.artist,
+            Some(ritornel_contract::HistorySubject::artist_key(
+                "moss arcade".to_owned()
+            )),
+            "{label}: {ambiguous:?}"
+        );
         assert_eq!(
             ambiguous.artist_name, "MOSS ARCADE",
             "{label}: {ambiguous:?}"
@@ -2266,8 +2292,10 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
             .find(|s| s.title == "Second Solo")
             .unwrap_or_else(|| panic!("{label}: missing Second Solo: {list:?}"));
         assert_eq!(
-            second_solo.artist_id,
-            Some(second_artist_id),
+            second_solo.artist,
+            Some(ritornel_contract::HistorySubject::artist_id(
+                second_artist_id
+            )),
             "{label}: {second_solo:?}"
         );
         assert_eq!(

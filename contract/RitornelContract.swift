@@ -1332,21 +1332,15 @@ public enum HardwareKind: String, Codable, Hashable, Sendable {
 }
 
 public struct HeardListParams: Codable, Hashable, Sendable {
-    public var artist: HistoryArtistParams?
-    public var fromDate: String?
     public var limit: Int64?
     public var offset: Int64?
     public var order: HeardOrder?
-    public var toDate: String?
-    public var when: HistoryWhen?
-    public init(artist: HistoryArtistParams? = nil, fromDate: String? = nil, limit: Int64? = nil, offset: Int64? = nil, order: HeardOrder? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
-        self.artist = artist
-        self.fromDate = fromDate
+    public var scope: HistoryScope?
+    public init(limit: Int64? = nil, offset: Int64? = nil, order: HeardOrder? = nil, scope: HistoryScope? = nil) {
         self.limit = limit
         self.offset = offset
         self.order = order
-        self.toDate = toDate
-        self.when = when
+        self.scope = scope
     }
 }
 
@@ -1407,20 +1401,14 @@ public struct HistoryPlaysParams: Codable, Hashable, Sendable {
     public var after: PlayCursor?
     public var aroundPlayId: RitornelID<IDKinds.play>?
     public var before: PlayCursor?
-    public var fromDate: String?
     public var limit: Int64?
-    public var subject: HistorySubject?
-    public var toDate: String?
-    public var when: HistoryWhen?
-    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, fromDate: String? = nil, limit: Int64? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
+    public var scope: HistoryScope?
+    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, limit: Int64? = nil, scope: HistoryScope? = nil) {
         self.after = after
         self.aroundPlayId = aroundPlayId
         self.before = before
-        self.fromDate = fromDate
         self.limit = limit
-        self.subject = subject
-        self.toDate = toDate
-        self.when = when
+        self.scope = scope
     }
 }
 
@@ -1453,18 +1441,25 @@ public struct HistoryRecentParams: Codable, Hashable, Sendable {
     }
 }
 
-public struct HistorySpanParams: Codable, Hashable, Sendable {
-    public var by: SpanGranularity
+public struct HistoryScope: Codable, Hashable, Sendable {
     public var fromDate: String?
     public var subject: HistorySubject?
     public var toDate: String?
     public var when: HistoryWhen?
-    public init(by: SpanGranularity, fromDate: String? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
-        self.by = by
+    public init(fromDate: String? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
         self.fromDate = fromDate
         self.subject = subject
         self.toDate = toDate
         self.when = when
+    }
+}
+
+public struct HistorySpanParams: Codable, Hashable, Sendable {
+    public var by: SpanGranularity
+    public var scope: HistoryScope?
+    public init(by: SpanGranularity, scope: HistoryScope? = nil) {
+        self.by = by
+        self.scope = scope
     }
 }
 
@@ -6122,6 +6117,7 @@ public enum HealthStatus: String, Codable, Hashable, Sendable {
 }
 
 public struct HeardAlbum: Codable, Hashable, Sendable {
+    public var artist: HistorySubject?
     public var artistKey: String
     public var artistName: String
     public var days: Int64?
@@ -6131,7 +6127,9 @@ public struct HeardAlbum: Codable, Hashable, Sendable {
     public var name: String
     public var plays: Int64
     public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
-    public init(artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
+    public var subject: HistorySubject?
+    public init(artist: HistorySubject? = nil, artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil, subject: HistorySubject? = nil) {
+        self.artist = artist
         self.artistKey = artistKey
         self.artistName = artistName
         self.days = days
@@ -6141,6 +6139,7 @@ public struct HeardAlbum: Codable, Hashable, Sendable {
         self.name = name
         self.plays = plays
         self.releaseGroupId = releaseGroupId
+        self.subject = subject
     }
 }
 
@@ -6163,7 +6162,8 @@ public struct HeardArtist: Codable, Hashable, Sendable {
     public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
-    public init(artistId: RitornelID<IDKinds.artist>? = nil, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64) {
+    public var subject: HistorySubject?
+    public init(artistId: RitornelID<IDKinds.artist>? = nil, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, subject: HistorySubject? = nil) {
         self.artistId = artistId
         self.days = days
         self.firstPlayedDate = firstPlayedDate
@@ -6171,6 +6171,7 @@ public struct HeardArtist: Codable, Hashable, Sendable {
         self.lastPlayedDate = lastPlayedDate
         self.name = name
         self.plays = plays
+        self.subject = subject
     }
 }
 
@@ -6187,28 +6188,24 @@ public struct HeardArtists: Codable, Hashable, Sendable {
 
 public struct HeardSong: Codable, Hashable, Sendable {
     public var albums: [SongAlbum]
-    public var artistId: RitornelID<IDKinds.artist>?
-    public var artistKey: String
+    public var artist: HistorySubject?
     public var artistName: String
     public var days: Int64?
     public var firstPlayedDate: String?
     public var lastPlayedDate: String?
     public var plays: Int64
-    public var recordingId: RitornelID<IDKinds.recording>?
+    public var subject: HistorySubject
     public var title: String
-    public var titleKey: String
-    public init(albums: [SongAlbum], artistId: RitornelID<IDKinds.artist>? = nil, artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, plays: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, title: String, titleKey: String) {
+    public init(albums: [SongAlbum], artist: HistorySubject? = nil, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, plays: Int64, subject: HistorySubject, title: String) {
         self.albums = albums
-        self.artistId = artistId
-        self.artistKey = artistKey
+        self.artist = artist
         self.artistName = artistName
         self.days = days
         self.firstPlayedDate = firstPlayedDate
         self.lastPlayedDate = lastPlayedDate
         self.plays = plays
-        self.recordingId = recordingId
+        self.subject = subject
         self.title = title
-        self.titleKey = titleKey
     }
 }
 
@@ -6366,7 +6363,7 @@ public struct HistorySpan: Codable, Hashable, Sendable {
 }
 
 public struct HistoryStream: Codable, Hashable, Sendable {
-    public var artistRefs: [StreamArtistRef]?
+    public var artistRefs: [HistorySubject?]?
     public var artists: [String]
     public var daysLeftOut: Int64
     public var fromMonth: String?
@@ -6374,7 +6371,7 @@ public struct HistoryStream: Codable, Hashable, Sendable {
     public var libraryRevision: Int64
     public var months: Int64
     public var total: [Int64]
-    public init(artistRefs: [StreamArtistRef]? = nil, artists: [String], daysLeftOut: Int64, fromMonth: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
+    public init(artistRefs: [HistorySubject?]? = nil, artists: [String], daysLeftOut: Int64, fromMonth: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
         self.artistRefs = artistRefs
         self.artists = artists
         self.daysLeftOut = daysLeftOut
@@ -8329,17 +8326,13 @@ public struct SocketTicket: Codable, Hashable, Sendable {
 }
 
 public struct SongAlbum: Codable, Hashable, Sendable {
-    public var artistKey: String
-    public var key: String
     public var name: String
     public var plays: Int64
-    public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
-    public init(artistKey: String, key: String, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
-        self.artistKey = artistKey
-        self.key = key
+    public var subject: HistorySubject
+    public init(name: String, plays: Int64, subject: HistorySubject) {
         self.name = name
         self.plays = plays
-        self.releaseGroupId = releaseGroupId
+        self.subject = subject
     }
 }
 
@@ -8425,28 +8418,13 @@ public struct SpanLayerPlays: Codable, Hashable, Sendable {
 }
 
 public struct SpanSeries: Codable, Hashable, Sendable {
-    public var artistKey: String?
-    public var key: String?
     public var name: String
     public var plays: Int64
-    public var recordingId: RitornelID<IDKinds.recording>?
-    public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
-    public init(artistKey: String? = nil, key: String? = nil, name: String, plays: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
-        self.artistKey = artistKey
-        self.key = key
+    public var subject: HistorySubject
+    public init(name: String, plays: Int64, subject: HistorySubject) {
         self.name = name
         self.plays = plays
-        self.recordingId = recordingId
-        self.releaseGroupId = releaseGroupId
-    }
-}
-
-public struct StreamArtistRef: Codable, Hashable, Sendable {
-    public var artistId: RitornelID<IDKinds.artist>?
-    public var key: String?
-    public init(artistId: RitornelID<IDKinds.artist>? = nil, key: String? = nil) {
-        self.artistId = artistId
-        self.key = key
+        self.subject = subject
     }
 }
 

@@ -55,6 +55,7 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
     "Filter",
     "HandoffEntry",
     "HandoffSnapshot",
+    "HistorySubject",
     "Mp3",
     "PlayContext",
     "PlayCursor",

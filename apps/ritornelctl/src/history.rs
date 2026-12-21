@@ -20,10 +20,10 @@ use ritornel_client::contract::methods::{
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
     HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
-    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySpan,
-    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams, NoParams,
-    OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
-    SetTimeZonesParams, SpanGranularity, TimeZonePeriod, TimeZonePeriods, Weekday,
+    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope,
+    HistorySpan, HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind,
+    ListParams, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
+    RecordingId, SetTimeZonesParams, SpanGranularity, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -564,16 +564,31 @@ fn format_cursor(cursor: &PlayCursor) -> String {
     }
 }
 
+/// Builds a shared [`HistoryScope`] from CLI time and subject flags, returning
+/// `None` when nothing is filtered (preserving compatibility with v18/v19 hubs).
+async fn build_scope(
+    client: &Client,
+    when_args: &WhenArgs,
+    when: Option<HistoryWhen>,
+    subject_args: &SubjectArgs,
+) -> Result<Option<HistoryScope>, Error> {
+    let subject = resolve_subject(client, subject_args).await?;
+    let scope = HistoryScope {
+        from_date: when_args.from.clone(),
+        to_date: when_args.to.clone(),
+        when,
+        subject,
+    };
+    Ok((!scope.is_empty()).then_some(scope))
+}
+
 /// What `history artists`, `history albums`, and `history songs` ask for.
 async fn heard_params(
     client: &Client,
     args: &HeardArgs,
     when: Option<HistoryWhen>,
-) -> Result<HeardListParams, ritornel_client::Error> {
-    let artist = match &args.artist {
-        Some(text) => Some(resolve_artist_ref(client, text).await?),
-        None => None,
-    };
+) -> Result<HeardListParams, Error> {
+    let scope = build_scope(client, &args.when, when, &args.subject).await?;
     Ok(HeardListParams {
         order: Some(match args.by.as_deref() {
             Some("first") => HeardOrder::First,
@@ -583,10 +598,7 @@ async fn heard_params(
         }),
         limit: args.limit,
         offset: args.offset,
-        from_date: args.when.from.clone(),
-        to_date: args.when.to.clone(),
-        artist,
-        when,
+        scope,
     })
 }
 
@@ -673,7 +685,9 @@ fn heard_rows(
 }
 
 fn is_filtered(args: &HeardArgs) -> bool {
-    args.artist.is_some()
+    args.subject.artist.is_some()
+        || args.subject.album.is_some()
+        || args.subject.song.is_some()
         || args.when.from.is_some()
         || args.when.to.is_some()
         || args.when.weekdays.is_some()
@@ -919,7 +933,9 @@ const V20_FILTERS_MSG: &str =
 fn uses_v20_heard_args(args: &HeardArgs, when: &Option<HistoryWhen>) -> bool {
     args.when.from.is_some()
         || args.when.to.is_some()
-        || args.artist.is_some()
+        || args.subject.artist.is_some()
+        || args.subject.album.is_some()
+        || args.subject.song.is_some()
         || when.is_some()
         || args.by.as_deref() == Some("days")
 }
@@ -962,7 +978,10 @@ pub(crate) fn history(
                 {
                     return Ok(Err(err));
                 }
-                let params = heard_params(client, args, when).await?;
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
                 client.call::<HistoryArtists>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, |f| {
@@ -978,7 +997,10 @@ pub(crate) fn history(
                 {
                     return Ok(Err(err));
                 }
-                let params = heard_params(client, args, when).await?;
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
                 client.call::<HistoryAlbums>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, |f| {
@@ -994,7 +1016,10 @@ pub(crate) fn history(
                 ) {
                     return Ok(Err(err));
                 }
-                let params = heard_params(client, args, when).await?;
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
                 client.call::<HistorySongs>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, |f| {
@@ -1014,17 +1039,11 @@ pub(crate) fn history(
                 ) {
                     return Ok(Err(err));
                 }
-                let subject = match resolve_subject(client, &args.subject).await {
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
                     Ok(s) => s,
                     Err(err) => return Ok(Err(err)),
                 };
-                let params = HistorySpanParams {
-                    subject,
-                    from_date: args.when.from.clone(),
-                    to_date: args.when.to.clone(),
-                    by,
-                    when,
-                };
+                let params = HistorySpanParams { scope, by };
                 client.call::<HistorySpanCall>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, render_span)
@@ -1048,16 +1067,13 @@ pub(crate) fn history(
                 ) {
                     return Ok(Err(err));
                 }
-                let subject = match resolve_subject(client, &args.subject).await {
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
                     Ok(s) => s,
                     Err(err) => return Ok(Err(err)),
                 };
                 let params = HistoryPlaysParams {
                     around_play_id,
-                    from_date: args.when.from.clone(),
-                    to_date: args.when.to.clone(),
-                    subject,
-                    when,
+                    scope,
                     before,
                     after,
                     limit: args.limit,
