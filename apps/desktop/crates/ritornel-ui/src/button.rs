@@ -2031,6 +2031,7 @@ mod tests {
         let assert_clean_join = |label: &str,
                                  scale: f32,
                                  joined: f32,
+                                 expected_alpha: (f32, f32),
                                  expect_focus: Option<&'static str>,
                                  cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
@@ -2186,14 +2187,42 @@ mod tests {
                 assert_eq!(opt_bl.corner_radii.bottom_left.0, 0.);
                 assert!((opt_tr.corner_radii.top_right.0 - radius).abs() < 0.5);
                 assert!((opt_br.corner_radii.bottom_right.0 - radius).abs() < 0.5);
+
+                // Verify the painted fill opacity of each half matches the active state
+                // (so hover, press, menu-open, disabled, and fade legs cannot pass vacuously
+                // and never spill into the neighbouring half).
+                let play_alpha = play_tl
+                    .background
+                    .as_solid()
+                    .unwrap_or_else(|| unreachable!("{label} @{scale}x: play solid bg"))
+                    .a;
+                let opt_alpha = opt_tl
+                    .background
+                    .as_solid()
+                    .unwrap_or_else(|| unreachable!("{label} @{scale}x: options solid bg"))
+                    .a;
+                assert!(
+                    (play_alpha - expected_alpha.0).abs() < 0.02,
+                    "{label} @{scale}x: play alpha {play_alpha:.3} != {:.3}",
+                    expected_alpha.0,
+                );
+                assert!(
+                    (opt_alpha - expected_alpha.1).abs() < 0.02,
+                    "{label} @{scale}x: options alpha {opt_alpha:.3} != {:.3}",
+                    expected_alpha.1,
+                );
+
+                // GPUI snaps a 1 pt border with `round_half_toward_zero(scale).max(1.)`,
+                // i.e. `(scale - 0.5).ceil().max(1.)` device pixels.
+                let divider_dp = (scale - 0.5).ceil().max(1.);
                 let has_divider = scene.quads.iter().any(|q| {
                     q.bounds == options_s
                         && !q.border_color.is_transparent()
-                        && (q.border_widths.left.0 - scale).abs() < 0.5
+                        && (q.border_widths.left.0 - divider_dp).abs() < 0.5
                 });
                 assert!(
                     has_divider,
-                    "{label} @{scale}x: options 1 pt left divider missing"
+                    "{label} @{scale}x: options 1 pt left divider ({divider_dp} dp) missing"
                 );
 
                 if let Some(target) = expect_focus {
@@ -2209,6 +2238,30 @@ mod tests {
                         .unwrap_or_else(|| {
                             unreachable!("{label} @{scale}x: focus ring missing on {target}")
                         });
+                    assert!(
+                        ring.inset.as_bool(),
+                        "{label} @{scale}x: {target} focus ring must be inset"
+                    );
+                    assert!(
+                        !ring.color.is_transparent(),
+                        "{label} @{scale}x: {target} focus ring must be visible"
+                    );
+                    let expected_spread = 2. * scale;
+                    for (side, spread) in [
+                        ("left", ring.shape_bounds.left().0 - ring.bounds.left().0),
+                        ("right", ring.bounds.right().0 - ring.shape_bounds.right().0),
+                        ("top", ring.shape_bounds.top().0 - ring.bounds.top().0),
+                        (
+                            "bottom",
+                            ring.bounds.bottom().0 - ring.shape_bounds.bottom().0,
+                        ),
+                    ] {
+                        assert!(
+                            (spread - expected_spread).abs() <= 1.,
+                            "{label} @{scale}x: {target} focus ring {side} spread \
+                             {spread:.2} != ~{expected_spread:.2}",
+                        );
+                    }
                     if target == "join-play" {
                         assert!(
                             (ring.corner_radii.top_right.0 - right_r).abs() < 0.5,
@@ -2223,7 +2276,11 @@ mod tests {
             });
         };
 
-        for scale in [1.0f32, 2.0] {
+        let hover_alpha = theme::hovered_solid(gpui::StyleRefinement::default())
+            .opacity
+            .unwrap_or_else(|| unreachable!("hovered_solid sets opacity"));
+
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
             host.update(cx, |h, cx| {
                 h.collapse = 0.;
@@ -2239,7 +2296,7 @@ mod tests {
             });
             // Clear pointer away from the pair for rest.
             cx.simulate_mouse_move(point(px(2.), px(2.)), None, gpui::Modifiers::none());
-            assert_clean_join("rest", scale, 1., None, cx);
+            assert_clean_join("rest", scale, 1., (1., 1.), None, cx);
 
             let play_center = cx
                 .debug_bounds("join-play")
@@ -2252,13 +2309,13 @@ mod tests {
 
             // Hover & press Play.
             cx.simulate_mouse_move(play_center, None, gpui::Modifiers::none());
-            assert_clean_join("hover-play", scale, 1., None, cx);
+            assert_clean_join("hover-play", scale, 1., (hover_alpha, 1.), None, cx);
             cx.simulate_mouse_down(
                 play_center,
                 gpui::MouseButton::Left,
                 gpui::Modifiers::none(),
             );
-            assert_clean_join("press-play", scale, 1., None, cx);
+            assert_clean_join("press-play", scale, 1., (theme::PRESSED, 1.), None, cx);
             cx.simulate_mouse_up(
                 play_center,
                 gpui::MouseButton::Left,
@@ -2267,13 +2324,13 @@ mod tests {
 
             // Hover & press Options.
             cx.simulate_mouse_move(options_center, None, gpui::Modifiers::none());
-            assert_clean_join("hover-options", scale, 1., None, cx);
+            assert_clean_join("hover-options", scale, 1., (1., hover_alpha), None, cx);
             cx.simulate_mouse_down(
                 options_center,
                 gpui::MouseButton::Left,
                 gpui::Modifiers::none(),
             );
-            assert_clean_join("press-options", scale, 1., None, cx);
+            assert_clean_join("press-options", scale, 1., (1., theme::PRESSED), None, cx);
             cx.simulate_mouse_up(
                 options_center,
                 gpui::MouseButton::Left,
@@ -2283,16 +2340,23 @@ mod tests {
 
             // Keyboard focus on Play and Options.
             cx.simulate_keystrokes("tab");
-            assert_clean_join("focus-play", scale, 1., Some("join-play"), cx);
+            assert_clean_join("focus-play", scale, 1., (1., 1.), Some("join-play"), cx);
             cx.simulate_keystrokes("tab");
-            assert_clean_join("focus-options", scale, 1., Some("join-options"), cx);
+            assert_clean_join(
+                "focus-options",
+                scale,
+                1.,
+                (1., 1.),
+                Some("join-options"),
+                cx,
+            );
 
             // Menu open.
             host.update(cx, |h, cx| {
                 h.menu_open = true;
                 cx.notify();
             });
-            assert_clean_join("menu-open", scale, 1., None, cx);
+            assert_clean_join("menu-open", scale, 1., (1., theme::PRESSED), None, cx);
 
             // Disabled.
             host.update(cx, |h, cx| {
@@ -2300,16 +2364,23 @@ mod tests {
                 h.disabled = true;
                 cx.notify();
             });
-            assert_clean_join("disabled", scale, 1., None, cx);
+            assert_clean_join(
+                "disabled",
+                scale,
+                1.,
+                (theme::DISABLED, theme::DISABLED),
+                None,
+                cx,
+            );
 
-            // Mid-collapse (partial joined fraction).
+            // Partial joined fraction (exercises the button's corner interpolation directly).
             host.update(cx, |h, cx| {
                 h.disabled = false;
                 h.collapse = 0.6;
                 h.joined = 0.5;
                 cx.notify();
             });
-            assert_clean_join("mid-collapse", scale, 0.5, None, cx);
+            assert_clean_join("mid-collapse", scale, 0.5, (1., 0.5), None, cx);
 
             // Mid-fade (translucent page container).
             host.update(cx, |h, cx| {
@@ -2318,7 +2389,7 @@ mod tests {
                 h.opacity = 0.5;
                 cx.notify();
             });
-            assert_clean_join("mid-fade", scale, 1., None, cx);
+            assert_clean_join("mid-fade", scale, 1., (0.5, 0.5), None, cx);
         }
     }
 }
