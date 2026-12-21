@@ -123,9 +123,10 @@ impl<V: Copy + PartialEq> IdMap<V> {
 }
 
 use ritornel_contract::{
-    ArtistId, DEFAULT_HEARD, DominantColor, Heard, HeardAlbum, HeardAlbums, HeardArtist,
-    HeardArtists, HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryScope, HistorySubject,
-    HistoryWhen, ImageId, MAX_HEARD, SongAlbum, TrackId,
+    ArtistId, CAME_BACK_GAP_DAYS, DEFAULT_HEARD, DominantColor, GONE_QUIET_DAYS, Heard, HeardAlbum,
+    HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder, HeardSong,
+    HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS,
+    MAX_SERIES_LIMIT, ONLY_THEN_MIN_PLAYS, PeriodPlays, SongAlbum, SpanGranularity, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -1580,27 +1581,74 @@ pub(crate) const SONGS_OBS_BY_PLAY: &str = concat!(
     "AND peo.role = 'primary'"
 );
 
-/// Page-only detail lookup for winning bound songs in all-time `history.songs`,
-/// seeking `play_event_counted` only for the returned page's recordings.
+/// Page-only detail lookup for winning bound songs in `history.songs` and
+/// `history.neighbors`, seeking `play_event_counted` only for the target
+/// recordings.
 pub(crate) const SONGS_BOUND_PAGE_DETAIL: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_hour AS local_hour, pe.local_dow AS local_dow, ",
     "pe.heard_album_id AS heard_album_id, pe.recording_id AS recording_id ",
     "FROM play_event pe INDEXED BY play_event_counted ",
     "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
     "AND pe.recording_id IN (SELECT value FROM json_each(?2))"
 );
 
-/// Page-only detail lookup for winning unbound songs in all-time `history.songs`,
-/// seeking `play_event_artist_listed` only for the returned page's artists.
+/// Page-only detail lookup for winning unbound songs in `history.songs` and
+/// `history.neighbors`, seeking `play_event_artist_listed` only for the target
+/// artists.
 pub(crate) const SONGS_UNBOUND_ARTIST_DETAIL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_hour AS local_hour, pe.local_dow AS local_dow, ",
     "pe.heard_album_id AS heard_album_id, pe.source_item_id AS source_item_id, ",
+    "si.item_kind AS item_kind, si.provider_key AS pkey, ",
     "pa2.id AS pa_id, pa2.heard_artist_id AS heard_artist_id ",
     "FROM play_event_artist pa ",
     "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
+    "LEFT JOIN source_item si ON si.id = pe.source_item_id ",
     "LEFT JOIN play_event_artist pa2 ON pa2.play_event_id = pe.id ",
     "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
     "AND pe.recording_id IS NULL"
+);
+
+/// Covering-index lifetime / non-hour series lookup for a small set of
+/// `heard_artist` IDs via `play_event_artist_listed`.
+pub(crate) const ARTIST_LIFETIME_BY_IDS: &str = concat!(
+    "SELECT pa.heard_artist_id AS key_id, pa.local_date_ymd AS local_date, ",
+    "pa.event_at_ms AS at_ms ",
+    "FROM play_event_artist pa INDEXED BY play_event_artist_listed ",
+    "WHERE pa.listener_id = ?1 AND pa.counted = 1 ",
+    "AND pa.heard_artist_id IN (SELECT value FROM json_each(?2))"
+);
+
+/// Per-row series lookup for `heard_artist` IDs when `when` or `hour` requires
+/// `play_event.local_dow` / `local_hour`, seeking `play_event_artist_listed`.
+pub(crate) const ARTIST_SERIES_BY_IDS: &str = concat!(
+    "SELECT pa.heard_artist_id AS key_id, pa.local_date_ymd AS local_date, ",
+    "pa.event_at_ms AS at_ms, pe.local_dow AS local_dow, pe.local_hour AS local_hour ",
+    "FROM play_event_artist pa INDEXED BY play_event_artist_listed ",
+    "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
+    "WHERE pa.listener_id = ?1 AND pa.counted = 1 ",
+    "AND pa.heard_artist_id IN (SELECT value FROM json_each(?2))"
+);
+
+/// Covering-index lifetime / non-hour series lookup for a small set of
+/// `heard_album` IDs via `play_event_album_listed`.
+pub(crate) const ALBUM_LIFETIME_BY_IDS: &str = concat!(
+    "SELECT pe.heard_album_id AS key_id, pe.local_date_ymd AS local_date, ",
+    "pe.event_at_ms AS at_ms ",
+    "FROM play_event pe INDEXED BY play_event_album_listed ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+    "AND pe.heard_album_id IN (SELECT value FROM json_each(?2))"
+);
+
+/// Per-row series lookup for `heard_album` IDs when `when` or `hour` requires
+/// `play_event.local_dow` / `local_hour`, seeking `play_event_album_listed`.
+pub(crate) const ALBUM_SERIES_BY_IDS: &str = concat!(
+    "SELECT pe.heard_album_id AS key_id, pe.local_date_ymd AS local_date, ",
+    "pe.event_at_ms AS at_ms, pe.local_dow AS local_dow, pe.local_hour AS local_hour ",
+    "FROM play_event pe INDEXED BY play_event_album_listed ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+    "AND pe.heard_album_id IN (SELECT value FROM json_each(?2))"
 );
 
 /// Batched `source_item.provider_key` lookup by primary key for page-only
@@ -2554,6 +2602,7 @@ impl SmallDays {
 #[derive(Default, Clone, Copy)]
 struct CompactTally {
     plays: u64,
+    dated_plays: u64,
     days: u64,
     first: Option<i64>,
     last: Option<i64>,
@@ -2563,6 +2612,7 @@ impl CompactTally {
     fn from_tally(t: &Tally) -> Self {
         Self {
             plays: t.plays,
+            dated_plays: t.dated_plays,
             days: t.days.len() as u64,
             first: t.first,
             last: t.last,
@@ -2587,6 +2637,11 @@ impl CompactTally {
             first_played_date: self.first.map(crate::history_pages::date),
             last_played_date: self.last.map(crate::history_pages::date),
             days: Some(self.days),
+            lifetime_plays: None,
+            lifetime_first_played_date: None,
+            lifetime_last_played_date: None,
+            last_played_before_scope: None,
+            series: None,
         }
     }
 }
@@ -2596,6 +2651,7 @@ impl CompactTally {
 #[derive(Default)]
 pub(crate) struct Tally {
     pub(crate) plays: u64,
+    pub(crate) dated_plays: u64,
     pub(crate) first: Option<i64>,
     pub(crate) last: Option<i64>,
     pub(crate) days: SmallDays,
@@ -2604,6 +2660,7 @@ pub(crate) struct Tally {
 impl Tally {
     pub(crate) fn add_dated(&mut self, local_date: i64) {
         self.plays += 1;
+        self.dated_plays += 1;
         self.first = Some(self.first.map_or(local_date, |f| f.min(local_date)));
         self.last = Some(self.last.map_or(local_date, |l| l.max(local_date)));
         self.days.insert(local_date);
@@ -2623,19 +2680,259 @@ impl Tally {
 
     fn merge(&mut self, other: Tally) {
         self.plays += other.plays;
+        self.dated_plays += other.dated_plays;
         self.first = [self.first, other.first].into_iter().flatten().min();
         self.last = [self.last, other.last].into_iter().flatten().max();
         self.days.extend(other.days);
     }
 
-    fn into_heard(self) -> Heard {
+    pub(crate) fn into_heard(self) -> Heard {
         Heard {
             plays: self.plays,
             first_played_date: self.first.map(crate::history_pages::date),
             last_played_date: self.last.map(crate::history_pages::date),
             days: Some(self.days.len() as u64),
+            lifetime_plays: None,
+            lifetime_first_played_date: None,
+            lifetime_last_played_date: None,
+            last_played_before_scope: None,
+            series: None,
         }
     }
+}
+
+/// Signed calendar days between two `YYYYMMDD` local dates (`to - from`).
+pub(crate) fn calendar_days_between(from: i64, to: i64) -> Option<i64> {
+    let to_date = |ymd: i64| -> Option<jiff::civil::Date> {
+        jiff::civil::Date::new(
+            i16::try_from(ymd / 10_000).ok()?,
+            i8::try_from((ymd / 100) % 100).ok()?,
+            i8::try_from(ymd % 100).ok()?,
+        )
+        .ok()
+    };
+    let start = to_date(from)?;
+    let end = to_date(to)?;
+    Some(i64::from(start.until(end).ok()?.get_days()))
+}
+
+/// Bucket integer key matching `history.span`'s granularity rules.
+#[inline]
+pub(crate) fn span_bucket_key(
+    local_date: i64,
+    local_hour: Option<i64>,
+    by: SpanGranularity,
+) -> Option<i64> {
+    match by {
+        SpanGranularity::Year => Some(local_date / 10_000),
+        SpanGranularity::Month => Some(local_date / 100),
+        SpanGranularity::Day => Some(local_date),
+        SpanGranularity::Hour => local_hour.filter(|&h| (0..24).contains(&h)),
+    }
+}
+
+/// Formats a numeric bucket key from [`span_bucket_key`] to its wire string.
+pub(crate) fn format_span_period(key: i64, by: SpanGranularity) -> String {
+    match by {
+        SpanGranularity::Year => format!("{key:04}"),
+        SpanGranularity::Month => format!("{:04}-{:02}", key / 100, key % 100),
+        SpanGranularity::Day => crate::history_pages::date(key),
+        SpanGranularity::Hour => format!("{key:02}"),
+    }
+}
+
+/// Converts a map of numeric bucket counts into ascending [`PeriodPlays`].
+fn build_period_plays(counts: &FastHashMap<i64, u64>, by: SpanGranularity) -> Vec<PeriodPlays> {
+    let mut entries: Vec<(i64, u64)> = counts.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    entries
+        .into_iter()
+        .map(|(k, plays)| PeriodPlays {
+            period: format_span_period(k, by),
+            plays,
+        })
+        .collect()
+}
+
+/// Lifetime counted-play summary of one artist, album, or song, independent of
+/// `scope` (except `last_before_scope` / `first_in_date_range` /
+/// `in_date_range_plays`, which are evaluated against the scope's date bounds
+/// when present).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LifetimeStats {
+    pub(crate) plays: u64,
+    pub(crate) dated_plays: u64,
+    pub(crate) first: Option<i64>,
+    pub(crate) last: Option<i64>,
+    pub(crate) last_before_scope: Option<i64>,
+    pub(crate) first_in_date_range: Option<i64>,
+    pub(crate) in_date_range_plays: u64,
+}
+
+impl LifetimeStats {
+    /// Constructs lifetime stats directly from an unfiltered all-time tally.
+    fn from_all_time(plays: u64, dated_plays: u64, first: Option<i64>, last: Option<i64>) -> Self {
+        Self {
+            plays,
+            dated_plays,
+            first,
+            last,
+            last_before_scope: None,
+            first_in_date_range: first,
+            in_date_range_plays: dated_plays,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_disposition(
+        &mut self,
+        disposition: PlayDisposition,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) {
+        match disposition {
+            PlayDisposition::Uncounted => {}
+            PlayDisposition::Undated => {
+                self.plays += 1;
+            }
+            PlayDisposition::Dated { local_date, .. } => {
+                self.plays += 1;
+                self.dated_plays += 1;
+                if self.first.is_none_or(|f| local_date < f) {
+                    self.first = Some(local_date);
+                }
+                if self.last.is_none_or(|l| local_date > l) {
+                    self.last = Some(local_date);
+                }
+                if let Some(from_d) = from
+                    && local_date < from_d
+                    && self.last_before_scope.is_none_or(|lb| local_date > lb)
+                {
+                    self.last_before_scope = Some(local_date);
+                }
+                let in_range =
+                    from.is_none_or(|f| local_date >= f) && to.is_none_or(|t| local_date <= t);
+                if in_range {
+                    self.in_date_range_plays += 1;
+                    if self.first_in_date_range.is_none_or(|fi| local_date < fi) {
+                        self.first_in_date_range = Some(local_date);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_to_heard(&self, heard: &mut Heard) {
+        heard.lifetime_plays = Some(self.plays);
+        heard.lifetime_first_played_date = self.first.map(crate::history_pages::date);
+        heard.lifetime_last_played_date = self.last.map(crate::history_pages::date);
+        heard.last_played_before_scope = self.last_before_scope.map(crate::history_pages::date);
+    }
+}
+
+/// Evaluates [`HeardFilter`] against one entity's [`LifetimeStats`].
+///
+/// Every filter requires all lifetime counted plays of the entity to be dated
+/// (no undated, zoneless, or future-dated counted plays):
+/// - `new`: requires `fromDate`; `lifetimeFirstPlayedDate` falls in `from..=to`.
+/// - `came_back`: requires `fromDate`; has `lastPlayedBeforeScope` and earliest
+///   dated play in `from..=to` is at least [`CAME_BACK_GAP_DAYS`] (365) calendar
+///   days later.
+/// - `only_then`: requires `fromDate` or `toDate`; at least
+///   [`ONLY_THEN_MIN_PLAYS`] (3) lifetime plays, all within `from..=to`.
+/// - `gone_quiet`: allowed with any scope; `lifetimeLastPlayedDate` is at least
+///   [`GONE_QUIET_DAYS`] (1,825) calendar days before `today_date`.
+pub(crate) fn matches_heard_filter(
+    filter: HeardFilter,
+    stats: &LifetimeStats,
+    from: Option<i64>,
+    to: Option<i64>,
+    today_date: i64,
+) -> bool {
+    if stats.plays == 0 || stats.dated_plays != stats.plays {
+        return false;
+    }
+    match filter {
+        HeardFilter::New => {
+            let (Some(from_d), Some(first)) = (from, stats.first) else {
+                return false;
+            };
+            first >= from_d && to.is_none_or(|t| first <= t)
+        }
+        HeardFilter::CameBack => {
+            let (Some(last_before), Some(first_in)) =
+                (stats.last_before_scope, stats.first_in_date_range)
+            else {
+                return false;
+            };
+            calendar_days_between(last_before, first_in)
+                .is_some_and(|days| days >= i64::from(CAME_BACK_GAP_DAYS))
+        }
+        HeardFilter::OnlyThen => {
+            (from.is_some() || to.is_some())
+                && stats.plays >= ONLY_THEN_MIN_PLAYS
+                && stats.in_date_range_plays == stats.plays
+        }
+        HeardFilter::GoneQuiet => {
+            let Some(last) = stats.last else {
+                return false;
+            };
+            calendar_days_between(last, today_date)
+                .is_some_and(|days| days >= i64::from(GONE_QUIET_DAYS))
+        }
+    }
+}
+
+/// Request-only guard validation for `filter` and `seriesBy` on
+/// [`HeardListParams`]. Always runs before subject resolution so invalid
+/// requests fail regardless of data.
+fn validate_heard_list_params(
+    params: &HeardListParams,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<(), Error> {
+    if let Some(filter) = params.filter {
+        match filter {
+            HeardFilter::New => {
+                if from.is_none() {
+                    return Err(Error::Invalid("filter 'new' requires scope.fromDate"));
+                }
+            }
+            HeardFilter::CameBack => {
+                if from.is_none() {
+                    return Err(Error::Invalid("filter 'came_back' requires scope.fromDate"));
+                }
+            }
+            HeardFilter::OnlyThen => {
+                if from.is_none() && to.is_none() {
+                    return Err(Error::Invalid(
+                        "filter 'only_then' requires scope.fromDate or scope.toDate",
+                    ));
+                }
+            }
+            HeardFilter::GoneQuiet => {}
+        }
+    }
+    if let Some(by) = params.series_by {
+        let requested_limit = params.limit.unwrap_or(DEFAULT_HEARD);
+        if requested_limit > MAX_SERIES_LIMIT {
+            return Err(Error::Invalid("seriesBy limit exceeds maximum of 100"));
+        }
+        if by == SpanGranularity::Day {
+            let span_ok = match (from, to) {
+                (Some(f), Some(t)) => calendar_days_between(f, t)
+                    .is_some_and(|d| d >= 0 && d + 1 <= i64::from(MAX_SERIES_DAYS)),
+                _ => false,
+            };
+            if !span_ok {
+                return Err(Error::Invalid(concat!(
+                    "seriesBy 'day' requires scope.fromDate and scope.toDate ",
+                    "spanning at most 366 calendar days"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Streams a covering index ordered by `(key_id, local_date_ymd)`
@@ -2677,6 +2974,7 @@ fn stream_sorted_tallies(
         match disposition {
             PlayDisposition::Dated { local_date, .. } => {
                 tally.plays += 1;
+                tally.dated_plays += 1;
                 if tally.first.is_none() || tally.first.is_some_and(|f| local_date < f) {
                     tally.first = Some(local_date);
                 }
@@ -3491,20 +3789,23 @@ struct HeardScope {
     subject: Option<ResolvedSubject>,
 }
 
-/// Parses a shared [`HistoryScope`] for ranked lists; returns `Ok(None)` when
-/// the valid subject matched no heard rows (empty list), and propagates
+/// Parses a shared [`HistoryScope`] and validates request-only `filter` /
+/// `seriesBy` guards for ranked lists; returns `Ok(None)` when the valid
+/// subject matched no heard rows (empty list), and propagates
 /// `Error::NotFound` / `Error::Invalid` for missing library IDs or malformed
 /// subjects.
 fn parse_heard_scope(
     connection: &Connection,
-    scope: Option<&HistoryScope>,
+    params: &HeardListParams,
     today: Today,
 ) -> Result<Option<HeardScope>, Error> {
+    let scope = params.scope.as_ref();
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
     let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    validate_heard_list_params(params, from, to)?;
     let subject = match scope.and_then(|s| s.subject.as_ref()) {
         None => None,
         Some(subject) => match resolve_subject(connection, subject)? {
@@ -3576,6 +3877,172 @@ fn for_each_subject_play(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArtistCanonKey {
+    Canonical(i64),
+    Named(i64),
+}
+
+fn artist_canon_key(hid: i64, info: &ResolvedHeardArtist) -> ArtistCanonKey {
+    match info.canonical_artist {
+        Some(cid) => ArtistCanonKey::Canonical(cid),
+        None => ArtistCanonKey::Named(hid),
+    }
+}
+
+/// Loads all-time [`LifetimeStats`] for a set of canonical artists. Uses an
+/// indexed `IN` seek on `play_event_artist_listed` for small sets (`<= 256`
+/// rows) and a single covering scan of `ARTIST_TALLIES_ALL` for larger sets.
+fn load_artist_lifetime_stats(
+    connection: &Connection,
+    listener: i64,
+    resolved: &HashMap<i64, ResolvedHeardArtist>,
+    targets: &FastHashSet<ArtistCanonKey>,
+    from: Option<i64>,
+    to: Option<i64>,
+    today: Today,
+) -> Result<FastHashMap<ArtistCanonKey, LifetimeStats>, Error> {
+    let mut out: FastHashMap<ArtistCanonKey, LifetimeStats> = FastHashMap::default();
+    if targets.is_empty() {
+        return Ok(out);
+    }
+    let mut hid_to_key: FastHashMap<i64, ArtistCanonKey> = FastHashMap::default();
+    for (&hid, info) in resolved {
+        let key = artist_canon_key(hid, info);
+        if targets.contains(&key) {
+            hid_to_key.insert(hid, key);
+        }
+    }
+    if hid_to_key.is_empty() {
+        return Ok(out);
+    }
+    if hid_to_key.len() <= 256 {
+        let hids: Vec<i64> = hid_to_key.keys().copied().collect();
+        let json = serde_json::to_string(&hids)?;
+        let mut stmt = connection.prepare_cached(ARTIST_LIFETIME_BY_IDS)?;
+        let c_key = stmt.column_index("key_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let mut rows = stmt.query((listener, &json))?;
+        while let Some(row) = rows.next()? {
+            let hid: i64 = row.get(c_key)?;
+            let Some(&key) = hid_to_key.get(&hid) else {
+                continue;
+            };
+            let disp = classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+            out.entry(key).or_default().add_disposition(disp, from, to);
+        }
+    } else {
+        let mut stmt = connection.prepare_cached(ARTIST_TALLIES_ALL)?;
+        let c_key = stmt.column_index("key_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let mut rows = stmt.query([listener])?;
+        while let Some(row) = rows.next()? {
+            let hid: i64 = row.get(c_key)?;
+            let Some(&key) = hid_to_key.get(&hid) else {
+                continue;
+            };
+            let disp = classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+            out.entry(key).or_default().add_disposition(disp, from, to);
+        }
+    }
+    Ok(out)
+}
+
+/// Computes per-row [`PeriodPlays`] series only for the returned artist page.
+fn load_artist_series(
+    connection: &Connection,
+    listener: i64,
+    resolved: &HashMap<i64, ResolvedHeardArtist>,
+    page_keys: &[ArtistCanonKey],
+    subject: Option<&ResolvedSubject>,
+    filter: CountedFilter,
+    by: SpanGranularity,
+) -> Result<Vec<Vec<PeriodPlays>>, Error> {
+    let mut counts: Vec<FastHashMap<i64, u64>> =
+        (0..page_keys.len()).map(|_| FastHashMap::default()).collect();
+    if page_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_to_slot: FastHashMap<ArtistCanonKey, usize> = page_keys
+        .iter()
+        .enumerate()
+        .map(|(idx, &k)| (k, idx))
+        .collect();
+    if let Some(subject) = subject {
+        for_each_subject_play(connection, listener, Some(subject), filter, |play| {
+            let PlayDisposition::Dated { local_date, .. } = play.disposition else {
+                return Ok(());
+            };
+            let Some(bucket) = span_bucket_key(local_date, play.local_hour, by) else {
+                return Ok(());
+            };
+            let mut stmt = connection.prepare_cached(PLAY_ARTISTS_LOOKUP)?;
+            let c_row = stmt.column_index("artist_row")?;
+            let mut rows = stmt.query([play.id])?;
+            while let Some(row) = rows.next()? {
+                let ha_id: i64 = row.get(c_row)?;
+                if let Some(info) = resolved.get(&ha_id)
+                    && let Some(&slot) = key_to_slot.get(&artist_canon_key(ha_id, info))
+                    && let Some(map) = counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        let mut hid_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
+        for (&hid, info) in resolved {
+            if let Some(&slot) = key_to_slot.get(&artist_canon_key(hid, info)) {
+                hid_to_slot.insert(hid, slot);
+            }
+        }
+        if !hid_to_slot.is_empty() {
+            let hids: Vec<i64> = hid_to_slot.keys().copied().collect();
+            let json = serde_json::to_string(&hids)?;
+            let need_cols = filter.when.is_some() || by == SpanGranularity::Hour;
+            let sql = if need_cols {
+                ARTIST_SERIES_BY_IDS
+            } else {
+                ARTIST_LIFETIME_BY_IDS
+            };
+            let mut stmt = connection.prepare_cached(sql)?;
+            let c_key = stmt.column_index("key_id")?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_dow = need_cols.then(|| stmt.column_index("local_dow")).transpose()?;
+            let c_hour = need_cols
+                .then(|| stmt.column_index("local_hour"))
+                .transpose()?;
+            let mut rows = stmt.query((listener, &json))?;
+            while let Some(row) = rows.next()? {
+                let hid: i64 = row.get(c_key)?;
+                let Some(&slot) = hid_to_slot.get(&hid) else {
+                    continue;
+                };
+                let dow = c_dow.map(|c| row.get(c)).transpose()?.flatten();
+                let hour = c_hour.map(|c| row.get(c)).transpose()?.flatten();
+                let Some(PlayDisposition::Dated { local_date, .. }) =
+                    filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                else {
+                    continue;
+                };
+                if let Some(bucket) = span_bucket_key(local_date, hour, by)
+                    && let Some(map) = counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+        }
+    }
+    Ok(counts
+        .iter()
+        .map(|map| build_period_plays(map, by))
+        .collect())
+}
+
 /// Every artist heard, as asked. The library's artist gathers the rows of
 /// their credit and of the name that is theirs, as canonical.
 fn artists(
@@ -3584,9 +4051,7 @@ fn artists(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardArtists, Error> {
-    let Some(HeardScope { filter, subject }) =
-        parse_heard_scope(connection, params.scope.as_ref(), today)?
-    else {
+    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
         return Ok(HeardArtists {
             artists: Vec::new(),
             total: 0,
@@ -3597,6 +4062,7 @@ fn artists(
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
     let resolved = load_heard_artists(connection)?;
+    let is_all_time = subject.is_none() && !filter.dated_only();
 
     enum ArtistEntry {
         Canonical {
@@ -3610,8 +4076,18 @@ fn artists(
         },
     }
 
+    impl ArtistEntry {
+        fn canon_key(&self) -> ArtistCanonKey {
+            match *self {
+                Self::Canonical { cid, .. } => ArtistCanonKey::Canonical(cid),
+                Self::Named { hid, .. } => ArtistCanonKey::Named(hid),
+            }
+        }
+    }
+
     let mut candidates: Vec<(TallyRank, ArtistEntry)> = Vec::new();
-    if subject.is_none() && !filter.dated_only() {
+    let mut preloaded_lifetime: Option<FastHashMap<ArtistCanonKey, LifetimeStats>> = None;
+    if is_all_time {
         let mut canon_counts: FastHashMap<i64, u32> = FastHashMap::default();
         for info in resolved.values() {
             if let Some(cid) = info.canonical_artist {
@@ -3641,6 +4117,7 @@ fn artists(
                     Some(cid) if canon_counts.get(&cid).copied().unwrap_or(0) > 1 => {
                         let part = Tally {
                             plays: tally.plays,
+                            dated_plays: tally.dated_plays,
                             first: tally.first,
                             last: tally.last,
                             days: days.unwrap_or_default(),
@@ -3674,6 +4151,17 @@ fn artists(
                     },
                 ));
             }
+        }
+        if let Some(list_filter) = params.filter {
+            candidates.retain(|(_, entry)| {
+                let t = match entry {
+                    ArtistEntry::Canonical { tally, .. } | ArtistEntry::Named { tally, .. } => {
+                        *tally
+                    }
+                };
+                let lt = LifetimeStats::from_all_time(t.plays, t.dated_plays, t.first, t.last);
+                matches_heard_filter(list_filter, &lt, None, None, today.date)
+            });
         }
     } else {
         let tallies: FastHashMap<i64, Tally> = if let Some(subject) = subject.as_ref() {
@@ -3755,6 +4243,25 @@ fn artists(
                 ));
             }
         }
+        if let Some(list_filter) = params.filter {
+            let targets: FastHashSet<ArtistCanonKey> =
+                candidates.iter().map(|(_, e)| e.canon_key()).collect();
+            let stats = load_artist_lifetime_stats(
+                connection,
+                listener,
+                &resolved,
+                &targets,
+                filter.from,
+                filter.to,
+                today,
+            )?;
+            candidates.retain(|(_, entry)| {
+                stats.get(&entry.canon_key()).is_some_and(|lt| {
+                    matches_heard_filter(list_filter, lt, filter.from, filter.to, today.date)
+                })
+            });
+            preloaded_lifetime = Some(stats);
+        }
     }
 
     let (window, strictly_before, total) = select_ranked_window(candidates, offset, limit);
@@ -3766,6 +4273,7 @@ fn artists(
         });
     }
     struct ArtistWindowRow {
+        canon_key: ArtistCanonKey,
         canonical: Option<i64>,
         key: String,
         tie: i64,
@@ -3774,6 +4282,7 @@ fn artists(
     }
     let mut rows: Vec<ArtistWindowRow> = Vec::with_capacity(window.len());
     for entry in window {
+        let canon_key = entry.canon_key();
         let (canonical, hid, tie, tally) = match entry {
             ArtistEntry::Canonical { cid, hid, tally } => (Some(cid), hid, cid, tally),
             ArtistEntry::Named { hid, tally } => (None, hid, -hid, tally),
@@ -3782,6 +4291,7 @@ fn artists(
             continue;
         };
         rows.push(ArtistWindowRow {
+            canon_key,
             canonical,
             key: info.key.clone(),
             tie,
@@ -3805,11 +4315,59 @@ fn artists(
             .then_with(|| a.key.cmp(&b.key))
             .then(a.tie.cmp(&b.tie))
     });
-    let page_rows: Vec<ArtistWindowRow> = rows
+    let mut page_rows: Vec<ArtistWindowRow> = rows
         .into_iter()
         .skip(offset - strictly_before)
         .take(limit)
         .collect();
+    if is_all_time {
+        for row in &mut page_rows {
+            LifetimeStats::from_all_time(
+                row.tally.plays,
+                row.tally.dated_plays,
+                row.tally.first,
+                row.tally.last,
+            )
+            .apply_to_heard(&mut row.item.heard);
+        }
+    } else {
+        let stats = match preloaded_lifetime {
+            Some(s) => s,
+            None => {
+                let page_targets: FastHashSet<ArtistCanonKey> =
+                    page_rows.iter().map(|r| r.canon_key).collect();
+                load_artist_lifetime_stats(
+                    connection,
+                    listener,
+                    &resolved,
+                    &page_targets,
+                    filter.from,
+                    filter.to,
+                    today,
+                )?
+            }
+        };
+        for row in &mut page_rows {
+            if let Some(lt) = stats.get(&row.canon_key) {
+                lt.apply_to_heard(&mut row.item.heard);
+            }
+        }
+    }
+    if let Some(by) = params.series_by {
+        let page_keys: Vec<ArtistCanonKey> = page_rows.iter().map(|r| r.canon_key).collect();
+        let all_series = load_artist_series(
+            connection,
+            listener,
+            &resolved,
+            &page_keys,
+            subject.as_ref(),
+            filter,
+            by,
+        )?;
+        for (row, series) in page_rows.iter_mut().zip(all_series) {
+            row.item.heard.series = Some(series);
+        }
+    }
     let page_artist_ids: Vec<i64> = page_rows.iter().filter_map(|r| r.canonical).collect();
     let images = load_artist_images(connection, &page_artist_ids)?;
     Ok(HeardArtists {
@@ -3853,6 +4411,172 @@ fn load_heard_album_groups(connection: &Connection) -> Result<FastHashMap<i64, i
     Ok(groups)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AlbumCanonKey {
+    Group(i64),
+    Unbound(i64),
+}
+
+/// Loads all-time [`LifetimeStats`] for a set of canonical albums (gathering
+/// every `heard_album` row linked to a target release group).
+fn load_album_lifetime_stats(
+    connection: &Connection,
+    listener: i64,
+    linked_groups: &FastHashMap<i64, i64>,
+    targets: &FastHashSet<AlbumCanonKey>,
+    from: Option<i64>,
+    to: Option<i64>,
+    today: Today,
+) -> Result<FastHashMap<AlbumCanonKey, LifetimeStats>, Error> {
+    let mut out: FastHashMap<AlbumCanonKey, LifetimeStats> = FastHashMap::default();
+    if targets.is_empty() {
+        return Ok(out);
+    }
+    let mut hid_to_key: FastHashMap<i64, AlbumCanonKey> = FastHashMap::default();
+    for (&hid, &gid) in linked_groups {
+        let key = AlbumCanonKey::Group(gid);
+        if targets.contains(&key) {
+            hid_to_key.insert(hid, key);
+        }
+    }
+    for &key in targets {
+        if let AlbumCanonKey::Unbound(hid) = key {
+            hid_to_key.insert(hid, key);
+        }
+    }
+    if hid_to_key.is_empty() {
+        return Ok(out);
+    }
+    if hid_to_key.len() <= 256 {
+        let hids: Vec<i64> = hid_to_key.keys().copied().collect();
+        let json = serde_json::to_string(&hids)?;
+        let mut stmt = connection.prepare_cached(ALBUM_LIFETIME_BY_IDS)?;
+        let c_key = stmt.column_index("key_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let mut rows = stmt.query((listener, &json))?;
+        while let Some(row) = rows.next()? {
+            let hid: i64 = row.get(c_key)?;
+            let Some(&key) = hid_to_key.get(&hid) else {
+                continue;
+            };
+            let disp = classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+            out.entry(key).or_default().add_disposition(disp, from, to);
+        }
+    } else {
+        let mut stmt = connection.prepare_cached(ALBUM_TALLIES_ALL)?;
+        let c_key = stmt.column_index("key_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let mut rows = stmt.query([listener])?;
+        while let Some(row) = rows.next()? {
+            let hid: i64 = row.get(c_key)?;
+            let Some(&key) = hid_to_key.get(&hid) else {
+                continue;
+            };
+            let disp = classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+            out.entry(key).or_default().add_disposition(disp, from, to);
+        }
+    }
+    Ok(out)
+}
+
+/// Computes per-row [`PeriodPlays`] series only for the returned album page.
+fn load_album_series(
+    connection: &Connection,
+    listener: i64,
+    linked_groups: &FastHashMap<i64, i64>,
+    page_keys: &[AlbumCanonKey],
+    subject: Option<&ResolvedSubject>,
+    filter: CountedFilter,
+    by: SpanGranularity,
+) -> Result<Vec<Vec<PeriodPlays>>, Error> {
+    let mut counts: Vec<FastHashMap<i64, u64>> =
+        (0..page_keys.len()).map(|_| FastHashMap::default()).collect();
+    if page_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_to_slot: FastHashMap<AlbumCanonKey, usize> = page_keys
+        .iter()
+        .enumerate()
+        .map(|(idx, &k)| (k, idx))
+        .collect();
+    if let Some(subject) = subject {
+        for_each_subject_play(connection, listener, Some(subject), filter, |play| {
+            let PlayDisposition::Dated { local_date, .. } = play.disposition else {
+                return Ok(());
+            };
+            let Some(aid) = play.heard_album_id else {
+                return Ok(());
+            };
+            let key = match linked_groups.get(&aid).copied() {
+                Some(gid) => AlbumCanonKey::Group(gid),
+                None => AlbumCanonKey::Unbound(aid),
+            };
+            if let Some(&slot) = key_to_slot.get(&key)
+                && let Some(bucket) = span_bucket_key(local_date, play.local_hour, by)
+                && let Some(map) = counts.get_mut(slot)
+            {
+                *map.entry(bucket).or_default() += 1;
+            }
+            Ok(())
+        })?;
+    } else {
+        let mut hid_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
+        for (&hid, &gid) in linked_groups {
+            if let Some(&slot) = key_to_slot.get(&AlbumCanonKey::Group(gid)) {
+                hid_to_slot.insert(hid, slot);
+            }
+        }
+        for (slot, &key) in page_keys.iter().enumerate() {
+            if let AlbumCanonKey::Unbound(hid) = key {
+                hid_to_slot.insert(hid, slot);
+            }
+        }
+        if !hid_to_slot.is_empty() {
+            let hids: Vec<i64> = hid_to_slot.keys().copied().collect();
+            let json = serde_json::to_string(&hids)?;
+            let need_cols = filter.when.is_some() || by == SpanGranularity::Hour;
+            let sql = if need_cols {
+                ALBUM_SERIES_BY_IDS
+            } else {
+                ALBUM_LIFETIME_BY_IDS
+            };
+            let mut stmt = connection.prepare_cached(sql)?;
+            let c_key = stmt.column_index("key_id")?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_dow = need_cols.then(|| stmt.column_index("local_dow")).transpose()?;
+            let c_hour = need_cols
+                .then(|| stmt.column_index("local_hour"))
+                .transpose()?;
+            let mut rows = stmt.query((listener, &json))?;
+            while let Some(row) = rows.next()? {
+                let hid: i64 = row.get(c_key)?;
+                let Some(&slot) = hid_to_slot.get(&hid) else {
+                    continue;
+                };
+                let dow = c_dow.map(|c| row.get(c)).transpose()?.flatten();
+                let hour = c_hour.map(|c| row.get(c)).transpose()?.flatten();
+                let Some(PlayDisposition::Dated { local_date, .. }) =
+                    filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                else {
+                    continue;
+                };
+                if let Some(bucket) = span_bucket_key(local_date, hour, by)
+                    && let Some(map) = counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+        }
+    }
+    Ok(counts
+        .iter()
+        .map(|map| build_period_plays(map, by))
+        .collect())
+}
+
 /// Every album heard, as asked. The library's record gathers the rows of
 /// plays heard from it and of the names that are it.
 fn albums(
@@ -3861,9 +4585,7 @@ fn albums(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardAlbums, Error> {
-    let Some(HeardScope { filter, subject }) =
-        parse_heard_scope(connection, params.scope.as_ref(), today)?
-    else {
+    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
         return Ok(HeardAlbums {
             albums: Vec::new(),
             total: 0,
@@ -3874,6 +4596,7 @@ fn albums(
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
     let linked_groups = load_heard_album_groups(connection)?;
+    let is_all_time = !filter.dated_only() && subject.is_none();
 
     enum AlbumCandidate {
         Group {
@@ -3887,8 +4610,18 @@ fn albums(
         },
     }
 
+    impl AlbumCandidate {
+        fn canon_key(&self) -> AlbumCanonKey {
+            match *self {
+                Self::Group { gid, .. } => AlbumCanonKey::Group(gid),
+                Self::Unbound { hid, .. } => AlbumCanonKey::Unbound(hid),
+            }
+        }
+    }
+
     let mut candidates: Vec<(TallyRank, AlbumCandidate)> = Vec::new();
-    if !filter.dated_only() && subject.is_none() {
+    let mut preloaded_lifetime: Option<FastHashMap<AlbumCanonKey, LifetimeStats>> = None;
+    if is_all_time {
         let mut group_counts: FastHashMap<i64, u32> = FastHashMap::default();
         for &gid in linked_groups.values() {
             *group_counts.entry(gid).or_default() += 1;
@@ -3910,6 +4643,7 @@ fn albums(
                 Some(gid) if group_counts.get(&gid).copied().unwrap_or(0) > 1 => {
                     let part = Tally {
                         plays: tally.plays,
+                        dated_plays: tally.dated_plays,
                         first: tally.first,
                         last: tally.last,
                         days: days.unwrap_or_default(),
@@ -3947,6 +4681,17 @@ fn albums(
                     },
                 ));
             }
+        }
+        if let Some(list_filter) = params.filter {
+            candidates.retain(|(_, entry)| {
+                let t = match entry {
+                    AlbumCandidate::Group { tally, .. } | AlbumCandidate::Unbound { tally, .. } => {
+                        *tally
+                    }
+                };
+                let lt = LifetimeStats::from_all_time(t.plays, t.dated_plays, t.first, t.last);
+                matches_heard_filter(list_filter, &lt, None, None, today.date)
+            });
         }
     } else {
         let mut by_album: FastHashMap<i64, Tally> = FastHashMap::default();
@@ -3991,6 +4736,25 @@ fn albums(
                 ));
             }
         }
+        if let Some(list_filter) = params.filter {
+            let targets: FastHashSet<AlbumCanonKey> =
+                candidates.iter().map(|(_, e)| e.canon_key()).collect();
+            let stats = load_album_lifetime_stats(
+                connection,
+                listener,
+                &linked_groups,
+                &targets,
+                filter.from,
+                filter.to,
+                today,
+            )?;
+            candidates.retain(|(_, entry)| {
+                stats.get(&entry.canon_key()).is_some_and(|lt| {
+                    matches_heard_filter(list_filter, lt, filter.from, filter.to, today.date)
+                })
+            });
+            preloaded_lifetime = Some(stats);
+        }
     }
 
     let (window, strictly_before, total) = select_ranked_window(candidates, offset, limit);
@@ -4016,6 +4780,7 @@ fn albums(
     }
     let meta = resolve_heard_albums_index(connection, &window_hids)?;
     struct AlbumWindowRow {
+        canon_key: AlbumCanonKey,
         gid: Option<i64>,
         hids: Vec<i64>,
         key: String,
@@ -4025,6 +4790,7 @@ fn albums(
     }
     let mut rows: Vec<AlbumWindowRow> = Vec::with_capacity(window.len());
     for entry in window {
+        let canon_key = entry.canon_key();
         let (gid, hids, lookup_hid, tie, tally) = match entry {
             AlbumCandidate::Group { gid, hids, tally } => {
                 let Some(&first) = hids.first() else {
@@ -4038,6 +4804,7 @@ fn albums(
             continue;
         };
         rows.push(AlbumWindowRow {
+            canon_key,
             gid,
             hids,
             key: format!("{}\u{0}{}", info.key, info.artist_key),
@@ -4064,11 +4831,59 @@ fn albums(
             .then_with(|| a.key.cmp(&b.key))
             .then(a.tie.cmp(&b.tie))
     });
-    let page_rows: Vec<AlbumWindowRow> = rows
+    let mut page_rows: Vec<AlbumWindowRow> = rows
         .into_iter()
         .skip(offset - strictly_before)
         .take(limit)
         .collect();
+    if is_all_time {
+        for row in &mut page_rows {
+            LifetimeStats::from_all_time(
+                row.tally.plays,
+                row.tally.dated_plays,
+                row.tally.first,
+                row.tally.last,
+            )
+            .apply_to_heard(&mut row.item.heard);
+        }
+    } else {
+        let stats = match preloaded_lifetime {
+            Some(s) => s,
+            None => {
+                let page_targets: FastHashSet<AlbumCanonKey> =
+                    page_rows.iter().map(|r| r.canon_key).collect();
+                load_album_lifetime_stats(
+                    connection,
+                    listener,
+                    &linked_groups,
+                    &page_targets,
+                    filter.from,
+                    filter.to,
+                    today,
+                )?
+            }
+        };
+        for row in &mut page_rows {
+            if let Some(lt) = stats.get(&row.canon_key) {
+                lt.apply_to_heard(&mut row.item.heard);
+            }
+        }
+    }
+    if let Some(by) = params.series_by {
+        let page_keys: Vec<AlbumCanonKey> = page_rows.iter().map(|r| r.canon_key).collect();
+        let all_series = load_album_series(
+            connection,
+            listener,
+            &linked_groups,
+            &page_keys,
+            subject.as_ref(),
+            filter,
+            by,
+        )?;
+        for (row, series) in page_rows.iter_mut().zip(all_series) {
+            row.item.heard.series = Some(series);
+        }
+    }
     let mut page_groups: HashMap<i64, Vec<i64>> = HashMap::new();
     for row in &page_rows {
         if let Some(gid) = row.gid {
@@ -4131,21 +4946,21 @@ impl<K: Eq + std::hash::Hash + Copy> SmallCounts<K> {
 }
 
 #[derive(Default)]
-struct BoundSongAcc {
-    tally: Tally,
-    albums: SmallCounts<i64>,
+pub(crate) struct BoundSongAcc {
+    pub(crate) tally: Tally,
+    pub(crate) albums: SmallCounts<i64>,
 }
 
 #[derive(Default)]
-struct UnboundSongAcc {
-    tally: Tally,
-    albums: SmallCounts<i64>,
-    spellings: SmallCounts<usize>,
+pub(crate) struct UnboundSongAcc {
+    pub(crate) tally: Tally,
+    pub(crate) albums: SmallCounts<i64>,
+    pub(crate) spellings: SmallCounts<usize>,
     /// Representative contributing `heard_artist.id` for this song bucket as
     /// `(is_unbound, hid)` (minimum wins), so artist metadata comes only from
     /// plays that actually contributed to this song and never leaks from an
     /// unrelated namesake or depends on scan order.
-    artist_row: Option<(bool, i64)>,
+    pub(crate) artist_row: Option<(bool, i64)>,
 }
 
 /// Song identity emitted by [`for_each_song_play`] for one counted play.
@@ -4184,7 +4999,7 @@ pub(crate) trait SongPlaySink {
 }
 
 /// Unhydrated song candidate held until after top-K selection.
-enum SongCandidate {
+pub(crate) enum SongCandidate {
     Bound {
         rid: i64,
         acc: BoundSongAcc,
@@ -4197,7 +5012,7 @@ enum SongCandidate {
 
 /// Loads `entity_successor` once so `songs` resolves canonical recordings in
 /// memory instead of running one point query per recording.
-fn load_entity_successors(connection: &Connection) -> Result<FastHashMap<i64, i64>, Error> {
+pub(crate) fn load_entity_successors(connection: &Connection) -> Result<FastHashMap<i64, i64>, Error> {
     let mut stmt = connection
         .prepare_cached("SELECT entity_id AS eid, successor_id AS sid FROM entity_successor")?;
     let c_eid = stmt.column_index("eid")?;
@@ -4208,6 +5023,17 @@ fn load_entity_successors(connection: &Connection) -> Result<FastHashMap<i64, i6
         map.insert(row.get(c_eid)?, row.get(c_sid)?);
     }
     Ok(map)
+}
+
+#[inline]
+pub(crate) fn follow_successor(map: &FastHashMap<i64, i64>, mut id: i64) -> i64 {
+    for _ in 0..16 {
+        match map.get(&id).copied() {
+            Some(next) if next != id => id = next,
+            _ => break,
+        }
+    }
+    id
 }
 
 /// Hydrated library recording metadata for `history.songs` and `history.span`.
@@ -4895,6 +5721,7 @@ impl SongPlaySink for SongsListSink {
 #[derive(Default)]
 struct LightSongTally {
     plays: u64,
+    dated_plays: u64,
     first: Option<i64>,
     last: Option<i64>,
     days: Option<SmallDays>,
@@ -4906,6 +5733,7 @@ impl LightSongTally {
         match disposition {
             PlayDisposition::Dated { local_date, .. } => {
                 self.plays += 1;
+                self.dated_plays += 1;
                 if self.first.is_none() || self.first.is_some_and(|f| local_date < f) {
                     self.first = Some(local_date);
                 }
@@ -4946,6 +5774,7 @@ struct LightUnboundSong {
 struct FallbackSongHit {
     key: u64,
     disposition: PlayDisposition,
+    local_hour: Option<i64>,
     heard_album_id: Option<i64>,
     raw_title: String,
 }
@@ -4953,6 +5782,7 @@ struct FallbackSongHit {
 struct ArtistlessSongHit {
     title_key_id: u32,
     disposition: PlayDisposition,
+    local_hour: Option<i64>,
     heard_album_id: Option<i64>,
     source_item_id: i64,
 }
@@ -5069,16 +5899,26 @@ fn songs_lifetime(
         IdMap::from_pairs(pairs, NO_TITLE_KEY)
     };
 
-    // Pass 1c: Unbound songs via `SONGS_UNBOUND_ALL`.
+    // Pass 1c: Unbound songs via `SONGS_UNBOUND_ALL` (or `_HOUR` when hourly
+    // per-row series are requested).
+    let need_hour_series = params.series_by == Some(SpanGranularity::Hour);
     let mut unbound: FastHashMap<u64, LightUnboundSong> =
         FastHashMap::with_capacity_and_hasher(title_keys.len(), Default::default());
     let mut fallback_plays: Vec<PendingUnbound> = Vec::new();
     let mut artistless_hits: Vec<ArtistlessSongHit> = Vec::new();
     {
-        let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
+        let sql = if need_hour_series {
+            SONGS_UNBOUND_ALL_HOUR
+        } else {
+            SONGS_UNBOUND_ALL
+        };
+        let mut stmt = connection.prepare_cached(sql)?;
         let c_pe = stmt.column_index("pe_id")?;
         let c_date = stmt.column_index("local_date")?;
         let c_at = stmt.column_index("at_ms")?;
+        let c_hour = need_hour_series
+            .then(|| stmt.column_index("local_hour"))
+            .transpose()?;
         let c_album = stmt.column_index("heard_album_id")?;
         let c_item = stmt.column_index("source_item_id")?;
         let c_pa_id = stmt.column_index("pa_id")?;
@@ -5110,6 +5950,7 @@ fn songs_lifetime(
                     artistless_hits.push(ArtistlessSongHit {
                         title_key_id,
                         disposition: done.disposition,
+                        local_hour: done.local_hour,
                         heard_album_id: done.heard_album_id,
                         source_item_id: sid,
                     });
@@ -5143,10 +5984,11 @@ fn songs_lifetime(
             }
             let disposition =
                 classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+            let local_hour = c_hour.map(|c| row.get(c)).transpose()?.flatten();
             pending = Some(PendingUnbound {
                 pe_id,
                 disposition,
-                local_hour: None,
+                local_hour,
                 heard_album_id: row.get(c_album)?,
                 source_item_id: row.get(c_item)?,
                 best_pa: pa_pair,
@@ -5219,6 +6061,7 @@ fn songs_lifetime(
                 fallback_hits.push(FallbackSongHit {
                     key,
                     disposition: play.disposition,
+                    local_hour: play.local_hour,
                     heard_album_id: play.heard_album_id,
                     raw_title: title.into_owned(),
                 });
@@ -5242,12 +6085,32 @@ fn songs_lifetime(
     let mut candidates: Vec<(TallyRank, LightCandidate)> =
         Vec::with_capacity(bound.len() + unbound.len());
     for (rid, tally) in bound {
-        if tally.plays > 0 {
+        if tally.plays > 0
+            && params.filter.is_none_or(|lf| {
+                let lt = LifetimeStats::from_all_time(
+                    tally.plays,
+                    tally.dated_plays,
+                    tally.first,
+                    tally.last,
+                );
+                matches_heard_filter(lf, &lt, None, None, today.date)
+            })
+        {
             candidates.push((tally.rank(order), LightCandidate::Bound { rid, tally }));
         }
     }
     for (key, acc) in unbound {
-        if acc.tally.plays > 0 {
+        if acc.tally.plays > 0
+            && params.filter.is_none_or(|lf| {
+                let lt = LifetimeStats::from_all_time(
+                    acc.tally.plays,
+                    acc.tally.dated_plays,
+                    acc.tally.first,
+                    acc.tally.last,
+                );
+                matches_heard_filter(lf, &lt, None, None, today.date)
+            })
+        {
             let artist_slot = (key >> 32) as u32;
             let title_key_id = (key & 0xffff_ffff) as u32;
             candidates.push((
@@ -5398,12 +6261,19 @@ fn songs_lifetime(
         .collect();
     let mut page_fallback_spellings: Vec<HashMap<String, u64>> =
         (0..page_rows.len()).map(|_| HashMap::new()).collect();
+    let series_by = params.series_by;
+    let mut page_series: Vec<FastHashMap<i64, u64>> = if series_by.is_some() {
+        (0..page_rows.len()).map(|_| FastHashMap::default()).collect()
+    } else {
+        Vec::new()
+    };
 
     // Pass 2a: Bound page songs via `SONGS_BOUND_PAGE_DETAIL`.
     if !page_bound_idx.is_empty() {
         let mut query_recs: BTreeSet<i64> = page_bound_idx.keys().copied().collect();
-        for (&eid, &sid) in &successors {
-            if page_bound_idx.contains_key(&sid) {
+        for &eid in successors.keys() {
+            let cid = follow_successor(&successors, eid);
+            if page_bound_idx.contains_key(&cid) {
                 query_recs.insert(eid);
             }
         }
@@ -5412,6 +6282,7 @@ fn songs_lifetime(
         let mut stmt = connection.prepare_cached(SONGS_BOUND_PAGE_DETAIL)?;
         let c_date = stmt.column_index("local_date")?;
         let c_at = stmt.column_index("at_ms")?;
+        let c_hour = stmt.column_index("local_hour")?;
         let c_album = stmt.column_index("heard_album_id")?;
         let c_rec = stmt.column_index("recording_id")?;
         let mut rows = stmt.query((listener, &rec_json))?;
@@ -5422,15 +6293,28 @@ fn songs_lifetime(
                 continue;
             }
             let rec: i64 = row.get(c_rec)?;
-            let cid = successors.get(&rec).copied().unwrap_or(rec);
+            let cid = follow_successor(&successors, rec);
             let Some(&slot) = page_bound_idx.get(&cid) else {
                 continue;
             };
-            if !track_days
-                && let PlayDisposition::Dated { local_date, .. } = disposition
-                && let Some(d) = page_days.get_mut(slot)
-            {
-                d.insert(local_date);
+            if let PlayDisposition::Dated { local_date, .. } = disposition {
+                if !track_days
+                    && let Some(d) = page_days.get_mut(slot)
+                {
+                    d.insert(local_date);
+                }
+                if let Some(by) = series_by {
+                    let hour = if by == SpanGranularity::Hour {
+                        row.get(c_hour)?
+                    } else {
+                        None
+                    };
+                    if let Some(bucket) = span_bucket_key(local_date, hour, by)
+                        && let Some(map) = page_series.get_mut(slot)
+                    {
+                        *map.entry(bucket).or_default() += 1;
+                    }
+                }
             }
             if let Some(aid) = row.get::<_, Option<i64>>(c_album)?
                 && let Some(a) = page_albums.get_mut(slot)
@@ -5446,6 +6330,7 @@ fn songs_lifetime(
         let c_pe = stmt.column_index("pe_id")?;
         let c_date = stmt.column_index("local_date")?;
         let c_at = stmt.column_index("at_ms")?;
+        let c_hour = stmt.column_index("local_hour")?;
         let c_album = stmt.column_index("heard_album_id")?;
         let c_item = stmt.column_index("source_item_id")?;
         let c_pa_id = stmt.column_index("pa_id")?;
@@ -5479,11 +6364,18 @@ fn songs_lifetime(
                     let Some(&slot) = page_unbound_idx.get(&key) else {
                         return;
                     };
-                    if !track_days
-                        && let PlayDisposition::Dated { local_date, .. } = done.disposition
-                        && let Some(d) = page_days.get_mut(slot)
-                    {
-                        d.insert(local_date);
+                    if let PlayDisposition::Dated { local_date, .. } = done.disposition {
+                        if !track_days
+                            && let Some(d) = page_days.get_mut(slot)
+                        {
+                            d.insert(local_date);
+                        }
+                        if let Some(by) = series_by
+                            && let Some(bucket) = span_bucket_key(local_date, done.local_hour, by)
+                            && let Some(map) = page_series.get_mut(slot)
+                        {
+                            *map.entry(bucket).or_default() += 1;
+                        }
                     }
                     if let Some(aid) = done.heard_album_id
                         && let Some(a) = page_albums.get_mut(slot)
@@ -5518,10 +6410,15 @@ fn songs_lifetime(
                     }
                     let disposition =
                         classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                    let local_hour = if need_hour_series {
+                        row.get(c_hour)?
+                    } else {
+                        None
+                    };
                     pending = Some(PendingUnbound {
                         pe_id,
                         disposition,
-                        local_hour: None,
+                        local_hour,
                         heard_album_id: row.get(c_album)?,
                         source_item_id: row.get(c_item)?,
                         best_pa: pa_pair,
@@ -5544,11 +6441,18 @@ fn songs_lifetime(
         let Some(&slot) = page_unbound_idx.get(&key) else {
             continue;
         };
-        if !track_days
-            && let PlayDisposition::Dated { local_date, .. } = hit.disposition
-            && let Some(d) = page_days.get_mut(slot)
-        {
-            d.insert(local_date);
+        if let PlayDisposition::Dated { local_date, .. } = hit.disposition {
+            if !track_days
+                && let Some(d) = page_days.get_mut(slot)
+            {
+                d.insert(local_date);
+            }
+            if let Some(by) = series_by
+                && let Some(bucket) = span_bucket_key(local_date, hit.local_hour, by)
+                && let Some(map) = page_series.get_mut(slot)
+            {
+                *map.entry(bucket).or_default() += 1;
+            }
         }
         if let Some(aid) = hit.heard_album_id
             && let Some(a) = page_albums.get_mut(slot)
@@ -5566,11 +6470,18 @@ fn songs_lifetime(
         let Some(&slot) = page_unbound_idx.get(&hit.key) else {
             continue;
         };
-        if !track_days
-            && let PlayDisposition::Dated { local_date, .. } = hit.disposition
-            && let Some(d) = page_days.get_mut(slot)
-        {
-            d.insert(local_date);
+        if let PlayDisposition::Dated { local_date, .. } = hit.disposition {
+            if !track_days
+                && let Some(d) = page_days.get_mut(slot)
+            {
+                d.insert(local_date);
+            }
+            if let Some(by) = series_by
+                && let Some(bucket) = span_bucket_key(local_date, hit.local_hour, by)
+                && let Some(map) = page_series.get_mut(slot)
+            {
+                *map.entry(bucket).or_default() += 1;
+            }
         }
         if let Some(aid) = hit.heard_album_id
             && let Some(a) = page_albums.get_mut(slot)
@@ -5648,11 +6559,24 @@ fn songs_lifetime(
         } else {
             page_days.get(idx).map_or(0, SmallDays::len) as u64
         };
+        let first_date = row.tally.first.map(crate::history_pages::date);
+        let last_date = row.tally.last.map(crate::history_pages::date);
+        let series = series_by.map(|by| {
+            page_series
+                .get(idx)
+                .map(|m| build_period_plays(m, by))
+                .unwrap_or_default()
+        });
         row.item.heard = Heard {
             plays: row.tally.plays,
-            first_played_date: row.tally.first.map(crate::history_pages::date),
-            last_played_date: row.tally.last.map(crate::history_pages::date),
+            first_played_date: first_date.clone(),
+            last_played_date: last_date.clone(),
             days: Some(days_count),
+            lifetime_plays: Some(row.tally.plays),
+            lifetime_first_played_date: first_date,
+            lifetime_last_played_date: last_date,
+            last_played_before_scope: None,
+            series,
         };
     }
     if !fallback_rids.is_empty() {
@@ -5674,6 +6598,653 @@ fn songs_lifetime(
     })
 }
 
+/// Loads all-time [`LifetimeStats`] for a set of bound recordings (following
+/// `entity_successor` predecessors) and unbound `(artist_key, title_key)` songs.
+pub(crate) fn load_song_lifetime_stats(
+    connection: &Connection,
+    listener: i64,
+    bound_rids: &FastHashSet<i64>,
+    unbound_keys: &FastHashSet<(String, String)>,
+    from: Option<i64>,
+    to: Option<i64>,
+    today: Today,
+) -> Result<
+    (
+        FastHashMap<i64, LifetimeStats>,
+        FastHashMap<(String, String), LifetimeStats>,
+    ),
+    Error,
+> {
+    let mut bound_out: FastHashMap<i64, LifetimeStats> = FastHashMap::default();
+    let mut unbound_out: FastHashMap<(String, String), LifetimeStats> = FastHashMap::default();
+
+    if !bound_rids.is_empty() {
+        let successors = load_entity_successors(connection)?;
+        let mut query_recs: BTreeSet<i64> = bound_rids.iter().copied().collect();
+        for &eid in successors.keys() {
+            let cid = follow_successor(&successors, eid);
+            if bound_rids.contains(&cid) {
+                query_recs.insert(eid);
+            }
+        }
+        if query_recs.len() <= 512 {
+            let rec_vec: Vec<i64> = query_recs.into_iter().collect();
+            let rec_json = serde_json::to_string(&rec_vec)?;
+            let mut stmt = connection.prepare_cached(SONGS_BOUND_PAGE_DETAIL)?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_rec = stmt.column_index("recording_id")?;
+            let mut rows = stmt.query((listener, &rec_json))?;
+            while let Some(row) = rows.next()? {
+                let rec: i64 = row.get(c_rec)?;
+                let cid = follow_successor(&successors, rec);
+                if !bound_rids.contains(&cid) {
+                    continue;
+                }
+                let disp =
+                    classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                bound_out
+                    .entry(cid)
+                    .or_default()
+                    .add_disposition(disp, from, to);
+            }
+        } else {
+            let mut stmt = connection.prepare_cached(SONGS_BOUND_ALL)?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_rec = stmt.column_index("recording_id")?;
+            let mut rows = stmt.query([listener])?;
+            while let Some(row) = rows.next()? {
+                let rec: i64 = row.get(c_rec)?;
+                let cid = follow_successor(&successors, rec);
+                if !bound_rids.contains(&cid) {
+                    continue;
+                }
+                let disp =
+                    classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                bound_out
+                    .entry(cid)
+                    .or_default()
+                    .add_disposition(disp, from, to);
+            }
+        }
+    }
+
+    if !unbound_keys.is_empty() {
+        let heard_artists = load_heard_artists(connection)?;
+        let mut target_artists: FastHashSet<&str> = FastHashSet::default();
+        for (ak, _) in unbound_keys {
+            target_artists.insert(ak.as_str());
+        }
+        let need_artistless = target_artists.contains("");
+        let mut target_hids: Vec<i64> = Vec::new();
+        for (&hid, info) in &heard_artists {
+            if target_artists.contains(info.key.as_str()) {
+                target_hids.push(hid);
+            }
+        }
+        target_hids.sort_unstable();
+
+        if !need_artistless && target_hids.len() <= 128 {
+            let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;
+            let c_pe = stmt.column_index("pe_id")?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_ikind = stmt.column_index("item_kind")?;
+            let c_pkey = stmt.column_index("pkey")?;
+            let c_pa_id = stmt.column_index("pa_id")?;
+            let c_ha_id = stmt.column_index("heard_artist_id")?;
+            let mut seen_pe: FastHashSet<i64> = FastHashSet::default();
+            let mut resolver = UnboundSongResolver::default();
+            struct RowBuf {
+                pe_id: i64,
+                disp: PlayDisposition,
+                scrobble_tkey: Option<String>,
+                best_pa: Option<(i64, i64)>,
+            }
+            for hid in target_hids {
+                let mut rows = stmt.query((listener, hid))?;
+                let mut pending: Option<RowBuf> = None;
+                let mut flush = |done: RowBuf| -> Result<(), Error> {
+                    if matches!(done.disp, PlayDisposition::Uncounted) {
+                        return Ok(());
+                    }
+                    let ak = done
+                        .best_pa
+                        .and_then(|(_, phid)| heard_artists.get(&phid))
+                        .map_or("", |info| info.key.as_str());
+                    if !target_artists.contains(ak) || !seen_pe.insert(done.pe_id) {
+                        return Ok(());
+                    }
+                    let tkey = match done.scrobble_tkey {
+                        Some(k) => Some(k),
+                        None => resolver
+                            .title(connection, done.pe_id)?
+                            .map(|(_, k)| k)
+                            .filter(|k| !k.is_empty()),
+                    };
+                    let Some(tkey) = tkey else {
+                        return Ok(());
+                    };
+                    let key = (ak.to_owned(), tkey);
+                    if unbound_keys.contains(&key) {
+                        unbound_out
+                            .entry(key)
+                            .or_default()
+                            .add_disposition(done.disp, from, to);
+                    }
+                    Ok(())
+                };
+                while let Some(row) = rows.next()? {
+                    let pe_id: i64 = row.get(c_pe)?;
+                    let pa_pair = match (
+                        row.get::<_, Option<i64>>(c_pa_id)?,
+                        row.get::<_, Option<i64>>(c_ha_id)?,
+                    ) {
+                        (Some(pid), Some(phid)) => Some((pid, phid)),
+                        _ => None,
+                    };
+                    if let Some(cur) = &mut pending
+                        && cur.pe_id == pe_id
+                    {
+                        if let Some(pair) = pa_pair
+                            && cur.best_pa.is_none_or(|best| pair.0 < best.0)
+                        {
+                            cur.best_pa = Some(pair);
+                        }
+                        continue;
+                    }
+                    if let Some(done) = pending.take() {
+                        flush(done)?;
+                    }
+                    let disp =
+                        classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                    let ikind = row.get_ref(c_ikind)?.as_str().ok();
+                    let scrobble_tkey = if ikind == Some("scrobble_subject") {
+                        row.get_ref(c_pkey)?
+                            .as_str()
+                            .ok()
+                            .and_then(scrobble_subject_title_key)
+                    } else {
+                        None
+                    };
+                    pending = Some(RowBuf {
+                        pe_id,
+                        disp,
+                        scrobble_tkey,
+                        best_pa: pa_pair,
+                    });
+                }
+                if let Some(done) = pending.take() {
+                    flush(done)?;
+                }
+            }
+        } else {
+            // Large candidate set or artistless song: single pass over
+            // `SONGS_UNBOUND_ALL`, filtering to `target_artists` before title
+            // resolution.
+            let mut target_titles: FastHashSet<&str> = FastHashSet::default();
+            for (_, tk) in unbound_keys {
+                target_titles.insert(tk.as_str());
+            }
+            let mut scrobble_keys: FastHashMap<i64, String> = FastHashMap::default();
+            {
+                let mut sources_stmt = connection.prepare_cached("SELECT id AS sid FROM source")?;
+                let c_sid = sources_stmt.column_index("sid")?;
+                let sources: Vec<i64> = sources_stmt
+                    .query_map([], |row| row.get(c_sid))?
+                    .collect::<Result<_, _>>()?;
+                let mut stmt = connection.prepare_cached(SCROBBLE_SUBJECTS_SQL)?;
+                let c_item = stmt.column_index("item_id")?;
+                let c_pkey = stmt.column_index("pkey")?;
+                for sid in sources {
+                    let mut rows = stmt.query([sid])?;
+                    while let Some(row) = rows.next()? {
+                        let item_id: i64 = row.get(c_item)?;
+                        if let Some(tkey) = row
+                            .get_ref(c_pkey)?
+                            .as_str()
+                            .ok()
+                            .and_then(scrobble_subject_title_key)
+                            && target_titles.contains(tkey.as_str())
+                        {
+                            scrobble_keys.insert(item_id, tkey);
+                        }
+                    }
+                }
+            }
+            let mut fallback: Vec<(i64, String, PlayDisposition)> = Vec::new();
+            {
+                let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
+                let c_pe = stmt.column_index("pe_id")?;
+                let c_date = stmt.column_index("local_date")?;
+                let c_at = stmt.column_index("at_ms")?;
+                let c_item = stmt.column_index("source_item_id")?;
+                let c_pa_id = stmt.column_index("pa_id")?;
+                let c_ha_id = stmt.column_index("heard_artist_id")?;
+                let mut rows = stmt.query([listener])?;
+                let mut pending: Option<PendingUnbound> = None;
+                let mut flush = |done: PendingUnbound| {
+                    if matches!(done.disposition, PlayDisposition::Uncounted) {
+                        return;
+                    }
+                    let ak = done
+                        .best_pa
+                        .and_then(|(_, phid)| heard_artists.get(&phid))
+                        .map_or("", |info| info.key.as_str());
+                    if !target_artists.contains(ak) {
+                        return;
+                    }
+                    if let Some(sid) = done.source_item_id
+                        && let Some(tkey) = scrobble_keys.get(&sid)
+                    {
+                        let key = (ak.to_owned(), tkey.clone());
+                        if unbound_keys.contains(&key) {
+                            unbound_out
+                                .entry(key)
+                                .or_default()
+                                .add_disposition(done.disposition, from, to);
+                        }
+                    } else if done.source_item_id.is_none()
+                        || !scrobble_keys.contains_key(&done.source_item_id.unwrap_or(-1))
+                    {
+                        fallback.push((done.pe_id, ak.to_owned(), done.disposition));
+                    }
+                };
+                while let Some(row) = rows.next()? {
+                    let pe_id: i64 = row.get(c_pe)?;
+                    let pa_pair = match (
+                        row.get::<_, Option<i64>>(c_pa_id)?,
+                        row.get::<_, Option<i64>>(c_ha_id)?,
+                    ) {
+                        (Some(pid), Some(phid)) => Some((pid, phid)),
+                        _ => None,
+                    };
+                    if let Some(cur) = &mut pending
+                        && cur.pe_id == pe_id
+                    {
+                        if let Some(pair) = pa_pair
+                            && cur.best_pa.is_none_or(|best| pair.0 < best.0)
+                        {
+                            cur.best_pa = Some(pair);
+                        }
+                        continue;
+                    }
+                    if let Some(done) = pending.take() {
+                        flush(done);
+                    }
+                    let disposition =
+                        classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                    pending = Some(PendingUnbound {
+                        pe_id,
+                        disposition,
+                        local_hour: None,
+                        heard_album_id: None,
+                        source_item_id: row.get(c_item)?,
+                        best_pa: pa_pair,
+                    });
+                }
+                if let Some(done) = pending.take() {
+                    flush(done);
+                }
+            }
+            if !fallback.is_empty() {
+                let mut obs_stmt = connection.prepare_cached(SONGS_OBS_BY_PLAY)?;
+                let c_pe_obs = obs_stmt.column_index("pe_id")?;
+                let c_kind = obs_stmt.column_index("obs_kind")?;
+                let c_record = obs_stmt.column_index("obs_record")?;
+                let mut queued_titles: HashMap<TrackId, Option<String>> = HashMap::new();
+                for chunk in fallback.chunks(4_096) {
+                    let ids: Vec<i64> = chunk.iter().map(|(id, _, _)| *id).collect();
+                    let by_pe: FastHashMap<i64, (&str, PlayDisposition)> = chunk
+                        .iter()
+                        .map(|(id, ak, d)| (*id, (ak.as_str(), *d)))
+                        .collect();
+                    let mut obs_rows = obs_stmt.query([serde_json::to_string(&ids)?])?;
+                    while let Some(row) = obs_rows.next()? {
+                        let pe_id: i64 = row.get(c_pe_obs)?;
+                        let Some(&(ak, disp)) = by_pe.get(&pe_id) else {
+                            continue;
+                        };
+                        let (Ok(kind), Ok(raw)) = (
+                            row.get_ref(c_kind)?.as_str(),
+                            row.get_ref(c_record)?.as_str(),
+                        ) else {
+                            continue;
+                        };
+                        let Some(title) = obs_title(connection, kind, raw, &mut queued_titles)?
+                        else {
+                            continue;
+                        };
+                        let tkey = title_key(&title);
+                        if tkey.is_empty() {
+                            continue;
+                        }
+                        let key = (ak.to_owned(), tkey);
+                        if unbound_keys.contains(&key) {
+                            unbound_out
+                                .entry(key)
+                                .or_default()
+                                .add_disposition(disp, from, to);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((bound_out, unbound_out))
+}
+
+/// Computes per-row [`PeriodPlays`] series only for the returned song page in
+/// scoped `history.songs`.
+fn load_song_series(
+    connection: &Connection,
+    listener: i64,
+    page: &[(Option<i64>, HeardSong)],
+    subject: Option<&ResolvedSubject>,
+    filter: CountedFilter,
+    by: SpanGranularity,
+) -> Result<Vec<Vec<PeriodPlays>>, Error> {
+    let mut counts: Vec<FastHashMap<i64, u64>> =
+        (0..page.len()).map(|_| FastHashMap::default()).collect();
+    if page.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut bound_slots: FastHashMap<i64, usize> = FastHashMap::default();
+    let mut unbound_slots: FastHashMap<(String, String), usize> = FastHashMap::default();
+    let mut has_artistless = false;
+    for (idx, (rid, item)) in page.iter().enumerate() {
+        if let Some(cid) = rid {
+            bound_slots.insert(*cid, idx);
+        } else if let HistorySubject::Song {
+            artist_key: Some(ak),
+            title_key: Some(tk),
+            ..
+        } = &item.subject
+        {
+            if ak.is_empty() {
+                has_artistless = true;
+            }
+            unbound_slots.insert((ak.clone(), tk.clone()), idx);
+        }
+    }
+
+    if subject.is_some() || has_artistless {
+        struct SongSeriesSink<'a> {
+            by: SpanGranularity,
+            bound_slots: &'a FastHashMap<i64, usize>,
+            unbound_slots: &'a FastHashMap<(usize, usize), usize>,
+            counts: &'a mut [FastHashMap<i64, u64>],
+        }
+        impl SongPlaySink for SongSeriesSink<'_> {
+            const NEED_HOUR: bool = true;
+
+            fn on_bound(
+                &mut self,
+                disposition: PlayDisposition,
+                local_hour: Option<i64>,
+                _: Option<i64>,
+                cid: i64,
+            ) {
+                if let PlayDisposition::Dated { local_date, .. } = disposition
+                    && let Some(&slot) = self.bound_slots.get(&cid)
+                    && let Some(bucket) = span_bucket_key(local_date, local_hour, self.by)
+                    && let Some(map) = self.counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+
+            fn on_unbound(
+                &mut self,
+                disposition: PlayDisposition,
+                local_hour: Option<i64>,
+                _: Option<i64>,
+                song: UnboundSongPlay,
+            ) {
+                if let PlayDisposition::Dated { local_date, .. } = disposition
+                    && let Some(&slot) = self
+                        .unbound_slots
+                        .get(&(song.artist_slot, song.title_key_id))
+                    && let Some(bucket) = span_bucket_key(local_date, local_hour, self.by)
+                    && let Some(map) = self.counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+
+            fn on_unresolved(&mut self, _: PlayDisposition, _: Option<i64>) {}
+        }
+        let mut interner = SongInterner::new(connection)?;
+        let mut interned_unbound: FastHashMap<(usize, usize), usize> = FastHashMap::default();
+        if !unbound_slots.is_empty() {
+            let mut key_to_aslot: FastHashMap<&str, usize> = FastHashMap::default();
+            key_to_aslot.insert("", 0);
+            for (&hid, info) in &interner.heard_artists {
+                if let Some((slot, _)) = interner.row_to_artist_slot.get(hid, NO_ARTIST_SLOT) {
+                    key_to_aslot.insert(info.key.as_str(), slot as usize);
+                }
+            }
+            for ((ak, tk), &slot) in &unbound_slots {
+                let Some(&aslot) = key_to_aslot.get(ak.as_str()) else {
+                    continue;
+                };
+                let tkey_id = match interner.key_to_id.get(tk) {
+                    Some(&id) => id,
+                    None => {
+                        let id = interner.title_keys.len();
+                        interner.title_keys.push(tk.clone());
+                        interner.key_to_id.insert(tk.clone(), id);
+                        id
+                    }
+                };
+                interned_unbound.insert((aslot, tkey_id), slot);
+            }
+        }
+        let mut sink = SongSeriesSink {
+            by,
+            bound_slots: &bound_slots,
+            unbound_slots: &interned_unbound,
+            counts: &mut counts,
+        };
+        for_each_song_play(
+            connection,
+            listener,
+            subject,
+            filter,
+            &mut interner,
+            &mut sink,
+        )?;
+    } else {
+        if !bound_slots.is_empty() {
+            let successors = load_entity_successors(connection)?;
+            let mut query_recs: BTreeSet<i64> = bound_slots.keys().copied().collect();
+            for &eid in successors.keys() {
+                let cid = follow_successor(&successors, eid);
+                if bound_slots.contains_key(&cid) {
+                    query_recs.insert(eid);
+                }
+            }
+            let rec_vec: Vec<i64> = query_recs.into_iter().collect();
+            let rec_json = serde_json::to_string(&rec_vec)?;
+            let mut stmt = connection.prepare_cached(SONGS_BOUND_PAGE_DETAIL)?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_hour = stmt.column_index("local_hour")?;
+            let c_dow = stmt.column_index("local_dow")?;
+            let c_rec = stmt.column_index("recording_id")?;
+            let mut rows = stmt.query((listener, &rec_json))?;
+            let need_cols = filter.when.is_some() || by == SpanGranularity::Hour;
+            while let Some(row) = rows.next()? {
+                let rec: i64 = row.get(c_rec)?;
+                let cid = follow_successor(&successors, rec);
+                let Some(&slot) = bound_slots.get(&cid) else {
+                    continue;
+                };
+                let (dow, hour) = if need_cols {
+                    (row.get(c_dow)?, row.get(c_hour)?)
+                } else {
+                    (None, None)
+                };
+                let Some(PlayDisposition::Dated { local_date, .. }) =
+                    filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                else {
+                    continue;
+                };
+                if let Some(bucket) = span_bucket_key(local_date, hour, by)
+                    && let Some(map) = counts.get_mut(slot)
+                {
+                    *map.entry(bucket).or_default() += 1;
+                }
+            }
+        }
+        if !unbound_slots.is_empty() {
+            let heard_artists = load_heard_artists(connection)?;
+            let mut target_artists: FastHashSet<&str> = FastHashSet::default();
+            for (ak, _) in unbound_slots.keys() {
+                target_artists.insert(ak.as_str());
+            }
+            let mut target_hids: Vec<i64> = heard_artists
+                .iter()
+                .filter_map(|(&hid, info)| target_artists.contains(info.key.as_str()).then_some(hid))
+                .collect();
+            target_hids.sort_unstable();
+            let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;
+            let c_pe = stmt.column_index("pe_id")?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_hour = stmt.column_index("local_hour")?;
+            let c_dow = stmt.column_index("local_dow")?;
+            let c_ikind = stmt.column_index("item_kind")?;
+            let c_pkey = stmt.column_index("pkey")?;
+            let c_pa_id = stmt.column_index("pa_id")?;
+            let c_ha_id = stmt.column_index("heard_artist_id")?;
+            let need_cols = filter.when.is_some() || by == SpanGranularity::Hour;
+            let mut seen_pe: FastHashSet<i64> = FastHashSet::default();
+            let mut resolver = UnboundSongResolver::default();
+            struct SeriesRow {
+                pe_id: i64,
+                local_date: i64,
+                hour: Option<i64>,
+                scrobble_tkey: Option<String>,
+                best_pa: Option<(i64, i64)>,
+            }
+            for hid in target_hids {
+                let mut rows = stmt.query((listener, hid))?;
+                let mut pending: Option<SeriesRow> = None;
+                let mut flush = |done: SeriesRow| -> Result<(), Error> {
+                    let ak = done
+                        .best_pa
+                        .and_then(|(_, phid)| heard_artists.get(&phid))
+                        .map_or("", |info| info.key.as_str());
+                    if !target_artists.contains(ak) || !seen_pe.insert(done.pe_id) {
+                        return Ok(());
+                    }
+                    let tkey = match done.scrobble_tkey {
+                        Some(k) => Some(k),
+                        None => resolver
+                            .title(connection, done.pe_id)?
+                            .map(|(_, k)| k)
+                            .filter(|k| !k.is_empty()),
+                    };
+                    let Some(tkey) = tkey else {
+                        return Ok(());
+                    };
+                    if let Some(&slot) = unbound_slots.get(&(ak.to_owned(), tkey))
+                        && let Some(bucket) = span_bucket_key(done.local_date, done.hour, by)
+                        && let Some(map) = counts.get_mut(slot)
+                    {
+                        *map.entry(bucket).or_default() += 1;
+                    }
+                    Ok(())
+                };
+                while let Some(row) = rows.next()? {
+                    let pe_id: i64 = row.get(c_pe)?;
+                    let pa_pair = match (
+                        row.get::<_, Option<i64>>(c_pa_id)?,
+                        row.get::<_, Option<i64>>(c_ha_id)?,
+                    ) {
+                        (Some(pid), Some(phid)) => Some((pid, phid)),
+                        _ => None,
+                    };
+                    if let Some(cur) = &mut pending
+                        && cur.pe_id == pe_id
+                    {
+                        if let Some(pair) = pa_pair
+                            && cur.best_pa.is_none_or(|best| pair.0 < best.0)
+                        {
+                            cur.best_pa = Some(pair);
+                        }
+                        continue;
+                    }
+                    if let Some(done) = pending.take() {
+                        flush(done)?;
+                    }
+                    let (dow, hour) = if need_cols {
+                        (row.get(c_dow)?, row.get(c_hour)?)
+                    } else {
+                        (None, None)
+                    };
+                    let Some(PlayDisposition::Dated { local_date, .. }) =
+                        filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                    else {
+                        continue;
+                    };
+                    let ikind = row.get_ref(c_ikind)?.as_str().ok();
+                    let scrobble_tkey = if ikind == Some("scrobble_subject") {
+                        row.get_ref(c_pkey)?
+                            .as_str()
+                            .ok()
+                            .and_then(scrobble_subject_title_key)
+                    } else {
+                        None
+                    };
+                    pending = Some(SeriesRow {
+                        pe_id,
+                        local_date,
+                        hour,
+                        scrobble_tkey,
+                        best_pa: pa_pair,
+                    });
+                }
+                if let Some(done) = pending.take() {
+                    flush(done)?;
+                }
+            }
+        }
+    }
+
+    Ok(counts
+        .iter()
+        .map(|map| build_period_plays(map, by))
+        .collect())
+}
+
+/// Applies preloaded or page-scoped [`LifetimeStats`] to a page of hydrated
+/// `(Option<recording_id>, HeardSong)` rows.
+pub(crate) fn apply_song_lifetime_stats(
+    rows: &mut [(Option<i64>, HeardSong)],
+    bound_stats: &FastHashMap<i64, LifetimeStats>,
+    unbound_stats: &FastHashMap<(String, String), LifetimeStats>,
+) {
+    for (rid, item) in rows {
+        if let Some(cid) = rid {
+            if let Some(lt) = bound_stats.get(cid) {
+                lt.apply_to_heard(&mut item.heard);
+            }
+        } else if let HistorySubject::Song {
+            artist_key: Some(ak),
+            title_key: Some(tk),
+            ..
+        } = &item.subject
+            && let Some(lt) = unbound_stats.get(&(ak.clone(), tk.clone()))
+        {
+            lt.apply_to_heard(&mut item.heard);
+        }
+    }
+}
+
 /// Every song heard in the queried period, ranked by recording when bound or
 /// by `(artistKey, titleKey)` when unbound, with every album it was heard on.
 fn songs(
@@ -5682,9 +7253,7 @@ fn songs(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardSongs, Error> {
-    let Some(HeardScope { filter, subject }) =
-        parse_heard_scope(connection, params.scope.as_ref(), today)?
-    else {
+    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
         return Ok(HeardSongs {
             songs: Vec::new(),
             total: 0,
@@ -5708,11 +7277,72 @@ fn songs(
         &mut sink,
     )?;
 
+    let mut preloaded_lifetime: Option<(
+        FastHashMap<i64, LifetimeStats>,
+        FastHashMap<(String, String), LifetimeStats>,
+    )> = None;
+    if let Some(list_filter) = params.filter {
+        let bound_rids: FastHashSet<i64> = sink
+            .bound
+            .iter()
+            .filter_map(|(&rid, acc)| (acc.tally.plays > 0).then_some(rid))
+            .collect();
+        let mut unbound_keys: FastHashSet<(String, String)> = FastHashSet::default();
+        for (&(_, title_key_id), acc) in &sink.unbound {
+            if acc.tally.plays == 0 {
+                continue;
+            }
+            let ak = acc
+                .artist_row
+                .and_then(|(_, hid)| interner.heard_artists.get(&hid))
+                .map_or("", |info| info.key.as_str());
+            let tk = interner
+                .title_keys
+                .get(title_key_id)
+                .map_or("", String::as_str);
+            unbound_keys.insert((ak.to_owned(), tk.to_owned()));
+        }
+        let (b_stats, u_stats) = load_song_lifetime_stats(
+            connection,
+            listener,
+            &bound_rids,
+            &unbound_keys,
+            filter.from,
+            filter.to,
+            today,
+        )?;
+        sink.bound.retain(|rid, acc| {
+            acc.tally.plays > 0
+                && b_stats.get(rid).is_some_and(|lt| {
+                    matches_heard_filter(list_filter, lt, filter.from, filter.to, today.date)
+                })
+        });
+        sink.unbound.retain(|&(_, title_key_id), acc| {
+            if acc.tally.plays == 0 {
+                return false;
+            }
+            let ak = acc
+                .artist_row
+                .and_then(|(_, hid)| interner.heard_artists.get(&hid))
+                .map_or("", |info| info.key.as_str());
+            let tk = interner
+                .title_keys
+                .get(title_key_id)
+                .map_or("", String::as_str);
+            u_stats
+                .get(&(ak.to_owned(), tk.to_owned()))
+                .is_some_and(|lt| {
+                    matches_heard_filter(list_filter, lt, filter.from, filter.to, today.date)
+                })
+        });
+        preloaded_lifetime = Some((b_stats, u_stats));
+    }
+
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
     let (window, strictly_before, total) =
-        select_song_window(sink.bound, sink.unbound, order, offset, limit);
+        select_song_candidates(sink.bound, sink.unbound, order, offset, limit);
     if window.is_empty() {
         return Ok(HeardSongs {
             songs: Vec::new(),
@@ -5720,7 +7350,7 @@ fn songs(
             library_revision: revision(connection)?,
         });
     }
-    let songs = hydrate_song_window(
+    let mut rows = hydrate_song_window(
         connection,
         window,
         &interner,
@@ -5728,17 +7358,52 @@ fn songs(
         offset - strictly_before,
         limit,
     )?;
+    let (b_stats, u_stats) = match preloaded_lifetime {
+        Some(stats) => stats,
+        None => {
+            let mut bound_rids: FastHashSet<i64> = FastHashSet::default();
+            let mut unbound_keys: FastHashSet<(String, String)> = FastHashSet::default();
+            for (rid, item) in &rows {
+                if let Some(cid) = rid {
+                    bound_rids.insert(*cid);
+                } else if let HistorySubject::Song {
+                    artist_key: Some(ak),
+                    title_key: Some(tk),
+                    ..
+                } = &item.subject
+                {
+                    unbound_keys.insert((ak.clone(), tk.clone()));
+                }
+            }
+            load_song_lifetime_stats(
+                connection,
+                listener,
+                &bound_rids,
+                &unbound_keys,
+                filter.from,
+                filter.to,
+                today,
+            )?
+        }
+    };
+    apply_song_lifetime_stats(&mut rows, &b_stats, &u_stats);
+    if let Some(by) = params.series_by {
+        let all_series =
+            load_song_series(connection, listener, &rows, subject.as_ref(), filter, by)?;
+        for ((_, item), series) in rows.iter_mut().zip(all_series) {
+            item.heard.series = Some(series);
+        }
+    }
     Ok(HeardSongs {
-        songs,
+        songs: rows.into_iter().map(|(_, item)| item).collect(),
         total,
         library_revision: revision(connection)?,
     })
 }
 
-/// Partitions song candidates by primary [`HeardOrder`] rank and retains only
-/// those inside `[offset, offset + limit)` plus any ties at either boundary,
-/// returning `(window, strictly_before, total)`.
-fn select_song_window(
+/// Converts bound/unbound song maps into ranked candidates and selects the
+/// requested window via [`select_ranked_window`].
+pub(crate) fn select_song_candidates(
     bound: HashMap<i64, BoundSongAcc>,
     unbound: HashMap<(usize, usize), UnboundSongAcc>,
     order: HeardOrder,
@@ -5763,38 +7428,20 @@ fn select_song_window(
             ));
         }
     }
-    let total = candidates.len() as u64;
-    if limit == 0 || offset >= candidates.len() {
-        return (Vec::new(), 0, total);
-    }
-    let end = (offset + limit).min(candidates.len());
-    let (_, lo_entry, right) = candidates.select_nth_unstable_by_key(offset, |(rank, _)| *rank);
-    let lo_rank = lo_entry.0;
-    let hi_rank = if end == offset + 1 {
-        lo_rank
-    } else {
-        let (_, hi_entry, _) =
-            right.select_nth_unstable_by_key(end - offset - 2, |(rank, _)| *rank);
-        hi_entry.0
-    };
-    let strictly_before = candidates.iter().filter(|(r, _)| *r < lo_rank).count();
-    let window = candidates
-        .into_iter()
-        .filter_map(|(r, c)| (lo_rank <= r && r <= hi_rank).then_some(c))
-        .collect();
-    (window, strictly_before, total)
+    select_ranked_window(candidates, offset, limit)
 }
 
 /// Hydrates recording, artist, spelling, and album metadata for only the
-/// selected song window and slices the exact requested page.
-fn hydrate_song_window(
+/// selected song window and slices the exact requested page, retaining each
+/// bound song's canonical `recording.id`.
+pub(crate) fn hydrate_song_window(
     connection: &Connection,
     window: Vec<SongCandidate>,
     interner: &SongInterner,
     order: Option<HeardOrder>,
     window_offset: usize,
     limit: usize,
-) -> Result<Vec<HeardSong>, Error> {
+) -> Result<Vec<(Option<i64>, HeardSong)>, Error> {
     let bound_ids: Vec<i64> = window
         .iter()
         .filter_map(|c| match c {
@@ -5912,7 +7559,7 @@ fn hydrate_song_window(
             item.dominant_color = *color;
         }
     }
-    Ok(rows.into_iter().map(|(_, item)| item).collect())
+    Ok(rows)
 }
 
 impl crate::History<'_> {

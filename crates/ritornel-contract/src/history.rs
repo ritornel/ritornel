@@ -565,6 +565,59 @@ impl HistoryScope {
     }
 }
 
+/// Minimum calendar-day gap between the last play before the scope and the
+/// first play in the scope's date range for [`HeardFilter::CameBack`].
+pub const CAME_BACK_GAP_DAYS: u32 = 365;
+
+/// Minimum all-time counted plays required for [`HeardFilter::OnlyThen`].
+pub const ONLY_THEN_MIN_PLAYS: u64 = 3;
+
+/// Minimum calendar days elapsed since the latest dated play before today for
+/// [`HeardFilter::GoneQuiet`] (five 365-day years).
+pub const GONE_QUIET_DAYS: u32 = 1_825;
+
+/// Maximum `limit` allowed when `seriesBy` is requested on a ranked list.
+pub const MAX_SERIES_LIMIT: u32 = 100;
+
+/// Maximum inclusive calendar days allowed when `seriesBy: "day"` is requested
+/// on a ranked list.
+pub const MAX_SERIES_DAYS: u32 = 366;
+
+/// Lifetime-aware filter for `history.artists`, `history.albums`, and
+/// `history.songs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HeardFilter {
+    /// First ever played inside the scope's date range (`fromDate` required;
+    /// all lifetime counted plays dated).
+    New,
+    /// Played in scope after at least [`CAME_BACK_GAP_DAYS`] (365) calendar
+    /// days away (`fromDate` required; all lifetime counted plays dated).
+    CameBack,
+    /// Every counted play ever falls inside the scope's date range, with at
+    /// least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate`
+    /// required; all lifetime counted plays dated).
+    OnlyThen,
+    /// Not played for at least [`GONE_QUIET_DAYS`] (1,825) calendar days before
+    /// the server's local today (allowed with any scope; all lifetime counted
+    /// plays dated).
+    GoneQuiet,
+}
+
+/// One non-empty calendar or hour bucket in a ranked list row's per-row
+/// `series`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodPlays {
+    /// Bucket label matching [`SpanBucket::period`]: `YYYY` (`year`),
+    /// `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), or `00`..`23` (`hour`).
+    pub period: String,
+    /// Counted, dated plays of this row in scope falling in this bucket.
+    pub plays: u64,
+}
+
 /// The params of `history.artists`, `history.albums`, and `history.songs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -574,8 +627,8 @@ pub struct HeardListParams {
     /// The order. Played most first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<HeardOrder>,
-    /// How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left
-    /// out.
+    /// How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when
+    /// `seriesBy` is set). [`DEFAULT_HEARD`] when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// How many to pass over first. None when left out.
@@ -586,6 +639,18 @@ pub struct HeardListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
     pub scope: Option<HistoryScope>,
+    /// Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or
+    /// `gone_quiet`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub filter: Option<HeardFilter>,
+    /// Optional per-row sparkline bucket granularity (`year`, `month`, `day`,
+    /// or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` also
+    /// requires `scope.fromDate` and `scope.toDate` spanning at most
+    /// [`MAX_SERIES_DAYS`] (366) calendar days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
+    pub series_by: Option<SpanGranularity>,
 }
 
 /// How many artists or albums a History list gives when not told.
@@ -614,6 +679,32 @@ pub struct Heard {
     /// servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub days: Option<u64>,
+    /// Total counted, non-excluded plays of this entity across all time (dated
+    /// and undated alike, independent of `scope`). Left out by servers before
+    /// contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_plays: Option<u64>,
+    /// Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+    /// this entity across all time. Left out when the entity has no dated plays
+    /// or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_first_played_date: Option<String>,
+    /// Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+    /// entity across all time. Left out when the entity has no dated plays or
+    /// by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_last_played_date: Option<String>,
+    /// Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+    /// entity strictly before `scope.fromDate`. Present only when
+    /// `scope.fromDate` is set and an earlier dated play exists; left out
+    /// otherwise and by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_before_scope: Option<String>,
+    /// Per-bucket play counts of this entity within the queried scope, in
+    /// ascending bucket order, when `seriesBy` was requested. Left out when
+    /// `seriesBy` was not requested or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<Vec<PeriodPlays>>,
 }
 
 /// One artist heard, with files or not.

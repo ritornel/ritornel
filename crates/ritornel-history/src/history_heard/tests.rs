@@ -2379,12 +2379,14 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                     order: Some(order),
                     offset: Some(offset),
                     limit: Some(limit),
+                    ..HeardListParams::default()
                 };
                 let dated_params = HeardListParams {
                     scope: Some(wide.clone()),
                     order: Some(order),
                     offset: Some(offset),
                     limit: Some(limit),
+                    ..HeardListParams::default()
                 };
                 assert_eq!(
                     rig.history()

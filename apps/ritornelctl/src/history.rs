@@ -19,7 +19,8 @@ use ritornel_client::contract::methods::{
     HistoryTimeZones,
 };
 use ritornel_client::contract::{
-    AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
+    AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardFilter,
+    HeardListParams,
     HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
     HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope,
     HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
@@ -591,6 +592,20 @@ async fn heard_params(
     when: Option<HistoryWhen>,
 ) -> Result<HeardListParams, Error> {
     let scope = build_scope(client, &args.when, when, &args.subject).await?;
+    let filter = match args.filter.as_deref() {
+        Some("new") => Some(HeardFilter::New),
+        Some("came-back") => Some(HeardFilter::CameBack),
+        Some("only-then") => Some(HeardFilter::OnlyThen),
+        Some("gone-quiet") => Some(HeardFilter::GoneQuiet),
+        _ => None,
+    };
+    let series_by = match args.series_by.as_deref() {
+        Some("year") => Some(SpanGranularity::Year),
+        Some("month") => Some(SpanGranularity::Month),
+        Some("day") => Some(SpanGranularity::Day),
+        Some("hour") => Some(SpanGranularity::Hour),
+        _ => None,
+    };
     Ok(HeardListParams {
         order: Some(match args.by.as_deref() {
             Some("first") => HeardOrder::First,
@@ -601,6 +616,8 @@ async fn heard_params(
         limit: args.limit,
         offset: args.offset,
         scope,
+        filter,
+        series_by,
     })
 }
 
@@ -694,6 +711,7 @@ fn is_filtered(args: &HeardArgs) -> bool {
         || args.when.to.is_some()
         || args.when.weekdays.is_some()
         || args.when.hours.is_some()
+        || args.filter.is_some()
 }
 
 fn render_artists(heard: &HeardArtists, filtered: bool) -> String {
@@ -1058,6 +1076,8 @@ fn uses_v20_heard_args(args: &HeardArgs, when: &Option<HistoryWhen>) -> bool {
         || args.subject.song.is_some()
         || when.is_some()
         || args.by.as_deref() == Some("days")
+        || args.filter.is_some()
+        || args.series_by.is_some()
 }
 
 fn require_method<M: ritornel_client::contract::Method>(
@@ -1559,6 +1579,7 @@ mod tests {
             days: None,
             first_played_date: Some("2024-01-01".to_owned()),
             last_played_date: Some("2026-05-01".to_owned()),
+            ..Heard::default()
         };
         let rows = vec![
             ("山田花子".to_owned(), &heard, None),

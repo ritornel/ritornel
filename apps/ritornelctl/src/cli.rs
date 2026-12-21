@@ -699,6 +699,20 @@ pub(crate) struct HeardArgs {
     /// The order: plays, first, last, or days.
     #[arg(long, value_parser = ["plays", "first", "last", "days"], value_name = "by")]
     pub(crate) by: Option<String>,
+    /// Lifetime filter: new, came-back, only-then, or gone-quiet.
+    #[arg(
+        long,
+        value_parser = ["new", "came-back", "only-then", "gone-quiet"],
+        value_name = "filter"
+    )]
+    pub(crate) filter: Option<String>,
+    /// Per-row sparkline granularity: year, month, day, or hour.
+    #[arg(
+        long,
+        value_parser = ["year", "month", "day", "hour"],
+        value_name = "by"
+    )]
+    pub(crate) series_by: Option<String>,
     /// How many.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,

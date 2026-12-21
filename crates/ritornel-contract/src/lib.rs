@@ -96,18 +96,19 @@ pub use event::{
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
-    DEFAULT_HEARD, DEFAULT_SESSIONS, DEFAULT_SPAN_TOP, Fact, FactKind, Heard, HeardAlbum,
-    HeardAlbums, HeardArtist, HeardArtists, HeardListParams, HeardOrder, HeardSong, HeardSongs,
-    HistoryAlbumParams, HistoryArtistParams, HistoryExportParams, HistoryExported, HistoryOf,
-    HistoryPlay, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, HistoryScope, HistorySession, HistorySessionPage, HistorySessionParams,
-    HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan, HistorySpanParams,
-    HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, MAX_PLAYS, MAX_SESSION_PLAYS,
-    MAX_SESSION_WALK, MAX_SESSIONS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, OnThisDay, OnThisDayParams,
-    Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
-    RecordingHistory, RecordingHistoryParams, SESSION_MATCH_CONTEXT, SongAlbum, SpanBucket,
-    SpanGranularity, SpanLayerPlays, SpanSeries, SpanTopItem, SpanTopKind, StreamLayer, Weekday,
-    YearPlays, YearSpan,
+    CAME_BACK_GAP_DAYS, DEFAULT_HEARD, DEFAULT_SESSIONS, DEFAULT_SPAN_TOP, Fact, FactKind,
+    GONE_QUIET_DAYS, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists, HeardFilter,
+    HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
+    HistoryExportParams, HistoryExported, HistoryOf, HistoryPlay, HistoryPlays, HistoryPlaysParams,
+    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySession,
+    HistorySessionPage, HistorySessionParams, HistorySessionPlay, HistorySessions,
+    HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream, HistorySubject,
+    HistoryWhen, MAX_HEARD, MAX_PLAYS, MAX_SERIES_DAYS, MAX_SERIES_LIMIT, MAX_SESSION_PLAYS,
+    MAX_SESSION_WALK, MAX_SESSIONS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, ONLY_THEN_MIN_PLAYS,
+    OnThisDay, OnThisDayParams, PeriodPlays, Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture,
+    PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams,
+    SESSION_MATCH_CONTEXT, SongAlbum, SpanBucket, SpanGranularity, SpanLayerPlays, SpanSeries,
+    SpanTopItem, SpanTopKind, StreamLayer, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
