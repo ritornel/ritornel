@@ -396,7 +396,7 @@ fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
             ),
             "{art}"
         );
-        assert_eq!(cache.quick_color(art), None);
+        assert_eq!(cache.cached_color(art), None);
     }
 }
 
@@ -493,33 +493,32 @@ fn released_library_still_serves_cover_colour() {
 }
 
 #[test]
-fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source() {
+fn a_cached_colour_comes_only_from_the_color_file_never_a_scaled_jpeg() {
     let library = library(10);
     let covers = covers(&library);
     let art = arts(&library)[0];
-    // Nothing made yet: it would take the source, so there is none quickly.
-    assert_eq!(covers.quick_color(art), None);
+    // Nothing cached yet.
     assert_eq!(covers.cached_color(art), None);
-    // A cover made, with its colour lost: worked out from the cover alone.
+    // Rendering a cover stores the colour measured from the hash-verified
+    // original; deleting the `.color` file leaves `cached_color` empty even
+    // though the 64 px JPEG is still on disk.
     covers
         .render(&library.store, &library.servers, art, 64)
         .unwrap();
-    assert!(
-        covers.cached_color(art).is_some(),
-        "kept when the cover was made"
-    );
+    let from_render = covers
+        .cached_color(art)
+        .expect("kept when the cover was made");
+    assert!(from_render.is_some(), "a painted cover has a colour");
     let cache = library.scratch.path().join("cache/covers");
     std::fs::remove_file(cache.join(format!("{art}.color"))).unwrap();
-    let quick = covers.quick_color(art).expect("from the cover made");
-    assert!(quick.is_some(), "a painted cover has a colour");
-    assert_eq!(covers.cached_color(art), Some(quick));
+    assert_eq!(covers.cached_color(art), None);
     // From its source, by what the library says of it, as a cover thread
     // works it out.
     let other = arts(&library)[1];
     let sources = library.store.picture_sources(other).unwrap();
     let roots = library.servers.roots().unwrap();
     let color = covers.color_from(other, &roots, &sources).unwrap();
-    assert_eq!(covers.quick_color(other), Some(color));
+    assert_eq!(covers.cached_color(other), Some(color));
     assert!(matches!(
         covers.color_from(other, &roots, &[]),
         Ok(found) if found == color
@@ -642,180 +641,124 @@ fn all_images(
 }
 
 #[test]
-fn scan_and_fill_populate_pictures_later_additions_and_replaced_covers() {
-    use std::sync::atomic::AtomicBool;
-
+fn scan_populates_embedded_and_folder_colors_inline_and_on_replace() {
     let mut rig = Rig::new();
+    // `a.flac` has an embedded coloured 8x8 PNG; `b.flac` gets a folder cover.
+    rig.put("Embedded/01.flac", "a.flac");
     rig.put("Album A/01.flac", "b.flac");
     let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
     std::fs::write(root.join("Album A/cover.jpg"), solid_jpeg([205, 40, 40])).unwrap();
     rig.scan();
 
-    // Scan populates dominant_color inline on insert without opening any page.
-    let first = all_images(&rig.library);
-    assert_eq!(first.len(), 1);
-    let red = first[0].1.expect("red cover colour stored on scan");
+    // Scan populates dominant_color inline for both embedded and folder
+    // pictures without any background fill or page open.
+    let by_kind: Vec<(Id, String, Option<ritornel_contract::DominantColor>)> = rig
+        .library
+        .read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT p.public_uuid, rp.source_kind, p.dominant_color
+                 FROM image p
+                 JOIN revision_image rp ON rp.image_id = p.id
+                 ORDER BY rp.source_kind",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id = Id::from_bytes(row.get::<_, [u8; 16]>(0)?);
+                let kind: String = row.get(1)?;
+                let packed: Option<i64> = row.get(2)?;
+                let color = packed.map(|value| ritornel_contract::DominantColor {
+                    hue: (value >> 8) as u16,
+                    saturation: (value & 255) as u8,
+                });
+                Ok((id, kind, color))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(by_kind.len(), 2);
+    assert_eq!(by_kind[0].1, "embedded");
+    assert_eq!(by_kind[1].1, "folder_image");
+    let embedded_art = by_kind[0].0;
+    let embedded_color = by_kind[0]
+        .2
+        .expect("embedded picture colour must be stored inline on scan");
+    let red = by_kind[1]
+        .2
+        .expect("folder cover colour must be stored inline on scan");
     assert!(red.hue <= 15 || red.hue >= 345, "{red:?}");
 
-    // Clearing dominant_color simulates a pre-existing library: the background
-    // fill pass restores the exact same colour.
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.write",
-                command: None,
-                client: None,
-            }
-            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
-            |write| {
-                write
-                    .connection()
-                    .execute("UPDATE image SET dominant_color = NULL", [])?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
+    // Confirm the embedded colour matches the hash-verified original.
     let cache = Covers::new(&root.join("../cache")).unwrap();
-    let stop = AtomicBool::new(false);
-    let stats = cache
-        .fill_missing_colors(&rig.library, &rig.server, 16, &stop)
-        .unwrap();
+    let sources = rig.library.picture_sources(embedded_art).unwrap();
+    let roots = rig.server.roots().unwrap();
     assert_eq!(
-        (stats.decoded, stats.stored, stats.interrupted),
-        (1, 1, false)
+        cache.color_from(embedded_art, &roots, &sources).unwrap(),
+        Some(embedded_color)
     );
-    assert_eq!(all_images(&rig.library)[0].1, Some(red));
 
-    // A second album added later gets its colour inline on rescan, and the
-    // background pass has nothing left to decode.
+    // A second album added later gets its colour inline on rescan.
     rig.put("Album B/01.flac", "b.flac");
     std::fs::write(root.join("Album B/cover.jpg"), solid_jpeg([40, 80, 210])).unwrap();
     rig.scan();
     let second = all_images(&rig.library);
-    assert_eq!(second.len(), 2);
-    let blue = second[1].1.expect("blue cover colour stored on rescan");
+    assert_eq!(second.len(), 3);
+    let blue = second[2].1.expect("blue cover colour stored on rescan");
     assert!((210..=240).contains(&blue.hue), "{blue:?}");
-    let stats = cache
-        .fill_missing_colors(&rig.library, &rig.server, 16, &stop)
-        .unwrap();
-    assert_eq!((stats.examined, stats.decoded, stats.stored), (0, 0, 0));
 
     // Replacing a cover creates a new image row and stores its new colour.
     std::fs::write(root.join("Album A/cover.jpg"), solid_jpeg([45, 195, 65])).unwrap();
     rig.scan();
     let after = all_images(&rig.library);
-    assert_eq!(after.len(), 3);
-    let green = after[2].1.expect("green replacement cover colour stored");
+    assert_eq!(after.len(), 4);
+    let green = after[3].1.expect("green replacement cover colour stored");
     assert!((110..=150).contains(&green.hue), "{green:?}");
     assert_ne!(green.hue, red.hue);
 }
 
 #[test]
-fn undecodable_and_grey_pictures_are_remembered_and_never_loop() {
-    use std::sync::atomic::AtomicBool;
-
-    let mut rig = Rig::new();
-    rig.put("Corrupt/01.flac", "b.flac");
-    rig.put("Grey/01.flac", "b.flac");
-    rig.put("Color/01.flac", "b.flac");
-    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
-    std::fs::write(root.join("Corrupt/cover.jpg"), b"not-a-valid-image").unwrap();
-    std::fs::write(root.join("Grey/cover.jpg"), solid_jpeg([120, 120, 122])).unwrap();
-    std::fs::write(root.join("Color/cover.jpg"), solid_jpeg([220, 140, 35])).unwrap();
-    rig.scan();
-
-    // The coloured cover was stored inline during scan; corrupt and grey stay
-    // NULL until the background pass records their cache markers.
-    let cache = Covers::new(&root.join("../cache")).unwrap();
-    let stop = AtomicBool::new(false);
-    let first = cache
-        .fill_missing_colors(&rig.library, &rig.server, 16, &stop)
-        .unwrap();
-    assert_eq!(
-        (
-            first.examined,
-            first.decoded,
-            first.stored,
-            first.no_color,
-            first.failed
-        ),
-        (2, 2, 0, 1, 1)
-    );
-    let images = all_images(&rig.library);
-    assert_eq!(images.len(), 3);
-    assert_eq!(images.iter().filter(|(_, c)| c.is_some()).count(), 1);
-    let states: Vec<_> = images
-        .iter()
-        .map(|(art, _)| cache.cached_color_state(*art))
-        .collect();
-    assert!(states.contains(&Some(crate::covers::CachedColor::Failed)));
-    assert!(states.contains(&Some(crate::covers::CachedColor::None)));
-
-    // Second pass must not decode or retry the undecodable or grey pictures.
-    let second = cache
-        .fill_missing_colors(&rig.library, &rig.server, 16, &stop)
-        .unwrap();
-    assert_eq!(
-        (
-            second.examined,
-            second.from_cache,
-            second.decoded,
-            second.stored
-        ),
-        (2, 2, 0, 0)
-    );
-}
-
-#[test]
-fn fill_pass_is_interruptible_and_resumes_idempotently() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+fn remember_image_colors_never_overwrites_existing_color_and_emits_no_invalidation() {
     let library = library(6);
-    let covers = covers(&library);
-    write(&library, "UPDATE image SET dominant_color = NULL");
-    let total = all_images(&library.store).len();
+    let rows = all_images(&library.store);
     assert!(
-        total >= 3,
-        "expected at least 3 invented covers, got {total}"
+        rows.len() >= 3,
+        "need at least 3 images, got {}",
+        rows.len()
+    );
+    let (first_art, first_color) = (rows[0].0, rows[0].1.expect("invented colour"));
+    let sentinel = ritornel_contract::DominantColor {
+        hue: (first_color.hue + 180) % 360,
+        saturation: 99,
+    };
+
+    // Trying to overwrite an already-stored colour is a no-op (IS NULL guard).
+    let updated = library
+        .store
+        .remember_image_colors(vec![(first_art, sentinel)])
+        .unwrap();
+    assert_eq!(updated, 0);
+    assert_eq!(
+        library.store.image_color(first_art).unwrap(),
+        Some(first_color)
     );
 
-    // Interrupt immediately: nothing decoded, interrupted flag set.
-    let stop = AtomicBool::new(true);
-    let stopped = covers
-        .fill_missing_colors(&library.store, &library.servers, 2, &stop)
-        .unwrap();
-    assert!(stopped.interrupted);
-    assert_eq!(stopped.stored, 0);
-
-    // Fill one image lazily, then resume the full pass: remaining images are
-    // filled and the already-stored one is untouched.
-    let first_art = all_images(&library.store)[0].0;
-    let lazy_color = covers
-        .color(&library.store, &library.servers, first_art)
-        .unwrap();
-    assert!(lazy_color.is_some());
-
-    stop.store(false, Ordering::Release);
-    let resumed = covers
-        .fill_missing_colors(&library.store, &library.servers, 2, &stop)
-        .unwrap();
-    assert!(!resumed.interrupted);
-    assert_eq!(resumed.examined, total - 1);
-    assert_eq!(resumed.stored, total - 1);
-    assert_eq!(library.store.image_color(first_art).unwrap(), lazy_color);
-    assert!(all_images(&library.store).iter().all(|(_, c)| c.is_some()));
-
-    // Running again is a no-op.
-    let again = covers
-        .fill_missing_colors(&library.store, &library.servers, 2, &stop)
-        .unwrap();
-    assert_eq!((again.examined, again.decoded, again.stored), (0, 0, 0));
+    // Writing a multi-image batch updates every NULL row and emits no library
+    // invalidation event.
+    write(&library, "UPDATE image SET dominant_color = NULL");
+    let batch: Vec<_> = rows
+        .iter()
+        .take(3)
+        .map(|(art, color)| (*art, color.unwrap()))
+        .collect();
+    let told = crate::testing::told(&library.store);
+    let updated = library.store.remember_image_colors(batch.clone()).unwrap();
+    assert_eq!(updated, 3);
+    assert_eq!(told.since(), [("image.color", vec![])]);
+    for (art, expected) in batch {
+        assert_eq!(library.store.image_color(art).unwrap(), Some(expected));
+    }
 }
 
 #[test]
-fn eager_invent_fill_and_lazy_color_paths_agree_and_invent_is_deterministic() {
-    use std::sync::atomic::AtomicBool;
-
+fn eager_invent_and_lazy_color_paths_agree_and_invent_is_deterministic() {
     let first = library(8);
     let second = library(8);
     let first_colors = all_images(&first.store);
@@ -841,15 +784,4 @@ fn eager_invent_fill_and_lazy_color_paths_agree_and_invent_is_deterministic() {
             .unwrap();
         assert_eq!(lazy, *expected, "lazy disagreed with invent for {art}");
     }
-
-    // Clearing again and running the background fill path also gives the exact
-    // same colour for every cover.
-    write(&second, "UPDATE image SET dominant_color = NULL");
-    let fill_cache = covers(&second);
-    let stop = AtomicBool::new(false);
-    let stats = fill_cache
-        .fill_missing_colors(&second.store, &second.servers, 4, &stop)
-        .unwrap();
-    assert_eq!(stats.stored, second_colors.len());
-    assert_eq!(all_images(&second.store), second_colors);
 }

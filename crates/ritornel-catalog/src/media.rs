@@ -9,8 +9,147 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
+
+/// Maximum number of pictures decoded concurrently for dominant colour during a
+/// scan. Bounds peak decoded-image memory regardless of scan worker count.
+pub(crate) const MAX_SCAN_COLOR_DECODES: usize = 2;
+
+#[derive(Debug, Clone, Copy)]
+enum SeenColor {
+    /// Reserved by one worker currently decoding this hash.
+    Pending,
+    /// Measurement completed (or already known before the scan).
+    Done(Option<DominantColor>),
+}
+
+/// Shared picture-colour state across one scan batch.
+///
+/// Reserving a hash under `seen` before decoding ensures at most one worker
+/// measures any given picture hash, while `active`/`available` caps how many
+/// distinct pictures decode concurrently.
+pub(crate) struct ScanColors {
+    seen: Mutex<HashMap<String, SeenColor>>,
+    active: Mutex<usize>,
+    available: Condvar,
+    max_concurrent: usize,
+    #[cfg(test)]
+    decodes: AtomicUsize,
+}
+
+impl ScanColors {
+    /// Wraps previously known or measured hashes for a scan batch.
+    pub(crate) fn from_known(known: HashMap<String, Option<DominantColor>>) -> Self {
+        let seen = known
+            .into_iter()
+            .map(|(hash, color)| (hash, SeenColor::Done(color)))
+            .collect();
+        Self {
+            seen: Mutex::new(seen),
+            active: Mutex::new(0),
+            available: Condvar::new(),
+            max_concurrent: MAX_SCAN_COLOR_DECODES,
+            #[cfg(test)]
+            decodes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserves `hash` under the lock and decodes `bytes` once if no worker has
+    /// claimed or measured it yet. Other workers encountering the same hash
+    /// return immediately without decoding.
+    pub(crate) fn measure_if_unseen(&self, hash: &str, bytes: &[u8]) {
+        {
+            let Ok(mut seen) = self.seen.lock() else {
+                return;
+            };
+            if seen.contains_key(hash) {
+                return;
+            }
+            seen.insert(hash.to_owned(), SeenColor::Pending);
+        }
+        let guard = PendingColorGuard {
+            colors: self,
+            hash: Some(hash.to_owned()),
+        };
+        let permit = self.acquire_permit();
+        #[cfg(test)]
+        self.decodes.fetch_add(1, Ordering::Relaxed);
+        let color = crate::covers::color_of_bytes(bytes).ok().flatten();
+        drop(permit);
+        guard.finish(color);
+    }
+
+    /// Unwraps the completed colour map after all batch workers have joined.
+    pub(crate) fn into_colors(self) -> HashMap<String, Option<DominantColor>> {
+        let Ok(seen) = self.seen.into_inner() else {
+            return HashMap::new();
+        };
+        seen.into_iter()
+            .map(|(hash, state)| {
+                let color = match state {
+                    SeenColor::Done(color) => color,
+                    SeenColor::Pending => None,
+                };
+                (hash, color)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_count(&self) -> usize {
+        self.decodes.load(Ordering::Relaxed)
+    }
+
+    fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
+        let mut active = self.active.lock().ok()?;
+        while *active >= self.max_concurrent {
+            active = self.available.wait(active).ok()?;
+        }
+        *active += 1;
+        Some(DecodePermit { colors: self })
+    }
+}
+
+struct DecodePermit<'a> {
+    colors: &'a ScanColors,
+}
+
+impl Drop for DecodePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.colors.active.lock() {
+            *active = active.saturating_sub(1);
+            self.colors.available.notify_one();
+        }
+    }
+}
+
+struct PendingColorGuard<'a> {
+    colors: &'a ScanColors,
+    hash: Option<String>,
+}
+
+impl PendingColorGuard<'_> {
+    fn finish(mut self, color: Option<DominantColor>) {
+        if let Some(hash) = self.hash.take()
+            && let Ok(mut seen) = self.colors.seen.lock()
+        {
+            seen.insert(hash, SeenColor::Done(color));
+        }
+    }
+}
+
+impl Drop for PendingColorGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hash) = self.hash.take()
+            && let Ok(mut seen) = self.colors.seen.lock()
+        {
+            seen.insert(hash, SeenColor::Done(None));
+        }
+    }
+}
 
 /// The file names, without their extension, of a folder's own image.
 const FOLDER_IMAGE_STEMS: [&str; 3] = ["cover", "folder", "front"];
@@ -150,7 +289,7 @@ pub(crate) fn read_folder_image_with_color(
     root: &Path,
     rel: &str,
     mtime_ms: i64,
-    colors: &mut HashMap<String, Option<DominantColor>>,
+    colors: &ScanColors,
 ) -> FolderImageRead {
     folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, Some(colors))
 }
@@ -161,18 +300,15 @@ fn folder_image(
     rel: &str,
     mtime_ms: i64,
     cap: usize,
-    colors: Option<&mut HashMap<String, Option<DominantColor>>>,
+    colors: Option<&ScanColors>,
 ) -> FolderImageRead {
     let name = crate::walk::file_name(rel);
     match crate::walk::read_under(root, rel, cap as u64) {
         Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
         Ok(bytes) => {
             let pic = picture(&bytes, None, None, None);
-            if let Some(colors) = colors
-                && !colors.contains_key(&pic.hash)
-            {
-                let color = crate::covers::color_of_bytes(&bytes).ok().flatten();
-                colors.insert(pic.hash.clone(), color);
+            if let Some(colors) = colors {
+                colors.measure_if_unseen(&pic.hash, &bytes);
             }
             FolderImageRead::Read(FolderImage {
                 name: name.to_owned(),
@@ -205,7 +341,7 @@ fn read_audio(
     root: &Path,
     rel: &str,
     payload: &mut Payload,
-    colors: Option<&Mutex<HashMap<String, Option<DominantColor>>>>,
+    colors: Option<&ScanColors>,
 ) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
@@ -224,16 +360,8 @@ fn read_audio(
     payload.container = Some(format.format_info().short_name.to_owned());
     (payload.tags, payload.pictures) =
         ritornel_audio::metadata_with_visuals(format.as_mut(), &mut |hash, bytes| {
-            let Some(colors) = colors else {
-                return;
-            };
-            let already_seen = colors.lock().ok().is_some_and(|map| map.contains_key(hash));
-            if already_seen {
-                return;
-            }
-            let color = crate::covers::color_of_bytes(bytes).ok().flatten();
-            if let Ok(mut map) = colors.lock() {
-                map.entry(hash.to_owned()).or_insert(color);
+            if let Some(colors) = colors {
+                colors.measure_if_unseen(hash, bytes);
             }
         });
 
@@ -284,7 +412,7 @@ pub(crate) fn read_file_with_colors(
     size: u64,
     mtime_ms: i64,
     folder_images: Vec<FolderImage>,
-    colors: &Mutex<HashMap<String, Option<DominantColor>>>,
+    colors: &ScanColors,
 ) -> Payload {
     read_file_inner(root, rel_path, size, mtime_ms, folder_images, Some(colors))
 }
@@ -295,7 +423,7 @@ fn read_file_inner(
     size: u64,
     mtime_ms: i64,
     folder_images: Vec<FolderImage>,
-    colors: Option<&Mutex<HashMap<String, Option<DominantColor>>>>,
+    colors: Option<&ScanColors>,
 ) -> Payload {
     let mut payload = Payload {
         v: PAYLOAD_VERSION,
@@ -391,8 +519,8 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
-        let mut colors = HashMap::new();
-        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&mut colors))
+        let colors = ScanColors::from_known(HashMap::new());
+        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&colors))
         else {
             panic!("at the cap, it is kept");
         };
@@ -479,5 +607,61 @@ mod tests {
         ] {
             assert!(!is_folder_image(name), "{name}");
         }
+    }
+
+    #[test]
+    fn shared_embedded_picture_across_many_workers_decodes_once() {
+        let fixtures = crate::fixtures();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let flac = std::fs::read(fixtures.join("a.flac")).unwrap();
+        let track_count = 48_usize;
+        let workers = 16_usize;
+        for i in 0..track_count {
+            std::fs::write(root.join(format!("track-{i:02}.flac")), &flac).unwrap();
+        }
+        let shared_colors = ScanColors::from_known(HashMap::new());
+        let next = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(workers);
+        let hashes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (shared_colors, next, barrier, hashes) =
+                    (&shared_colors, &next, &barrier, &hashes);
+                scope.spawn(move || {
+                    barrier.wait();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= track_count {
+                            break;
+                        }
+                        let payload = read_file_with_colors(
+                            root,
+                            &format!("track-{i:02}.flac"),
+                            0,
+                            0,
+                            Vec::new(),
+                            shared_colors,
+                        );
+                        assert!(payload.error.is_none(), "{:?}", payload.error);
+                        assert_eq!(payload.pictures.len(), 1);
+                        hashes
+                            .lock()
+                            .unwrap()
+                            .push(payload.pictures[0].hash.clone());
+                    }
+                });
+            }
+        });
+        assert_eq!(shared_colors.decode_count(), 1);
+        let hashes = hashes.into_inner().unwrap();
+        assert_eq!(hashes.len(), track_count);
+        let pic_hash = &hashes[0];
+        assert!(hashes.iter().all(|h| h == pic_hash));
+        let colors = shared_colors.into_colors();
+        assert!(
+            colors.contains_key(pic_hash),
+            "hash must be published before the batch joins"
+        );
     }
 }

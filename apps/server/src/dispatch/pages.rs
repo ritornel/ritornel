@@ -18,13 +18,19 @@ use tracing::debug;
 
 use super::{Core, Stores};
 
-/// How many missing-colour pictures are fetched and committed per background
-/// colour-fill batch.
+/// How many missing-colour pictures are fetched per background colour-fill
+/// page.
 const COLOR_FILL_BATCH: usize = 16;
 
-/// Brief pause between decoded batches so large backfills leave breathing room
+/// Brief pause between decoded pages so large backfills leave breathing room
 /// for disk I/O and interactive writes.
 const COLOR_FILL_BATCH_GAP: Duration = Duration::from_millis(10);
+
+/// Minimum interval between `library.db` commits while a background colour-fill
+/// pass is running. Measured colours already persist in `{imageId}.color` files,
+/// so holding them in memory keeps `library_revision` steady for paging walls
+/// and remote playback queries.
+const COLOR_FILL_COMMIT_INTERVAL: Duration = Duration::from_secs(10);
 
 fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
@@ -38,11 +44,11 @@ fn not_found(what: &str) -> RpcError {
 }
 
 impl Core {
-    /// The colour of a picture: from the cover cache, or from a cover of it
-    /// already made, which is small. Working it out from the picture's
-    /// source reads a file and decodes it whole, so that is left to a cover
-    /// thread, which keeps it for the next read of the page, and this page
-    /// is drawn without it. A picture that cannot be read has none.
+    /// The colour of a picture: from `library.db` or the `.color` cache.
+    /// Working it out from the picture's source reads a file and decodes it
+    /// whole, so that is left to a cover thread, which keeps it for the next
+    /// read of the page, and this page is drawn without it. A picture that
+    /// cannot be read has none.
     fn dominant_color(
         &self,
         stores: &Stores,
@@ -53,7 +59,7 @@ impl Core {
         if let Ok(Some(color)) = library.image_color(art) {
             return Some(color);
         }
-        let known = self.covers.quick_color(art);
+        let known = self.covers.cached_color(art);
         if known == Some(None) {
             return None;
         }
@@ -156,6 +162,22 @@ impl Core {
         }
     }
 
+    /// Commits accumulated measured colours in one library transaction.
+    async fn flush_pending_colors(self: &Arc<Self>, pending: &mut Vec<(Id, DominantColor)>) {
+        if pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(pending);
+        let core = Arc::clone(self);
+        let stored = tokio::task::spawn_blocking(move || {
+            core.with_library(|_, library| library.remember_image_colors(batch))
+        })
+        .await;
+        if let Ok(Some(Err(error))) = stored {
+            debug!(%error, "could not store filled image colours");
+        }
+    }
+
     /// Runs one cursor-ordered sweep over live images lacking a stored colour.
     /// Returns `true` when the sweep reached the end without being interrupted
     /// by shutdown or an active scan.
@@ -165,8 +187,17 @@ impl Core {
         skip: &mut HashSet<Id>,
     ) -> bool {
         let mut after_id = 0_i64;
+        let mut pending: Vec<(Id, DominantColor)> = Vec::new();
+        let mut last_commit = tokio::time::Instant::now();
         loop {
-            if self.is_stopping() || self.is_scanning() {
+            if self.is_stopping() {
+                self.flush_pending_colors(&mut pending).await;
+                return false;
+            }
+            if self.is_scanning() {
+                #[cfg(test)]
+                self.note_color_fill_yield();
+                self.flush_pending_colors(&mut pending).await;
                 return false;
             }
             let page = {
@@ -201,25 +232,38 @@ impl Core {
                 })
                 .await
             };
-            let (count, last_id, mut to_store, cached_skip, to_measure) = match page {
+            let (count, last_id, from_cache, cached_skip, to_measure) = match page {
                 Ok(Ok(Some(page))) => page,
                 Ok(Ok(None)) => return true,
                 Ok(Err(error)) => {
                     debug!(%error, "could not list images without colour");
+                    self.flush_pending_colors(&mut pending).await;
                     return false;
                 }
-                Err(_) => return false,
+                Err(_) => {
+                    self.flush_pending_colors(&mut pending).await;
+                    return false;
+                }
             };
             if count == 0 {
+                self.flush_pending_colors(&mut pending).await;
                 return true;
             }
             after_id = last_id;
+            pending.extend(from_cache);
             skip.extend(cached_skip);
             let full_page = count == COLOR_FILL_BATCH;
             let mut decoded_any = false;
 
             for art in to_measure {
-                if self.is_stopping() || self.is_scanning() {
+                if self.is_stopping() {
+                    self.flush_pending_colors(&mut pending).await;
+                    return false;
+                }
+                if self.is_scanning() {
+                    #[cfg(test)]
+                    self.note_color_fill_yield();
+                    self.flush_pending_colors(&mut pending).await;
                     return false;
                 }
                 if skip.contains(&art) {
@@ -234,6 +278,7 @@ impl Core {
                     let _ = send.send(outcome);
                 }) else {
                     if self.is_stopping() {
+                        self.flush_pending_colors(&mut pending).await;
                         return false;
                     }
                     continue;
@@ -245,6 +290,7 @@ impl Core {
                     }
                     _ = shutdown.changed() => {
                         drop(cancel);
+                        self.flush_pending_colors(&mut pending).await;
                         return false;
                     }
                 };
@@ -252,7 +298,7 @@ impl Core {
                     Ok(Some(Ok(ColorOutcome::AlreadyStored(_)))) => {}
                     Ok(Some(Ok(ColorOutcome::Measured(color)))) => {
                         decoded_any = true;
-                        to_store.push((art, color));
+                        pending.push((art, color));
                     }
                     Ok(Some(Ok(ColorOutcome::None | ColorOutcome::Failed))) => {
                         decoded_any = true;
@@ -265,6 +311,7 @@ impl Core {
                     Ok(None) => return false,
                     Err(_) => {
                         if self.is_stopping() {
+                            self.flush_pending_colors(&mut pending).await;
                             return false;
                         }
                         let covers = self.covers.clone();
@@ -273,27 +320,25 @@ impl Core {
                         skip.insert(art);
                     }
                 }
+                if !pending.is_empty() && last_commit.elapsed() >= COLOR_FILL_COMMIT_INTERVAL {
+                    self.flush_pending_colors(&mut pending).await;
+                    last_commit = tokio::time::Instant::now();
+                }
                 tokio::task::yield_now().await;
             }
 
-            if !to_store.is_empty() {
-                if self.is_stopping() {
-                    return false;
-                }
-                let core = Arc::clone(self);
-                let stored = tokio::task::spawn_blocking(move || {
-                    core.with_library(|_, library| library.remember_image_colors(to_store))
-                })
-                .await;
-                if let Ok(Some(Err(error))) = stored {
-                    debug!(%error, "could not store filled image colours");
-                }
+            if !pending.is_empty() && last_commit.elapsed() >= COLOR_FILL_COMMIT_INTERVAL {
+                self.flush_pending_colors(&mut pending).await;
+                last_commit = tokio::time::Instant::now();
             }
 
             if full_page && decoded_any && !self.is_stopping() && !self.is_scanning() {
                 tokio::select! {
                     _ = tokio::time::sleep(COLOR_FILL_BATCH_GAP) => {}
-                    _ = shutdown.changed() => return false,
+                    _ = shutdown.changed() => {
+                        self.flush_pending_colors(&mut pending).await;
+                        return false;
+                    }
                 }
             }
         }

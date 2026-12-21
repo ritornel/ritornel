@@ -461,6 +461,9 @@ pub(crate) struct Core {
     color_fill_wake: Arc<tokio::sync::Notify>,
     /// Incremented after each completed background colour-fill sweep.
     color_fill_passes: tokio_watch::Sender<u64>,
+    /// Incremented whenever the background colour-fill pass yields to a scan.
+    #[cfg(test)]
+    color_fill_yields: tokio_watch::Sender<u64>,
     /// Number of scans currently running; the colour-fill pass yields while > 0.
     active_scans: std::sync::atomic::AtomicUsize,
     /// Orders a job's state check and publication against other publishers.
@@ -634,6 +637,8 @@ impl Core {
             cover_pool: CoverPool::start(COVER_THREADS),
             color_fill_wake: Arc::new(tokio::sync::Notify::new()),
             color_fill_passes: tokio_watch::Sender::new(0),
+            #[cfg(test)]
+            color_fill_yields: tokio_watch::Sender::new(0),
             active_scans: std::sync::atomic::AtomicUsize::new(0),
             job_events: Mutex::default(),
             local_credential,
@@ -719,6 +724,18 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn color_fill_passes(&self) -> tokio_watch::Receiver<u64> {
         self.color_fill_passes.subscribe()
+    }
+
+    /// Subscribes to scan-yield counts from the background colour-fill pass.
+    #[cfg(test)]
+    pub(crate) fn color_fill_yields(&self) -> tokio_watch::Receiver<u64> {
+        self.color_fill_yields.subscribe()
+    }
+
+    /// Records that the background colour-fill pass yielded to an active scan.
+    #[cfg(test)]
+    pub(super) fn note_color_fill_yield(&self) {
+        self.color_fill_yields.send_modify(|yields| *yields += 1);
     }
 
     /// Signals background server loops and media followers to wind down cleanly.

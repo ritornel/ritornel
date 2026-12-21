@@ -14,17 +14,18 @@
 //! Every step here waits on a disk or works the processor, so none of it
 //! runs on an async worker. The server runs it on threads of its own.
 //!
-//! A cover's colour ([`Covers::color`]) is worked out from the decoded
-//! picture, kept in `library.db` (`image.dominant_color`), and cached beside
-//! the covers as `{imageId}.color`: the dominant hue of the picture, `"none"`
-//! for a grey picture, or `"failed"` for bytes that cannot be decoded. A
-//! background pass fills missing colours after start-up and after scans or
+//! A cover's colour ([`Covers::color`]) is worked out from the hash-verified
+//! original picture, kept in `library.db` (`image.dominant_color`), and cached
+//! beside the covers as `{imageId}.color`: the dominant hue of the picture,
+//! `"none"` for a grey picture, or `"failed"` for bytes that cannot be decoded.
+//! A background pass fills missing colours after start-up and after scans or
 //! portrait imports; page open keeps the same measurement path as a fallback.
+//! Previously stored colours and `.color` files stay as they are.
 
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -143,27 +144,6 @@ pub enum ColorOutcome {
     NotFound,
 }
 
-/// Counters from a synchronous [`Covers::fill_missing_colors`] pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ColorFillStats {
-    /// Live pictures without a stored colour examined in this pass.
-    pub examined: usize,
-    /// Pictures whose colour came from a cached `.color` file without decoding.
-    pub from_cache: usize,
-    /// Pictures decoded from a cached cover or source file.
-    pub decoded: usize,
-    /// Pictures whose colour was written to `library.db`.
-    pub stored: usize,
-    /// Pictures found to have no dominant hue (grey) or cached as such.
-    pub no_color: usize,
-    /// Pictures whose bytes could not be decoded (or were already marked failed).
-    pub failed: usize,
-    /// Pictures whose source files were unavailable.
-    pub missing: usize,
-    /// Whether the pass stopped early because its stop flag was set.
-    pub interrupted: bool,
-}
-
 /// The cover cache: `covers/` and `tmp/` under the cache root.
 #[derive(Debug, Clone)]
 pub struct Covers {
@@ -265,26 +245,9 @@ impl Covers {
         })
     }
 
-    /// The colour of `art` if it is quick to have: from the cache, or else
-    /// worked out from the smallest cover of it the cache has, which is
-    /// never larger than the largest of [`IMAGE_SIZES`], and kept. `None` when
-    /// it would take its source, read and decoded whole, which
-    /// [`Covers::color_from`] does off the caller's way.
-    pub fn quick_color(&self, art: Id) -> Option<Option<DominantColor>> {
-        if let Some(known) = self.cached_color(art) {
-            return Some(known);
-        }
-        // A colour is taken from a few pixels, so any size will do.
-        let made = IMAGE_SIZES
-            .iter()
-            .find_map(|size| self.cached(art, *size))?;
-        let color = color_of_bytes(&made).ok()?;
-        self.store_color(art, color);
-        Some(color)
-    }
-
-    /// Resolves `art`'s dominant colour through the shared cache and decode
-    /// path without writing to `library.db`.
+    /// Resolves `art`'s dominant colour from `library.db`, its cached `.color`
+    /// file, or the hash-verified original picture without writing to
+    /// `library.db`.
     pub fn measure_color(
         &self,
         library: &Catalog,
@@ -300,12 +263,6 @@ impl Covers {
             Some(CachedColor::Failed) => return Ok(ColorOutcome::Failed),
             None => {}
         }
-        if let Some(known) = self.quick_color(art) {
-            return Ok(match known {
-                Some(color) => ColorOutcome::Measured(color),
-                None => ColorOutcome::None,
-            });
-        }
         match self.color_from(art, &servers.roots()?, &library.picture_sources(art)?) {
             Ok(Some(color)) => Ok(ColorOutcome::Measured(color)),
             Ok(None) => Ok(ColorOutcome::None),
@@ -315,9 +272,9 @@ impl Covers {
         }
     }
 
-    /// The colour of `art`: from `library.db`, the cache, the smallest cover
-    /// the cache has, or its source, and kept. `Ok(None)` for a picture that
-    /// is close to grey all over.
+    /// The colour of `art`: from `library.db`, the `.color` cache, or its
+    /// hash-verified source, and kept. `Ok(None)` for a picture that is close
+    /// to grey all over.
     pub fn color(
         &self,
         library: &Catalog,
@@ -388,78 +345,6 @@ impl Covers {
     /// be decoded, so future passes and page opens do not retry it forever.
     pub fn mark_color_failed(&self, art: Id) {
         let _ = self.store_file(&self.color_path(art), b"failed\n");
-    }
-
-    /// Fills `image.dominant_color` for every live picture that lacks one, in
-    /// batches of `batch_size`, stopping cleanly whenever `stop` becomes true.
-    pub fn fill_missing_colors(
-        &self,
-        library: &Catalog,
-        servers: &ServerStore,
-        batch_size: usize,
-        stop: &AtomicBool,
-    ) -> Result<ColorFillStats, CoverError> {
-        let batch_size = batch_size.max(1);
-        let mut stats = ColorFillStats::default();
-        let mut after_id = 0_i64;
-        loop {
-            if stop.load(Ordering::Acquire) {
-                stats.interrupted = true;
-                break;
-            }
-            let page = library.images_without_color(after_id, batch_size)?;
-            if page.is_empty() {
-                break;
-            }
-            let mut to_store = Vec::new();
-            for (row_id, art) in page {
-                if stop.load(Ordering::Acquire) {
-                    stats.interrupted = true;
-                    break;
-                }
-                after_id = row_id;
-                stats.examined += 1;
-                match self.cached_color_state(art) {
-                    Some(CachedColor::Color(color)) => {
-                        stats.from_cache += 1;
-                        to_store.push((art, color));
-                    }
-                    Some(CachedColor::None) => {
-                        stats.from_cache += 1;
-                        stats.no_color += 1;
-                    }
-                    Some(CachedColor::Failed) => {
-                        stats.from_cache += 1;
-                        stats.failed += 1;
-                    }
-                    None => match self.measure_color(library, servers, art)? {
-                        ColorOutcome::AlreadyStored(_) => {}
-                        ColorOutcome::Measured(color) => {
-                            stats.decoded += 1;
-                            to_store.push((art, color));
-                        }
-                        ColorOutcome::None => {
-                            stats.decoded += 1;
-                            stats.no_color += 1;
-                        }
-                        ColorOutcome::Failed => {
-                            stats.decoded += 1;
-                            stats.failed += 1;
-                        }
-                        ColorOutcome::NotFound => {
-                            stats.missing += 1;
-                        }
-                    },
-                }
-            }
-            if !to_store.is_empty() {
-                stats.stored += library.remember_image_colors(to_store)?;
-            }
-            if stats.interrupted {
-                break;
-            }
-        }
-        Ok(stats)
     }
 
     /// Makes the cover `art` at `size` from its source, keeps it in the
@@ -904,25 +789,5 @@ mod tests {
             None
         );
         assert_eq!(color_of_pixels(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn scaled_cover_keeps_dominant_hue_on_multicolor_artwork() {
-        let mut img = image::RgbImage::new(512, 512);
-        for (x, y, pixel) in img.enumerate_pixels_mut() {
-            *pixel = if y < 320 {
-                image::Rgb([35, 95, 205])
-            } else if x < 256 {
-                image::Rgb([130, 130, 132])
-            } else {
-                image::Rgb([225, 140, 45])
-            };
-        }
-        let decoded = image::DynamicImage::ImageRgb8(img);
-        let direct = super::color_of(&decoded).expect("direct colour");
-        let scaled = ritornel_audio::cover::scale_image(std::borrow::Cow::Borrowed(&decoded), 256);
-        let after_scale = super::color_of(&scaled).expect("scaled colour");
-        assert_eq!(after_scale.hue, direct.hue);
-        assert!(after_scale.saturation.abs_diff(direct.saturation) <= 2);
     }
 }

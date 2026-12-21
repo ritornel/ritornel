@@ -635,6 +635,7 @@ impl Catalog {
         self.write(scoped, move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut changed = false;
+            let mut colored = false;
             let folder_id: i64 = match connection
                 .query_row(
                     "SELECT f.id FROM source f
@@ -679,7 +680,8 @@ impl Catalog {
                     continue;
                 }
                 kept.insert(portrait.artist);
-                let picture = picture_row(write, portrait)?;
+                let (picture, filled_color) = picture_row(write, portrait)?;
+                colored |= filled_color;
                 let matched_by = if portrait.by_mbid { "mbid" } else { "name" };
                 // Only a portrait that changed takes this revision.
                 changed |= 0 < connection.execute(
@@ -718,7 +720,7 @@ impl Catalog {
                 )?;
             }
             counts.dropped = dropped as u64;
-            if only_if_changed && !changed && dropped == 0 {
+            if only_if_changed && !changed && dropped == 0 && !colored {
                 return Err(Error::Unchanged);
             }
             if changed || dropped > 0 {
@@ -763,7 +765,12 @@ impl Catalog {
 }
 
 /// The `picture` row of a portrait's bytes, made if the library has none.
-fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Result<i64, Error> {
+/// Returns `(image_id, filled_color)` where `filled_color` is `true` when an
+/// existing row's `dominant_color` was filled from `NULL`.
+fn picture_row(
+    write: &crate::library_store::Write<'_>,
+    portrait: &Found,
+) -> Result<(i64, bool), Error> {
     let connection = write.connection();
     let packed = portrait.color.map(crate::covers::pack_color);
     if let Some(row) = connection
@@ -774,14 +781,15 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
         )
         .optional()?
     {
+        let mut filled = false;
         if let Some(color) = packed {
-            connection.execute(
+            filled = 0 < connection.execute(
                 "UPDATE image SET dominant_color = ?2, rev = ?3
                  WHERE id = ?1 AND dominant_color IS NULL",
                 (row, color, write.rev()),
             )?;
         }
-        return Ok(row);
+        return Ok((row, filled));
     }
     connection.execute(
         "INSERT INTO image
@@ -798,7 +806,7 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
             write.rev(),
         ),
     )?;
-    Ok(connection.last_insert_rowid())
+    Ok((connection.last_insert_rowid(), false))
 }
 
 #[cfg(test)]
