@@ -4,6 +4,27 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 const CLOCK_SLACK_MS: u64 = 1500;
+const EOF_MARGIN_MS: u64 = 2_000;
+
+/// Honest playback clock for natural-end (`STOPPED`) detection.
+///
+/// Tracks the last position confirmed by a `PLAYING` sample with a usable
+/// `RelTime` (never a requested seek target). Elapsed time accrues only while
+/// the speaker is continuously known to be playing with usable positions:
+/// `PAUSED_PLAYBACK`, `STOPPED`/`NO_MEDIA_PRESENT`, `TRANSITIONING`, local
+/// `pause()`, and polls without a usable `RelTime` freeze `playing_at` so
+/// elapsed time never accrues across them.
+#[derive(Clone, Copy)]
+pub(super) struct EofClock {
+    position_ms: u64,
+    playing_at: Option<Instant>,
+}
+
+impl EofClock {
+    pub(super) fn freeze(&mut self) {
+        self.playing_at = None;
+    }
+}
 
 pub(super) struct Track {
     pub(super) lease: Lease,
@@ -17,6 +38,7 @@ pub(super) struct Track {
     pub(super) heard_ms: u64,
     pub(super) began: bool,
     pub(super) sampled: Option<Instant>,
+    pub(super) eof_clock: Option<EofClock>,
 }
 
 impl Track {
@@ -205,6 +227,23 @@ impl LoadedSession {
             last_rel: None,
             poll_failed: None,
         }
+    }
+
+    fn eof_end(&self, info: &upnp::Info, now: Instant) -> Option<u64> {
+        let clock = self.current.eof_clock?;
+        let duration = [self.current.meta.duration_ms, info.duration_ms]
+            .into_iter()
+            .flatten()
+            .filter(|d| *d > 0)
+            .max()?;
+        let elapsed = clock.playing_at.map_or(0, |at| {
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
+        });
+        let reached = clock
+            .position_ms
+            .saturating_add(elapsed)
+            .saturating_add(EOF_MARGIN_MS);
+        (reached >= duration).then_some(duration)
     }
 }
 
@@ -444,6 +483,7 @@ impl State {
         s.current.reissue(tokens, endpoint, ip)?;
         let load = s.current.set_uri(false);
         s.current.sampled = None;
+        s.current.eof_clock = None;
         if let Some(next) = &mut s.next {
             next.track.reissue(tokens, endpoint, ip)?;
             next.advertised = false;
@@ -548,6 +588,12 @@ impl State {
             let ended = old.end(at, end);
             s.current.began = true;
             s.current.sampled = Some(now);
+            if was_playing && playing {
+                s.current.eof_clock = Some(EofClock {
+                    position_ms: 0,
+                    playing_at: Some(now),
+                });
+            }
             s.previous = Some((old.span, old.file, old.meta));
             s.stage = LoadedStage::Active {
                 playing: was_playing,
@@ -645,25 +691,18 @@ impl State {
                                 <= elapsed.saturating_add(CLOCK_SLACK_MS)
                     });
                 if !arrived {
+                    if !playing && let Some(eof) = &mut s.current.eof_clock {
+                        eof.freeze();
+                    }
                     return None;
                 }
             }
             *clock = PlaybackClock::Priming;
         }
         if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
-            let duration = info
-                .duration_ms
-                .filter(|d| *d > 0)
-                .or(s.current.meta.duration_ms);
-            let end = duration.filter(|d| {
-                [info.position_ms, Some(s.current.position)]
-                    .into_iter()
-                    .flatten()
-                    .any(|p| d.abs_diff(p) <= 2000)
-            });
             if info.state == "STOPPED"
                 && s.stage.is_playing()
-                && let Some(end) = end
+                && let Some(end) = s.eof_end(info, now)
             {
                 let TrackPhase::Loaded(mut s) =
                     std::mem::replace(&mut self.phase, TrackPhase::Idle)
@@ -688,6 +727,11 @@ impl State {
             }
             return None;
         }
+        if (!playing || info.position_ms.is_none())
+            && let Some(eof) = &mut s.current.eof_clock
+        {
+            eof.freeze();
+        }
         if let Some(p) = info.position_ms
             && s.current.began
         {
@@ -699,6 +743,12 @@ impl State {
                     return None;
                 }
                 *clock = PlaybackClock::Steady;
+            }
+            if playing {
+                s.current.eof_clock = Some(EofClock {
+                    position_ms: p,
+                    playing_at: Some(now),
+                });
             }
             s.last_rel = Some(p);
             let before = s.current.heard_ms;
