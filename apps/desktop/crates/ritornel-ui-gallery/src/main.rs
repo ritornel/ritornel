@@ -198,30 +198,44 @@ impl Gallery {
             ))
             .p(px(14.))
             .rounded(px(12.))
-            .gap(px(24.));
-        for (state, closed) in [("open", 0.), ("closing", 0.6), ("closed", 1.)] {
+            .gap(px(20.));
+        for (state, closed, joined, options_opacity, menu_open, disabled) in [
+            ("open", 0., 1., 1., false, false),
+            ("menu", 0., 1., 1., true, false),
+            ("disabled", 0., 1., 1., false, true),
+            ("fading", 0.35, 1., 0.5, false, false),
+            ("rounding", 0.75, 0.5, 0., false, false),
+            ("closed", 1., 0., 0., false, false),
+        ] {
             let mut pair = group().gap(px(0.));
             for (label, icon, role) in [
                 ("Play", "play", Role::MediaPrimary),
                 ("Playback options", "chevron", Role::MediaOptions),
             ] {
-                if role == Role::MediaOptions && closed >= 1. {
+                if role == Role::MediaOptions && options_opacity <= 0. {
                     continue;
                 }
-                pair = pair.child(
-                    Button::new(format!("{state}-{icon}"), label, role)
-                        .icon(icon)
-                        .collapse(closed)
-                        .joined(if role == Role::MediaPrimary && closed < 1. {
-                            1.
-                        } else {
-                            0.
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.last = format!("Artwork · {label}");
-                            cx.notify();
-                        })),
-                );
+                let mut button = Button::new(format!("{state}-{icon}"), label, role)
+                    .icon(icon)
+                    .collapse(closed)
+                    .joined(if role == Role::MediaPrimary {
+                        joined
+                    } else {
+                        0.
+                    })
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.last = format!("Artwork · {label}");
+                        cx.notify();
+                    }));
+                if role == Role::MediaOptions {
+                    button = button.menu_open(menu_open);
+                }
+                if role == Role::MediaOptions && options_opacity < 1. {
+                    pair = pair.child(div().opacity(options_opacity).child(button));
+                } else {
+                    pair = pair.child(button);
+                }
             }
             artwork = artwork.child(pair);
         }

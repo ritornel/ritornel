@@ -29,6 +29,11 @@ pub(crate) use crate::library_header::STRIP;
 pub(crate) const SLIDE: f32 = HEIGHT - STRIP;
 /// Between the banner and what is under it.
 pub(crate) const BELOW: f32 = 36.;
+/// Scroll progress where the options half and facts finish fading, before Play
+/// begins rounding its right corners into a circle.
+const DETAIL_FROM: f32 = 0.13;
+const DETAIL_END: f32 = 0.23;
+const JOINED_END: f32 = 0.33;
 
 /// What a page's banner shows.
 pub(crate) struct Banner {
@@ -77,6 +82,7 @@ struct Layout {
     buttons: f32,
     collapse: f32,
     detail: f32,
+    joined: f32,
     year_space: f32,
     progress: f32,
 }
@@ -106,8 +112,9 @@ impl Layout {
             indent: 48. * aside * aside * (3. - 2. * aside),
             buttons: offset + between(148., 10.),
             collapse: stage(0.08, 0.34),
-            detail: 1. - stage(0.13, 0.33),
-            year_space: 56. * (1. - stage(0.33, 0.75)),
+            detail: 1. - stage(DETAIL_FROM, DETAIL_END),
+            joined: 1. - stage(DETAIL_END, JOINED_END),
+            year_space: 56. * (1. - stage(JOINED_END, 0.75)),
         }
     }
 
@@ -405,7 +412,7 @@ impl Banner {
                     .icon("play")
                     .disabled(!self.playable)
                     .collapse(layout.collapse)
-                    .joined(layout.detail)
+                    .joined(layout.joined)
                     .on_click(cx.listener(move |view, _, _, cx| play(view, Doing::Play, cx))),
             );
         if layout.detail > 0. {
@@ -588,9 +595,14 @@ mod tests {
                 if layout.detail > 0. {
                     assert_eq!(layout.year_space, 56.);
                     assert!(bottom <= layout.buttons);
+                    assert_eq!(
+                        layout.joined, 1.,
+                        "Play must stay square while options are visible (p={progress})"
+                    );
                 }
                 if reduced {
                     assert!(matches!(layout.detail, 0. | 1.));
+                    assert!(matches!(layout.joined, 0. | 1.));
                 }
                 assert!((0.0..=48.0).contains(&layout.indent));
                 if layout.buttons < bottom {
@@ -611,7 +623,7 @@ mod tests {
             });
             assert!(cx.refresh().is_ok());
             for id in ["banner-play", "banner-options"] {
-                if id == "banner-options" && top as f32 >= SLIDE * 0.33 {
+                if id == "banner-options" && top as f32 >= SLIDE * DETAIL_END {
                     assert!(cx.debug_bounds(id).is_none());
                     continue;
                 }
@@ -642,7 +654,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
         for width in [860., 1160., 2000., 3400.] {
             cx.simulate_window_resize(cx.window_handle(), gpui::size(px(width), px(560.)));
-            for top in [0., 24., 40.] {
+            for top in [0., 24., 34.] {
                 view.update(cx, |view, cx| {
                     view.top = top;
                     cx.notify();
