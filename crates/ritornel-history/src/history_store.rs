@@ -1497,8 +1497,9 @@ pub(crate) fn derived_where(
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
                        WHERE play_event_id = pe.id ORDER BY observation_id)),
-                (SELECT group_concat(link, ',' ORDER BY link)
-                 FROM (SELECT concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
+                (SELECT group_concat(link, ',' ORDER BY link_id)
+                 FROM (SELECT l.id AS link_id,
+                              concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
                                                  'a' || h.artist_id),
                                         quote(l.spelling), l.listener_id, l.counted,
                                         quote(l.local_date_ymd), quote(l.event_at_ms)) AS link
@@ -2817,61 +2818,74 @@ impl crate::History<'_> {
         after: Option<PlayCursor>,
     ) -> Result<Vec<PlayRow>, Error> {
         let listener_bytes = listener.as_bytes();
-        self.read_snapshot(|connection| match after {
-            None => play_rows(
-                connection,
-                RECENT_FIRST,
-                &[&listener_bytes.as_slice(), &limit],
-            ),
-            Some(PlayCursor {
-                at_ms: None,
-                play_id,
-            }) => play_rows(
-                connection,
-                RECENT_AFTER_UNDATED,
-                &[
-                    &listener_bytes.as_slice(),
-                    &play_id.as_bytes().as_slice(),
-                    &limit,
-                ],
-            ),
-            Some(PlayCursor {
-                at_ms: Some(at),
-                play_id,
-            }) => {
-                let mut rows = play_rows(
+        self.read_snapshot(|connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
+            match after {
+                None => play_rows(
                     connection,
-                    RECENT_AFTER_DATED,
+                    RECENT_FIRST,
+                    &[&listener_bytes.as_slice(), &limit],
+                ),
+                Some(PlayCursor {
+                    at_ms: None,
+                    play_id,
+                }) => play_rows(
+                    connection,
+                    RECENT_AFTER_UNDATED,
                     &[
                         &listener_bytes.as_slice(),
-                        &at,
                         &play_id.as_bytes().as_slice(),
                         &limit,
                     ],
-                )?;
-                let remaining = limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(limit));
-                if remaining > 0 {
-                    rows.extend(play_rows(
+                ),
+                Some(PlayCursor {
+                    at_ms: Some(at),
+                    play_id,
+                }) => {
+                    let mut rows = play_rows(
                         connection,
-                        RECENT_UNDATED_FIRST,
-                        &[&listener_bytes.as_slice(), &remaining],
-                    )?);
+                        RECENT_AFTER_DATED,
+                        &[
+                            &listener_bytes.as_slice(),
+                            &at,
+                            &play_id.as_bytes().as_slice(),
+                            &limit,
+                        ],
+                    )?;
+                    let remaining =
+                        limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(limit));
+                    if remaining > 0 {
+                        rows.extend(play_rows(
+                            connection,
+                            RECENT_UNDATED_FIRST,
+                            &[&listener_bytes.as_slice(), &remaining],
+                        )?);
+                    }
+                    Ok(rows)
                 }
-                Ok(rows)
             }
         })
     }
 
-    /// The plays of `listener` that count, are not excluded and fell on
-    /// `month_day` (MMDD) of any year, newest first.
-    pub fn plays_on_this_day(&self, listener: Id, month_day: i64) -> Result<Vec<PlayRow>, Error> {
+    /// The plays of `listener` that count, are not excluded, have an eligible
+    /// instant at or before `now_ms`, and fell on `month_day` (MMDD) of any
+    /// year, newest first.
+    pub fn plays_on_this_day(
+        &self,
+        listener: Id,
+        month_day: i64,
+        now_ms: i64,
+    ) -> Result<Vec<PlayRow>, Error> {
         self.read_snapshot(|connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             play_rows(
                 connection,
                 "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
                    AND pe.month_day = ?2 AND pe.counts = 1 AND pe.excluded = 0
+                   AND pe.local_date_ymd IS NOT NULL
+                   AND pe.event_at_ms IS NOT NULL AND pe.event_at_ms <= ?3
                  ORDER BY pe.local_date_ymd DESC, pe.event_at_ms DESC",
-                &[&listener.as_bytes().as_slice(), &month_day],
+                &[&listener.as_bytes().as_slice(), &month_day, &now_ms],
             )
         })
     }

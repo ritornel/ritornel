@@ -2519,3 +2519,142 @@ fn derive_listens(
     }
     (plays, override_ids)
 }
+
+/// How a play enters History totals and dated views, evaluated against `now_ms`.
+///
+/// Every counted, eligible, dated play counts (no daily-volume cutoff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayDisposition {
+    /// Does not count (`!counts || excluded`): excluded from totals, rankings,
+    /// and period buckets, while still appearing marked in the play log.
+    Uncounted,
+    /// Counts in lifetime totals only: has no instant, no local date (no known
+    /// time zone), or was stamped after `now_ms` (future-dated).
+    Undated,
+    /// Counts in lifetime totals and in period buckets, rankings, listening
+    /// days, and first/last dates on `local_date` (`YYYYMMDD`), with
+    /// `at_ms <= now_ms`.
+    Dated {
+        /// Play start instant in Unix milliseconds (`<= now_ms`).
+        at_ms: i64,
+        /// Play local calendar date as `YYYYMMDD`.
+        local_date: i64,
+    },
+}
+
+/// Classifies a play under Ritornel's single counted-play rule: every counted,
+/// non-excluded play enters lifetime totals, and enters dated buckets,
+/// rankings, listening days, and first/last dates if and only if it has both
+/// an instant at or before `now_ms` and a local calendar date.
+pub const fn classify_play(
+    counts: bool,
+    excluded: bool,
+    at_ms: Option<i64>,
+    local_date: Option<i64>,
+    now_ms: i64,
+) -> PlayDisposition {
+    if !counts || excluded {
+        return PlayDisposition::Uncounted;
+    }
+    match (at_ms, local_date) {
+        (Some(at_ms), Some(local_date)) if at_ms <= now_ms => {
+            PlayDisposition::Dated { at_ms, local_date }
+        }
+        _ => PlayDisposition::Undated,
+    }
+}
+
+/// Gap between one play's end and the next play's start that begins a new
+/// listening session: 30 minutes. Midnight never splits a session.
+pub const SESSION_GAP_MS: i64 = 30 * 60 * 1_000;
+
+/// Timing of one play for session grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPlay {
+    /// Play start instant in Unix milliseconds (`None` if undated).
+    pub started_at_ms: Option<i64>,
+    /// Audio actually rendered, when known (captures and Spotify imports).
+    pub played_ms: Option<i64>,
+    /// Track duration, when known (play's `track_duration_ms` or bound
+    /// track's `display_duration_ms`).
+    pub duration_ms: Option<i64>,
+}
+
+impl SessionPlay {
+    /// Estimated end instant: `started_at_ms + played_ms` when `played_ms` is
+    /// present, falling back to `started_at_ms + duration_ms` when `duration_ms`
+    /// is present, and `started_at_ms` when neither is known. Negative spans
+    /// clamp to zero.
+    pub fn ended_at_ms(self) -> Option<i64> {
+        let start = self.started_at_ms?;
+        let span = self
+            .played_ms
+            .or(self.duration_ms)
+            .map_or(0, |ms| ms.max(0));
+        Some(start.saturating_add(span))
+    }
+}
+
+/// Whether `next` starts a new listening session after `previous` (in
+/// chronological order, oldest first).
+///
+/// A session begins when there is no preceding play, when either play has no
+/// start instant, or when `next.started_at_ms - previous.ended_at_ms >=
+/// SESSION_GAP_MS`. Midnight never splits a session; overlapping plays
+/// (negative gap) stay in the same session.
+pub fn starts_session(previous: Option<SessionPlay>, next: SessionPlay) -> bool {
+    let (Some(prev_end), Some(next_start)) = (
+        previous.and_then(SessionPlay::ended_at_ms),
+        next.started_at_ms,
+    ) else {
+        return true;
+    };
+    next_start.saturating_sub(prev_end) >= SESSION_GAP_MS
+}
+
+/// Local weekday and hour-of-day predicate evaluated in each play's own zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhenFilter {
+    /// Bitmask of allowed `local_dow` values (`1 << dow`, where `0` is Sunday);
+    /// `0` allows every day of the week.
+    pub weekday_mask: u8,
+    /// Inclusive `(from_hour, to_hour)` in `0..=23`. When `from > to`, wraps
+    /// past midnight (`hour >= from || hour <= to`).
+    pub hours: Option<(u8, u8)>,
+}
+
+impl WhenFilter {
+    /// Whether a play's local weekday (`0..=6`, Sunday = 0) and local hour
+    /// (`0..=23`) satisfy this filter. Returns `false` if a required field is
+    /// missing or out of range.
+    pub fn matches(self, local_dow: Option<i64>, local_hour: Option<i64>) -> bool {
+        if self.weekday_mask != 0 {
+            let Some(dow) = local_dow
+                .and_then(|d| u8::try_from(d).ok())
+                .filter(|&d| d < 7)
+            else {
+                return false;
+            };
+            if (self.weekday_mask & (1_u8 << dow)) == 0 {
+                return false;
+            }
+        }
+        if let Some((from, to)) = self.hours {
+            let Some(hour) = local_hour
+                .and_then(|h| u8::try_from(h).ok())
+                .filter(|&h| h < 24)
+            else {
+                return false;
+            };
+            let in_hours = if from <= to {
+                (from..=to).contains(&hour)
+            } else {
+                hour >= from || hour <= to
+            };
+            if !in_hours {
+                return false;
+            }
+        }
+        true
+    }
+}

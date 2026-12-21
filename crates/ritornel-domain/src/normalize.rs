@@ -373,6 +373,12 @@ pub fn album_key(title: &str) -> String {
     fold_accents(&normalize(title))
 }
 
+/// The key an unbound song heard is told by under its artist, in History:
+/// [`normalize`]d with its accents folded, matching [`album_key`].
+pub fn title_key(title: &str) -> String {
+    album_key(title)
+}
+
 /// How far apart two keys are, from 0 (the same) to 1 (nothing in common):
 /// the edit distance over the length of the longer.
 pub fn difference(a: &str, b: &str) -> f64 {

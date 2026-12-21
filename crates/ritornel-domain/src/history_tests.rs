@@ -2501,3 +2501,169 @@ fn play_binding_stale_keeps_device_log_with_repeat_and_newer_echo_override() {
         |item| bindings.get(&item).copied(),
     ));
 }
+
+#[test]
+fn classify_play_splits_uncounted_undated_future_and_dated() {
+    let now = 1_700_000_000_000;
+    assert_eq!(
+        classify_play(false, false, Some(now - 1), Some(20231114), now),
+        PlayDisposition::Uncounted
+    );
+    assert_eq!(
+        classify_play(true, true, Some(now - 1), Some(20231114), now),
+        PlayDisposition::Uncounted
+    );
+    assert_eq!(
+        classify_play(true, false, None, Some(20231114), now),
+        PlayDisposition::Undated
+    );
+    assert_eq!(
+        classify_play(true, false, Some(now - 1), None, now),
+        PlayDisposition::Undated
+    );
+    assert_eq!(
+        classify_play(true, false, Some(now + 1), Some(20231114), now),
+        PlayDisposition::Undated
+    );
+    assert_eq!(
+        classify_play(true, false, Some(now), Some(20231114), now),
+        PlayDisposition::Dated {
+            at_ms: now,
+            local_date: 20231114,
+        }
+    );
+}
+
+#[test]
+fn starts_session_uses_played_ms_then_duration_then_start_and_crosses_midnight() {
+    let m = 60_000;
+    // 2026-08-03 23:55:00 UTC
+    let t0 = 1_785_801_300_000;
+    // First play always starts a session.
+    let first = SessionPlay {
+        started_at_ms: Some(t0),
+        played_ms: Some(4 * m),
+        duration_ms: Some(5 * m),
+    };
+    assert!(starts_session(None, first));
+
+    // Gap from end (23:59) to 00:28:59.999 is < 30 min -> same session across midnight.
+    let next_same = SessionPlay {
+        started_at_ms: Some(t0 + 4 * m + SESSION_GAP_MS - 1),
+        played_ms: Some(3 * m),
+        duration_ms: None,
+    };
+    assert!(!starts_session(Some(first), next_same));
+
+    // Exact 30-minute gap from end opens a new session.
+    let next_new = SessionPlay {
+        started_at_ms: Some(t0 + 4 * m + SESSION_GAP_MS),
+        played_ms: Some(3 * m),
+        duration_ms: None,
+    };
+    assert!(starts_session(Some(first), next_new));
+
+    // Zero played_ms stays at start (does not fall back to duration_ms).
+    let instant_skip = SessionPlay {
+        started_at_ms: Some(t0),
+        played_ms: Some(0),
+        duration_ms: Some(10 * m),
+    };
+    assert!(starts_session(
+        Some(instant_skip),
+        SessionPlay {
+            started_at_ms: Some(t0 + SESSION_GAP_MS),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+
+    // Fallback to duration_ms when played_ms is absent (long track).
+    let long_track = SessionPlay {
+        started_at_ms: Some(t0),
+        played_ms: None,
+        duration_ms: Some(10 * m),
+    };
+    assert!(!starts_session(
+        Some(long_track),
+        SessionPlay {
+            started_at_ms: Some(t0 + 39 * m),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+    assert!(starts_session(
+        Some(long_track),
+        SessionPlay {
+            started_at_ms: Some(t0 + 40 * m),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+
+    // Start-to-start fallback when neither played_ms nor duration_ms is known.
+    let scrobble = SessionPlay {
+        started_at_ms: Some(t0),
+        played_ms: None,
+        duration_ms: None,
+    };
+    assert!(!starts_session(
+        Some(scrobble),
+        SessionPlay {
+            started_at_ms: Some(t0 + SESSION_GAP_MS - 1),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+    assert!(starts_session(
+        Some(scrobble),
+        SessionPlay {
+            started_at_ms: Some(t0 + SESSION_GAP_MS),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+
+    // Overlapping plays stay in the same session; undated plays start a session.
+    assert!(!starts_session(
+        Some(first),
+        SessionPlay {
+            started_at_ms: Some(t0 + m),
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+    assert!(starts_session(
+        Some(first),
+        SessionPlay {
+            started_at_ms: None,
+            played_ms: None,
+            duration_ms: None,
+        }
+    ));
+}
+
+#[test]
+fn when_filter_matches_weekdays_and_wraparound_hours() {
+    let weekend_evening = WhenFilter {
+        weekday_mask: (1 << 0) | (1 << 6),
+        hours: Some((18, 23)),
+    };
+    assert!(weekend_evening.matches(Some(6), Some(18)));
+    assert!(weekend_evening.matches(Some(0), Some(23)));
+    assert!(!weekend_evening.matches(Some(5), Some(20)));
+    assert!(!weekend_evening.matches(Some(6), Some(17)));
+    assert!(!weekend_evening.matches(None, Some(20)));
+    assert!(!weekend_evening.matches(Some(6), None));
+
+    let late_night = WhenFilter {
+        weekday_mask: 0,
+        hours: Some((22, 3)),
+    };
+    for h in [22, 23, 0, 1, 2, 3] {
+        assert!(late_night.matches(Some(2), Some(h)), "hour {h}");
+    }
+    for h in [4, 12, 21] {
+        assert!(!late_night.matches(Some(2), Some(h)), "hour {h}");
+    }
+}

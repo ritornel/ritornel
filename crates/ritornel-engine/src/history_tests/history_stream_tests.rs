@@ -121,11 +121,17 @@ fn busy_days_count_in_the_stream_and_on_this_day() {
         )
         .unwrap();
     assert_eq!(
-        history.plays_on_this_day(listener, 1015).unwrap().len(),
+        history
+            .plays_on_this_day(listener, 1015, TODAY.now_ms)
+            .unwrap()
+            .len(),
         300
     );
     assert_eq!(
-        history.plays_on_this_day(listener, 1115).unwrap().len(),
+        history
+            .plays_on_this_day(listener, 1115, TODAY.now_ms)
+            .unwrap()
+            .len(),
         301
     );
     let stream = history.history_stream(listener, TODAY).unwrap();
