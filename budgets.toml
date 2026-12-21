@@ -49,8 +49,10 @@
 # that period ends, re-measure and set every line cap tight again; the rule
 # against shaping code to fit a cap still holds.
 # History v20 session reshape, optional-subject sessions, keyed lookups, and
-# fast unbound-song subject scans raise it to 205,003 (+3).
-max_shipped_loc = 205003
+# fast unbound-song subject scans raise it to 205,003 (+3);
+# lifetime facts, HeardFilter, per-row seriesBy, and history.neighbors (net of
+# speed-pass review deletions) raise it to 207,338 (+2,335).
+max_shipped_loc = 207338
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -101,8 +103,8 @@ max_replica_virtual_tables = 1
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
 # Contract v20: +3 for history.span, history.songs, and history.plays;
-# +2 for history.sessions and history.session.
-max_rpcs = 121
+# +2 for history.sessions and history.session; +1 for history.neighbors.
+max_rpcs = 122
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
@@ -111,8 +113,10 @@ max_rpcs = 121
 # Contract v20: +16 for History span, songs, plays, time-of-week, subject, and stream artist refs;
 # +2 for per-bucket top subjects on history.span (SpanTopKind, SpanTopItem);
 # +6 for history.sessions and history.session (HistorySessionPlay, HistorySession,
-# HistorySessionsParams, HistorySessions, HistorySessionParams, HistorySessionPage).
-max_wire_types = 526
+# HistorySessionsParams, HistorySessions, HistorySessionParams, HistorySessionPage);
+# +4 for lifetime filters, per-row series, and history.neighbors (HeardFilter,
+# PeriodPlays, NeighborDirection, HistoryNeighborsParams).
+max_wire_types = 530
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -156,8 +160,9 @@ shipped = false
 baseline_loc = 8152
 shipped = true
 # Dedicated `history sessions` and `history session` subcommands with gap counts raise it to 8,471;
-# empty-landing cursor printing and session-level omittedBefore/omittedAfter rendering raise it to 8,478.
-max_loc = 8478
+# empty-landing cursor printing and session-level omittedBefore/omittedAfter rendering raise it to 8,478;
+# `--filter`/`--series-by` flags and `history neighbors` subcommand raise it to 8,571.
+max_loc = 8571
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -236,8 +241,10 @@ shipped = true
 # artists/albums top-K streaming, and two-pass page-only songs hydration) raise it to 22,767;
 # optional-subject history.sessions, empty-landing cursors, anchor-centered long-session opens,
 # cross-session cursor checks, keyed heard_artist lookups, merged-recording alignment, and
-# source_item-joined unbound-song subject scans raise it to 23,473.
-max_loc = 23473
+# source_item-joined unbound-song subject scans raise it to 23,473;
+# lifetime facts, HeardFilter, per-row seriesBy, and history.neighbors (net of speed-pass
+# deletions) raise it to 25,631.
+max_loc = 25631
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

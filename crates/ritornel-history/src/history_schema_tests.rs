@@ -816,6 +816,46 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             crate::history_heard::ALBUM_ARTIST_HAS_PLAY,
             "play_event_album_listed",
         ),
+        (
+            "ARTIST_LIFETIME_BY_IDS",
+            crate::history_heard::ARTIST_LIFETIME_BY_IDS,
+            "play_event_artist_listed",
+        ),
+        (
+            "ARTIST_SERIES_BY_IDS",
+            crate::history_heard::ARTIST_SERIES_BY_IDS,
+            "play_event_artist_listed",
+        ),
+        (
+            "ALBUM_LIFETIME_BY_IDS",
+            crate::history_heard::ALBUM_LIFETIME_BY_IDS,
+            "play_event_album_listed",
+        ),
+        (
+            "ALBUM_SERIES_BY_IDS",
+            crate::history_heard::ALBUM_SERIES_BY_IDS,
+            "play_event_album_listed",
+        ),
+        (
+            "NEIGHBOR_ANCHORS_BOUND",
+            crate::history_neighbors::NEIGHBOR_ANCHORS_BOUND,
+            "play_event_counted",
+        ),
+        (
+            "NEIGHBOR_ANCHORS_UNBOUND",
+            crate::history_neighbors::NEIGHBOR_ANCHORS_UNBOUND,
+            "play_event_artist_listed",
+        ),
+        (
+            "NEIGHBOR_NEXT_PLAY",
+            crate::history_neighbors::NEIGHBOR_NEXT_PLAY,
+            "play_event_recent",
+        ),
+        (
+            "NEIGHBOR_PREV_PLAY",
+            crate::history_neighbors::NEIGHBOR_PREV_PLAY,
+            "play_event_recent",
+        ),
     ];
 
     for analyzed in [false, true] {

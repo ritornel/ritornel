@@ -20,13 +20,13 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardFilter,
-    HeardListParams,
-    HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryNeighborsParams,
-    HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, HistoryScope, HistorySessionPage, HistorySessionParams, HistorySessions,
-    HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream, HistorySubject,
-    HistoryWhen, ListKind, ListParams, NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
-    SetTimeZonesParams, SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods, Weekday,
+    HeardListParams, HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
+    HistoryNeighborsParams, HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams,
+    HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySessionPage, HistorySessionParams,
+    HistorySessions, HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream,
+    HistorySubject, HistoryWhen, ListKind, ListParams, NeighborDirection, NoParams, OnThisDay,
+    OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams,
+    SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -1750,6 +1750,21 @@ mod tests {
         assert!(require_method::<HistoryPlaysCall>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistorySessionsCall>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistorySessionCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistoryNeighbors>(&v19_hub, "v20").is_err());
+        assert!(uses_v20_heard_args(
+            &HeardArgs {
+                filter: Some("new".to_owned()),
+                ..HeardArgs::default()
+            },
+            &None,
+        ));
+        assert!(uses_v20_heard_args(
+            &HeardArgs {
+                series_by: Some("year".to_owned()),
+                ..HeardArgs::default()
+            },
+            &None,
+        ));
 
         // v20 satellite forwarding to a v19 hub: v20 history methods still refused.
         let sat_to_v19 = negotiate(json!({

@@ -14,6 +14,7 @@ fn method_shape(method: &str) -> &'static Shape {
         "history.album" => &HISTORY_ALBUM_PARAMS,
         "history.albums" => &HEARD_LIST_PARAMS,
         "history.artists" => &HEARD_LIST_PARAMS,
+        "history.neighbors" => &HISTORY_NEIGHBORS_PARAMS,
         "history.plays" => &HISTORY_PLAYS_PARAMS,
         "history.recent" => &HISTORY_RECENT_PARAMS,
         "history.session" => &HISTORY_SESSION_PARAMS,
@@ -114,6 +115,10 @@ static HELLO_PARAMS: Shape = Object(&[
 
 static HISTORY_ALBUM_PARAMS: Shape = Object(&[
     ("ref", &Nullable(&ALBUM_REF)),
+]);
+
+static HISTORY_NEIGHBORS_PARAMS: Shape = Object(&[
+    ("scope", &HISTORY_SCOPE),
 ]);
 
 static HISTORY_PLAYS_PARAMS: Shape = Object(&[

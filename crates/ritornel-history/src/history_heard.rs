@@ -59,8 +59,8 @@ impl<V: Copy + PartialEq> IdMap<V> {
 use ritornel_contract::{
     ArtistId, CAME_BACK_GAP_DAYS, DEFAULT_HEARD, DominantColor, GONE_QUIET_DAYS, Heard, HeardAlbum,
     HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder, HeardSong,
-    HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS,
-    MAX_SERIES_LIMIT, ONLY_THEN_MIN_PLAYS, PeriodPlays, SongAlbum, SpanGranularity, TrackId,
+    HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS, MAX_SERIES_LIMIT,
+    ONLY_THEN_MIN_PLAYS, PeriodPlays, SongAlbum, SpanGranularity, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -3855,8 +3855,9 @@ fn load_artist_series(
     filter: CountedFilter,
     by: SpanGranularity,
 ) -> Result<Vec<Vec<PeriodPlays>>, Error> {
-    let mut counts: Vec<FastHashMap<i64, u64>> =
-        (0..page_keys.len()).map(|_| FastHashMap::default()).collect();
+    let mut counts: Vec<FastHashMap<i64, u64>> = (0..page_keys.len())
+        .map(|_| FastHashMap::default())
+        .collect();
     if page_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -3907,7 +3908,9 @@ fn load_artist_series(
             let c_key = stmt.column_index("key_id")?;
             let c_date = stmt.column_index("local_date")?;
             let c_at = stmt.column_index("at_ms")?;
-            let c_dow = need_cols.then(|| stmt.column_index("local_dow")).transpose()?;
+            let c_dow = need_cols
+                .then(|| stmt.column_index("local_dow"))
+                .transpose()?;
             let c_hour = need_cols
                 .then(|| stmt.column_index("local_hour"))
                 .transpose()?;
@@ -4418,8 +4421,9 @@ fn load_album_series(
     filter: CountedFilter,
     by: SpanGranularity,
 ) -> Result<Vec<Vec<PeriodPlays>>, Error> {
-    let mut counts: Vec<FastHashMap<i64, u64>> =
-        (0..page_keys.len()).map(|_| FastHashMap::default()).collect();
+    let mut counts: Vec<FastHashMap<i64, u64>> = (0..page_keys.len())
+        .map(|_| FastHashMap::default())
+        .collect();
     if page_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -4476,7 +4480,9 @@ fn load_album_series(
             let c_key = stmt.column_index("key_id")?;
             let c_date = stmt.column_index("local_date")?;
             let c_at = stmt.column_index("at_ms")?;
-            let c_dow = need_cols.then(|| stmt.column_index("local_dow")).transpose()?;
+            let c_dow = need_cols
+                .then(|| stmt.column_index("local_dow"))
+                .transpose()?;
             let c_hour = need_cols
                 .then(|| stmt.column_index("local_hour"))
                 .transpose()?;
@@ -4952,7 +4958,9 @@ pub(crate) enum SongCandidate {
 
 /// Loads `entity_successor` once so `songs` resolves canonical recordings in
 /// memory instead of running one point query per recording.
-pub(crate) fn load_entity_successors(connection: &Connection) -> Result<FastHashMap<i64, i64>, Error> {
+pub(crate) fn load_entity_successors(
+    connection: &Connection,
+) -> Result<FastHashMap<i64, i64>, Error> {
     let mut stmt = connection
         .prepare_cached("SELECT entity_id AS eid, successor_id AS sid FROM entity_successor")?;
     let c_eid = stmt.column_index("eid")?;
@@ -6249,7 +6257,9 @@ fn songs_lifetime(
         (0..page_rows.len()).map(|_| HashMap::new()).collect();
     let series_by = params.series_by;
     let mut page_series: Vec<FastHashMap<i64, u64>> = if series_by.is_some() {
-        (0..page_rows.len()).map(|_| FastHashMap::default()).collect()
+        (0..page_rows.len())
+            .map(|_| FastHashMap::default())
+            .collect()
     } else {
         Vec::new()
     };
@@ -6284,9 +6294,7 @@ fn songs_lifetime(
                 continue;
             };
             if let PlayDisposition::Dated { local_date, .. } = disposition {
-                if !track_days
-                    && let Some(d) = page_days.get_mut(slot)
-                {
+                if !track_days && let Some(d) = page_days.get_mut(slot) {
                     d.insert(local_date);
                 }
                 if let Some(by) = series_by {
@@ -6351,9 +6359,7 @@ fn songs_lifetime(
                         return;
                     };
                     if let PlayDisposition::Dated { local_date, .. } = done.disposition {
-                        if !track_days
-                            && let Some(d) = page_days.get_mut(slot)
-                        {
+                        if !track_days && let Some(d) = page_days.get_mut(slot) {
                             d.insert(local_date);
                         }
                         if let Some(by) = series_by
@@ -6428,9 +6434,7 @@ fn songs_lifetime(
             continue;
         };
         if let PlayDisposition::Dated { local_date, .. } = hit.disposition {
-            if !track_days
-                && let Some(d) = page_days.get_mut(slot)
-            {
+            if !track_days && let Some(d) = page_days.get_mut(slot) {
                 d.insert(local_date);
             }
             if let Some(by) = series_by
@@ -6457,9 +6461,7 @@ fn songs_lifetime(
             continue;
         };
         if let PlayDisposition::Dated { local_date, .. } = hit.disposition {
-            if !track_days
-                && let Some(d) = page_days.get_mut(slot)
-            {
+            if !track_days && let Some(d) = page_days.get_mut(slot) {
                 d.insert(local_date);
             }
             if let Some(by) = series_by
@@ -6831,10 +6833,11 @@ pub(crate) fn load_song_lifetime_stats(
                     {
                         let key = (ak.to_owned(), tkey.clone());
                         if unbound_keys.contains(&key) {
-                            unbound_out
-                                .entry(key)
-                                .or_default()
-                                .add_disposition(done.disposition, from, to);
+                            unbound_out.entry(key).or_default().add_disposition(
+                                done.disposition,
+                                from,
+                                to,
+                            );
                         }
                     } else if done.source_item_id.is_none()
                         || !scrobble_keys.contains_key(&done.source_item_id.unwrap_or(-1))
@@ -7098,7 +7101,9 @@ fn load_song_series(
             }
             let mut target_hids: Vec<i64> = heard_artists
                 .iter()
-                .filter_map(|(&hid, info)| target_artists.contains(info.key.as_str()).then_some(hid))
+                .filter_map(|(&hid, info)| {
+                    target_artists.contains(info.key.as_str()).then_some(hid)
+                })
                 .collect();
             target_hids.sort_unstable();
             let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;

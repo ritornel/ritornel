@@ -2352,10 +2352,9 @@ fn dangling_release_group_album_is_skipped_before_total_and_paging() {
             let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
         }
     }
-    let db_path = TempDb(std::env::temp_dir().join(format!(
-        "ritornel-dangling-rg-{}.db",
-        std::process::id()
-    )));
+    let db_path = TempDb(
+        std::env::temp_dir().join(format!("ritornel-dangling-rg-{}.db", std::process::id())),
+    );
     let _ = std::fs::remove_file(&db_path.0);
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
@@ -2424,8 +2423,9 @@ fn dangling_release_group_album_is_skipped_before_total_and_paging() {
         let raw = rusqlite::Connection::open(&db_path.0).unwrap();
         raw.execute_batch(
             "PRAGMA foreign_keys = OFF;
-             DELETE FROM release_group
-             WHERE id IN (SELECT release_group_id FROM release WHERE display_title = 'Night Drives');
+             DELETE FROM release_group WHERE id IN (
+               SELECT release_group_id FROM release WHERE display_title = 'Night Drives'
+             );
              PRAGMA foreign_keys = ON;",
         )
         .unwrap();

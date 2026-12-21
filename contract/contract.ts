@@ -152,6 +152,7 @@ export const METHODS = {
   "history.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.sessions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.session": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.neighbors": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.timeZones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.setTimeZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -280,6 +281,7 @@ export type MethodMap = {
   "history.plays": { params: HistoryPlaysParams; result: HistoryPlays };
   "history.sessions": { params: HistorySessionsParams; result: HistorySessions };
   "history.session": { params: HistorySessionParams; result: HistorySessionPage };
+  "history.neighbors": { params: HistoryNeighborsParams; result: HeardSongs };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
   "history.timeZones": { params: NoParams; result: TimeZonePeriods };
   "history.setTimeZones": { params: SetTimeZonesParams; result: TimeZonesSet };
@@ -4180,6 +4182,37 @@ export type HeardAlbum = {
    * servers before contract 20.
    */
   days?: number,
+  /**
+   * Total counted, non-excluded plays of this entity across all time (dated
+   * and undated alike, independent of `scope`). Left out by servers before
+   * contract 20.
+   */
+  lifetimePlays?: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+   * this entity across all time. Left out when the entity has no dated plays
+   * or by servers before contract 20.
+   */
+  lifetimeFirstPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity across all time. Left out when the entity has no dated plays or
+   * by servers before contract 20.
+   */
+  lifetimeLastPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity strictly before `scope.fromDate`. Present only when
+   * `scope.fromDate` is set and an earlier dated play exists; left out
+   * otherwise and by servers before contract 20.
+   */
+  lastPlayedBeforeScope?: string,
+  /**
+   * Per-bucket play counts of this entity within the queried scope, in
+   * ascending bucket order, when `seriesBy` was requested. Left out when
+   * `seriesBy` was not requested or by servers before contract 20.
+   */
+  series?: Array<PeriodPlays>,
 };
 
 /**
@@ -4258,6 +4291,37 @@ export type HeardArtist = {
    * servers before contract 20.
    */
   days?: number,
+  /**
+   * Total counted, non-excluded plays of this entity across all time (dated
+   * and undated alike, independent of `scope`). Left out by servers before
+   * contract 20.
+   */
+  lifetimePlays?: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+   * this entity across all time. Left out when the entity has no dated plays
+   * or by servers before contract 20.
+   */
+  lifetimeFirstPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity across all time. Left out when the entity has no dated plays or
+   * by servers before contract 20.
+   */
+  lifetimeLastPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity strictly before `scope.fromDate`. Present only when
+   * `scope.fromDate` is set and an earlier dated play exists; left out
+   * otherwise and by servers before contract 20.
+   */
+  lastPlayedBeforeScope?: string,
+  /**
+   * Per-bucket play counts of this entity within the queried scope, in
+   * ascending bucket order, when `seriesBy` was requested. Left out when
+   * `seriesBy` was not requested or by servers before contract 20.
+   */
+  series?: Array<PeriodPlays>,
 };
 
 /**
@@ -4279,6 +4343,12 @@ export type HeardArtists = {
 };
 
 /**
+ * Lifetime-aware filter for `history.artists`, `history.albums`, and
+ * `history.songs`.
+ */
+export type HeardFilter = "new" | "came_back" | "only_then" | "gone_quiet";
+
+/**
  * The params of `history.artists`, `history.albums`, and `history.songs`.
  */
 export type HeardListParams = {
@@ -4287,8 +4357,8 @@ export type HeardListParams = {
    */
   order?: HeardOrder,
   /**
-   * How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left
-   * out.
+   * How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when
+   * `seriesBy` is set). [`DEFAULT_HEARD`] when left out.
    */
   limit?: number,
   /**
@@ -4300,6 +4370,18 @@ export type HeardListParams = {
    * album, or song).
    */
   scope?: HistoryScope,
+  /**
+   * Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or
+   * `gone_quiet`).
+   */
+  filter?: HeardFilter,
+  /**
+   * Optional per-row sparkline bucket granularity (`year`, `month`, `day`,
+   * or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` also
+   * requires `scope.fromDate` and `scope.toDate` spanning at most
+   * [`MAX_SERIES_DAYS`] (366) calendar days.
+   */
+  seriesBy?: SpanGranularity,
 };
 
 /**
@@ -4363,6 +4445,37 @@ export type HeardSong = {
    * servers before contract 20.
    */
   days?: number,
+  /**
+   * Total counted, non-excluded plays of this entity across all time (dated
+   * and undated alike, independent of `scope`). Left out by servers before
+   * contract 20.
+   */
+  lifetimePlays?: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+   * this entity across all time. Left out when the entity has no dated plays
+   * or by servers before contract 20.
+   */
+  lifetimeFirstPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity across all time. Left out when the entity has no dated plays or
+   * by servers before contract 20.
+   */
+  lifetimeLastPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * entity strictly before `scope.fromDate`. Present only when
+   * `scope.fromDate` is set and an earlier dated play exists; left out
+   * otherwise and by servers before contract 20.
+   */
+  lastPlayedBeforeScope?: string,
+  /**
+   * Per-bucket play counts of this entity within the queried scope, in
+   * ascending bucket order, when `seriesBy` was requested. Left out when
+   * `seriesBy` was not requested or by servers before contract 20.
+   */
+  series?: Array<PeriodPlays>,
 };
 
 /**
@@ -4533,6 +4646,35 @@ export type HistoryExported = {
    * is still to come.
    */
   projected?: boolean,
+};
+
+/**
+ * The params of `history.neighbors`.
+ */
+export type HistoryNeighborsParams = {
+  /**
+   * Shared time and music scope. `scope.subject` is required and must be a
+   * `song` subject (`recordingId` or `(artistKey, titleKey)`).
+   */
+  scope: HistoryScope,
+  /**
+   * Whether to rank songs played immediately after (`next`) or immediately
+   * before (`previous`) the target song in the same listening session.
+   */
+  direction: NeighborDirection,
+  /**
+   * The order. Most co-occurrences (`plays`) first when left out.
+   */
+  order?: HeardOrder,
+  /**
+   * How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left
+   * out.
+   */
+  limit?: number,
+  /**
+   * How many to pass over first. None when left out.
+   */
+  offset?: number,
 };
 
 /**
@@ -8092,6 +8234,13 @@ export type NearlyMatched = {
 };
 
 /**
+ * Direction for `history.neighbors`: songs played immediately after (`next`)
+ * or immediately before (`previous`) the target song within the same listening
+ * session.
+ */
+export type NeighborDirection = "next" | "previous";
+
+/**
  * The params of a method that takes none: an empty object, which may also
  * be left out of the frame.
  */
@@ -8468,6 +8617,22 @@ export type Penalties = {
    * Whether a shared ISRC or AcoustID halved the distance.
    */
   sharedIdentifier: boolean,
+};
+
+/**
+ * One non-empty calendar or hour bucket in a ranked list row's per-row
+ * `series`.
+ */
+export type PeriodPlays = {
+  /**
+   * Bucket label matching [`SpanBucket::period`]: `YYYY` (`year`),
+   * `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), or `00`..`23` (`hour`).
+   */
+  period: string,
+  /**
+   * Counted, dated plays of this row in scope falling in this bucket.
+   */
+  plays: number,
 };
 
 /**

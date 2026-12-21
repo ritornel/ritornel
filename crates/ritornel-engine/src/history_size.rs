@@ -1243,6 +1243,159 @@ fn imported_size() {
                 .all(|p| p.session_start_play_id.is_none() && !p.session_start)
         );
     });
+    // Checkpoint 3 benchmarks: lifetime filters, per-row series, and neighbors.
+    let all_time_gone_quiet_artists = slowest(3, || {
+        let _ = store
+            .history()
+            .heard_artists(
+                listener,
+                ritornel_contract::HeardListParams {
+                    limit: Some(50),
+                    filter: Some(ritornel_contract::HeardFilter::GoneQuiet),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let all_time_gone_quiet_songs = slowest(3, || {
+        let _ = store
+            .history()
+            .heard_songs(
+                listener,
+                ritornel_contract::HeardListParams {
+                    limit: Some(50),
+                    filter: Some(ritornel_contract::HeardFilter::GoneQuiet),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let year_new_songs = slowest(3, || {
+        let _ = store
+            .history()
+            .heard_songs(
+                listener,
+                ritornel_contract::HeardListParams {
+                    scope: year_params.scope.clone(),
+                    limit: Some(50),
+                    filter: Some(ritornel_contract::HeardFilter::New),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let year_came_back_artists = slowest(3, || {
+        let _ = store
+            .history()
+            .heard_artists(
+                listener,
+                ritornel_contract::HeardListParams {
+                    scope: year_params.scope.clone(),
+                    limit: Some(50),
+                    filter: Some(ritornel_contract::HeardFilter::CameBack),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let all_time_artists_series_year = slowest(3, || {
+        let res = store
+            .history()
+            .heard_artists(
+                listener,
+                ritornel_contract::HeardListParams {
+                    limit: Some(50),
+                    series_by: Some(ritornel_contract::SpanGranularity::Year),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.artists.is_empty());
+        assert!(res.artists.iter().all(|a| a.heard.series.is_some()));
+    });
+    let all_time_songs_series_year = slowest(3, || {
+        let res = store
+            .history()
+            .heard_songs(
+                listener,
+                ritornel_contract::HeardListParams {
+                    limit: Some(50),
+                    series_by: Some(ritornel_contract::SpanGranularity::Year),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.songs.is_empty());
+        assert!(res.songs.iter().all(|s| s.heard.series.is_some()));
+    });
+    let top_bound_song_subj = store
+        .history()
+        .heard_songs(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(50),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap()
+        .songs
+        .into_iter()
+        .find(|s| {
+            matches!(
+                s.subject,
+                ritornel_contract::HistorySubject::Song {
+                    recording_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("at least one bound song in fixture")
+        .subject;
+    let neighbors_bound_next = slowest(5, || {
+        let _ = store
+            .history()
+            .history_neighbors(
+                listener,
+                ritornel_contract::HistoryNeighborsParams {
+                    scope: ritornel_contract::HistoryScope {
+                        subject: Some(top_bound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    },
+                    direction: ritornel_contract::NeighborDirection::Next,
+                    order: None,
+                    limit: Some(20),
+                    offset: None,
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let neighbors_unbound_prev = slowest(5, || {
+        let _ = store
+            .history()
+            .history_neighbors(
+                listener,
+                ritornel_contract::HistoryNeighborsParams {
+                    scope: ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    },
+                    direction: ritornel_contract::NeighborDirection::Previous,
+                    order: None,
+                    limit: Some(20),
+                    offset: None,
+                },
+                today,
+            )
+            .unwrap();
+    });
     let five_serial_sum =
         stream + all_time_span_month + all_time_artists_6 + all_time_albums_6 + all_time_songs_6;
     eprintln!(
@@ -1279,7 +1432,14 @@ fn imported_size() {
          {span_top_albums_years_artist:?} / {span_top_songs_days_artist:?}\n\
          span top all-time hours (artists / songs): \
          {span_top_artists_hours_all:?} / {span_top_songs_hours_all:?}\n\
-         session walk to 4,096 bound (50-play tail): {session_walk_bound:?}",
+         session walk to 4,096 bound (50-play tail): {session_walk_bound:?}\n\
+         filters (all-time quiet artists/songs; 1y new songs / came-back artists): \
+         {all_time_gone_quiet_artists:?} / {all_time_gone_quiet_songs:?}; \
+         {year_new_songs:?} / {year_came_back_artists:?}\n\
+         per-row series (all-time artists/songs by year, limit 50): \
+         {all_time_artists_series_year:?} / {all_time_songs_series_year:?}\n\
+         neighbors (bound next / heavy unbound prev): \
+         {neighbors_bound_next:?} / {neighbors_unbound_prev:?}",
         distinct_artists,
         distinct_albums,
         distinct_songs,
@@ -1422,6 +1582,38 @@ fn imported_size() {
     assert!(
         session_walk_bound.as_millis() < 150,
         "4,096-play session walk to bound too slow: {session_walk_bound:?}"
+    );
+    assert!(
+        all_time_gone_quiet_artists.as_millis() < 300,
+        "all-time gone_quiet artists too slow: {all_time_gone_quiet_artists:?}"
+    );
+    assert!(
+        all_time_gone_quiet_songs.as_millis() < 300,
+        "all-time gone_quiet songs too slow: {all_time_gone_quiet_songs:?}"
+    );
+    assert!(
+        year_new_songs.as_millis() < 300,
+        "1-year new songs too slow: {year_new_songs:?}"
+    );
+    assert!(
+        year_came_back_artists.as_millis() < 300,
+        "1-year came_back artists too slow: {year_came_back_artists:?}"
+    );
+    assert!(
+        all_time_artists_series_year.as_millis() < 300,
+        "all-time artists with seriesBy=year too slow: {all_time_artists_series_year:?}"
+    );
+    assert!(
+        all_time_songs_series_year.as_millis() < 300,
+        "all-time songs with seriesBy=year too slow: {all_time_songs_series_year:?}"
+    );
+    assert!(
+        neighbors_bound_next.as_millis() < 100,
+        "neighbors (bound next) too slow: {neighbors_bound_next:?}"
+    );
+    assert!(
+        neighbors_unbound_prev.as_millis() < 100,
+        "neighbors (unbound prev) too slow: {neighbors_unbound_prev:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

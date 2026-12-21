@@ -2488,11 +2488,11 @@ impl Core {
                 params,
                 |stores, params| self.history_session(stores, &params),
             ),
-            MethodId::HistoryNeighbors => self.run_stored::<methods::HistoryNeighbors>(
-                external,
-                params,
-                |stores, params| self.history_neighbors(stores, &params),
-            ),
+            MethodId::HistoryNeighbors => {
+                self.run_stored::<methods::HistoryNeighbors>(external, params, |stores, params| {
+                    self.history_neighbors(stores, &params)
+                })
+            }
             MethodId::HistoryRebuild => {
                 self.run_stored::<methods::HistoryRebuild>(external, params, |stores, params| {
                     self.history_rebuild(stores, session, &params)

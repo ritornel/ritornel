@@ -13,8 +13,8 @@ use ritornel_store::HistorySnapshotToken;
 use rusqlite::Connection;
 
 use crate::history_heard::{
-    BoundSongAcc, CountedFilter, FastHashSet, PLAY_ARTISTS_LOOKUP, ResolvedSubject,
-    SongInterner, UnboundSongAcc, apply_song_lifetime_stats, follow_successor, hydrate_song_window,
+    BoundSongAcc, CountedFilter, FastHashSet, PLAY_ARTISTS_LOOKUP, ResolvedSubject, SongInterner,
+    UnboundSongAcc, apply_song_lifetime_stats, follow_successor, hydrate_song_window,
     load_entity_successors, load_live_recording_ids, load_song_lifetime_stats, obs_title,
     parse_date_range, parse_when, recording_family, resolve_subject, revision,
     scrobble_subject_title, scrobble_subject_title_key, select_song_candidates,
@@ -593,8 +593,15 @@ fn neighbors(
             unbound_keys.insert((ak.clone(), tk.clone()));
         }
     }
-    let (b_stats, u_stats) =
-        load_song_lifetime_stats(connection, listener, &bound_rids, &unbound_keys, from, to, today)?;
+    let (b_stats, u_stats) = load_song_lifetime_stats(
+        connection,
+        listener,
+        &bound_rids,
+        &unbound_keys,
+        from,
+        to,
+        today,
+    )?;
     apply_song_lifetime_stats(&mut rows, &b_stats, &u_stats);
     Ok(HeardSongs {
         songs: rows.into_iter().map(|(_, item)| item).collect(),

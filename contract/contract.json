@@ -5900,9 +5900,27 @@
               "description": "Its own key, under its artist, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
               "type": "string"
             },
+            "lastPlayedBeforeScope": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "type": "string"
+            },
             "lastPlayedDate": {
               "description": "The local date of the last, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "lifetimeFirstPlayedDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimeLastPlayedDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimePlays": {
+              "description": "Total counted, non-excluded plays of this entity across all time (dated and undated alike, independent of `scope`). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "name": {
               "type": "string"
@@ -5918,6 +5936,13 @@
               "pattern": "^releasegroup_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "releasegroup"
+            },
+            "series": {
+              "description": "Per-bucket play counts of this entity within the queried scope, in ascending bucket order, when `seriesBy` was requested. Left out when `seriesBy` was not requested or by servers before contract 20.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PeriodPlays"
+              },
+              "type": "array"
             },
             "subject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
@@ -5996,9 +6021,27 @@
               "description": "Their name's key, which `history.artist` takes. The key is opaque and not to be stored long-term: store `artistId` when there is one.",
               "type": "string"
             },
+            "lastPlayedBeforeScope": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "type": "string"
+            },
             "lastPlayedDate": {
               "description": "The local date of the last, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "lifetimeFirstPlayedDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimeLastPlayedDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimePlays": {
+              "description": "Total counted, non-excluded plays of this entity across all time (dated and undated alike, independent of `scope`). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "name": {
               "description": "Their name: the library's, or as their plays spell it most.",
@@ -6013,6 +6056,13 @@
             "portrait": {
               "description": "Whether `imageId` is an artist portrait rather than a record cover. Present whenever `imageId` is set; left out otherwise and by servers before contract 20.",
               "type": "boolean"
+            },
+            "series": {
+              "description": "Per-bucket play counts of this entity within the queried scope, in ascending bucket order, when `seriesBy` was requested. Left out when `seriesBy` was not requested or by servers before contract 20.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PeriodPlays"
+              },
+              "type": "array"
             },
             "subject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
@@ -6094,15 +6144,40 @@
               "type": "string",
               "x-ritornel-id-prefix": "image"
             },
+            "lastPlayedBeforeScope": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "type": "string"
+            },
             "lastPlayedDate": {
               "description": "The local date of the last, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "lifetimeFirstPlayedDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimeLastPlayedDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity across all time. Left out when the entity has no dated plays or by servers before contract 20.",
+              "type": "string"
+            },
+            "lifetimePlays": {
+              "description": "Total counted, non-excluded plays of this entity across all time (dated and undated alike, independent of `scope`). Left out by servers before contract 20.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "plays": {
               "description": "The plays.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "series": {
+              "description": "Per-bucket play counts of this entity within the queried scope, in ascending bucket order, when `seriesBy` was requested. Left out when `seriesBy` was not requested or by servers before contract 20.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PeriodPlays"
+              },
+              "type": "array"
             },
             "subject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
@@ -10795,6 +10870,26 @@
             "duration",
             "album",
             "sharedIdentifier"
+          ],
+          "type": "object"
+        },
+        "PeriodPlays": {
+          "description": "One non-empty calendar or hour bucket in a ranked list row's per-row `series`.",
+          "properties": {
+            "period": {
+              "description": "Bucket label matching [`SpanBucket::period`]: `YYYY` (`year`), `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), or `00`..`23` (`hour`).",
+              "type": "string"
+            },
+            "plays": {
+              "description": "Counted, dated plays of this row in scope falling in this bucket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "period",
+            "plays"
           ],
           "type": "object"
         },
@@ -18173,12 +18268,49 @@
             }
           ]
         },
+        "HeardFilter": {
+          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`.",
+          "oneOf": [
+            {
+              "const": "new",
+              "description": "First ever played inside the scope's date range (`fromDate` required; all lifetime counted plays dated).",
+              "type": "string"
+            },
+            {
+              "const": "came_back",
+              "description": "Played in scope after at least [`CAME_BACK_GAP_DAYS`] (365) calendar days away (`fromDate` required; all lifetime counted plays dated).",
+              "type": "string"
+            },
+            {
+              "const": "only_then",
+              "description": "Every counted play ever falls inside the scope's date range, with at least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate` required; all lifetime counted plays dated).",
+              "type": "string"
+            },
+            {
+              "const": "gone_quiet",
+              "description": "Not played for at least [`GONE_QUIET_DAYS`] (1,825) calendar days before the server's local today (allowed with any scope; all lifetime counted plays dated).",
+              "type": "string"
+            }
+          ]
+        },
         "HeardListParams": {
           "additionalProperties": false,
           "description": "The params of `history.artists`, `history.albums`, and `history.songs`.",
           "properties": {
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HeardFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or `gone_quiet`).",
+              "x-ritornel-since": 20
+            },
             "limit": {
-              "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
+              "description": "How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when `seriesBy` is set). [`DEFAULT_HEARD`] when left out.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18216,6 +18348,18 @@
                 }
               ],
               "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song).",
+              "x-ritornel-since": 20
+            },
+            "seriesBy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SpanGranularity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional per-row sparkline bucket granularity (`year`, `month`, `day`, or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` also requires `scope.fromDate` and `scope.toDate` spanning at most [`MAX_SERIES_DAYS`] (366) calendar days.",
               "x-ritornel-since": 20
             }
           },
@@ -18368,6 +18512,54 @@
           "required": [
             "commandId",
             "folder"
+          ],
+          "type": "object"
+        },
+        "HistoryNeighborsParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.neighbors`.",
+          "properties": {
+            "direction": {
+              "$ref": "#/$defs/toServer/$defs/NeighborDirection",
+              "description": "Whether to rank songs played immediately after (`next`) or immediately before (`previous`) the target song in the same listening session."
+            },
+            "limit": {
+              "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "description": "How many to pass over first. None when left out.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "order": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HeardOrder"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The order. Most co-occurrences (`plays`) first when left out."
+            },
+            "scope": {
+              "$ref": "#/$defs/toServer/$defs/HistoryScope",
+              "description": "Shared time and music scope. `scope.subject` is required and must be a `song` subject (`recordingId` or `(artistKey, titleKey)`)."
+            }
+          },
+          "required": [
+            "scope",
+            "direction"
           ],
           "type": "object"
         },
@@ -19957,6 +20149,21 @@
                 "bitrateKbps"
               ],
               "type": "object"
+            }
+          ]
+        },
+        "NeighborDirection": {
+          "description": "Direction for `history.neighbors`: songs played immediately after (`next`) or immediately before (`previous`) the target song within the same listening session.",
+          "oneOf": [
+            {
+              "const": "next",
+              "description": "Songs played immediately after the target song in the same session.",
+              "type": "string"
+            },
+            {
+              "const": "previous",
+              "description": "Songs played immediately before the target song in the same session.",
+              "type": "string"
             }
           ]
         },
@@ -24401,6 +24608,25 @@
         "$ref": "#/$defs/fromServer/$defs/HistoryExported"
       },
       "since": 18
+    },
+    "history.neighbors": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistoryNeighborsParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HeardSongs"
+      },
+      "since": 20
     },
     "history.onThisDay": {
       "kind": "query",
