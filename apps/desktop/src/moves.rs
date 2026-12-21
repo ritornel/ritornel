@@ -109,6 +109,8 @@ pub(crate) struct Arrival {
     pub entrance: bool,
     /// With Reduce motion, the page simply shows.
     pub still: bool,
+    #[cfg(test)]
+    clock: Option<Instant>,
 }
 
 impl Arrival {
@@ -119,7 +121,14 @@ impl Arrival {
             hold,
             entrance,
             still,
+            #[cfg(test)]
+            clock: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freeze_at(&mut self, at: Instant) {
+        self.clock = Some(at);
     }
 
     /// Already settled in place, with no transition animation.
@@ -142,6 +151,8 @@ impl Arrival {
     /// The light palette needs a dark ground between the two header pictures,
     /// even when the next page is still loading. The dark palette has its wash.
     pub(crate) fn holds_ground(&self, now: Instant, dark: bool) -> bool {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         self.hold
             && !dark
             && !self.still
@@ -152,6 +163,8 @@ impl Arrival {
 
     /// An interrupted arrival leaves from its current opacity.
     pub(crate) fn outgoing(&self, now: Instant, from: f32) -> Option<f32> {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         let ms = since(self.started, now);
         (!self.still && from > 0. && ms < LEAVE_MS).then(|| from * (1. - ease_in(ms / LEAVE_MS)))
     }
@@ -159,6 +172,8 @@ impl Arrival {
     /// The page as it shows now: the whole of it (its opacity and hop),
     /// and the look of its parts.
     pub(crate) fn at(&self, now: Instant) -> (f32, f32, Look) {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         let Some(start) = self.begins().filter(|start| now >= *start) else {
             return (0., 0., Look::default());
         };
@@ -186,6 +201,8 @@ impl Arrival {
 
     /// Whether it is still moving.
     pub(crate) fn moving(&self, now: Instant) -> bool {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         match self.begins() {
             None => true,
             Some(_) if self.still => false,
@@ -388,5 +405,27 @@ mod tests {
                 assert!(arrival.outgoing(at(650), 1.).is_none());
             }
         }
+    }
+
+    #[test]
+    fn freeze_at_pins_fade_progress_regardless_of_wall_clock() {
+        let mut arrival = Arrival::new(false, false, false);
+        let start = arrival.started;
+        arrival.ready = Some(start);
+        let leaving_at = start + Duration::from_millis(30);
+        arrival.freeze_at(leaving_at);
+        let later = start + Duration::from_secs(60);
+        let out = arrival.outgoing(later, 1.);
+        assert!(out.is_some_and(|alpha| alpha > 0. && alpha < 1.), "{out:?}");
+        assert_eq!(arrival.at(later).0, 0.);
+        assert!(arrival.moving(later));
+
+        let arriving_at = start + Duration::from_millis(120);
+        arrival.freeze_at(arriving_at);
+        let (alpha, hop, _) = arrival.at(later);
+        assert!(alpha > 0. && alpha < 1., "{alpha}");
+        assert!(hop > 0. && hop < HOP, "{hop}");
+        assert!(arrival.outgoing(later, 1.).is_none());
+        assert!(arrival.moving(later));
     }
 }

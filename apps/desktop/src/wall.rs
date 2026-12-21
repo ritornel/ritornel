@@ -8172,6 +8172,7 @@ mod tests {
             // Filter drawer mid-slide with both terms chip row and drawer body sliding.
             wall.update(cx, |w, cx| {
                 cx.set_reduce_motion(false);
+                w.pin_panel_clock(Instant::now());
                 if w.filters_open {
                     w.toggle_filters(cx);
                 }
