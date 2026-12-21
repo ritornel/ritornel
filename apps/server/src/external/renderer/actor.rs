@@ -110,21 +110,35 @@ impl Actor {
         match &command.action {
             Action::Play | Action::Pause => {
                 let settle = s.timing.control_settle;
+                let buffering = s.timing.buffering;
                 let want = matches!(command.action, Action::Play);
+                let now = Instant::now();
+                let current_command = s.serial == command.serial;
                 if let Some(session) = s.loaded_mut() {
                     if result.is_ok() && session.transport.value == Some(want) {
-                        session.transport.command(want, Instant::now() + settle);
+                        session.transport.command(want, now + settle);
                     }
-                    if want
-                        && let LoadedStage::Starting {
-                            activated,
-                            deadline,
-                            ..
-                        } = &mut session.stage
+                    if let LoadedStage::Starting {
+                        activated,
+                        deadline,
+                        pause_retry,
+                        ..
+                    } = &mut session.stage
                     {
-                        *activated = true;
-                        if session.transport.value != Some(false) {
-                            deadline.get_or_insert_with(Instant::now);
+                        if want {
+                            *activated = true;
+                            if session.transport.value != Some(false) {
+                                deadline.get_or_insert(now);
+                            }
+                        } else if result.is_err()
+                            && *activated
+                            && current_command
+                            && session.transport.value == Some(false)
+                        {
+                            *pause_retry = Some(PendingPause {
+                                remaining: state::MAX_PAUSE_RETRIES,
+                                until: now + buffering,
+                            });
                         }
                     }
                 }
@@ -198,7 +212,7 @@ impl Actor {
                 return;
             }
         }
-        let (seek, next, epoch) = {
+        let (follow_up, next, epoch) = {
             let mut s = lock(&self.shared);
             if s.serial != self.serial {
                 return;
@@ -231,19 +245,33 @@ impl Actor {
                 s.observe_volume(&info, instant);
                 return;
             }
-            let seek = s.observe(&info, instant);
+            let follow_up = s.observe(&info, instant);
             let next = s.take_deferred_next();
-            (seek, next, s.epoch)
+            (follow_up, next, s.epoch)
         };
-        if let (Some(ms), Some(device)) = (seek, device) {
-            let result = device.seek(ms).await;
-            let mut s = lock(&self.shared);
-            if s.serial == self.serial {
-                s.finish_seek(None, result.is_ok(), now());
+        match (follow_up, device) {
+            (Some(ObserveAction::InitialSeek(ms)), Some(device)) => {
+                let result = device.seek(ms).await;
+                let mut s = lock(&self.shared);
+                if s.serial == self.serial {
+                    s.finish_seek(None, result.is_ok(), now());
+                }
+                if let Err(error) = result {
+                    tracing::debug!(%error, "renderer declined the initial seek");
+                }
             }
-            if let Err(error) = result {
-                tracing::debug!(%error, "renderer declined the initial seek");
-            }
+            (Some(ObserveAction::RetryPause), Some(device)) => match device.pause().await {
+                Ok(()) => {
+                    let mut s = lock(&self.shared);
+                    if s.serial == self.serial {
+                        s.pause_retry_accepted(now());
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "renderer declined retried startup pause");
+                }
+            },
+            _ => {}
         }
         if let Some(action) = next {
             self.control(Command {
