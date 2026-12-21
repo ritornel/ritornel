@@ -29,7 +29,7 @@ use ritornel_contract::{
 };
 use ritornel_ui::{ScrollState, ScrollView};
 
-use self::flow::{CalendarStream, Feel, RiverPalette, Spring, step_year, year_scope};
+use self::flow::{CalendarStream, Feel, RiverPalette, Spring, year_scope};
 use self::river::{RiverCache, RiverHover, river, river_cache};
 use crate::covers::ImageCache;
 use crate::library_header::{COLLAPSE, Header, STRIP, TERMS, header_height};
@@ -227,10 +227,9 @@ pub(super) struct ListSlice<T> {
     pub loaded_limit: u32,
 }
 
-/// Loaded river and active-year timeline for all music.
+/// Loaded river for all music.
 struct StreamData {
     calendar: Option<Arc<CalendarStream>>,
-    active_years: Vec<i32>,
 }
 
 /// Per-read loading/data/error state for each independent part of a History view.
@@ -844,12 +843,27 @@ impl HistoryPage {
         cx.notify();
     }
 
-    pub(super) fn step_when(&mut self, dir: i32, cx: &mut Context<Self>) {
-        let HistoryWhen::Year(current) = self.when else {
-            return;
+    fn step_target(&self, dir: i32) -> Option<i32> {
+        let HistoryWhen::Year(_) = self.when else {
+            return None;
         };
-        let active = self.active_years();
-        if let Some(target) = step_year(active, current, dir) {
+        let span = self
+            .view
+            .as_deref()
+            .filter(|v| v.what == self.what && v.when == self.when)
+            .and_then(ViewSnapshot::span_ready)?;
+        let ymd = if dir < 0 {
+            span.previous_date.as_deref()?
+        } else if dir > 0 {
+            span.next_date.as_deref()?
+        } else {
+            return None;
+        };
+        ymd.get(..4)?.parse().ok()
+    }
+
+    pub(super) fn step_when(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if let Some(target) = self.step_target(dir) {
             self.choose_when(HistoryWhen::Year(target), cx);
         }
     }
@@ -1003,12 +1017,6 @@ impl HistoryPage {
         self.stream.as_ref()?.calendar.as_ref()
     }
 
-    fn active_years(&self) -> &[i32] {
-        self.stream
-            .as_ref()
-            .map_or(&[], |data| data.active_years.as_slice())
-    }
-
     fn aim_river(&mut self, when: HistoryWhen) {
         let now = Instant::now();
         let still = crate::platform::reduce_motion();
@@ -1099,13 +1107,7 @@ impl HistoryPage {
                     Ok(stream) => {
                         page.revision = page.revision.max(stream.library_revision);
                         let calendar = CalendarStream::from_stream(&stream).map(Arc::new);
-                        let active_years = calendar
-                            .as_ref()
-                            .map_or_else(Vec::new, |cal| cal.active_years());
-                        page.stream = Some(StreamData {
-                            calendar,
-                            active_years,
-                        });
+                        page.stream = Some(StreamData { calendar });
                         page.unheld = false;
                         page.stream_problem = None;
                         if page.stream.as_ref().is_some_and(|s| s.calendar.is_none())
@@ -1190,6 +1192,7 @@ impl HistoryPage {
             },
             top_kind: None,
             top_limit: None,
+            layers: None,
         };
         let client = Arc::clone(&net.client);
         let read = net
@@ -1220,17 +1223,6 @@ impl HistoryPage {
         match answer {
             Ok(span) => {
                 self.revision = self.revision.max(span.library_revision);
-                if req.when == HistoryWhen::AllTime
-                    && let Some(stream) = &mut self.stream
-                    && stream.active_years.is_empty()
-                {
-                    stream.active_years = span
-                        .buckets
-                        .iter()
-                        .filter(|b| b.plays > 0)
-                        .filter_map(|b| b.period.parse::<i32>().ok())
-                        .collect();
-                }
                 let mut next = self.editable_view(&req);
                 next.span = Slot::Ready(span);
                 let next = Arc::new(next);
@@ -1401,7 +1393,10 @@ impl HistoryPage {
     /// Dev-tools helper: opens the `n`th active year from the end (`0` = latest).
     #[cfg(feature = "dev-tools")]
     pub(crate) fn hold(&mut self, n: usize, cx: &mut Context<Self>) {
-        let active = self.active_years();
+        let active = self
+            .calendar()
+            .map(|c| c.active_years())
+            .unwrap_or_default();
         if let Some(&year) = active.get(active.len().saturating_sub(1 + n)) {
             self.choose_when(HistoryWhen::Year(year), cx);
         }
@@ -1525,8 +1520,11 @@ impl Render for HistoryPage {
             None
         };
         let show_panel = !self.hub_too_old && (has_data || self.when != HistoryWhen::AllTime);
-        let panel = show_panel
-            .then(|| views::render_time_panel(self.when, self.active_years(), gutter, cx));
+        let can_step = (
+            self.step_target(-1).is_some(),
+            self.step_target(1).is_some(),
+        );
+        let panel = show_panel.then(|| views::render_time_panel(self.when, can_step, gutter, cx));
         let panel_h = if show_panel { TERMS } else { 0. };
         let open_header_h = STRIP + COLLAPSE + panel_h;
         let current_header_h = header_height(frame.top) + panel_h;
@@ -1665,6 +1663,12 @@ impl Render for HistoryPage {
             window.request_animation_frame();
         }
 
+        // Only the part below the pinned header can paint or answer input, so
+        // scrolled rows never bleed through the header during Shell page fades.
+        let scale = window.scale_factor();
+        let hairline = (scale - 0.5).ceil().max(1.);
+        let mask = ((current_header_h * scale).ceil() + hairline) / scale;
+
         ScrollView::new(
             "history",
             self.scroll.clone(),
@@ -1682,6 +1686,16 @@ impl Render for HistoryPage {
         .aria_label("History")
         .top_inset(current_header_h)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
+        .wrap_content(move |area| {
+            div()
+                .debug_selector(|| "history-scrolled".into())
+                .absolute()
+                .inset_0()
+                .top(px(mask))
+                .overflow_hidden()
+                .child(div().absolute().inset_0().top(px(-mask)).child(area))
+                .into_any_element()
+        })
         .overlay(header)
     }
 }
@@ -2205,18 +2219,20 @@ mod tests {
                 {"period": "2018", "plays": 25, "days": 8, "layers": []},
             ]),
         );
-        let y2016_span = span_json(
+        let mut y2016_span = span_json(
             10,
             4,
             1,
             serde_json::json!([{"period": "2016-03-01", "plays": 10, "days": 1, "layers": []}]),
         );
-        let y2018_span = span_json(
+        y2016_span["nextDate"] = serde_json::json!("2018-03-10");
+        let mut y2018_span = span_json(
             25,
             8,
             1,
             serde_json::json!([{"period": "2018-03-10", "plays": 25, "days": 1, "layers": []}]),
         );
+        y2018_span["previousDate"] = serde_json::json!("2016-03-01");
 
         let mut replies = vec![
             reply("history.stream", two_year_gap_stream_json(1)),
@@ -5423,6 +5439,151 @@ mod tests {
             cx.background_executor.advance_clock(SETTLE);
             wait_for(cx, "change reload settled", |cx| {
                 is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == rev)
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn year_steppers_use_span_adjacent_dates_even_without_stream(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let mut y2018 = span_json(
+            25,
+            8,
+            1,
+            serde_json::json!([{"period": "2018-03-10", "plays": 25, "days": 1, "layers": []}]),
+        );
+        y2018["previousDate"] = serde_json::json!("2016-11-04");
+        y2018["nextDate"] = serde_json::json!("2020-02-19");
+        let mut y2016 = span_json(
+            10,
+            4,
+            1,
+            serde_json::json!([{"period": "2016-11-04", "plays": 10, "days": 1, "layers": []}]),
+        );
+        y2016["nextDate"] = serde_json::json!("2018-03-10");
+
+        let mut replies = vec![
+            err_reply("history.stream", ErrorCode::Internal, "stream down"),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+        ];
+        replies.extend(empty_list_replies());
+        // Open 2018 without any loaded stream:
+        replies.push(reply("history.span", y2018));
+        replies.extend(empty_list_replies());
+        // Step earlier to 2016 using span.previousDate:
+        replies.push(reply("history.span", y2016));
+        replies.extend(empty_list_replies());
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.stream.is_none()));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018 settled", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.step_target(-1)), Some(2016));
+        assert_eq!(page.read_with(cx, |p, _| p.step_target(1)), Some(2020));
+
+        page.update(cx, |p, cx| p.step_when(-1, cx));
+        wait_for(cx, "2016 settled", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
+        assert_eq!(page.read_with(cx, |p, _| p.step_target(-1)), None);
+        assert_eq!(page.read_with(cx, |p, _| p.step_target(1)), Some(2018));
+    }
+
+    #[gpui::test]
+    fn pinned_header_clips_scrolled_content_across_scales(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(6, 20, 1)),
+            reply("history.albums", rich_albums_json(6, 20, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(600.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+
+        // Scroll partway into the music lists so a row straddles the pinned header bottom.
+        page.update(cx, |p, cx| {
+            p.scroll.update(cx, |s, _| s.shift(260.));
+        });
+        cx.refresh().unwrap();
+
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            cx.simulate_scale_factor_change(scale);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            let header = cx.debug_bounds("history-header").unwrap();
+            let clip = cx.debug_bounds("history-scrolled").unwrap();
+            let gap_dp = (f32::from(clip.top()) - f32::from(header.bottom())) * scale;
+            assert!(
+                (-1e-3..=1. + 1e-3).contains(&gap_dp),
+                "@{scale}x: clip top {:?} vs header bottom {:?} (diff {gap_dp:.3} dp)",
+                clip.top(),
+                header.bottom(),
+            );
+
+            cx.update(|window, _| {
+                let scene = window.rendered_scene();
+                let header_scaled = header.scale(scale);
+                let header_bottom = header_scaled.bottom();
+                let header_idx = scene
+                    .quads
+                    .iter()
+                    .position(|q| {
+                        (q.bounds.origin.x - header_scaled.origin.x).0.abs() < 1.
+                            && (q.bounds.origin.y - header_scaled.origin.y).0.abs() < 1.
+                            && (q.bounds.size.width - header_scaled.size.width).0.abs() < 1.
+                            && (q.bounds.size.height - header_scaled.size.height).0.abs() < 1.
+                    })
+                    .unwrap();
+
+                let mut min_straddling_mask_top: Option<f32> = None;
+                for q in scene.quads.iter().take(header_idx) {
+                    if q.bounds.size.width.0 >= header_scaled.size.width.0 - 1. {
+                        continue;
+                    }
+                    let visible = q.bounds.intersect(&q.content_mask.bounds);
+                    assert!(
+                        visible.is_empty() || visible.top().0 >= header_bottom.0 - 1e-3,
+                        "@{scale}x: scrolled quad painted inside header: bounds={:?}, mask={:?}, \
+                         header_bottom={header_bottom:?}",
+                        q.bounds,
+                        q.content_mask.bounds,
+                    );
+                    if !visible.is_empty()
+                        && q.bounds.top() < header_bottom
+                        && q.bounds.bottom().0 > header_bottom.0 + 2. * scale
+                    {
+                        let top = q.content_mask.bounds.top().0;
+                        min_straddling_mask_top =
+                            Some(min_straddling_mask_top.map_or(top, |m| m.min(top)));
+                    }
+                }
+                assert!(
+                    min_straddling_mask_top.is_some(),
+                    "@{scale}x: expected a straddling scrolled quad"
+                );
+                let mask_top = min_straddling_mask_top.unwrap_or_default();
+                let over_dp = mask_top - header_bottom.0;
+                assert!(
+                    (-1e-3..=1. + 1e-3).contains(&over_dp),
+                    "@{scale}x: straddling quad clip mismatch ({over_dp:.2} dp): \
+                     mask_top={mask_top}, header_bottom={header_bottom:?}",
+                );
             });
         }
     }

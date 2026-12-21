@@ -813,17 +813,6 @@ pub(crate) fn year_scope(year: i32) -> HistoryScope {
     }
 }
 
-/// Nearest earlier (`dir < 0`) or later (`dir > 0`) year with plays from sorted `active_years`.
-pub(crate) fn step_year(active_years: &[i32], current: i32, dir: i32) -> Option<i32> {
-    if dir < 0 {
-        active_years.iter().copied().rev().find(|&y| y < current)
-    } else if dir > 0 {
-        active_years.iter().copied().find(|&y| y > current)
-    } else {
-        None
-    }
-}
-
 /// Number of calendar days in `(year, month)` where `month` is `1..=12`.
 pub(crate) fn days_in_month(year: i32, month: u32) -> usize {
     match month {
@@ -1064,10 +1053,6 @@ mod tests {
         assert_eq!(cal.year_plays(2018), 0);
         let active = cal.active_years();
         assert_eq!(active.len(), 18);
-        assert_eq!(step_year(&active, 2010, 1), Some(2012));
-        assert_eq!(step_year(&active, 2012, -1), Some(2010));
-        assert_eq!(step_year(&active, 2007, -1), None);
-        assert_eq!(step_year(&active, 2026, 1), None);
         for col in [0., 6., 19.] {
             let shape = Shape {
                 width: 1400.,
@@ -1116,12 +1101,16 @@ mod tests {
             days: 3,
             first_played_date: Some("2024-02-01".into()),
             last_played_date: Some("2024-11-15".into()),
+            previous_date: None,
+            next_date: None,
             undated: 0,
             buckets: vec![
                 SpanBucket {
                     period: "2024-02-01".into(),
                     plays: 5,
                     days: 1,
+                    first_played_at_ms: None,
+                    last_played_at_ms: None,
                     layers: Vec::new(),
                     top: None,
                 },
@@ -1129,6 +1118,8 @@ mod tests {
                     period: "2024-02-29".into(),
                     plays: 8,
                     days: 1,
+                    first_played_at_ms: None,
+                    last_played_at_ms: None,
                     layers: Vec::new(),
                     top: None,
                 },
@@ -1136,6 +1127,8 @@ mod tests {
                     period: "2024-11-15".into(),
                     plays: 12,
                     days: 1,
+                    first_played_at_ms: None,
+                    last_played_at_ms: None,
                     layers: Vec::new(),
                     top: None,
                 },

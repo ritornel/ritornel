@@ -116,11 +116,23 @@ impl Header {
         self.enabled = false;
         self.order = None;
         self.filter = None;
-        self.render(rail, top, |menu, label| menu.button(label, None))
+        self.render_with_id("history-header", rail, top, |menu, label| {
+            menu.button(label, None)
+        })
     }
 
     pub(crate) fn render(
         self,
+        rail: f32,
+        top: f32,
+        button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
+    ) -> AnyElement {
+        self.render_with_id("library-header", rail, top, button)
+    }
+
+    fn render_with_id(
+        self,
+        id: &'static str,
         rail: f32,
         top: f32,
         button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
@@ -219,8 +231,8 @@ impl Header {
                 )
             });
         div()
-            .id("library-header")
-            .debug_selector(|| "library-header".into())
+            .id(id)
+            .debug_selector(move || id.into())
             .absolute()
             .top_0()
             .left_0()

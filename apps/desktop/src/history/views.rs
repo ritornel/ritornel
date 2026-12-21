@@ -16,7 +16,6 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{
     CalendarStream, FULL_MONTHS, MonthRow, RiverPalette, format_date_span, group_year_months,
-    step_year,
 };
 use super::{
     COLLAPSED_LIMIT, EXPANDED_LIMIT, HistoryEvent, HistoryPage, HistorySort, HistoryWhen, ListKind,
@@ -144,7 +143,7 @@ pub(super) fn render_facts(
 /// Time chip row supplied as the Library header's inline panel.
 pub(super) fn render_time_panel(
     when: HistoryWhen,
-    active_years: &[i32],
+    can_step: (bool, bool),
     edge: f32,
     cx: &Context<HistoryPage>,
 ) -> AnyElement {
@@ -168,15 +167,10 @@ pub(super) fn render_time_panel(
             .child("All time")
             .into_any_element(),
         HistoryWhen::Year(year) => {
-            let earlier = step_year(active_years, year, -1);
-            let later = step_year(active_years, year, 1);
+            let (can_earlier, can_later) = can_step;
             let step_btn =
                 |id: &'static str, glyph: &'static str, label: &'static str, dir: i32| {
-                    let enabled = if dir < 0 {
-                        earlier.is_some()
-                    } else {
-                        later.is_some()
-                    };
+                    let enabled = if dir < 0 { can_earlier } else { can_later };
                     crate::button::icon_button(id, glyph, label)
                         .tooltip(label)
                         .variant(crate::button::IconVariant::Subtle)
