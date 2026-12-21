@@ -8,7 +8,8 @@
 use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
     ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HeardSongs, HistoryAlbumParams,
-    HistoryArtistParams, HistoryOf, HistoryPlay, HistoryPlays, HistoryPlaysParams,
+    HistoryArtistParams, HistoryNeighborsParams, HistoryOf, HistoryPlay, HistoryPlays,
+    HistoryPlaysParams,
     HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySession, HistorySessionPage,
     HistorySessionParams, HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan,
     HistorySpanParams, HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome,
@@ -322,6 +323,20 @@ impl Core {
             library
                 .history()
                 .heard_songs(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_neighbors(
+        &self,
+        stores: &Stores,
+        params: &HistoryNeighborsParams,
+    ) -> Result<HeardSongs, RpcError> {
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .history_neighbors(Self::listener(library)?, params.clone(), today)
                 .map_err(refused)
         })
     }

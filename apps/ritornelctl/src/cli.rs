@@ -625,6 +625,8 @@ pub(crate) enum HistoryCommand {
     Sessions(SessionsArgs),
     /// Open one listening session in full from any play inside it.
     Session(SessionArgs),
+    /// List songs played immediately next or before a song in listening sessions.
+    Neighbors(NeighborsArgs),
     /// Show the listening stream by year first heard.
     Stream(ServerArgs),
     /// Show plays on this date across the years.
@@ -819,6 +821,29 @@ pub(crate) struct SessionArgs {
     /// How many plays on this page.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct NeighborsArgs {
+    /// Target song, by recording ID (`recording_...`) or `artist:title`.
+    #[arg(long, value_name = "song")]
+    pub(crate) song: String,
+    /// Direction within the session: next or previous.
+    #[arg(long, value_parser = ["next", "previous"], value_name = "dir", default_value = "next")]
+    pub(crate) direction: String,
+    /// The order: plays, first, last, or days.
+    #[arg(long, value_parser = ["plays", "first", "last", "days"], value_name = "by")]
+    pub(crate) by: Option<String>,
+    /// How many.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    /// How many to skip first.
+    #[arg(long, value_name = "n")]
+    pub(crate) offset: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }

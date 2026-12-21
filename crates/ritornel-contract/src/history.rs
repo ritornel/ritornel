@@ -1686,6 +1686,43 @@ pub struct HistorySessionPage {
     pub library_revision: u64,
 }
 
+/// Direction for `history.neighbors`: songs played immediately after (`next`)
+/// or immediately before (`previous`) the target song within the same listening
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NeighborDirection {
+    /// Songs played immediately after the target song in the same session.
+    Next,
+    /// Songs played immediately before the target song in the same session.
+    Previous,
+}
+
+/// The params of `history.neighbors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistoryNeighborsParams {
+    /// Shared time and music scope. `scope.subject` is required and must be a
+    /// `song` subject (`recordingId` or `(artistKey, titleKey)`).
+    pub scope: HistoryScope,
+    /// Whether to rank songs played immediately after (`next`) or immediately
+    /// before (`previous`) the target song in the same listening session.
+    pub direction: NeighborDirection,
+    /// The order. Most co-occurrences (`plays`) first when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<HeardOrder>,
+    /// How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// How many to pass over first. None when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

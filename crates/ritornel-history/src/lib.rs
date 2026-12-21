@@ -25,6 +25,7 @@ mod device_log;
 mod export;
 mod history_facts;
 mod history_heard;
+mod history_neighbors;
 mod history_pages;
 mod history_plays;
 mod history_projector;

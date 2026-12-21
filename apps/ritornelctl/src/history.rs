@@ -14,18 +14,18 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
-    HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent, HistorySessionCall,
-    HistorySessionsCall, HistorySetTimeZones, HistorySongs, HistorySpanCall, HistoryStreamCall,
-    HistoryTimeZones,
+    HistoryNeighbors, HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent,
+    HistorySessionCall, HistorySessionsCall, HistorySetTimeZones, HistorySongs, HistorySpanCall,
+    HistoryStreamCall, HistoryTimeZones,
 };
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardFilter,
     HeardListParams,
-    HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
-    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope,
-    HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
-    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams, NoParams,
-    OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
+    HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryNeighborsParams,
+    HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
+    HistoryRecentParams, HistoryScope, HistorySessionPage, HistorySessionParams, HistorySessions,
+    HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream, HistorySubject,
+    HistoryWhen, ListKind, ListParams, NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
     SetTimeZonesParams, SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
@@ -1298,6 +1298,49 @@ pub(crate) fn history(
                 client.call::<HistorySessionCall>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, render_session_page)
+        }
+        Some(HistoryCommand::Neighbors(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let direction = match args.direction.as_str() {
+                "previous" => NeighborDirection::Previous,
+                _ => NeighborDirection::Next,
+            };
+            let order = Some(match args.by.as_deref() {
+                Some("first") => HeardOrder::First,
+                Some("last") => HeardOrder::Last,
+                Some("days") => HeardOrder::Days,
+                _ => HeardOrder::Plays,
+            });
+            let subject_args = SubjectArgs {
+                song: Some(args.song.clone()),
+                ..SubjectArgs::default()
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistoryNeighbors>(
+                    client,
+                    "server does not support history.neighbors (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &subject_args).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistoryNeighborsParams {
+                    scope: HistoryScope {
+                        from_date: args.when.from.clone(),
+                        to_date: args.when.to.clone(),
+                        when,
+                        subject,
+                    },
+                    direction,
+                    order,
+                    limit: args.limit,
+                    offset: args.offset,
+                };
+                client.call::<HistoryNeighbors>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| render_songs(f, true))
         }
         Some(HistoryCommand::Stream(args)) => {
             let found = server::ask(args, env, async |client| {

@@ -137,7 +137,7 @@ struct SubjectTitle<'a>(
 
 /// Extracts the 3rd element (`title`) of a `scrobble_subject` `provider_key`
 /// JSON array (`[artist, album, title]`).
-fn scrobble_subject_title(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+pub(crate) fn scrobble_subject_title(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
     serde_json::from_str::<SubjectTitle<'_>>(raw)
         .ok()
         .map(|SubjectTitle(_, _, t)| t)
@@ -5100,7 +5100,7 @@ impl SongInterner {
     }
 
     #[inline]
-    fn artist_ref(&self, primary_artist: Option<i64>) -> (usize, Option<(bool, i64)>) {
+    pub(crate) fn artist_ref(&self, primary_artist: Option<i64>) -> (usize, Option<(bool, i64)>) {
         match primary_artist.and_then(|hid| {
             self.row_to_artist_slot
                 .get(hid, NO_ARTIST_SLOT)
@@ -5111,7 +5111,7 @@ impl SongInterner {
         }
     }
 
-    fn intern_title(&mut self, raw: &str) -> Option<(usize, usize)> {
+    pub(crate) fn intern_title(&mut self, raw: &str) -> Option<(usize, usize)> {
         if let Some(&cached) = self.raw_to_ids.get(raw) {
             return cached;
         }

@@ -639,7 +639,7 @@ fn add_calendar_days(yyyymmdd: i64, days: i64) -> i64 {
 
 /// Resolves queued track duration for an unbound capture whose `played_ms` and
 /// `duration_ms` are both absent, matching `history_store::play_rows_with_ids`.
-fn queued_capture_duration(
+pub(crate) fn queued_capture_duration(
     connection: &Connection,
     raw: &str,
     cache: &mut HashMap<TrackId, Option<i64>>,

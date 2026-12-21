@@ -640,6 +640,12 @@ methods! {
     HistorySessionCall: "history.session", Query, needs: [LibraryRead],
     HistorySessionParams => HistorySessionPage, on_satellite: Forward, since: 20;
 
+    /// `history.neighbors`: songs played immediately next or immediately before
+    /// a target song within the same listening session, in scope, excluding
+    /// self-transitions.
+    HistoryNeighbors: "history.neighbors", Query, needs: [LibraryRead],
+    HistoryNeighborsParams => HeardSongs, on_satellite: Forward, since: 20;
+
     /// `history.rebuild`: drops the plays and derives them again from what
     /// the sources reported, in one transaction, or says what that would
     /// change.
@@ -1100,6 +1106,7 @@ mod tests {
                 "history.plays",
                 "history.sessions",
                 "history.session",
+                "history.neighbors",
                 "history.rebuild",
                 "history.timeZones",
                 "history.setTimeZones",
