@@ -58,14 +58,10 @@ pub(crate) fn river_cache() -> RiverCache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GeometryKey {
-    stream_ptr: usize,
     width: u32,
     column: u32,
     open: u32,
     selected_year: Option<i32>,
-    band_count: usize,
-    first_band: u32,
-    ground: u32,
 }
 
 #[derive(Clone)]
@@ -91,6 +87,8 @@ enum AxisTone {
 
 pub(crate) struct CachedRiver {
     key: GeometryKey,
+    stream: Arc<CalendarStream>,
+    palette: RiverPalette,
     poured_local: Poured,
     spread: Spread,
     frost_colors: Rc<Vec<Rgba>>,
@@ -102,12 +100,15 @@ pub(crate) struct CachedRiver {
     pours: usize,
 }
 
-fn rgba_bits(c: Rgba) -> u32 {
-    let r = (c.r.clamp(0., 1.) * 255.).round() as u32;
-    let g = (c.g.clamp(0., 1.) * 255.).round() as u32;
-    let b = (c.b.clamp(0., 1.) * 255.).round() as u32;
-    let a = (c.a.clamp(0., 1.) * 255.).round() as u32;
-    (r << 24) | (g << 16) | (b << 8) | a
+impl CachedRiver {
+    fn matches(
+        &self,
+        stream: &Arc<CalendarStream>,
+        palette: &RiverPalette,
+        key: GeometryKey,
+    ) -> bool {
+        self.key == key && Arc::ptr_eq(&self.stream, stream) && self.palette == *palette
+    }
 }
 
 /// Builds a [`River`] element for `calendar` with `palette`.
@@ -194,14 +195,10 @@ impl River {
 
     fn geometry_key(&self, width: f32) -> GeometryKey {
         GeometryKey {
-            stream_ptr: Arc::as_ptr(&self.calendar) as usize,
             width: width.to_bits(),
             column: self.column.to_bits(),
             open: self.open.to_bits(),
             selected_year: self.selected_year,
-            band_count: self.palette.bands.len(),
-            first_band: self.palette.bands.first().copied().map_or(0, rgba_bits),
-            ground: rgba_bits(self.palette.ground),
         }
     }
 
@@ -637,7 +634,9 @@ impl Element for River {
         let (painted, spread, poured_at, frost_colors, mut words) = if let Some(cache) = &self.cache
         {
             let mut slot = cache.borrow_mut();
-            let same_geom = slot.as_ref().is_some_and(|c| c.key == key);
+            let same_geom = slot
+                .as_ref()
+                .is_some_and(|c| c.matches(&self.calendar, &self.palette, key));
             if !same_geom {
                 #[cfg(test)]
                 let prev_pours = slot.as_ref().map_or(0, |c| c.pours);
@@ -649,6 +648,8 @@ impl Element for River {
                 let (painted, frost_colors) = self.paths(&poured_at);
                 let entry = slot.insert(CachedRiver {
                     key,
+                    stream: Arc::clone(&self.calendar),
+                    palette: self.palette.clone(),
                     poured_local,
                     spread,
                     frost_colors: Rc::new(frost_colors),
@@ -954,37 +955,39 @@ mod tests {
     }
 
     #[gpui::test]
-    fn river_cache_reuses_poured_geometry_and_silent_year_click_does_not_open(
+    fn river_cache_reuses_geometry_and_invalidates_on_stream_or_pose_change(
         cx: &mut TestAppContext,
     ) {
         struct Host {
             cal: Arc<CalendarStream>,
+            palette: RiverPalette,
             cache: RiverCache,
             hover: Option<RiverHover>,
             top_pad: f32,
-            picked: Rc<Cell<Option<i32>>>,
+            column: f32,
+            open: f32,
         }
         impl Render for Host {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
-                let picked = Rc::clone(&self.picked);
                 div().w(px(900.)).pt(px(self.top_pad)).child(
-                    river("test-river", Arc::clone(&self.cal), palette)
+                    river("test-river", Arc::clone(&self.cal), self.palette.clone())
+                        .open(self.column, self.open, None)
                         .cache(Rc::clone(&self.cache))
-                        .hover(self.hover)
-                        .on_pick(move |year, _, _| picked.set(Some(*year))),
+                        .hover(self.hover),
                 )
             }
         }
 
         let cache = river_cache();
-        let picked = Rc::new(Cell::new(None));
+        let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
         let (view, cx) = cx.add_window_view(|_, _| Host {
             cal: gap_calendar(),
+            palette,
             cache: Rc::clone(&cache),
             hover: None,
             top_pad: 0.,
-            picked: Rc::clone(&picked),
+            column: 0.,
+            open: 0.,
         });
         cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
         assert!(cx.refresh().is_ok());
@@ -1005,6 +1008,63 @@ mod tests {
         });
         assert!(cx.refresh().is_ok());
         assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(1));
+
+        // Replacing the stream Arc must invalidate the cache.
+        view.update(cx, |host, cx| {
+            host.cal = gap_calendar();
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(2));
+
+        // Changing open or column must invalidate the cache.
+        view.update(cx, |host, cx| {
+            host.open = 0.5;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(3));
+
+        view.update(cx, |host, cx| {
+            host.column = 1.0;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(4));
+
+        // Changing a palette field other than first_band/ground must invalidate the cache.
+        view.update(cx, |host, cx| {
+            host.palette.dim = 0.5;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(5));
+    }
+
+    #[gpui::test]
+    fn river_click_on_silent_year_does_not_open(cx: &mut TestAppContext) {
+        struct Host {
+            cal: Arc<CalendarStream>,
+            picked: Rc<Cell<Option<i32>>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
+                let picked = Rc::clone(&self.picked);
+                div().w(px(900.)).child(
+                    river("test-river-click", Arc::clone(&self.cal), palette)
+                        .on_pick(move |year, _, _| picked.set(Some(*year))),
+                )
+            }
+        }
+
+        let picked = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Host {
+            cal: gap_calendar(),
+            picked: Rc::clone(&picked),
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
+        assert!(cx.refresh().is_ok());
 
         // Clicking the middle column (silent 2015) must not pick; clicking 2016 must pick 2016.
         cx.simulate_mouse_down(

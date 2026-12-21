@@ -283,6 +283,9 @@ pub(super) fn render_body(
 
     let sort = page.sort;
     let expanded = page.expanded;
+    let artists_failed = page.expand_failed(ListKind::Artists);
+    let albums_failed = page.expand_failed(ListKind::Albums);
+    let songs_failed = page.expand_failed(ListKind::Songs);
     let sort_bar = render_sort_bar(sort, cx);
     let (artists_el, albums_el, songs_el, songs_two_col) = {
         let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
@@ -291,6 +294,7 @@ pub(super) fn render_body(
             view.artists.total,
             sort,
             expanded.artists,
+            artists_failed,
             &mut page.thumbs,
             cx,
         );
@@ -299,14 +303,15 @@ pub(super) fn render_body(
             view.albums.total,
             sort,
             expanded.albums,
+            albums_failed,
             &mut page.thumbs,
             cx,
         );
         let songs = render_songs_list(
-            &view.songs.items,
-            view.songs.total,
+            &view.songs,
             sort,
             expanded.songs,
+            songs_failed,
             two_row_songs,
             &mut page.thumbs,
             cx,
@@ -476,11 +481,58 @@ fn list_heading(
         .child(right)
 }
 
+fn expand_error_row(kind: ListKind, cx: &Context<HistoryPage>) -> Div {
+    let (id, noun) = match kind {
+        ListKind::Artists => ("history-expand-error-artists", "artists"),
+        ListKind::Albums => ("history-expand-error-albums", "albums"),
+        ListKind::Songs => ("history-expand-error-songs", "songs"),
+    };
+    let retry_id = match kind {
+        ListKind::Artists => "history-expand-retry-artists",
+        ListKind::Albums => "history-expand-retry-albums",
+        ListKind::Songs => "history-expand-retry-songs",
+    };
+    div()
+        .debug_selector(move || id.to_owned())
+        .mt(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(theme::radius::SM))
+        .bg(theme::fill())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .text_size(px(12.5))
+        .line_height(px(16.))
+        .child(
+            div()
+                .text_color(theme::dim())
+                .child(format!("Could not load more {noun}.")),
+        )
+        .child(
+            div()
+                .id(retry_id)
+                .keyboard_button(
+                    format!("Try loading more {noun} again"),
+                    theme::focus_ring(),
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::acc())
+                .cursor_pointer()
+                .hover(theme::hovered_ink)
+                .active(theme::pressed)
+                .on_click(cx.listener(move |page, _, _, cx| page.toggle_expand(kind, cx)))
+                .child("Try again"),
+        )
+}
+
 fn render_artists_list(
     artists: &[HeardArtist],
     total: u64,
     sort: HistorySort,
     expanded: bool,
+    expand_failed: bool,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
@@ -530,6 +582,9 @@ fn render_artists_list(
             Some(cx),
         ))
         .child(rows)
+        .when(expand_failed, |col| {
+            col.child(expand_error_row(ListKind::Artists, cx))
+        })
 }
 
 fn render_albums_list(
@@ -537,6 +592,7 @@ fn render_albums_list(
     total: u64,
     sort: HistorySort,
     expanded: bool,
+    expand_failed: bool,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
@@ -602,13 +658,16 @@ fn render_albums_list(
             Some(cx),
         ))
         .child(rows)
+        .when(expand_failed, |col| {
+            col.child(expand_error_row(ListKind::Albums, cx))
+        })
 }
 
 fn render_songs_list(
-    songs: &[HeardSong],
-    total: u64,
+    slice: &super::ListSlice<HeardSong>,
     sort: HistorySort,
     expanded: bool,
+    expand_failed: bool,
     two_columns: bool,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
@@ -618,7 +677,8 @@ fn render_songs_list(
     } else {
         COLLAPSED_LIMIT as usize
     };
-    let shown: Vec<Div> = songs
+    let shown: Vec<Div> = slice
+        .items
         .iter()
         .take(limit)
         .enumerate()
@@ -661,11 +721,14 @@ fn render_songs_list(
         .flex_col()
         .child(list_heading(
             "Songs",
-            total,
+            slice.total,
             Some((ListKind::Songs, expanded)),
             Some(cx),
         ))
         .child(body)
+        .when(expand_failed, |col| {
+            col.child(expand_error_row(ListKind::Songs, cx))
+        })
 }
 
 fn render_years_section(

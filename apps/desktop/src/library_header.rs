@@ -111,13 +111,9 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Renders a header with no menus (used by History).
+    /// Renders a header with no Library menus (used by History).
     pub(crate) fn render_plain(self, rail: f32, top: f32) -> AnyElement {
-        self.render_inner(
-            rail,
-            top,
-            None::<fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>>,
-        )
+        self.render(rail, top, |menu, label| menu.button(label, None))
     }
 
     pub(crate) fn render(
@@ -125,15 +121,6 @@ impl Header {
         rail: f32,
         top: f32,
         button: impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>,
-    ) -> AnyElement {
-        self.render_inner(rail, top, Some(button))
-    }
-
-    fn render_inner(
-        self,
-        rail: f32,
-        top: f32,
-        button: Option<impl Fn(HeaderMenu, &'static str) -> gpui::Stateful<gpui::Div>>,
     ) -> AnyElement {
         let top = top.max(self.scroll_start);
         let compact = (top / COLLAPSE).clamp(0., 1.);
@@ -143,6 +130,7 @@ impl Header {
         let heading =
             crate::tracked::tracked(title, 40., 48., FontWeight::SEMIBOLD, theme::ink(), -0.03)
                 .toward(24., -0.02, compact);
+        let enabled = self.enabled;
         let line = theme::line();
         let row = div()
             .debug_selector(|| "library-header-row".into())
@@ -151,20 +139,16 @@ impl Header {
             .items_center()
             .pt(px(8. * (1. - compact)))
             .px(px(edge))
-            .child(div().font_family(DISPLAY_FONT).child(
-                if self.enabled
-                    && let Some(button) = button.as_ref()
-                {
-                    button(HeaderMenu::Collection, title)
-                        .ml(px(-8.))
-                        .h(px(48.))
-                        .child(heading)
-                        .child(crate::icons::icon("chevron", 14., theme::dim()))
-                        .into_any_element()
-                } else {
-                    heading.into_any_element()
-                },
-            ))
+            .child(div().font_family(DISPLAY_FONT).child(if enabled {
+                button(HeaderMenu::Collection, title)
+                    .ml(px(-8.))
+                    .h(px(48.))
+                    .child(heading)
+                    .child(crate::icons::icon("chevron", 14., theme::dim()))
+                    .into_any_element()
+            } else {
+                heading.into_any_element()
+            }))
             .child(div().flex_1())
             .when_some(self.facts, |bar, facts| {
                 bar.child(
@@ -192,7 +176,7 @@ impl Header {
                         .child(count),
                 )
             })
-            .when_some(self.order.zip(button.as_ref()), |bar, (order, button)| {
+            .when_some(self.order, |bar, order| {
                 bar.child(
                     button(HeaderMenu::Order, order)
                         .px(px(9.))
@@ -208,32 +192,29 @@ impl Header {
                         .child(icon("sort-down", 10., theme::dim())),
                 )
             })
-            .when_some(
-                self.filter.zip(button.as_ref()),
-                |bar, ((count, open), button)| {
-                    let label = if count == 0 {
-                        "Filters".to_string()
-                    } else {
-                        format!("Filters {count}")
-                    };
-                    let active = open || count > 0;
-                    let ink = if active { tinted_text() } else { theme::ink() };
-                    bar.child(
-                        button(HeaderMenu::Filters, "Filters")
-                            .aria_label(label.clone())
-                            .h(px(32.))
-                            .ml(px(9.))
-                            .px(px(11.))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ink)
-                            .bg(if active { tint() } else { theme::fill() })
-                            .child(icon("filters", 16., ink))
-                            .child(label),
-                    )
-                },
-            );
+            .when_some(self.filter, |bar, (count, open)| {
+                let label = if count == 0 {
+                    "Filters".to_string()
+                } else {
+                    format!("Filters {count}")
+                };
+                let active = open || count > 0;
+                let ink = if active { tinted_text() } else { theme::ink() };
+                bar.child(
+                    button(HeaderMenu::Filters, "Filters")
+                        .aria_label(label.clone())
+                        .h(px(32.))
+                        .ml(px(9.))
+                        .px(px(11.))
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .bg(if active { tint() } else { theme::fill() })
+                        .child(icon("filters", 16., ink))
+                        .child(label),
+                )
+            });
         div()
             .id("library-header")
             .debug_selector(|| "library-header".into())

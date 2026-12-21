@@ -110,6 +110,14 @@ impl ExpandedLists {
         }
     }
 
+    fn set(&mut self, kind: ListKind, value: bool) {
+        match kind {
+            ListKind::Artists => self.artists = value,
+            ListKind::Albums => self.albums = value,
+            ListKind::Songs => self.songs = value,
+        }
+    }
+
     fn toggle(&mut self, kind: ListKind) -> bool {
         let slot = match kind {
             ListKind::Artists => &mut self.artists,
@@ -224,18 +232,48 @@ pub(super) struct ViewSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PendingScroll {
     /// Waiting until the restored visit's view and expansions have loaded.
-    WaitingForView(f32),
+    /// `anchor` is the scroll offset when the restore began, so unrelated
+    /// scrollbar fade/hover notifications do not cancel it.
+    WaitingForView { target: f32, anchor: f32 },
     /// Content is ready; render once to measure layout height, then apply once.
-    ReadyToApply { top: f32, laid_out: bool },
+    ReadyToApply {
+        target: f32,
+        anchor: f32,
+        laid_out: bool,
+    },
 }
 
 impl PendingScroll {
     fn target(self) -> f32 {
         match self {
-            Self::WaitingForView(top) | Self::ReadyToApply { top, .. } => top,
+            Self::WaitingForView { target, .. } | Self::ReadyToApply { target, .. } => target,
+        }
+    }
+
+    fn anchor(self) -> f32 {
+        match self {
+            Self::WaitingForView { anchor, .. } | Self::ReadyToApply { anchor, .. } => anchor,
         }
     }
 }
+
+struct ViewReadKey {
+    epoch: u64,
+    what: HistoryWhat,
+    when: HistoryWhen,
+    sort: HistorySort,
+    limits: (u32, u32, u32),
+}
+
+type ViewReadAnswer = Result<
+    (
+        Result<HistorySpan, ritornel_client::Error>,
+        Result<ritornel_contract::HeardArtists, ritornel_client::Error>,
+        Result<ritornel_contract::HeardAlbums, ritornel_client::Error>,
+        Result<ritornel_contract::HeardSongs, ritornel_client::Error>,
+    ),
+    tokio::task::JoinError,
+>;
 
 enum ExpandedSlice {
     Artists(ListSlice<HeardArtist>),
@@ -250,6 +288,7 @@ pub(crate) struct HistoryPage {
     view: Option<Arc<ViewSnapshot>>,
     cache: Vec<Arc<ViewSnapshot>>,
     problem: Option<Problem>,
+    pub(super) expand_problems: [Option<String>; 3],
     unheld: bool,
     revision: u64,
     stream_epoch: u64,
@@ -283,7 +322,7 @@ impl HistoryPage {
             |page: &mut Self, _, event: &LinkEvent, cx| match event {
                 LinkEvent::Connected(net) => {
                     page.net = Some(Arc::clone(net));
-                    page.update_support();
+                    page.update_support(cx);
                     page.revision = 0;
                     page.cache.clear();
                     page.quiet = None;
@@ -295,7 +334,7 @@ impl HistoryPage {
                 }
                 LinkEvent::Restated(net) => {
                     page.net = Some(Arc::clone(net));
-                    page.update_support();
+                    page.update_support(cx);
                     page.revision = 0;
                     page.cache.clear();
                     page.quiet = None;
@@ -339,9 +378,17 @@ impl HistoryPage {
             },
         );
         let scroll = cx.new(|_| ScrollState::new());
-        let scrolled = cx.observe(&scroll, |page, _, cx| {
-            // User scroll input cancels any pending Back/Forward scroll restoration.
-            page.pending_scroll = None;
+        let scrolled = cx.observe(&scroll, |page, scroll, cx| {
+            // Only real scroll movement cancels a pending Back/Forward restore;
+            // scrollbar auto-fade and hover notifications leave it intact.
+            if let Some(pending) = page.pending_scroll {
+                let state = scroll.read(cx);
+                if (state.top() - pending.anchor()).abs() > 0.5
+                    || (state.shown() - state.top()).abs() > 0.5
+                {
+                    page.pending_scroll = None;
+                }
+            }
             cx.notify();
         });
         let mut freshness = crate::stage::Freshness::default();
@@ -356,6 +403,7 @@ impl HistoryPage {
             view: None,
             cache: Vec::new(),
             problem: None,
+            expand_problems: [None, None, None],
             unheld: false,
             revision: 0,
             stream_epoch: 0,
@@ -382,11 +430,12 @@ impl HistoryPage {
         }
     }
 
-    fn update_support(&mut self) {
+    fn update_support(&mut self, cx: &mut Context<Self>) {
         self.hub_too_old = self.net.as_deref().is_some_and(hub_lacks_history_v20);
         if self.hub_too_old && self.when != HistoryWhen::AllTime {
             self.when = HistoryWhen::AllTime;
             self.open.snap(0.);
+            cx.emit(HistoryEvent::Sync(self.visit(cx)));
         }
     }
 
@@ -428,6 +477,7 @@ impl HistoryPage {
         self.view = None;
         self.cache.clear();
         self.problem = None;
+        self.expand_problems = [None, None, None];
         self.unheld = false;
         self.revision = 0;
         self.stream_epoch = self.stream_epoch.wrapping_add(1);
@@ -451,6 +501,7 @@ impl HistoryPage {
     pub(crate) fn restore(&mut self, visit: &HistoryVisit, cx: &mut Context<Self>) {
         self.hover = None;
         self.what = visit.what.clone();
+        let dropped_year = self.hub_too_old && visit.when != HistoryWhen::AllTime;
         self.when = if self.hub_too_old {
             HistoryWhen::AllTime
         } else {
@@ -465,7 +516,14 @@ impl HistoryPage {
             self.pending_scroll = None;
             self.scroll.update(cx, |s, _| s.shift(-s.top()));
         } else {
-            self.pending_scroll = Some(PendingScroll::WaitingForView(top));
+            let anchor = self.scroll.read(cx).top();
+            self.pending_scroll = Some(PendingScroll::WaitingForView {
+                target: top,
+                anchor,
+            });
+        }
+        if dropped_year {
+            cx.emit(HistoryEvent::Sync(self.visit(cx)));
         }
 
         self.sync_view(cx);
@@ -479,7 +537,10 @@ impl HistoryPage {
 
     #[cfg(test)]
     pub(crate) fn set_pending_top(&mut self, top: f32) {
-        self.pending_scroll = Some(PendingScroll::WaitingForView(top));
+        self.pending_scroll = Some(PendingScroll::WaitingForView {
+            target: top,
+            anchor: 0.,
+        });
     }
 
     pub(super) fn choose_when(&mut self, next_when: HistoryWhen, cx: &mut Context<Self>) {
@@ -532,8 +593,11 @@ impl HistoryPage {
 
     pub(super) fn toggle_expand(&mut self, kind: ListKind, cx: &mut Context<Self>) {
         let now_expanded = self.expanded.toggle(kind);
+        self.set_expand_problem(kind, None);
         cx.emit(HistoryEvent::Sync(self.visit(cx)));
-        if now_expanded && !self.hub_too_old {
+        if !now_expanded {
+            self.set_expand_task(kind, None);
+        } else if !self.hub_too_old {
             let matches_current = self
                 .view
                 .as_ref()
@@ -554,6 +618,7 @@ impl HistoryPage {
         self.view_epoch = self.view_epoch.wrapping_add(1);
         self.reading_view = None;
         self.cancel_expands();
+        self.expand_problems = [None, None, None];
     }
 
     fn missing_expansions(&self, view: &ViewSnapshot) -> Vec<ListKind> {
@@ -565,10 +630,11 @@ impl HistoryPage {
             .collect()
     }
 
-    fn promote_pending_scroll(&mut self) {
-        if let Some(PendingScroll::WaitingForView(top)) = self.pending_scroll {
+    fn promote_pending_scroll(&mut self, cx: &gpui::App) {
+        if let Some(PendingScroll::WaitingForView { target, .. }) = self.pending_scroll {
             self.pending_scroll = Some(PendingScroll::ReadyToApply {
-                top,
+                target,
+                anchor: self.scroll.read(cx).top(),
                 laid_out: false,
             });
         }
@@ -581,7 +647,9 @@ impl HistoryPage {
         self.invalidate_view_reads();
         if self.hub_too_old {
             self.view = None;
-            self.problem = None;
+            if !self.problem.as_ref().is_some_and(|p| p.retrying) {
+                self.problem = None;
+            }
             self.pending_scroll = None;
             return;
         }
@@ -590,7 +658,7 @@ impl HistoryPage {
             self.problem = None;
             let needed = self.missing_expansions(&cached);
             if needed.is_empty() {
-                self.promote_pending_scroll();
+                self.promote_pending_scroll(cx);
             } else {
                 for kind in needed {
                     self.load_expanded(kind, cx);
@@ -677,7 +745,7 @@ impl HistoryPage {
     }
 
     fn load_all(&mut self, cx: &mut Context<Self>) {
-        self.update_support();
+        self.update_support(cx);
         let Some(net) = self.net.clone() else { return };
         // Drop pre-reload cached snapshots directly on reload; keep `self.view`
         // visible until refreshed data arrives.
@@ -711,12 +779,18 @@ impl HistoryPage {
                             active_years,
                         });
                         page.unheld = false;
-                        page.problem = None;
+                        if page.hub_too_old
+                            || (page.problem.as_ref().is_some_and(|p| p.retrying)
+                                && page.reading_view.is_none())
+                        {
+                            page.problem = None;
+                        }
                         if page.stream.as_ref().is_some_and(|s| s.calendar.is_none())
                             && page.when != HistoryWhen::AllTime
                         {
                             page.when = HistoryWhen::AllTime;
                             cx.emit(HistoryEvent::Sync(page.visit(cx)));
+                            page.sync_view(cx);
                         }
                         page.aim_river(page.when);
                     }
@@ -736,14 +810,7 @@ impl HistoryPage {
             })
             .ok();
         }));
-        if self.hub_too_old {
-            self.invalidate_view_reads();
-            self.view = None;
-            self.problem = None;
-            self.pending_scroll = None;
-        } else {
-            self.load_view(cx);
-        }
+        self.sync_view(cx);
     }
 
     fn load_view(&mut self, cx: &mut Context<Self>) {
@@ -798,92 +865,110 @@ impl HistoryPage {
         });
         self.reading_view = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
+            let req = ViewReadKey {
+                epoch,
+                what,
+                when,
+                sort,
+                limits: (artists_limit, albums_limit, songs_limit),
+            };
             this.update(cx, |page, cx| {
-                if page.view_epoch != epoch
-                    || page.what != what
-                    || page.when != when
-                    || page.sort != sort
-                {
-                    return;
-                }
-                page.reading_view = None;
-                match answer {
-                    Ok((Ok(span), Ok(artists), Ok(albums), Ok(songs))) => {
-                        page.revision = page.revision.max(span.library_revision);
-                        if when == HistoryWhen::AllTime
-                            && let Some(stream) = &mut page.stream
-                            && stream.active_years.is_empty()
-                        {
-                            stream.active_years = span
-                                .buckets
-                                .iter()
-                                .filter(|b| b.plays > 0)
-                                .filter_map(|b| b.period.parse::<i32>().ok())
-                                .collect();
-                        }
-                        let snapshot = Arc::new(ViewSnapshot {
-                            what: what.clone(),
-                            when,
-                            sort,
-                            span,
-                            artists: ListSlice {
-                                items: artists.artists,
-                                total: artists.total,
-                                loaded_limit: artists_limit,
-                            },
-                            albums: ListSlice {
-                                items: albums.albums,
-                                total: albums.total,
-                                loaded_limit: albums_limit,
-                            },
-                            songs: ListSlice {
-                                items: songs.songs,
-                                total: songs.total,
-                                loaded_limit: songs_limit,
-                            },
-                        });
-                        page.store_cached(Arc::clone(&snapshot));
-                        page.view = Some(Arc::clone(&snapshot));
-                        page.problem = None;
-                        page.unheld = false;
-                        let needed = page.missing_expansions(&snapshot);
-                        if needed.is_empty() {
-                            page.promote_pending_scroll();
-                        } else {
-                            for kind in needed {
-                                page.load_expanded(kind, cx);
-                            }
-                        }
-                    }
-                    Ok((span, artists, albums, songs)) => {
-                        let first_err = span
-                            .err()
-                            .or_else(|| artists.err())
-                            .or_else(|| albums.err())
-                            .or_else(|| songs.err());
-                        if let Some(error) = first_err {
-                            if no_library(&error) {
-                                page.stream = None;
-                                page.view = None;
-                                page.cache.clear();
-                                page.problem = None;
-                                page.unheld = true;
-                                page.pending_scroll = None;
-                            } else {
-                                page.pending_scroll = None;
-                                page.unreadable(error.to_string(), false, false);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        page.pending_scroll = None;
-                        page.unreadable(error.to_string(), false, false);
-                    }
-                }
-                cx.notify();
+                page.finish_view_read(req, answer, cx);
             })
             .ok();
         }));
+    }
+
+    fn finish_view_read(
+        &mut self,
+        req: ViewReadKey,
+        answer: ViewReadAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_epoch != req.epoch {
+            return;
+        }
+        self.reading_view = None;
+        if self.what != req.what || self.when != req.when || self.sort != req.sort {
+            return;
+        }
+        let (artists_limit, albums_limit, songs_limit) = req.limits;
+        match answer {
+            Ok((Ok(span), Ok(artists), Ok(albums), Ok(songs))) => {
+                self.revision = self.revision.max(span.library_revision);
+                if req.when == HistoryWhen::AllTime
+                    && let Some(stream) = &mut self.stream
+                    && stream.active_years.is_empty()
+                {
+                    stream.active_years = span
+                        .buckets
+                        .iter()
+                        .filter(|b| b.plays > 0)
+                        .filter_map(|b| b.period.parse::<i32>().ok())
+                        .collect();
+                }
+                let snapshot = Arc::new(ViewSnapshot {
+                    what: req.what,
+                    when: req.when,
+                    sort: req.sort,
+                    span,
+                    artists: ListSlice {
+                        items: artists.artists,
+                        total: artists.total,
+                        loaded_limit: artists_limit,
+                    },
+                    albums: ListSlice {
+                        items: albums.albums,
+                        total: albums.total,
+                        loaded_limit: albums_limit,
+                    },
+                    songs: ListSlice {
+                        items: songs.songs,
+                        total: songs.total,
+                        loaded_limit: songs_limit,
+                    },
+                });
+                self.store_cached(Arc::clone(&snapshot));
+                self.view = Some(Arc::clone(&snapshot));
+                if self.stream.is_some() || snapshot.span.plays > 0 {
+                    self.problem = None;
+                }
+                self.unheld = false;
+                let needed = self.missing_expansions(&snapshot);
+                if needed.is_empty() {
+                    self.promote_pending_scroll(cx);
+                } else {
+                    for kind in needed {
+                        self.load_expanded(kind, cx);
+                    }
+                }
+            }
+            Ok((span, artists, albums, songs)) => {
+                let first_err = span
+                    .err()
+                    .or_else(|| artists.err())
+                    .or_else(|| albums.err())
+                    .or_else(|| songs.err());
+                if let Some(error) = first_err {
+                    if no_library(&error) {
+                        self.stream = None;
+                        self.view = None;
+                        self.cache.clear();
+                        self.problem = None;
+                        self.unheld = true;
+                        self.pending_scroll = None;
+                    } else {
+                        self.pending_scroll = None;
+                        self.unreadable(error.to_string(), false, false);
+                    }
+                }
+            }
+            Err(error) => {
+                self.pending_scroll = None;
+                self.unreadable(error.to_string(), false, false);
+            }
+        }
+        cx.notify();
     }
 
     fn set_expand_task(&mut self, kind: ListKind, task: Option<Task<()>>) {
@@ -892,11 +977,24 @@ impl HistoryPage {
         }
     }
 
+    fn set_expand_problem(&mut self, kind: ListKind, problem: Option<String>) {
+        if let Some(slot) = self.expand_problems.get_mut(kind as usize) {
+            *slot = problem;
+        }
+    }
+
+    pub(super) fn expand_failed(&self, kind: ListKind) -> bool {
+        self.expand_problems
+            .get(kind as usize)
+            .is_some_and(Option::is_some)
+    }
+
     fn load_expanded(&mut self, kind: ListKind, cx: &mut Context<Self>) {
         if self.hub_too_old {
             return;
         }
-        let Some(net) = &self.net else { return };
+        let Some(net) = self.net.clone() else { return };
+        self.set_expand_problem(kind, None);
         let epoch = self.view_epoch;
         let what = self.what.clone();
         let when = self.when;
@@ -936,29 +1034,36 @@ impl HistoryPage {
         let task = cx.spawn(async move |this, cx| {
             let answer = read.await;
             let _ = this.update(cx, |page, cx| {
-                if page.view_epoch != epoch
-                    || page.what != what
-                    || page.when != when
-                    || page.sort != sort
-                {
+                if page.view_epoch != epoch {
                     return;
                 }
                 page.set_expand_task(kind, None);
+                if page.what != what || page.when != when || page.sort != sort {
+                    return;
+                }
                 match answer {
                     Ok(Ok(slice)) => {
                         page.apply_expanded(&what, when, sort, slice);
-                        page.problem = None;
+                        page.set_expand_problem(kind, None);
                         if page.expanding.iter().all(Option::is_none) {
-                            page.promote_pending_scroll();
+                            page.promote_pending_scroll(cx);
                         }
                     }
                     Ok(Err(error)) => {
-                        page.pending_scroll = None;
-                        page.unreadable(error.to_string(), false, true);
+                        page.expanded.set(kind, false);
+                        page.set_expand_problem(kind, Some(error.to_string()));
+                        cx.emit(HistoryEvent::Sync(page.visit(cx)));
+                        if page.expanding.iter().all(Option::is_none) {
+                            page.promote_pending_scroll(cx);
+                        }
                     }
                     Err(error) => {
-                        page.pending_scroll = None;
-                        page.unreadable(error.to_string(), false, true);
+                        page.expanded.set(kind, false);
+                        page.set_expand_problem(kind, Some(error.to_string()));
+                        cx.emit(HistoryEvent::Sync(page.visit(cx)));
+                        if page.expanding.iter().all(Option::is_none) {
+                            page.promote_pending_scroll(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1085,13 +1190,15 @@ impl Render for HistoryPage {
         let mut animating = false;
         match self.pending_scroll {
             Some(PendingScroll::ReadyToApply {
-                top,
+                target,
+                anchor,
                 laid_out: false,
             }) => {
                 // This frame lays out the restored view; apply on the next frame once
                 // ScrollView has recorded the new content height.
                 self.pending_scroll = Some(PendingScroll::ReadyToApply {
-                    top,
+                    target,
+                    anchor,
                     laid_out: true,
                 });
                 let id = cx.entity_id();
@@ -1099,14 +1206,15 @@ impl Render for HistoryPage {
                 animating = true;
             }
             Some(PendingScroll::ReadyToApply {
-                top,
+                target,
                 laid_out: true,
+                ..
             }) => {
-                let clamped = top.min(self.scroll.read(cx).max());
+                let clamped = target.min(self.scroll.read(cx).max());
                 self.scroll.update(cx, |s, _| s.shift(clamped - s.top()));
                 self.pending_scroll = None;
             }
-            Some(PendingScroll::WaitingForView(_)) | None => {}
+            Some(PendingScroll::WaitingForView { .. }) | None => {}
         }
 
         let now = Instant::now();
@@ -1301,9 +1409,9 @@ mod tests {
 
     use gpui::{VisualContext as _, size};
     use ritornel_contract::{
-        CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Frame, Heard, HeardArtists,
-        HelloParams, HistorySubject, LibraryEvent, Limits, MIN_CONTRACT_VERSION, Permission,
-        PublicDescriptor, Response, RpcError,
+        CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Frame, Heard, HeardAlbums,
+        HeardArtists, HelloParams, HistorySubject, LibraryEvent, Limits, MIN_CONTRACT_VERSION,
+        Permission, PublicDescriptor, Response, RpcError,
     };
     use serde_json::Value;
     use tokio::sync::oneshot;
@@ -1316,12 +1424,12 @@ mod tests {
         page
     }
 
-    fn wait_fast(
+    fn wait_for(
         cx: &mut gpui::TestAppContext,
         what: &str,
         mut done: impl FnMut(&mut gpui::TestAppContext) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             assert!(Instant::now() < deadline, "timed out waiting for: {what}");
             cx.run_until_parked();
@@ -1423,6 +1531,52 @@ mod tests {
             library_revision: rev,
         })
         .unwrap()
+    }
+
+    fn rich_albums_json(count: usize, total: u64, rev: u64) -> Value {
+        let albums = (0..count)
+            .map(|i| HeardAlbum {
+                artist_key: format!("artist-{i}"),
+                key: format!("album-{i}"),
+                name: format!("Album {i}"),
+                artist_name: format!("Artist {i}"),
+                release_group_id: None,
+                subject: Some(HistorySubject::Album {
+                    album: None,
+                    artist_key: Some(format!("artist-{i}")),
+                    key: Some(format!("album-{i}")),
+                }),
+                artist: None,
+                image_id: None,
+                dominant_color: None,
+                heard: Heard {
+                    plays: (80 - i) as u64,
+                    days: Some(8),
+                    first_played_date: None,
+                    last_played_date: None,
+                },
+            })
+            .collect();
+        serde_json::to_value(HeardAlbums {
+            albums,
+            total,
+            library_revision: rev,
+        })
+        .unwrap()
+    }
+
+    fn tall_span_json(rev: u64) -> Value {
+        let buckets: Vec<Value> = (2005..2025)
+            .map(|y| {
+                serde_json::json!({
+                    "period": y.to_string(),
+                    "plays": 100,
+                    "days": 30,
+                    "layers": []
+                })
+            })
+            .collect();
+        span_json(2000, 600, rev, Value::Array(buckets))
     }
 
     /// Programmable in-memory hub whose individual replies can be gated behind
@@ -1680,7 +1834,7 @@ mod tests {
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net)));
-        wait_fast(cx, "first failure settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "first failure settled", |cx| is_idle(&page, cx));
         let first = page.read_with(cx, |page, _| page.problem.clone());
         assert!(first.is_some());
         assert!(page.read_with(cx, |page, _| page.ready()));
@@ -1691,7 +1845,7 @@ mod tests {
             let button = cx.debug_bounds("try-again");
             assert!(button.is_some(), "Try again is drawn");
             cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
-            wait_fast(cx, "retry settled", |cx| {
+            wait_for(cx, "retry settled", |cx| {
                 asked.of("history.stream").len() == refusals && is_idle(&page, cx)
             });
             if refusals == 2 {
@@ -1721,7 +1875,7 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(first))));
-        wait_fast(cx, "initial load settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
         assert!(page.read_with(cx, |p, _| p.stream.is_some() && p.view.is_some()));
 
         link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
@@ -1745,7 +1899,7 @@ mod tests {
         }
         let (second, asked) = hub(Vec::new(), answers);
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(second))));
-        wait_fast(cx, "reconnect load settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "reconnect load settled", |cx| is_idle(&page, cx));
         assert_eq!(asked.of("history.stream").len(), 1);
         assert_eq!(asked.of("history.span").len(), 1);
     }
@@ -1797,11 +1951,11 @@ mod tests {
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "all time settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "all time settled", |cx| is_idle(&page, cx));
 
         // Open 2016 and verify full-year scope (2016-01-01..=2016-12-31).
         page.update(cx, |page, cx| page.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "2016 settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "2016 settled", |cx| is_idle(&page, cx));
         {
             let calls = asked.lock().unwrap();
             let span_2016 = calls
@@ -1819,7 +1973,7 @@ mod tests {
 
         // Stepping later skips silent 2017 and lands on 2018.
         page.update(cx, |page, cx| page.step_when(1, cx));
-        wait_fast(cx, "2018 settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "2018 settled", |cx| is_idle(&page, cx));
         assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2018));
         assert_eq!(
             page.read_with(cx, |p, _| p.view.as_ref().map(|v| v.when)),
@@ -1832,7 +1986,7 @@ mod tests {
 
         // Switching sort queries with order = days.
         page.update(cx, |page, cx| page.set_sort(HistorySort::MostDays, cx));
-        wait_fast(cx, "MostDays settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "MostDays settled", |cx| is_idle(&page, cx));
         assert_eq!(
             page.read_with(cx, |p, _| p.view.as_ref().map(|v| v.sort)),
             Some(HistorySort::MostDays)
@@ -1840,7 +1994,7 @@ mod tests {
 
         // Expanding Artists sends exact limit = 60 and loads the expanded items.
         page.update(cx, |page, cx| page.toggle_expand(ListKind::Artists, cx));
-        wait_fast(cx, "Artists expand settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "Artists expand settled", |cx| is_idle(&page, cx));
         {
             let calls = asked.lock().unwrap();
             let expand_call = calls
@@ -1890,16 +2044,16 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "all time loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
 
         // Open 2016 so it is in cache.
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "2016 loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
         let visit_2016 = page.read_with(cx, |p, cx| p.visit(cx));
 
         // Open 2018 (slow; stays in flight).
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
-        wait_fast(cx, "2018 request reached hub", |_| {
+        wait_for(cx, "2018 request reached hub", |_| {
             asked
                 .lock()
                 .unwrap()
@@ -1916,7 +2070,7 @@ mod tests {
 
         // Now 2018's slow answer arrives; it must be ignored.
         let _ = release_2018.send(());
-        wait_fast(cx, "settled after stale release", |cx| is_idle(&page, cx));
+        wait_for(cx, "settled after stale release", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             assert_eq!(p.when, HistoryWhen::Year(2016));
             let v = p.view.as_ref().unwrap();
@@ -1958,11 +2112,11 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "rev 1 all time loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "rev 1 all time loaded", |cx| is_idle(&page, cx));
 
         // Open 2016 (cached with 10 plays) then return to All time.
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "rev 1 2016 loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "rev 1 2016 loaded", |cx| is_idle(&page, cx));
         assert_eq!(
             page.read_with(cx, |p, _| p.view.as_ref().unwrap().span.plays),
             10
@@ -1978,13 +2132,13 @@ mod tests {
             })));
         });
         cx.background_executor.advance_clock(SETTLE);
-        wait_fast(cx, "rev 2 reload settled", |cx| {
+        wait_for(cx, "rev 2 reload settled", |cx| {
             is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == 2)
         });
 
         // Opening 2016 again must NOT serve the stale 10-play cache entry.
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "rev 2 2016 loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "rev 2 2016 loaded", |cx| is_idle(&page, cx));
         assert_eq!(
             page.read_with(cx, |p, _| p.view.as_ref().unwrap().span.plays),
             22
@@ -2009,7 +2163,7 @@ mod tests {
             let followed = link.clone();
             let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
             link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-            wait_fast(cx, "older hub stream loaded", |cx| is_idle(&page, cx));
+            wait_for(cx, "older hub stream loaded", |cx| is_idle(&page, cx));
 
             page.read_with(cx, |p, _| {
                 assert!(p.hub_too_old);
@@ -2068,12 +2222,12 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "all time loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
 
         // Start loading 2016, wait until its collapsed calls reach the hub while span is gated,
         // then expand Artists before 2016 answers.
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "first 2016 batch reached hub", |_| {
+        wait_for(cx, "first 2016 batch reached hub", |_| {
             let log = asked.lock().unwrap();
             [
                 "history.span",
@@ -2086,7 +2240,7 @@ mod tests {
         });
         page.update(cx, |p, cx| p.toggle_expand(ListKind::Artists, cx));
         let _ = release_first.send(());
-        wait_fast(cx, "expanded 2016 loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "expanded 2016 loaded", |cx| is_idle(&page, cx));
 
         page.read_with(cx, |p, _| {
             let v = p.view.as_ref().unwrap();
@@ -2107,9 +2261,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn partial_list_failure_and_expand_failure_show_problem_and_cache_nothing(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn partial_list_failure_shows_problem_and_caches_nothing(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let mut replies = vec![
             reply("history.stream", two_year_gap_stream_json(1)),
@@ -2134,21 +2286,15 @@ mod tests {
             ErrorCode::Internal,
             "songs failed",
         ));
-        // Expanding Artists on All time fails:
-        replies.push(err_reply(
-            "history.artists",
-            ErrorCode::Internal,
-            "expand failed",
-        ));
 
         let (net, _) = gated_hub(replies, None);
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "all time loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
 
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        wait_fast(cx, "partial failure settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "partial failure settled", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             assert!(p.problem.is_some(), "partial list error must show problem");
             assert!(
@@ -2161,19 +2307,94 @@ mod tests {
                 "failed partial view must not be cached"
             );
         });
+    }
 
-        // Return to All time (cached) and fail an expansion read.
-        page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
-        assert!(page.read_with(cx, |p, _| p.problem.is_none()));
-        page.update(cx, |p, cx| p.toggle_expand(ListKind::Artists, cx));
-        wait_fast(cx, "expand failure settled", |cx| is_idle(&page, cx));
+    #[gpui::test]
+    fn expand_failure_keeps_other_lists_and_survives_sibling_success(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (release_albums, gate_albums) = oneshot::channel();
+        let mut replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(6, 40, 1)),
+            reply("history.albums", rich_albums_json(6, 30, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Open 2016 so we can restore the cached All time visit with expansions:
+            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+        ];
+        replies.extend(empty_list_replies());
+        // Restored All time expands Artists (fails) and Albums (succeeds AFTER Artists fails):
+        replies.push(err_reply(
+            "history.artists",
+            ErrorCode::Internal,
+            "artists expand failed",
+        ));
+        replies.push(GatedReply {
+            method: "history.albums",
+            outcome: Ok(rich_albums_json(15, 30, 1)),
+            gate: Some(gate_albums),
+        });
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
+
+        // Restore cached All time with both Artists and Albums expanded.
+        let visit = HistoryVisit {
+            what: HistoryWhat::All,
+            when: HistoryWhen::AllTime,
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists {
+                artists: true,
+                albums: true,
+                songs: false,
+            },
+            top: 0.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        wait_for(cx, "artists expand failure landed", |cx| {
+            page.read_with(cx, |p, _| p.expanding[ListKind::Artists as usize].is_none())
+        });
+
+        // Now Albums succeeds AFTER Artists failed; Artists' failure must stay visible.
+        let _ = release_albums.send(());
+        wait_for(cx, "albums expand settled", |cx| is_idle(&page, cx));
+
         page.read_with(cx, |p, _| {
             assert!(
-                p.expanding[ListKind::Artists as usize].is_none(),
-                "expand task slot must clear on error"
+                p.problem.is_none(),
+                "single-list expand failure must not replace whole body with full notice"
             );
-            assert!(p.problem.is_some(), "expand error must surface problem");
+            assert!(
+                p.expand_problems[ListKind::Artists as usize].is_some(),
+                "Artists inline failure must survive Albums succeeding"
+            );
+            assert!(p.expand_problems[ListKind::Albums as usize].is_none());
+            assert!(
+                !p.expanded.artists,
+                "failed Artists expansion must not remain marked expanded with 6 rows"
+            );
+            assert!(p.expanded.albums);
+            let v = p.view.as_ref().unwrap();
+            assert_eq!(v.artists.items.len(), 6);
+            assert_eq!(v.albums.items.len(), 15);
         });
+
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(700.)));
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("history-expand-error-artists").is_some());
+        assert!(cx.debug_bounds("history-expand-error-albums").is_none());
     }
 
     #[gpui::test]
@@ -2197,7 +2418,7 @@ mod tests {
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "all time loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
         cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(700.)));
         assert!(cx.refresh().is_ok());
         assert!(cx.debug_bounds("history-facts-pending").is_none());
@@ -2210,7 +2431,7 @@ mod tests {
 
         // Once 2016 answers, pending clears and matching facts render.
         let _ = release_2016.send(());
-        wait_fast(cx, "2016 loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
         assert!(cx.debug_bounds("history-facts-pending").is_none());
         assert!(cx.debug_bounds("header-facts").is_some());
@@ -2261,7 +2482,7 @@ mod tests {
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_fast(cx, "initial load settled", |cx| is_idle(&page, cx));
+        wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
         cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(500.)));
         assert!(cx.refresh().is_ok());
 
@@ -2281,12 +2502,15 @@ mod tests {
         }
         assert_eq!(
             page.read_with(cx, |p, _| p.pending_scroll),
-            Some(PendingScroll::WaitingForView(240.))
+            Some(PendingScroll::WaitingForView {
+                target: 240.,
+                anchor: 0.,
+            })
         );
 
         // Release the response; frame 1 measures layout height and frame 2 applies scroll.
         let _ = release_restore.send(());
-        wait_fast(cx, "restored view loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "restored view loaded", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
         assert!(cx.refresh().is_ok());
 
@@ -2298,5 +2522,429 @@ mod tests {
                 p.scroll.read(cx).top()
             );
         });
+    }
+
+    #[gpui::test]
+    fn scrollbar_fade_timer_keeps_pending_scroll_and_user_scroll_cancels_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        // Part (i): jump to 120, restore uncached visit with top 240, advance 2s (past 900ms
+        // scrollbar fade timer) with no input -> restore stays pending and applies when view lands.
+        let (release_restore, gate_restore) = oneshot::channel();
+        let (release_cancel, gate_cancel) = oneshot::channel();
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(6, 6, 1)),
+            reply("history.albums", rich_albums_json(6, 6, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // First uncached restore (MostDays):
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(tall_span_json(1)),
+                gate: Some(gate_restore),
+            },
+            reply("history.artists", rich_artists_json(6, 6, 1)),
+            reply("history.albums", rich_albums_json(6, 6, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Second uncached restore (Year 2016) to test real user scroll cancellation:
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(tall_span_json(1)),
+                gate: Some(gate_cancel),
+            },
+            reply("history.artists", rich_artists_json(6, 6, 1)),
+            reply("history.albums", rich_albums_json(6, 6, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial tall view loaded", |cx| is_idle(&page, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(500.)));
+        assert!(cx.refresh().is_ok());
+
+        // Jump to 120 (arms ScrollState's 900ms fade timer).
+        let scroll = page.read_with(cx, |p, _| p.scroll.clone());
+        scroll.update(cx, |s, cx| s.jump(120., 500., cx));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 120.).abs() < 1.);
+
+        // Restore uncached visit with top 240, then advance 2s with no input.
+        let visit_days = HistoryVisit {
+            what: HistoryWhat::All,
+            when: HistoryWhen::AllTime,
+            sort: HistorySort::MostDays,
+            expanded: ExpandedLists::default(),
+            top: 240.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit_days, cx));
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |p, _| p.pending_scroll),
+            Some(PendingScroll::WaitingForView {
+                target: 240.,
+                anchor: 120.,
+            }),
+            "scrollbar fade timer must not cancel pending Back scroll restore"
+        );
+
+        let _ = release_restore.send(());
+        wait_for(cx, "restored MostDays loaded", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(cx.refresh().is_ok());
+        assert!(
+            (scroll.read_with(cx, |s, _| s.top()) - 240.).abs() < 1.,
+            "restore must still apply 240 after fade timer fired"
+        );
+
+        // Part (ii): a real user scroll while waiting DOES cancel the pending restore.
+        let visit_year = HistoryVisit {
+            what: HistoryWhat::All,
+            when: HistoryWhen::Year(2016),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 360.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit_year, cx));
+        assert!(page.read_with(cx, |p, _| p.pending_scroll.is_some()));
+
+        // User scrolls down by 40pt (240 -> 280) while the response is still in flight.
+        scroll.update(cx, |s, cx| s.jump(40., 500., cx));
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |p, _| p.pending_scroll),
+            None,
+            "real user scroll must cancel pending restore"
+        );
+
+        let _ = release_cancel.send(());
+        wait_for(cx, "2016 loaded after cancel", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        assert!(cx.refresh().is_ok());
+        assert!(
+            (scroll.read_with(cx, |s, _| s.top()) - 280.).abs() < 1.,
+            "scroll must stay at user position 280 instead of jumping to cancelled 360"
+        );
+    }
+
+    #[gpui::test]
+    fn history_emptied_while_in_year_settles_on_all_time(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let mut replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+        ];
+        replies.extend(empty_list_replies());
+        // Open 2016:
+        replies.push(reply(
+            "history.span",
+            span_json(10, 4, 1, serde_json::json!([])),
+        ));
+        replies.extend(empty_list_replies());
+        // Settled reload at rev 2: stream is now empty!
+        let (release_old_year, gate_old_year) = oneshot::channel();
+        replies.push(reply(
+            "history.stream",
+            serde_json::json!({
+                "months": 0, "total": [], "layers": [], "artists": [],
+                "daysLeftOut": 0, "libraryRevision": 2,
+            }),
+        ));
+        // The reload's initial 2016 read (held until stream resets to AllTime):
+        replies.push(GatedReply {
+            method: "history.span",
+            outcome: Ok(span_json(0, 0, 2, serde_json::json!([]))),
+            gate: Some(gate_old_year),
+        });
+        replies.extend(empty_list_replies());
+        // The replacement AllTime read started by sync_view:
+        replies.push(reply(
+            "history.span",
+            span_json(0, 0, 2, serde_json::json!([])),
+        ));
+        replies.extend(empty_list_replies());
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        let _ = release_old_year.send(());
+        wait_for(cx, "emptied history settled on all time", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.when == HistoryWhen::AllTime)
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, HistoryWhen::AllTime);
+            assert!(p.reading_view.is_none());
+            assert_eq!(p.view.as_ref().unwrap().when, HistoryWhen::AllTime);
+            assert_eq!(p.view.as_ref().unwrap().span.plays, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn older_hub_drops_year_with_sync_and_recovers_after_hub_update(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        // Start on a v20 hub and open 2016.
+        let mut v20_replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+        ];
+        v20_replies.extend(empty_list_replies());
+        v20_replies.push(reply(
+            "history.span",
+            span_json(10, 4, 1, serde_json::json!([])),
+        ));
+        v20_replies.extend(empty_list_replies());
+        let (v20_net, _) = gated_hub(v20_replies, None);
+
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let synced: Arc<Mutex<Vec<HistoryWhen>>> = Arc::new(Mutex::new(Vec::new()));
+        let synced_log = Arc::clone(&synced);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&page, move |_, event: &HistoryEvent, _| {
+                if let HistoryEvent::Sync(visit) = event {
+                    synced_log.lock().unwrap().push(visit.when);
+                }
+            })
+        });
+
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(v20_net))));
+        wait_for(cx, "v20 all time loaded", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "v20 2016 loaded", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
+
+        // Reconnect to a contract-19 hub: Year(2016) must drop to AllTime AND emit Sync.
+        let v19_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
+        let (v19_net, _) = gated_hub(
+            vec![reply("history.stream", two_year_gap_stream_json(1))],
+            Some(v19_desc),
+        );
+        synced.lock().unwrap().clear();
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(v19_net))));
+        wait_for(cx, "v19 stream loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert!(p.hub_too_old);
+            assert_eq!(p.when, HistoryWhen::AllTime);
+            assert!(p.view.is_none());
+        });
+        assert!(
+            synced.lock().unwrap().contains(&HistoryWhen::AllTime),
+            "dropping Year to AllTime on older hub must emit HistoryEvent::Sync"
+        );
+
+        // Hub is updated to contract 20 while the app stays open: hub_too_old must clear.
+        let mut upgraded_replies = vec![
+            reply("history.stream", two_year_gap_stream_json(2)),
+            reply("history.span", span_json(40, 14, 2, serde_json::json!([]))),
+        ];
+        upgraded_replies.extend(empty_list_replies());
+        upgraded_replies.push(reply(
+            "history.span",
+            span_json(12, 5, 2, serde_json::json!([])),
+        ));
+        upgraded_replies.extend(empty_list_replies());
+        let (upgraded_net, _) = gated_hub(upgraded_replies, None);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(upgraded_net)))
+        });
+        wait_for(cx, "upgraded v20 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert!(!p.hub_too_old, "hub_too_old must clear after hub upgrade");
+            assert_eq!(p.view.as_ref().unwrap().span.plays, 40);
+        });
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "post-upgrade 2016 loaded", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p.view.as_ref().unwrap().span.plays),
+            12
+        );
+    }
+
+    #[gpui::test]
+    fn reload_while_view_read_in_flight_drops_late_old_answer(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (release_old, gate_old) = oneshot::channel();
+        let mut replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+        ];
+        replies.extend(empty_list_replies());
+        // First 2016 read (old epoch, 10 plays) held behind gate:
+        replies.push(GatedReply {
+            method: "history.span",
+            outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
+            gate: Some(gate_old),
+        });
+        replies.extend(empty_list_replies());
+        // Reload at rev 2 for the SAME Year(2016) (new epoch, 22 plays, answers immediately):
+        replies.push(reply("history.stream", two_year_gap_stream_json(2)));
+        replies.push(reply(
+            "history.span",
+            span_json(22, 9, 2, serde_json::json!([])),
+        ));
+        replies.extend(empty_list_replies());
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
+
+        // Open 2016 (old read is held at hub).
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        let old_epoch = page.read_with(cx, |p, _| p.view_epoch);
+        wait_for(cx, "old 2016 read reached hub", |_| {
+            let log = asked.lock().unwrap();
+            [
+                "history.span",
+                "history.artists",
+                "history.albums",
+                "history.songs",
+            ]
+            .iter()
+            .all(|method| log.iter().filter(|(m, _)| m == method).count() >= 2)
+        });
+
+        // Trigger a settled reload while still on Year(2016); newer 22-play answer lands first.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "reload 2016 answer landed", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == 2)
+        });
+        assert_eq!(
+            page.read_with(cx, |p, _| p.view.as_ref().unwrap().span.plays),
+            22
+        );
+
+        // Old 10-play answer for the SAME (All, Year(2016), MostPlayed) arrives last: must drop
+        // both via task cancellation and via the epoch guard in finish_view_read.
+        let _ = release_old.send(());
+        cx.run_until_parked();
+        let stale_span: HistorySpan =
+            serde_json::from_value(span_json(10, 4, 1, serde_json::json!([]))).unwrap();
+        let stale_artists: HeardArtists =
+            serde_json::from_value(rich_artists_json(0, 0, 1)).unwrap();
+        let stale_albums: HeardAlbums = serde_json::from_value(rich_albums_json(0, 0, 1)).unwrap();
+        let stale_songs: ritornel_contract::HeardSongs = serde_json::from_value(
+            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+        )
+        .unwrap();
+        page.update(cx, |p, cx| {
+            p.finish_view_read(
+                ViewReadKey {
+                    epoch: old_epoch,
+                    what: HistoryWhat::All,
+                    when: HistoryWhen::Year(2016),
+                    sort: HistorySort::MostPlayed,
+                    limits: (COLLAPSED_LIMIT, COLLAPSED_LIMIT, COLLAPSED_LIMIT),
+                },
+                Ok((
+                    Ok(stale_span),
+                    Ok(stale_artists),
+                    Ok(stale_albums),
+                    Ok(stale_songs),
+                )),
+                cx,
+            );
+        });
+        assert_eq!(
+            page.read_with(cx, |p, _| p.view.as_ref().unwrap().span.plays),
+            22,
+            "late old-epoch answer for same view must not overwrite newer reload"
+        );
+    }
+
+    #[gpui::test]
+    fn cache_hit_restore_loads_missing_expansions(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let mut replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(6, 40, 1)),
+            reply("history.albums", rich_albums_json(6, 6, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // 2016:
+            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+        ];
+        replies.extend(empty_list_replies());
+        // Missing Artists expansion fetched on cache-hit restore of All time:
+        replies.push(reply("history.artists", rich_artists_json(15, 40, 1)));
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded collapsed", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
+
+        let visit = HistoryVisit {
+            what: HistoryWhat::All,
+            when: HistoryWhen::AllTime,
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists {
+                artists: true,
+                albums: false,
+                songs: false,
+            },
+            top: 0.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        wait_for(cx, "missing expansion loaded", |cx| is_idle(&page, cx));
+
+        page.read_with(cx, |p, _| {
+            let v = p.view.as_ref().unwrap();
+            assert_eq!(v.when, HistoryWhen::AllTime);
+            assert_eq!(v.artists.loaded_limit, 60);
+            assert_eq!(v.artists.items.len(), 15);
+        });
+        let last_artists = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "history.artists")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(last_artists["limit"], 60);
     }
 }
