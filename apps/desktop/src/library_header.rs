@@ -111,8 +111,11 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Renders a header with no Library menus (used by History).
-    pub(crate) fn render_plain(self, rail: f32, top: f32) -> AnyElement {
+    /// Renders a header with no menus (used by History).
+    pub(crate) fn render_plain(mut self, rail: f32, top: f32) -> AnyElement {
+        self.enabled = false;
+        self.order = None;
+        self.filter = None;
         self.render(rail, top, |menu, label| menu.button(label, None))
     }
 

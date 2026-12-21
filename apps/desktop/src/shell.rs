@@ -157,6 +157,7 @@ struct SavedNavigation {
     pages: History<Page>,
     library: Rc<Visit>,
     collections: std::collections::HashMap<WallKind, Rc<Visit>>,
+    history_visit: HistoryVisit,
 }
 
 /// App-lifetime holder for the main window's navigation state (current page,
@@ -402,6 +403,8 @@ pub(crate) struct Shell {
     /// Last explicit Library choice, independent of links and history traversal.
     library: Rc<Visit>,
     collections: std::collections::HashMap<WallKind, Rc<Visit>>,
+    /// Last History visit left on the History tab, restored when returning from another tab.
+    history_visit: HistoryVisit,
     _choice: Subscription,
     _song: Subscription,
     _history: Subscription,
@@ -627,7 +630,8 @@ impl Shell {
         // Restore parked navigation state from a previously closed main window
         // in this app run, rebinding page event subscriptions and focus handles.
         let mut tints = Vec::new();
-        let (pages, library, collections) = match nav.update(cx, |nav, _| nav.take()) {
+        let (pages, library, collections, history_visit) = match nav.update(cx, |nav, _| nav.take())
+        {
             Some(mut saved) => {
                 let fallback = saved.library.clone();
                 saved.pages.prune(
@@ -667,7 +671,12 @@ impl Shell {
                         .unwrap_or(now);
                     tints.push(Tint { key, image, since });
                 }
-                (saved.pages, saved.library, saved.collections)
+                (
+                    saved.pages,
+                    saved.library,
+                    saved.collections,
+                    saved.history_visit,
+                )
             }
             None => {
                 let library = wall.update(cx, |wall, _| wall.visit());
@@ -675,7 +684,7 @@ impl Shell {
                     visit: library.clone(),
                     detour: false,
                 });
-                (pages, library, Default::default())
+                (pages, library, Default::default(), HistoryVisit::default())
             }
         };
         // The menus' items open pages through the shell.
@@ -700,6 +709,7 @@ impl Shell {
             pages,
             library,
             collections,
+            history_visit,
             _choice: choice,
             _song: song,
             _history: from_history,
@@ -1183,6 +1193,7 @@ impl Shell {
             }
             Page::History(visit) => {
                 *visit = self.history.read(cx).visit(cx);
+                self.history_visit = visit.clone();
             }
             _ => {}
         }
@@ -1204,11 +1215,13 @@ impl Shell {
         let pages = std::mem::replace(&mut self.pages, History::new(Page::NotBuilt(Tab::Today)));
         let library = self.library.clone();
         let collections = std::mem::take(&mut self.collections);
+        let history_visit = self.history_visit.clone();
         self.nav.update(cx, |nav, _| {
             nav.park(SavedNavigation {
                 pages,
                 library,
                 collections,
+                history_visit,
             });
         });
     }
@@ -1225,6 +1238,7 @@ impl Shell {
         self.ebbing = None;
         self.left_devices = None;
         self.collections.clear();
+        self.history_visit = HistoryVisit::default();
         let holds = self.link.read(cx).net().is_some_and(|net| net.holds);
         let library = self.wall.update(cx, |wall, cx| {
             if holds {
@@ -1274,12 +1288,13 @@ impl Shell {
         cx.notify();
     }
 
-    fn restore_wall(&self, cx: &mut Context<Self>) {
+    fn restore_wall(&mut self, cx: &mut Context<Self>) {
         match self.pages.current() {
             Page::Library { visit, .. } => {
                 self.wall.update(cx, |wall, cx| wall.restore(visit, cx));
             }
             Page::History(visit) => {
+                self.history_visit = visit.clone();
                 self.history
                     .update(cx, |history, cx| history.restore(visit, cx));
             }
@@ -1299,6 +1314,7 @@ impl Shell {
                 if let Page::History(visit) = self.pages.current_mut() {
                     *visit = updated.clone();
                 }
+                self.history_visit = updated.clone();
                 cx.notify();
             }
             HistoryEvent::Visit { next, prev } => {
@@ -1308,6 +1324,7 @@ impl Shell {
                     }
                     *visit = prev.clone();
                 }
+                self.history_visit = next.clone();
                 self.finish_carry(cx);
                 let left = self.shown();
                 self.pages.go(Page::History(next.clone()));
@@ -1323,27 +1340,27 @@ impl Shell {
         }
     }
 
-    fn is_on_tab(&self, tab: Tab) -> bool {
+    fn is_on_tab(&self, tab: Tab, cx: &gpui::App) -> bool {
         match (tab, self.pages.current()) {
             (Tab::Library, Page::Library { detour: false, .. })
-            | (
-                Tab::History,
-                Page::History(HistoryVisit {
-                    what: HistoryWhat::All,
-                    when: HistoryWhen::AllTime,
-                    ..
-                }),
-            )
             | (Tab::Devices, Page::Devices(_)) => true,
+            (Tab::History, Page::History(_)) => {
+                let live = self.history.read(cx).visit(cx);
+                live.what == HistoryWhat::All
+                    && live.when == HistoryWhen::AllTime
+                    && live.top <= 0.5
+                    && live.expanded == crate::history::ExpandedLists::default()
+            }
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         }
     }
 
-    /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing,
-    /// except History inside a year view returns to all time.
+    /// Goes to a tab, as clicking it does. Returning to History restores the
+    /// last History visit; clicking History again while already on History
+    /// returns to All time at the top as a normal Back-able navigation.
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        if self.is_on_tab(tab) {
+        if self.is_on_tab(tab, cx) {
             return;
         }
         let page = match tab {
@@ -1351,10 +1368,17 @@ impl Shell {
                 visit: self.library.clone(),
                 detour: false,
             },
-            Tab::History => Page::History(HistoryVisit {
-                sort: self.history.read(cx).sort,
-                ..HistoryVisit::default()
-            }),
+            Tab::History => {
+                let visit = if matches!(self.pages.current(), Page::History(_)) {
+                    HistoryVisit {
+                        sort: self.history.read(cx).sort,
+                        ..HistoryVisit::default()
+                    }
+                } else {
+                    self.history_visit.clone()
+                };
+                Page::History(visit)
+            }
             Tab::Devices => {
                 let devices = self.devices.clone();
                 let home = self.focus.clone();
@@ -2726,7 +2750,7 @@ impl Render for Shell {
         let shell = cx.entity().downgrade();
         let on_tab: frame::OnTab = std::rc::Rc::new(move |tab, window, cx| {
             let _ = shell.update(cx, |shell, cx| {
-                if !shell.is_on_tab(tab) {
+                if !shell.is_on_tab(tab, cx) {
                     shell
                         .wall
                         .update(cx, |wall, cx| wall.close_filter_search(window, cx));
@@ -5083,6 +5107,59 @@ mod scrub_isolation_tests {
         // Forward moves back into 2013.
         shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
+    }
+
+    #[gpui::test]
+    fn returning_to_history_preserves_visit_and_repeat_click_resets_without_duplicating(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::history::HistorySort;
+
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        let history = shell.read_with(cx, |s, _| s.history.clone());
+        let visit = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| match s.pages.current() {
+                Page::History(v) => Some(v.clone()),
+                _ => None,
+            })
+        };
+
+        // Open History, pick a year, change sort, expand Albums, and scroll to 180.
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        history.update(cx, |h, cx| {
+            h.choose_when(HistoryWhen::Year(2016), cx);
+            h.set_sort(HistorySort::MostDays, cx);
+            h.toggle_expand(crate::history::ListKind::Albums, cx);
+            h.set_pending_top(180.);
+        });
+
+        // Switch to Library, then return to History: must restore 2016 with sort/expansion/scroll.
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        assert!(shell.read_with(cx, |s, _| matches!(s.pages.current(), Page::Library { .. })));
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.albums, v.top)),
+            Some((HistoryWhen::Year(2016), HistorySort::MostDays, true, 180.))
+        );
+
+        // Click History again while already on History: resets to All time at top, keeping sort.
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.albums, v.top)),
+            Some((HistoryWhen::AllTime, HistorySort::MostDays, false, 0.))
+        );
+
+        // Clicking History a second time at All time top 0 must be a no-op (no duplicate entry).
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.sort, v.expanded.albums, v.top)),
+            Some((HistoryWhen::Year(2016), HistorySort::MostDays, true, 180.))
+        );
+
+        // Forward returns to the All time reset.
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
     }
 }
 

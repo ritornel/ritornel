@@ -20,7 +20,7 @@ use super::flow::{
 };
 use super::{
     COLLAPSED_LIMIT, EXPANDED_LIMIT, HistoryEvent, HistoryPage, HistorySort, HistoryWhen, ListKind,
-    THUMB_PX, ViewSnapshot,
+    Slot, THUMB_PX, ViewSnapshot,
 };
 use crate::covers::ImageCache;
 use crate::icons::icon;
@@ -267,7 +267,9 @@ pub(super) fn render_body(
     gutter: f32,
     cx: &mut Context<HistoryPage>,
 ) -> Div {
-    if view.span.plays == 0 {
+    if let Slot::Ready(span) = &view.span
+        && span.plays == 0
+    {
         let message = match view.when {
             HistoryWhen::AllTime => "Nothing was played.".to_owned(),
             HistoryWhen::Year(year) => format!("Nothing was played in {year}."),
@@ -289,33 +291,45 @@ pub(super) fn render_body(
     let sort_bar = render_sort_bar(sort, cx);
     let (artists_el, albums_el, songs_el, songs_two_col) = {
         let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
-        let artists = render_artists_list(
-            &view.artists.items,
-            view.artists.total,
-            sort,
-            expanded.artists,
-            artists_failed,
-            &mut page.thumbs,
-            cx,
-        );
-        let albums = render_albums_list(
-            &view.albums.items,
-            view.albums.total,
-            sort,
-            expanded.albums,
-            albums_failed,
-            &mut page.thumbs,
-            cx,
-        );
-        let songs = render_songs_list(
-            &view.songs,
-            sort,
-            expanded.songs,
-            songs_failed,
-            two_row_songs,
-            &mut page.thumbs,
-            cx,
-        );
+        let artists = match &view.artists {
+            Slot::Loading => render_music_placeholders("Artists", ListKind::Artists, false),
+            Slot::Failed => render_list_failed("Artists", ListKind::Artists, cx),
+            Slot::Ready(slice) => render_artists_list(
+                &slice.items,
+                slice.total,
+                sort,
+                expanded.artists,
+                artists_failed,
+                &mut page.thumbs,
+                cx,
+            ),
+        };
+        let albums = match &view.albums {
+            Slot::Loading => render_music_placeholders("Albums", ListKind::Albums, false),
+            Slot::Failed => render_list_failed("Albums", ListKind::Albums, cx),
+            Slot::Ready(slice) => render_albums_list(
+                &slice.items,
+                slice.total,
+                sort,
+                expanded.albums,
+                albums_failed,
+                &mut page.thumbs,
+                cx,
+            ),
+        };
+        let songs = match &view.songs {
+            Slot::Loading => render_music_placeholders("Songs", ListKind::Songs, two_row_songs),
+            Slot::Failed => render_list_failed("Songs", ListKind::Songs, cx),
+            Slot::Ready(slice) => render_songs_list(
+                slice,
+                sort,
+                expanded.songs,
+                songs_failed,
+                two_row_songs,
+                &mut page.thumbs,
+                cx,
+            ),
+        };
         (artists, albums, songs, two_row_songs)
     };
 
@@ -351,9 +365,13 @@ pub(super) fn render_body(
             .child(songs_el)
     };
 
-    let time_section = match view.when {
-        HistoryWhen::AllTime => render_years_section(&view.span, calendar, palette, content, cx),
-        HistoryWhen::Year(year) => render_months_section(year, &view.span, palette, content),
+    let time_section = match &view.span {
+        Slot::Ready(span) => match view.when {
+            HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
+            HistoryWhen::Year(year) => render_months_section(year, span, palette, content),
+        },
+        Slot::Loading => Some(render_time_placeholders(view.when, content)),
+        Slot::Failed => None,
     };
 
     div()
@@ -481,17 +499,162 @@ fn list_heading(
         .child(right)
 }
 
-fn expand_error_row(kind: ListKind, cx: &Context<HistoryPage>) -> Div {
-    let (id, noun) = match kind {
-        ListKind::Artists => ("history-expand-error-artists", "artists"),
-        ListKind::Albums => ("history-expand-error-albums", "albums"),
-        ListKind::Songs => ("history-expand-error-songs", "songs"),
+fn list_heading_plain(title: &'static str) -> Div {
+    div()
+        .flex()
+        .items_baseline()
+        .justify_between()
+        .gap(px(8.))
+        .pb(px(8.))
+        .border_b_1()
+        .border_color(theme::line())
+        .child(
+            div()
+                .font_family(DISPLAY_FONT)
+                .child(theme::text::PANEL_TITLE.tracked(title, theme::ink())),
+        )
+}
+
+fn render_music_placeholders(title: &'static str, kind: ListKind, two_columns: bool) -> Div {
+    let (selector, round) = match kind {
+        ListKind::Artists => ("history-placeholder-artists", true),
+        ListKind::Albums => ("history-placeholder-albums", false),
+        ListKind::Songs => ("history-placeholder-songs", false),
     };
-    let retry_id = match kind {
-        ListKind::Artists => "history-expand-retry-artists",
-        ListKind::Albums => "history-expand-retry-albums",
-        ListKind::Songs => "history-expand-retry-songs",
+    let row_h = WallStyle::List.row_height();
+    let shade = theme::fill();
+    let rows: Vec<Div> = (0..COLLAPSED_LIMIT as usize)
+        .map(|idx| {
+            let title_w = match idx % 3 {
+                0 => 136.,
+                1 => 112.,
+                _ => 156.,
+            };
+            let sub_w = if idx % 2 == 0 { 88. } else { 72. };
+            let thumb = div()
+                .size(px(48.))
+                .flex_none()
+                .rounded(px(if round { 24. } else { 6. }))
+                .bg(shade);
+            let row = div()
+                .h(px(row_h))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(thumb)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().w(px(title_w)).h(px(12.)).rounded(px(4.)).bg(shade))
+                        .child(div().w(px(sub_w)).h(px(10.)).rounded(px(4.)).bg(shade)),
+                )
+                .child(div().w(px(36.)).h(px(12.)).rounded(px(4.)).bg(shade));
+            lined_row(row)
+        })
+        .collect();
+
+    let body = if two_columns {
+        two_column_flow(rows)
+    } else {
+        div().flex().flex_col().children(rows)
     };
+
+    div()
+        .debug_selector(move || selector.to_owned())
+        .flex()
+        .flex_col()
+        .child(list_heading_plain(title))
+        .child(body)
+}
+
+fn render_time_placeholders(when: HistoryWhen, content: f32) -> Div {
+    let title = match when {
+        HistoryWhen::AllTime => "Years",
+        HistoryWhen::Year(_) => "Months",
+    };
+    let row_h = WallStyle::List.row_height();
+    let shade = theme::fill();
+    let rows: Vec<Div> = (0..4)
+        .map(|_| {
+            lined_row(
+                div()
+                    .h(px(row_h))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(div().w(px(54.)).h(px(12.)).rounded(px(4.)).bg(shade))
+                            .child(div().w(px(72.)).h(px(10.)).rounded(px(4.)).bg(shade)),
+                    )
+                    .child(div().flex_1().min_w_0())
+                    .child(div().w(px(42.)).h(px(12.)).rounded(px(4.)).bg(shade)),
+            )
+        })
+        .collect();
+    let body = if content >= TIME_TWO_COLS {
+        two_column_flow(rows)
+    } else {
+        div().flex().flex_col().children(rows)
+    };
+    div()
+        .debug_selector(|| "history-placeholder-times".into())
+        .flex()
+        .flex_col()
+        .child(list_heading_plain(title))
+        .child(body)
+}
+
+fn render_list_failed(title: &'static str, kind: ListKind, cx: &Context<HistoryPage>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(list_heading_plain(title))
+        .child(list_error_row(kind, false, cx))
+}
+
+fn list_error_row(kind: ListKind, more: bool, cx: &Context<HistoryPage>) -> Div {
+    let (id, retry_id, noun) = match (kind, more) {
+        (ListKind::Artists, true) => (
+            "history-expand-error-artists",
+            "history-expand-retry-artists",
+            "artists",
+        ),
+        (ListKind::Albums, true) => (
+            "history-expand-error-albums",
+            "history-expand-retry-albums",
+            "albums",
+        ),
+        (ListKind::Songs, true) => (
+            "history-expand-error-songs",
+            "history-expand-retry-songs",
+            "songs",
+        ),
+        (ListKind::Artists, false) => (
+            "history-list-error-artists",
+            "history-list-retry-artists",
+            "artists",
+        ),
+        (ListKind::Albums, false) => (
+            "history-list-error-albums",
+            "history-list-retry-albums",
+            "albums",
+        ),
+        (ListKind::Songs, false) => (
+            "history-list-error-songs",
+            "history-list-retry-songs",
+            "songs",
+        ),
+    };
+    let qualifier = if more { "more " } else { "" };
     div()
         .debug_selector(move || id.to_owned())
         .mt(px(8.))
@@ -508,13 +671,13 @@ fn expand_error_row(kind: ListKind, cx: &Context<HistoryPage>) -> Div {
         .child(
             div()
                 .text_color(theme::dim())
-                .child(format!("Could not load more {noun}.")),
+                .child(format!("Could not load {qualifier}{noun}.")),
         )
         .child(
             div()
                 .id(retry_id)
                 .keyboard_button(
-                    format!("Try loading more {noun} again"),
+                    format!("Try loading {qualifier}{noun} again"),
                     theme::focus_ring(),
                 )
                 .font_weight(FontWeight::MEDIUM)
@@ -522,7 +685,13 @@ fn expand_error_row(kind: ListKind, cx: &Context<HistoryPage>) -> Div {
                 .cursor_pointer()
                 .hover(theme::hovered_ink)
                 .active(theme::pressed)
-                .on_click(cx.listener(move |page, _, _, cx| page.toggle_expand(kind, cx)))
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    if more {
+                        page.toggle_expand(kind, cx);
+                    } else {
+                        page.retry_list(kind, cx);
+                    }
+                }))
                 .child("Try again"),
         )
 }
@@ -583,7 +752,7 @@ fn render_artists_list(
         ))
         .child(rows)
         .when(expand_failed, |col| {
-            col.child(expand_error_row(ListKind::Artists, cx))
+            col.child(list_error_row(ListKind::Artists, true, cx))
         })
 }
 
@@ -659,7 +828,7 @@ fn render_albums_list(
         ))
         .child(rows)
         .when(expand_failed, |col| {
-            col.child(expand_error_row(ListKind::Albums, cx))
+            col.child(list_error_row(ListKind::Albums, true, cx))
         })
 }
 
@@ -727,7 +896,7 @@ fn render_songs_list(
         ))
         .child(body)
         .when(expand_failed, |col| {
-            col.child(expand_error_row(ListKind::Songs, cx))
+            col.child(list_error_row(ListKind::Songs, true, cx))
         })
 }
 
