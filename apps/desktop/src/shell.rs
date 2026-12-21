@@ -6147,12 +6147,13 @@ pub(crate) mod reopen_tests {
                     window.draw(cx).clear(cx);
                 });
                 let body_h = wall.read_with(cx, |w, _| w.filter_panel_width());
+                let reduced = crate::platform::reduce_motion();
                 if mode == "closed" {
                     assert!(
                         body_h == 0.,
                         "@{scale}x: expected closed drawer, got {body_h}"
                     );
-                } else if mode == "filters-mid-slide" {
+                } else if mode == "filters-mid-slide" && !reduced {
                     assert!(
                         body_h > 0. && body_h < 204.,
                         "@{scale}x: expected mid-slide drawer height in (0, 204), got {body_h}"
@@ -6163,7 +6164,7 @@ pub(crate) mod reopen_tests {
                         "@{scale}x: expected settled open drawer height 204, got {body_h}"
                     );
                 }
-                let exact = mode != "filters-mid-slide";
+                let exact = mode != "filters-mid-slide" || reduced;
 
                 // Leaving Library (fading out to History).
                 shell.update(cx, |s, cx| {
