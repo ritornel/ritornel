@@ -3,11 +3,12 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-/// Unmet startup pause waiting for the renderer to enter `PLAYING` before retrying `Pause`.
+/// Unmet startup/post-seek pause waiting for `PLAYING` before retrying `Pause`.
 #[derive(Clone, Copy)]
 pub(super) struct PendingPause {
     pub(super) remaining: u8,
     pub(super) until: Instant,
+    pub(super) from_handoff: bool,
 }
 
 /// Follow-up SOAP action requested by [`State::observe`].
@@ -243,6 +244,9 @@ pub(super) struct LoadedSession {
     pub(super) transport: Setting<bool>,
     /// Bounded retry when `Pause` is refused/unanswered during startup or post-seek settle.
     pub(super) pause_retry: Option<PendingPause>,
+    /// True after a handoff `Pause` was withheld so `PLAYING` never emits `RemoteResumed`
+    /// before `Release` or `unload`.
+    pub(super) handoff_pause_withheld: bool,
     pub(super) last_rel: Option<u64>,
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
@@ -263,6 +267,7 @@ impl LoadedSession {
             },
             transport: Setting::default(),
             pause_retry: None,
+            handoff_pause_withheld: false,
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
@@ -306,7 +311,7 @@ impl LoadedSession {
         })
     }
 
-    fn confirmed_startup_takeover(&self, uris: &OurUris, info: &upnp::Info) -> bool {
+    fn foreign_startup_takeover(&self, uris: &OurUris, info: &upnp::Info) -> bool {
         if !matches!(info.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK") {
             return false;
         }
@@ -319,19 +324,22 @@ impl LoadedSession {
             || (uris.is_foreign(info) && !info.uri.is_empty() && !stale_own_uri)
     }
 
-    fn eof_end(&self, uris: &OurUris, info: &upnp::Info) -> Option<u64> {
+    fn eof_end(&self, uris: &OurUris, info: &upnp::Info, now: Instant) -> Option<u64> {
         if info.state != "STOPPED" || !self.stage.is_playing() || !uris.owned(info) {
             return None;
         }
-        let duration = info
+        let duration = self
+            .current
+            .meta
             .duration_ms
             .filter(|d| *d > 0)
-            .or(self.current.meta.duration_ms)?;
-        [info.position_ms, Some(self.current.position)]
-            .into_iter()
-            .flatten()
-            .any(|p| duration.abs_diff(p) <= EOF_MARGIN_MS)
-            .then_some(duration)
+            .or_else(|| info.duration_ms.filter(|d| *d > 0))?;
+        let reached = self
+            .current
+            .position
+            .saturating_add(self.current.elapsed_ms(now))
+            .saturating_add(EOF_MARGIN_MS);
+        (reached >= duration).then_some(duration)
     }
 
     pub(super) fn classify(
@@ -357,7 +365,7 @@ impl LoadedSession {
                 && info.external_source().is_none()
                 && uris.owned(info)
                 && (playing || (restart_at.is_none() && paused));
-            if !ready && !(deadline.is_none() && self.confirmed_startup_takeover(&uris, info)) {
+            if !ready && !(deadline.is_none() && self.foreign_startup_takeover(&uris, info)) {
                 return match self.startup_error(timing, now) {
                     Some(error) => SampleVerdict::StartupFailed(error),
                     None => SampleVerdict::Settling,
@@ -366,17 +374,15 @@ impl LoadedSession {
         }
 
         if let LoadedStage::Active { clock, .. } = self.stage {
-            let settling = matches!(clock, PlaybackClock::SeekPending { .. })
-                || matches!(clock, PlaybackClock::Settling { until, .. } if now < until)
+            let settling = matches!(clock, PlaybackClock::Settling { until, .. } if now < until)
                 || self.transport.settle_until(false).is_some_and(|u| now < u);
             if settling && info.external_source().is_none() {
-                let empty_uri = ALLOW_EMPTY_URI_DURING_SETTLE && info.uri.is_empty();
                 let transient_state = (uris.owned(info) || uris.joining(info))
                     && matches!(
                         info.state.as_str(),
                         "STOPPED" | "NO_MEDIA_PRESENT" | "TRANSITIONING"
                     );
-                if empty_uri || transient_state {
+                if info.uri.is_empty() || transient_state {
                     return SampleVerdict::Settling;
                 }
             }
@@ -392,7 +398,7 @@ impl LoadedSession {
         }
 
         if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
-            return match self.eof_end(&uris, info) {
+            return match self.eof_end(&uris, info, now) {
                 Some(end) => SampleVerdict::Drained(end),
                 None => SampleVerdict::TakenOver(RenderError::output(
                     OutputProblemReason::TakenOver,
@@ -646,6 +652,7 @@ impl State {
             confirmed: false,
         };
         s.pause_retry = None;
+        s.handoff_pause_withheld = false;
         s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
         if play {
@@ -656,7 +663,7 @@ impl State {
     pub(super) fn take_deferred_next(&mut self) -> Option<Action> {
         let next = self
             .loaded_mut()
-            .filter(|s| s.stage.is_playing())?
+            .filter(|s| s.stage.is_playing() && !s.handoff_pause_withheld)?
             .next
             .as_mut()
             .filter(|n| !n.advertised)?;
@@ -736,11 +743,22 @@ impl State {
             return None;
         };
         if playing && let Some(retry) = &mut s.pause_retry {
-            if retry.remaining > 0 {
+            if !uris.allows_guarded_send(info) {
+                let from_handoff = retry.from_handoff;
+                s.pause_retry = None;
+                if from_handoff {
+                    s.handoff_pause_withheld = true;
+                }
+            } else if retry.remaining > 0 {
                 retry.remaining -= 1;
                 return Some(ObserveAction::RetryPause);
+            } else {
+                s.pause_retry = None;
             }
-            s.pause_retry = None;
+        }
+        if playing && s.handoff_pause_withheld {
+            self.observe_volume(info, now);
+            return None;
         }
         let mut emit = |event: Event| {
             self.events.push(event);

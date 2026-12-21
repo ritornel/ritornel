@@ -349,12 +349,13 @@ impl Info {
             slave_list: take("SlaveList"),
         }
     }
-    /// Positive check for gating server-initiated `Stop`/`Pause`: only empty
-    /// (standard UPnP without `GetInfoEx`) or `THIRD-DLNA` (`Linkplay2020/wiim`,
-    /// `src/wiim/consts.py`). Unrecognised values fail closed for sending.
+    /// Positive check for gating server-initiated sends: only empty (standard
+    /// UPnP without `GetInfoEx`) or `THIRD-DLNA` (`Linkplay2020/wiim`,
+    /// `src/wiim/consts.py`), normalised like [`input_name`]. Unrecognised
+    /// values fail closed for sending.
     pub(crate) fn is_dlna_medium(&self) -> bool {
-        let medium = self.medium.trim();
-        medium.is_empty() || medium.eq_ignore_ascii_case("THIRD-DLNA")
+        let medium = normalised_tag(&self.medium);
+        medium.is_empty() || medium == "thirddlna"
     }
     pub(crate) fn external_source(&self) -> Option<String> {
         if let Some(name) = input_name(&self.medium).or_else(|| input_name(&self.track_source)) {
@@ -382,13 +383,14 @@ pub(super) fn source_label(value: &str) -> Option<&str> {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')))
     .then_some(value)
 }
-fn input_name(value: &str) -> Option<&'static str> {
-    match value
+fn normalised_tag(value: &str) -> String {
+    value
         .trim()
         .to_ascii_lowercase()
         .replace([' ', '_', '-'], "")
-        .as_str()
-    {
+}
+fn input_name(value: &str) -> Option<&'static str> {
+    match normalised_tag(value).as_str() {
         // Known inputs plus LinkPlay PlayMedium values attested in
         // Linkplay2020/wiim (`src/wiim/consts.py`).
         "airplay" | "airplay2" => Some("AirPlay"),
@@ -547,7 +549,7 @@ impl Upnp {
             .await
             .map(drop)
     }
-    async fn fetch_info(&self, with_volume: bool) -> Result<Info, Error> {
+    pub(crate) async fn info(&self) -> Result<Info, Error> {
         use std::sync::atomic::Ordering::Relaxed;
         // Zero is unprobed. Once GetInfoEx succeeds, a later fault can only
         // trigger a single standard poll, including when two requests overlap.
@@ -571,19 +573,9 @@ impl Upnp {
         if info.uri.is_empty() || info.uri == "NOT_IMPLEMENTED" {
             info.uri = self.media_uri().await?.unwrap_or_default();
         }
-        if with_volume {
-            info.volume = self.volume().await.ok();
-            info.muted = self.muted().await.ok();
-        }
+        info.volume = self.volume().await.ok();
+        info.muted = self.muted().await.ok();
         Ok(info)
-    }
-    pub(crate) async fn info(&self) -> Result<Info, Error> {
-        self.fetch_info(true).await
-    }
-    /// Lighter query for pre-command ownership checks: skips RenderingControl
-    /// volume and mute on standard AVTransport devices.
-    pub(crate) async fn transport_info(&self) -> Result<Info, Error> {
-        self.fetch_info(false).await
     }
     pub(crate) async fn media_uri(&self) -> Result<Option<String>, Error> {
         Ok(self

@@ -31,26 +31,28 @@ use state::{
     State, Track, TrackPhase,
 };
 
-// External-renderer timing and settle constants (conservative defaults; tunable
-// from real-speaker observation logs):
+// External-renderer timing and settle constants (inherited conservative defaults
+// unless noted):
 /// Active playback/startup/pending-pause poll cadence; drives remote event & EOF latency.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Scales `Timing::poll` while paused or idle (5 s default); bounds paused traffic & takeover lag.
 pub(super) const PAUSED_POLL_MULTIPLIER: u32 = 5;
-/// Startup wait before first audio fetch (HA / MA LinkPlay 5 s); triggers `Unreachable`.
+/// Inherited default startup wait before first audio fetch (`Unreachable`). Observed on a
+/// WiiM Pro Plus: loads show `STOPPED` (`RelTime == TrackDuration`) for 0.25-0.9 s first.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Startup wait after first fetch & pause-retry lifetime (Jellyfin 30 s); triggers `Lost`.
+/// Inherited default startup wait after first fetch (`Lost`) and `pause_retry` lifetime.
 const BUFFERING_TIMEOUT: Duration = Duration::from_secs(30);
-/// Post-seek settle window (MA WiiM 0.1–0.5 s / pywiim 0.5 s + margin); ignores stale pos/STOPPED.
+/// Inherited default post-seek settle window ignoring stale position / transient `STOPPED`.
+/// Observed on a WiiM Pro Plus: seeks stay `PLAYING` with 1-sample lag and ~0.7 s reply.
 const SEEK_SETTLE: Duration = Duration::from_secs(3);
-/// Treat empty `TrackURI` during seek/load/pause settle as unknown (live log to confirm).
-pub(super) const ALLOW_EMPTY_URI_DURING_SETTLE: bool = true;
-/// Post-command echo suppression & post-pause settle window (MA DLNA 1–5 s refresh window).
+/// Inherited default post-command echo suppression & post-pause settle window.
 const CONTROL_SETTLE: Duration = Duration::from_secs(4);
 /// Post-gapless-join window ignoring trailing `RelTime` from the prior track.
 const CARRY_SETTLE: Duration = Duration::from_millis(2500);
 /// Consecutive poll failures tolerated before faulting active/paused playback.
 const POLL_GRACE: Duration = Duration::from_secs(18);
+/// Per-attempt timeout for a pre-command ownership probe before retrying or failing closed.
+const GUARD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Single retry delay for a failed pre-command ownership probe before failing closed.
 const GUARD_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Margin from track duration within which `STOPPED` drains instead of faulting `TakenOver`.
@@ -69,6 +71,7 @@ pub(crate) struct Timing {
     pub poll_grace: Duration,
     pub control_settle: Duration,
     pub carry_settle: Duration,
+    pub guard_probe_timeout: Duration,
     pub guard_retry: Duration,
 }
 impl Default for Timing {
@@ -81,6 +84,7 @@ impl Default for Timing {
             carry_settle: CARRY_SETTLE,
             startup: STARTUP_TIMEOUT,
             seek_settle: SEEK_SETTLE,
+            guard_probe_timeout: GUARD_PROBE_TIMEOUT,
             guard_retry: GUARD_RETRY_DELAY,
         }
     }
@@ -352,6 +356,9 @@ impl UpnpBackend {
         if let Some(session) = s.loaded_mut() {
             session.transport.command(false, Instant::now() + settle);
             session.pause_retry = None;
+            if !guarded {
+                session.handoff_pause_withheld = false;
+            }
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
             if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
@@ -489,6 +496,7 @@ impl Renderer for UpnpBackend {
         if let Some(session) = s.loaded_mut() {
             session.transport.command(true, Instant::now() + settle);
             session.pause_retry = None;
+            session.handoff_pause_withheld = false;
             self.send(&mut s, Action::Play);
         }
     }
