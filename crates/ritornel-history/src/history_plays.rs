@@ -2369,136 +2369,195 @@ impl<'a> SessionSource<'a> {
         }
     }
 
-    fn nearest_before(&self, ctx: PlaysCtx<'_>, from: i64) -> Result<Option<PlayKey>, Error> {
-        let f_ms = utc_day_start_ms(from)?;
+    fn nearest_before(
+        &self,
+        ctx: PlaysCtx<'_>,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<PlayKey>, Error> {
+        let f_ms = from.map(utc_day_start_ms).transpose()?;
+        let t_end_ms = to
+            .map(|t| Ok::<i64, Error>(utc_day_start_ms(t)?.saturating_add(DAY_MS)))
+            .transpose()?;
         match self {
             Self::Subject { when_meta, .. } => Ok(when_meta
                 .iter()
                 .rev()
                 .find(|sp| {
                     sp.key.at_ms.is_none()
-                        || sp.local_date.is_some_and(|d| d < from)
+                        || from.is_some_and(|f| sp.local_date.is_some_and(|d| d < f))
                         || (sp.local_date.is_none()
-                            && sp
-                                .key
-                                .at_ms
-                                .is_some_and(|at| at <= ctx.today.now_ms && at < f_ms))
+                            && sp.key.at_ms.is_some_and(|at| {
+                                at <= ctx.today.now_ms
+                                    && match (f_ms, t_end_ms) {
+                                        (Some(fm), _) => at < fm,
+                                        (None, Some(te)) => at < te,
+                                        (None, None) => false,
+                                    }
+                            }))
                 })
                 .map(|sp| sp.key)),
             Self::All { when_bounds, .. } => {
-                let older_bounds = FilterBounds {
-                    from: None,
-                    to: Some(add_calendar_days(from, -1)),
-                    when: when_bounds.when,
-                    min_ms: i64::MIN,
-                    max_ms: f_ms.saturating_add(ZONE_MARGIN_MS).min(ctx.today.now_ms),
-                    dated_only: true,
-                };
-                let prev =
-                    collect_dated(ctx.connection, ctx.listener, false, None, older_bounds, 1)?;
-                if let Some(&p) = prev.first() {
-                    Ok(Some(p))
-                } else if when_bounds.when.is_none() {
-                    Ok(
-                        collect_undated(ctx.connection, ctx.listener, false, None, 1)?
-                            .first()
-                            .copied(),
-                    )
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-
-    fn nearest_after(&self, ctx: PlaysCtx<'_>, to: Option<i64>) -> Result<Option<PlayKey>, Error> {
-        match (self, to) {
-            (Self::Subject { when_meta, .. }, Some(t)) => {
-                let t_end_ms = utc_day_start_ms(t)?.saturating_add(DAY_MS);
-                Ok(when_meta
-                    .iter()
-                    .find(|sp| {
-                        sp.key.at_ms.is_some_and(|at| at > ctx.today.now_ms)
-                            || sp.local_date.is_some_and(|d| d > t)
-                            || (sp.local_date.is_none()
-                                && sp.key.at_ms.is_some_and(|at| at >= t_end_ms))
-                    })
-                    .map(|sp| sp.key))
-            }
-            (Self::Subject { when_meta, .. }, None) => Ok(when_meta
-                .iter()
-                .find(|sp| sp.key.at_ms.is_some_and(|at| at > ctx.today.now_ms))
-                .map(|sp| sp.key)),
-            (Self::All { when_bounds, .. }, Some(t)) => {
-                let t_end_ms = utc_day_start_ms(t)?.saturating_add(DAY_MS);
-                let newer_bounds = FilterBounds {
-                    from: Some(add_calendar_days(t, 1)),
-                    to: None,
-                    when: when_bounds.when,
-                    min_ms: t_end_ms.saturating_sub(ZONE_MARGIN_MS),
-                    max_ms: ctx.today.now_ms,
-                    dated_only: true,
-                };
-                let next =
-                    collect_dated(ctx.connection, ctx.listener, true, None, newer_bounds, 1)?;
-                if let Some(&p) = next.first() {
-                    Ok(Some(p))
-                } else if when_bounds.when.is_none() {
-                    let future_bounds = FilterBounds {
-                        from: None,
-                        to: None,
-                        when: None,
-                        min_ms: ctx.today.now_ms.saturating_add(1),
-                        max_ms: i64::MAX,
-                        dated_only: false,
-                    };
-                    Ok(
-                        collect_dated(ctx.connection, ctx.listener, true, None, future_bounds, 1)?
-                            .first()
-                            .copied(),
-                    )
-                } else {
-                    Ok(None)
-                }
-            }
-            (Self::All { when_bounds, .. }, None) => {
                 if when_bounds.when.is_some() {
-                    return Ok(None);
+                    let Some(f) = from else {
+                        return Ok(None);
+                    };
+                    let fm = f_ms.unwrap_or(i64::MIN);
+                    let older_bounds = FilterBounds {
+                        from: None,
+                        to: Some(add_calendar_days(f, -1)),
+                        when: when_bounds.when,
+                        min_ms: i64::MIN,
+                        max_ms: fm.saturating_add(ZONE_MARGIN_MS).min(ctx.today.now_ms),
+                        dated_only: true,
+                    };
+                    return Ok(collect_dated(
+                        ctx.connection,
+                        ctx.listener,
+                        false,
+                        None,
+                        older_bounds,
+                        1,
+                    )?
+                    .first()
+                    .copied());
                 }
-                let future_bounds = FilterBounds {
-                    from: None,
-                    to: None,
-                    when: None,
-                    min_ms: ctx.today.now_ms.saturating_add(1),
-                    max_ms: i64::MAX,
-                    dated_only: false,
+                let start_ms = match (f_ms, t_end_ms) {
+                    (Some(fm), _) => fm.saturating_add(ZONE_MARGIN_MS).min(ctx.today.now_ms),
+                    (None, Some(te)) => te.saturating_sub(1).min(ctx.today.now_ms),
+                    (None, None) => return Ok(None),
                 };
+                let mut stmt = ctx.connection.prepare_cached(PLAYS_DATED_DESC)?;
+                let mut rows = stmt.query((ctx.listener, start_ms))?;
+                while let Some(row) = rows.next()? {
+                    let at_ms: i64 = row.get("at_ms")?;
+                    let local_date: Option<i64> = row.get("local_date")?;
+                    let matches = match (from, f_ms, t_end_ms) {
+                        (Some(f), Some(fm), _) => {
+                            local_date.is_some_and(|d| d < f)
+                                || (local_date.is_none() && at_ms < fm)
+                        }
+                        (None, None, Some(te)) => local_date.is_none() && at_ms < te,
+                        _ => false,
+                    };
+                    if matches {
+                        return Ok(Some(PlayKey {
+                            id: row.get("pe_id")?,
+                            at_ms: Some(at_ms),
+                            uuid: row.get("uuid")?,
+                        }));
+                    }
+                }
                 Ok(
-                    collect_dated(ctx.connection, ctx.listener, true, None, future_bounds, 1)?
+                    collect_undated(ctx.connection, ctx.listener, false, None, 1)?
                         .first()
                         .copied(),
                 )
             }
         }
     }
+
+    fn nearest_after(
+        &self,
+        ctx: PlaysCtx<'_>,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<PlayKey>, Error> {
+        let f_ms = from.map(utc_day_start_ms).transpose()?;
+        let t_end_ms = to
+            .map(|t| Ok::<i64, Error>(utc_day_start_ms(t)?.saturating_add(DAY_MS)))
+            .transpose()?;
+        let zoneless_from_ms = f_ms.or(t_end_ms);
+        match self {
+            Self::Subject { when_meta, .. } => Ok(when_meta
+                .iter()
+                .find(|sp| {
+                    sp.key.at_ms.is_some_and(|at| at > ctx.today.now_ms)
+                        || to.is_some_and(|t| sp.local_date.is_some_and(|d| d > t))
+                        || (sp.local_date.is_none()
+                            && zoneless_from_ms.is_some_and(|zm| {
+                                sp.key
+                                    .at_ms
+                                    .is_some_and(|at| at <= ctx.today.now_ms && at >= zm)
+                            }))
+                })
+                .map(|sp| sp.key)),
+            Self::All { when_bounds, .. } => {
+                if when_bounds.when.is_some() {
+                    let Some(t) = to else {
+                        return Ok(None);
+                    };
+                    let te = t_end_ms.unwrap_or(i64::MAX);
+                    let newer_bounds = FilterBounds {
+                        from: Some(add_calendar_days(t, 1)),
+                        to: None,
+                        when: when_bounds.when,
+                        min_ms: te.saturating_sub(ZONE_MARGIN_MS),
+                        max_ms: ctx.today.now_ms,
+                        dated_only: true,
+                    };
+                    return Ok(collect_dated(
+                        ctx.connection,
+                        ctx.listener,
+                        true,
+                        None,
+                        newer_bounds,
+                        1,
+                    )?
+                    .first()
+                    .copied());
+                }
+                let start_ms = match (f_ms, t_end_ms) {
+                    (Some(fm), _) => fm,
+                    (None, Some(te)) => te.saturating_sub(ZONE_MARGIN_MS),
+                    (None, None) => ctx.today.now_ms.saturating_add(1),
+                }
+                .min(ctx.today.now_ms.saturating_add(1));
+                let mut stmt = ctx.connection.prepare_cached(PLAYS_DATED_ASC)?;
+                let mut rows = stmt.query((ctx.listener, start_ms))?;
+                while let Some(row) = rows.next()? {
+                    let at_ms: i64 = row.get("at_ms")?;
+                    let local_date: Option<i64> = row.get("local_date")?;
+                    let matches = at_ms > ctx.today.now_ms
+                        || to.is_some_and(|t| local_date.is_some_and(|d| d > t))
+                        || (local_date.is_none() && zoneless_from_ms.is_some_and(|zm| at_ms >= zm));
+                    if matches {
+                        return Ok(Some(PlayKey {
+                            id: row.get("pe_id")?,
+                            at_ms: Some(at_ms),
+                            uuid: row.get("uuid")?,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
 }
+
+type PlaySortKey = (bool, Option<i64>, [u8; 16]);
 
 /// Advances one distinct non-overlapping session in `asc` (forward) or `!asc`
 /// (backward) direction along `source`, updating `scan_cur` strictly past each
-/// expanded session so the loop always terminates.
+/// expanded session so the loop always terminates. When `stop_after` is set
+/// (`asc == true`), stops before expanding an anchor strictly past `stop_after`.
 fn step_one_session(
     ctx: PlaysCtx<'_>,
     source: &SessionSource<'_>,
-    asc: bool,
-    landing: bool,
+    mode: (bool, bool),
     scan_cur: &mut Option<PlayCursor>,
-    boundary: Option<(bool, Option<i64>, [u8; 16])>,
+    bounds: (Option<PlaySortKey>, Option<PlaySortKey>),
     queued_dur_cache: &mut HashMap<TrackId, Option<i64>>,
 ) -> Result<Option<(WindowedSession, PlayKey, PlayKey)>, Error> {
+    let (asc, landing) = mode;
+    let (boundary, stop_after) = bounds;
     loop {
         let Some(anchor) = source.next_anchor(ctx, asc, landing, *scan_cur)? else {
             return Ok(None);
         };
+        if asc && stop_after.is_some_and(|stop| anchor.sort_key() > stop) {
+            return Ok(None);
+        }
         let exp = expand_session(ctx.connection, ctx.listener, anchor, queued_dur_cache)?;
         let first_key = exp.first_key().unwrap_or(anchor);
         let last_key = exp.last_key().unwrap_or(anchor);
@@ -2531,27 +2590,39 @@ struct SessionCap {
 
 /// Walks up to `cap.sessions` sessions (capped at `cap.plays` total plays,
 /// always returning at least one session) in either direction.
+///
+/// On a date-bounded landing (`landing == true`), the first session is anchored
+/// in the landing range and subsequent sessions on the same page walk the full
+/// `when` timeline (capped at `stop_after` when both `from` and `to` are set)
+/// so a landing page is always a contiguous slice of the timeline and never
+/// skips a zoneless session sitting between two dated sessions.
 fn walk_direction(
     ctx: PlaysCtx<'_>,
     source: &SessionSource<'_>,
-    asc: bool,
-    landing: bool,
+    mode: (bool, bool, Option<PlaySortKey>),
     start_cursor: Option<PlayCursor>,
     cap: SessionCap,
     queued_dur_cache: &mut HashMap<TrackId, Option<i64>>,
 ) -> Result<Vec<WindowedSession>, Error> {
+    let (asc, landing, stop_after) = mode;
     let mut scan_cur = start_cursor;
     let mut boundary = start_cursor.map(cursor_sort_key);
     let mut out = Vec::new();
     let mut used = 0usize;
     while out.len() < cap.sessions {
+        let step_landing = landing && out.is_empty();
+        if !step_landing
+            && asc
+            && stop_after.is_some_and(|stop| boundary.is_some_and(|b| b >= stop))
+        {
+            break;
+        }
         let Some((ws, first_key, last_key)) = step_one_session(
             ctx,
             source,
-            asc,
-            landing,
+            (asc, step_landing),
             &mut scan_cur,
-            boundary,
+            (boundary, if step_landing { None } else { stop_after }),
             queued_dur_cache,
         )?
         else {
@@ -2615,10 +2686,9 @@ fn walk_around(
             match step_one_session(
                 ctx,
                 source,
-                false,
-                false,
+                (false, false),
                 &mut o_cur,
-                Some(cur_oldest_first),
+                (Some(cur_oldest_first), None),
                 queued_dur_cache,
             )? {
                 Some((ws, first_key, _)) if used + ws.win_len() <= max_plays => {
@@ -2634,10 +2704,9 @@ fn walk_around(
             match step_one_session(
                 ctx,
                 source,
-                true,
-                false,
+                (true, false),
                 &mut n_cur,
-                Some(cur_newest_last),
+                (Some(cur_newest_last), None),
                 queued_dur_cache,
             )? {
                 Some((ws, _, last_key)) if used + ws.win_len() <= max_plays => {
@@ -2690,8 +2759,7 @@ fn edge_session_cursor(
         !walk_direction(
             ctx,
             source,
-            asc,
-            false,
+            (asc, false, None),
             Some(cur),
             SessionCap {
                 sessions: 1,
@@ -2718,14 +2786,18 @@ fn empty_landing_cursors(
     queued_dur_cache: &mut HashMap<TrackId, Option<i64>>,
 ) -> Result<(Option<PlayCursor>, Option<PlayCursor>), Error> {
     let mut older_last: Option<PlayKey> = None;
-    let older = if let Some(f) = from {
-        let f_ms = utc_day_start_ms(f)?;
-        match source.nearest_before(ctx, f)? {
+    let older = if from.is_some() || to.is_some() {
+        let fallback_ms = match (from, to) {
+            (Some(f), _) => utc_day_start_ms(f)?.saturating_sub(ZONE_MARGIN_MS),
+            (None, Some(t)) => utc_day_start_ms(t)?.saturating_add(DAY_MS),
+            (None, None) => unreachable!(),
+        };
+        match source.nearest_before(ctx, from, to)? {
             Some(a) => {
                 let exp = expand_session(ctx.connection, ctx.listener, a, queued_dur_cache)?;
                 let last = exp.last_key().unwrap_or(a);
                 older_last = Some(last);
-                Some(cursor_just_after(last, f_ms.saturating_sub(ZONE_MARGIN_MS)))
+                Some(cursor_just_after(last, fallback_ms))
             }
             None => None,
         }
@@ -2733,7 +2805,7 @@ fn empty_landing_cursors(
         None
     };
 
-    let newer = match source.nearest_after(ctx, to)? {
+    let newer = match source.nearest_after(ctx, from, to)? {
         Some(a) => {
             let exp = expand_session(ctx.connection, ctx.listener, a, queued_dur_cache)?;
             let first = exp.first_key().unwrap_or(a);
@@ -2743,8 +2815,7 @@ fn empty_landing_cursors(
                 let next = walk_direction(
                     ctx,
                     source,
-                    true,
-                    false,
+                    (true, false, None),
                     Some(ol.cursor()),
                     SessionCap {
                         sessions: 1,
@@ -2960,8 +3031,7 @@ fn read_sessions(
         walk_direction(
             ctx,
             &source,
-            true,
-            false,
+            (true, false, None),
             Some(c),
             cap,
             &mut queued_dur_cache,
@@ -2970,18 +3040,23 @@ fn read_sessions(
         walk_direction(
             ctx,
             &source,
-            false,
-            false,
+            (false, false, None),
             Some(c),
             cap,
             &mut queued_dur_cache,
         )?
     } else {
+        let stop_after = if from.is_some() && to.is_some() {
+            source
+                .next_anchor(ctx, false, true, None)?
+                .map(PlayKey::sort_key)
+        } else {
+            None
+        };
         walk_direction(
             ctx,
             &source,
-            from.is_some(),
-            true,
+            (from.is_some(), true, stop_after),
             None,
             cap,
             &mut queued_dur_cache,

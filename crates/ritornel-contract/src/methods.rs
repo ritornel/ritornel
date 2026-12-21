@@ -640,9 +640,14 @@ methods! {
     HistorySessionCall: "history.session", Query, needs: [LibraryRead],
     HistorySessionParams => HistorySessionPage, on_satellite: Forward, since: 20;
 
-    /// `history.neighbors`: songs played immediately next or immediately before
-    /// a target song within the same listening session, in scope, excluding
-    /// self-transitions.
+    /// `history.neighbors`: nearest counted, non-excluded songs played after
+    /// (`next`) or before (`previous`) a target song within the same listening
+    /// session, passing over uncounted and excluded plays and omitting
+    /// self-transitions without looking further. `plays` counts transitions;
+    /// `days`, `firstPlayedDate`, and `lastPlayedDate` are over the target
+    /// plays' dates; `albums[].plays` counts transitions by the neighbour
+    /// play's album; `lifetime*` are the neighbour song's own history; and
+    /// `lastPlayedBeforeScope` is omitted.
     HistoryNeighbors: "history.neighbors", Query, needs: [LibraryRead],
     HistoryNeighborsParams => HeardSongs, on_satellite: Forward, since: 20;
 

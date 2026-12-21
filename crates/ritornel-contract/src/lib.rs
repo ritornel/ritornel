@@ -96,8 +96,8 @@ pub use event::{
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
-    CAME_BACK_GAP_DAYS, DEFAULT_HEARD, DEFAULT_HISTORY_SEARCH, DEFAULT_SESSIONS, DEFAULT_SPAN_TOP,
-    Fact, FactKind, GONE_QUIET_DAYS, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
+    CAME_BACK_GAP_YEARS, DEFAULT_HEARD, DEFAULT_HISTORY_SEARCH, DEFAULT_SESSIONS, DEFAULT_SPAN_TOP,
+    Fact, FactKind, GONE_QUIET_YEARS, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
     HeardFilter, HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryAlbumParams,
     HistoryArtistParams, HistoryExportParams, HistoryExported, HistoryNeighborsParams, HistoryOf,
     HistoryPlay, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,

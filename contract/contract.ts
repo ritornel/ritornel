@@ -4346,7 +4346,9 @@ export type HeardArtists = {
 
 /**
  * Lifetime-aware filter for `history.artists`, `history.albums`, and
- * `history.songs`.
+ * `history.songs`. Evaluated against each entity's own plays (ignoring
+ * `scope.subject` and `scope.when`), leaving an entity out only when a
+ * future-stamped play or an unknown-date interval could change the answer.
  */
 export type HeardFilter = "new" | "came_back" | "only_then" | "gone_quiet";
 
@@ -4651,7 +4653,14 @@ export type HistoryExported = {
 };
 
 /**
- * The params of `history.neighbors`.
+ * The params of `history.neighbors`. Returns [`HeardSongs`] where each row's
+ * `heard.plays` is the number of transitions following (or preceding) the
+ * target in the same session (passing over uncounted and excluded plays, and
+ * omitting self-transitions without looking further); `heard.days`,
+ * `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target
+ * plays' dates; `albums[].plays` counts transitions by the neighbour play's
+ * album; `heard.lifetime*` are the neighbour song's own history; and
+ * `heard.lastPlayedBeforeScope` is omitted.
  */
 export type HistoryNeighborsParams = {
   /**
@@ -4660,12 +4669,13 @@ export type HistoryNeighborsParams = {
    */
   scope: HistoryScope,
   /**
-   * Whether to rank songs played immediately after (`next`) or immediately
-   * before (`previous`) the target song in the same listening session.
+   * Whether to rank the nearest counted, non-excluded songs played after
+   * (`next`) or before (`previous`) the target song in the same listening
+   * session.
    */
   direction: NeighborDirection,
   /**
-   * The order. Most co-occurrences (`plays`) first when left out.
+   * The order. Most transitions (`plays`) first when left out.
    */
   order?: HeardOrder,
   /**
@@ -8302,9 +8312,9 @@ export type NearlyMatched = {
 };
 
 /**
- * Direction for `history.neighbors`: songs played immediately after (`next`)
- * or immediately before (`previous`) the target song within the same listening
- * session.
+ * Direction for `history.neighbors`: the nearest counted, non-excluded song
+ * played after (`next`) or before (`previous`) the target song within the same
+ * listening session.
  */
 export type NeighborDirection = "next" | "previous";
 

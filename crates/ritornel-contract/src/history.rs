@@ -565,16 +565,16 @@ impl HistoryScope {
     }
 }
 
-/// Minimum calendar-day gap between the last play before the scope and the
+/// Minimum calendar-year gap between the last play before the scope and the
 /// first play in the scope's date range for [`HeardFilter::CameBack`].
-pub const CAME_BACK_GAP_DAYS: u32 = 365;
+pub const CAME_BACK_GAP_YEARS: u32 = 1;
 
 /// Minimum all-time counted plays required for [`HeardFilter::OnlyThen`].
 pub const ONLY_THEN_MIN_PLAYS: u64 = 3;
 
-/// Minimum calendar days elapsed since the latest dated play before today for
-/// [`HeardFilter::GoneQuiet`] (five 365-day years).
-pub const GONE_QUIET_DAYS: u32 = 1_825;
+/// Minimum calendar years elapsed since the latest play before the server's
+/// local today for [`HeardFilter::GoneQuiet`].
+pub const GONE_QUIET_YEARS: u32 = 5;
 
 /// Maximum `limit` allowed when `seriesBy` is requested on a ranked list.
 pub const MAX_SERIES_LIMIT: u32 = 100;
@@ -584,24 +584,31 @@ pub const MAX_SERIES_LIMIT: u32 = 100;
 pub const MAX_SERIES_DAYS: u32 = 366;
 
 /// Lifetime-aware filter for `history.artists`, `history.albums`, and
-/// `history.songs`.
+/// `history.songs`. Evaluated against each entity's own plays (ignoring
+/// `scope.subject` and `scope.when`), leaving an entity out only when a
+/// future-stamped play or an unknown-date interval could change the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HeardFilter {
     /// First ever played inside the scope's date range (`fromDate` required;
-    /// all lifetime counted plays dated).
+    /// every unknown-date interval starts on or after `fromDate`; no
+    /// future-stamped plays).
     New,
-    /// Played in scope after at least [`CAME_BACK_GAP_DAYS`] (365) calendar
-    /// days away (`fromDate` required; all lifetime counted plays dated).
+    /// Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year
+    /// away (`fromDate` required; `scope.when` refused as `invalid`; no
+    /// unknown-date interval falls in the gap or can move either end across the
+    /// one-year line; no future-stamped plays).
     CameBack,
     /// Every counted play ever falls inside the scope's date range, with at
     /// least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate`
-    /// required; all lifetime counted plays dated).
+    /// required; every unknown-date interval lies inside the dates; no
+    /// future-stamped plays).
     OnlyThen,
-    /// Not played for at least [`GONE_QUIET_DAYS`] (1,825) calendar days before
-    /// the server's local today (allowed with any scope; all lifetime counted
-    /// plays dated).
+    /// Not played for at least [`GONE_QUIET_YEARS`] (5) calendar years before
+    /// the server's local today (allowed with any scope; every unknown-date
+    /// interval ends at least five calendar years before today; no
+    /// future-stamped plays).
     GoneQuiet,
 }
 
@@ -1762,20 +1769,29 @@ pub struct HistorySessionPage {
     pub library_revision: u64,
 }
 
-/// Direction for `history.neighbors`: songs played immediately after (`next`)
-/// or immediately before (`previous`) the target song within the same listening
-/// session.
+/// Direction for `history.neighbors`: the nearest counted, non-excluded song
+/// played after (`next`) or before (`previous`) the target song within the same
+/// listening session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NeighborDirection {
-    /// Songs played immediately after the target song in the same session.
+    /// Nearest counted, non-excluded song played after the target song in the
+    /// same session.
     Next,
-    /// Songs played immediately before the target song in the same session.
+    /// Nearest counted, non-excluded song played before the target song in the
+    /// same session.
     Previous,
 }
 
-/// The params of `history.neighbors`.
+/// The params of `history.neighbors`. Returns [`HeardSongs`] where each row's
+/// `heard.plays` is the number of transitions following (or preceding) the
+/// target in the same session (passing over uncounted and excluded plays, and
+/// omitting self-transitions without looking further); `heard.days`,
+/// `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target
+/// plays' dates; `albums[].plays` counts transitions by the neighbour play's
+/// album; `heard.lifetime*` are the neighbour song's own history; and
+/// `heard.lastPlayedBeforeScope` is omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1784,10 +1800,11 @@ pub struct HistoryNeighborsParams {
     /// Shared time and music scope. `scope.subject` is required and must be a
     /// `song` subject (`recordingId` or `(artistKey, titleKey)`).
     pub scope: HistoryScope,
-    /// Whether to rank songs played immediately after (`next`) or immediately
-    /// before (`previous`) the target song in the same listening session.
+    /// Whether to rank the nearest counted, non-excluded songs played after
+    /// (`next`) or before (`previous`) the target song in the same listening
+    /// session.
     pub direction: NeighborDirection,
-    /// The order. Most co-occurrences (`plays`) first when left out.
+    /// The order. Most transitions (`plays`) first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<HeardOrder>,
     /// How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left

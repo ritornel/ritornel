@@ -1,6 +1,7 @@
-//! `history.neighbors`: songs played immediately after (`next`) or immediately
-//! before (`previous`) a target song within the same listening session, in
-//! scope, excluding self-transitions.
+//! `history.neighbors`: nearest counted, non-excluded songs played after
+//! (`next`) or before (`previous`) a target song within the same listening
+//! session, in scope, passing over uncounted and excluded plays and omitting
+//! self-transitions without looking further.
 
 use std::collections::HashMap;
 
@@ -14,9 +15,9 @@ use rusqlite::Connection;
 
 use crate::history_heard::{
     BoundSongAcc, CountedFilter, FastHashSet, PLAY_ARTISTS_LOOKUP, ResolvedSubject, SongInterner,
-    UnboundSongAcc, apply_song_lifetime_stats, follow_successor, hydrate_song_window,
-    load_entity_successors, load_live_recording_ids, load_song_lifetime_stats, obs_title,
-    parse_date_range, parse_when, recording_family, resolve_subject, revision,
+    UnboundSongAcc, apply_song_lifetime_stats, follow_successor, for_each_grouped_play,
+    hydrate_song_window, load_entity_successors, load_live_recording_ids, load_song_lifetime_stats,
+    obs_title, parse_date_range, parse_when, recording_family, resolve_subject, revision,
     scrobble_subject_title, scrobble_subject_title_key, select_song_candidates,
 };
 use crate::history_plays::queued_capture_duration;
@@ -93,15 +94,19 @@ macro_rules! neighbor_adjacent_sql {
             $dir,
             ", pe.public_uuid ",
             $dir,
-            " LIMIT 1"
+            " LIMIT 16"
         )
     };
 }
 
-/// Immediately following timed play after `(?2, ?3)` via `play_event_recent`.
+/// Next timed plays after `(?2, ?3)` via `play_event_recent`, batched so
+/// `history.neighbors` can pass over uncounted or excluded plays inside the
+/// same session without extra round-trips.
 pub(crate) const NEIGHBOR_NEXT_PLAY: &str = neighbor_adjacent_sql!(">", "ASC");
 
-/// Immediately preceding timed play before `(?2, ?3)` via `play_event_recent`.
+/// Previous timed plays before `(?2, ?3)` via `play_event_recent`, batched so
+/// `history.neighbors` can pass over uncounted or excluded plays inside the
+/// same session without extra round-trips.
 pub(crate) const NEIGHBOR_PREV_PLAY: &str = neighbor_adjacent_sql!("<", "DESC");
 
 struct AnchorPlay {
@@ -216,7 +221,7 @@ fn collect_unbound_anchors(
     let c_ha_id = stmt.column_index("heard_artist_id")?;
     let need_when = filter.when.is_some();
 
-    struct Pending {
+    struct AnchorDraft {
         pe_id: i64,
         uuid: [u8; 16],
         at_ms: i64,
@@ -226,109 +231,85 @@ fn collect_unbound_anchors(
         scrobble_tkey: Option<String>,
         obs_kind: Option<String>,
         obs_record: Option<String>,
-        best_pa: Option<(i64, i64)>,
     }
 
     let mut seen_pe: FastHashSet<i64> = FastHashSet::default();
     let mut out = Vec::new();
-    let mut pending: Option<Pending> = None;
-    let mut flush = |done: Pending| -> Result<(), Error> {
-        if !seen_pe.insert(done.pe_id) {
-            return Ok(());
-        }
-        let primary_ok = done
-            .best_pa
-            .is_some_and(|(_, phid)| artist_set.contains(&phid));
-        if !primary_ok {
-            return Ok(());
-        }
-        let title_matches = match done.scrobble_tkey.as_deref() {
-            Some(k) => k == target_title_key,
-            None => match (done.obs_kind.as_deref(), done.obs_record.as_deref()) {
-                (Some(k), Some(raw)) => obs_title(connection, k, raw, queued_titles)?
-                    .is_some_and(|t| ritornel_domain::normalize::title_key(&t) == target_title_key),
-                _ => false,
-            },
-        };
-        if !title_matches {
-            return Ok(());
-        }
-        let session = build_session_play(
-            connection,
-            done.at_ms,
-            done.played_ms,
-            done.duration_ms,
-            done.obs_kind.as_deref(),
-            done.obs_record.as_deref(),
-            dur_cache,
-        )?;
-        out.push(AnchorPlay {
-            uuid: done.uuid,
-            local_date: done.local_date,
-            session,
-        });
-        Ok(())
-    };
-
-    let mut rows = stmt.query((listener, &artists_json))?;
-    while let Some(row) = rows.next()? {
-        let pe_id: i64 = row.get(c_pe)?;
-        let pa_pair = match (
-            row.get::<_, Option<i64>>(c_pa_id)?,
-            row.get::<_, Option<i64>>(c_ha_id)?,
-        ) {
-            (Some(pid), Some(phid)) => Some((pid, phid)),
-            _ => None,
-        };
-        if let Some(cur) = &mut pending
-            && cur.pe_id == pe_id
-        {
-            if let Some(pair) = pa_pair
-                && cur.best_pa.is_none_or(|best| pair.0 < best.0)
-            {
-                cur.best_pa = Some(pair);
+    let rows = stmt.query((listener, &artists_json))?;
+    for_each_grouped_play(
+        rows,
+        c_pe,
+        c_pa_id,
+        c_ha_id,
+        |row, pe_id| {
+            let (dow, hour) = if need_when {
+                (row.get(c_dow)?, row.get(c_hour)?)
+            } else {
+                (None, None)
+            };
+            let at_ms: i64 = row.get(c_at)?;
+            let Some(PlayDisposition::Dated { local_date, .. }) =
+                filter.classify_cols(Some(at_ms), row.get(c_date)?, dow, hour)
+            else {
+                return Ok(None);
+            };
+            let scrobble_tkey = if row.get_ref(c_ikind)?.as_str().ok() == Some("scrobble_subject") {
+                row.get_ref(c_pkey)?
+                    .as_str()
+                    .ok()
+                    .and_then(scrobble_subject_title_key)
+            } else {
+                None
+            };
+            Ok(Some(AnchorDraft {
+                pe_id,
+                uuid: row.get(c_uuid)?,
+                at_ms,
+                local_date,
+                played_ms: row.get(c_played)?,
+                duration_ms: row.get(c_dur)?,
+                scrobble_tkey,
+                obs_kind: row.get(c_kind)?,
+                obs_record: row.get(c_rec)?,
+            }))
+        },
+        |done, primary_hid| {
+            if !seen_pe.insert(done.pe_id) {
+                return Ok(());
             }
-            continue;
-        }
-        if let Some(done) = pending.take() {
-            flush(done)?;
-        }
-        let (dow, hour) = if need_when {
-            (row.get(c_dow)?, row.get(c_hour)?)
-        } else {
-            (None, None)
-        };
-        let at_ms: i64 = row.get(c_at)?;
-        let Some(PlayDisposition::Dated { local_date, .. }) =
-            filter.classify_cols(Some(at_ms), row.get(c_date)?, dow, hour)
-        else {
-            continue;
-        };
-        let ikind = row.get_ref(c_ikind)?.as_str().ok();
-        let scrobble_tkey = if ikind == Some("scrobble_subject") {
-            row.get_ref(c_pkey)?
-                .as_str()
-                .ok()
-                .and_then(scrobble_subject_title_key)
-        } else {
-            None
-        };
-        pending = Some(Pending {
-            pe_id,
-            uuid: row.get(c_uuid)?,
-            at_ms,
-            local_date,
-            played_ms: row.get(c_played)?,
-            duration_ms: row.get(c_dur)?,
-            scrobble_tkey,
-            obs_kind: row.get(c_kind)?,
-            obs_record: row.get(c_rec)?,
-            best_pa: pa_pair,
-        });
-    }
-    if let Some(done) = pending.take() {
-        flush(done)?;
-    }
+            if !primary_hid.is_some_and(|phid| artist_set.contains(&phid)) {
+                return Ok(());
+            }
+            let title_matches = match done.scrobble_tkey.as_deref() {
+                Some(k) => k == target_title_key,
+                None => match (done.obs_kind.as_deref(), done.obs_record.as_deref()) {
+                    (Some(k), Some(raw)) => obs_title(connection, k, raw, queued_titles)?
+                        .is_some_and(|t| {
+                            ritornel_domain::normalize::title_key(&t) == target_title_key
+                        }),
+                    _ => false,
+                },
+            };
+            if !title_matches {
+                return Ok(());
+            }
+            let session = build_session_play(
+                connection,
+                done.at_ms,
+                done.played_ms,
+                done.duration_ms,
+                done.obs_kind.as_deref(),
+                done.obs_record.as_deref(),
+                dur_cache,
+            )?;
+            out.push(AnchorPlay {
+                uuid: done.uuid,
+                local_date: done.local_date,
+                session,
+            });
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -446,6 +427,7 @@ fn neighbors(
     };
     let mut adj_stmt = connection.prepare_cached(adj_sql)?;
     let c_pe = adj_stmt.column_index("pe_id")?;
+    let c_uuid = adj_stmt.column_index("uuid")?;
     let c_at = adj_stmt.column_index("at_ms")?;
     let c_played = adj_stmt.column_index("played_ms")?;
     let c_dur = adj_stmt.column_index("duration_ms")?;
@@ -459,96 +441,115 @@ fn neighbors(
     let c_obs_rec = adj_stmt.column_index("obs_record")?;
 
     for anchor in &anchors {
-        let Some(anchor_at) = anchor.session.started_at_ms else {
+        let Some(mut cur_at) = anchor.session.started_at_ms else {
             continue;
         };
-        let mut rows = adj_stmt.query((listener, anchor_at, anchor.uuid))?;
-        let Some(row) = rows.next()? else {
-            continue;
-        };
-        let n_at: i64 = row.get(c_at)?;
-        let n_session = build_session_play(
-            connection,
-            n_at,
-            row.get(c_played)?,
-            row.get(c_dur)?,
-            row.get_ref(c_kind)?.as_str().ok(),
-            row.get_ref(c_obs_rec)?.as_str().ok(),
-            &mut dur_cache,
-        )?;
-        let same_session = match params.direction {
-            NeighborDirection::Next => !starts_session(Some(anchor.session), n_session),
-            NeighborDirection::Previous => !starts_session(Some(n_session), anchor.session),
-        };
-        if !same_session {
-            continue;
-        }
-        let counts: i64 = row.get(c_counts)?;
-        let excluded: i64 = row.get(c_excl)?;
-        if counts != 1 || excluded != 0 || n_at > today.now_ms {
-            continue;
-        }
-        let heard_album_id: Option<i64> = row.get(c_album)?;
-        if let Some(rec) = row.get::<_, Option<i64>>(c_rec)? {
-            let cid = follow_successor(&successors, rec);
-            if matches!(target_id, TargetIdentity::Bound(target_cid) if cid == target_cid) {
-                continue;
-            }
-            let entry = bound.entry(cid).or_default();
-            entry.tally.add_dated(anchor.local_date);
-            if let Some(aid) = heard_album_id {
-                entry.albums.add(aid);
-            }
-        } else {
-            let pe_id: i64 = row.get(c_pe)?;
-            let primary_artist = primary_artist_of_play(connection, pe_id)?;
-            let raw_title = if row.get_ref(c_ikind)?.as_str().ok() == Some("scrobble_subject") {
-                row.get_ref(c_pkey)?
-                    .as_str()
-                    .ok()
-                    .and_then(scrobble_subject_title)
-            } else {
-                None
-            };
-            let resolved_title = match raw_title {
-                Some(t) => Some(t),
-                None => match (
+        let mut cur_uuid = anchor.uuid;
+        let mut cur_session = anchor.session;
+        'walk: loop {
+            let mut rows = adj_stmt.query((listener, cur_at, cur_uuid))?;
+            let mut batch_count = 0usize;
+            while let Some(row) = rows.next()? {
+                batch_count += 1;
+                let n_at: i64 = row.get(c_at)?;
+                let n_uuid: [u8; 16] = row.get(c_uuid)?;
+                let n_session = build_session_play(
+                    connection,
+                    n_at,
+                    row.get(c_played)?,
+                    row.get(c_dur)?,
                     row.get_ref(c_kind)?.as_str().ok(),
                     row.get_ref(c_obs_rec)?.as_str().ok(),
-                ) {
-                    (Some(k), Some(raw)) => obs_title(connection, k, raw, &mut queued_titles)?,
-                    _ => None,
-                },
-            };
-            let Some(title) = resolved_title else {
-                continue;
-            };
-            let Some((raw_title_id, title_key_id)) = interner.intern_title(&title) else {
-                continue;
-            };
-            if let TargetIdentity::Unbound {
-                artists: target_artists,
-                title_key: target_tkey,
-            } = &target_id
-                && interner
-                    .title_keys
-                    .get(title_key_id)
-                    .is_some_and(|tk| tk == target_tkey)
-                && primary_artist.is_some_and(|hid| target_artists.contains(&hid))
-            {
-                continue;
+                    &mut dur_cache,
+                )?;
+                let same_session = match params.direction {
+                    NeighborDirection::Next => !starts_session(Some(cur_session), n_session),
+                    NeighborDirection::Previous => !starts_session(Some(n_session), cur_session),
+                };
+                if !same_session {
+                    break 'walk;
+                }
+                cur_at = n_at;
+                cur_uuid = n_uuid;
+                cur_session = n_session;
+                let counts: i64 = row.get(c_counts)?;
+                let excluded: i64 = row.get(c_excl)?;
+                if counts != 1 || excluded != 0 {
+                    continue;
+                }
+                if n_at > today.now_ms {
+                    break 'walk;
+                }
+                let heard_album_id: Option<i64> = row.get(c_album)?;
+                if let Some(rec) = row.get::<_, Option<i64>>(c_rec)? {
+                    let cid = follow_successor(&successors, rec);
+                    if matches!(target_id, TargetIdentity::Bound(target_cid) if cid == target_cid) {
+                        break 'walk;
+                    }
+                    let entry = bound.entry(cid).or_default();
+                    entry.tally.add_dated(anchor.local_date);
+                    if let Some(aid) = heard_album_id {
+                        entry.albums.add(aid);
+                    }
+                } else {
+                    let pe_id: i64 = row.get(c_pe)?;
+                    let primary_artist = primary_artist_of_play(connection, pe_id)?;
+                    let raw_title =
+                        if row.get_ref(c_ikind)?.as_str().ok() == Some("scrobble_subject") {
+                            row.get_ref(c_pkey)?
+                                .as_str()
+                                .ok()
+                                .and_then(scrobble_subject_title)
+                        } else {
+                            None
+                        };
+                    let resolved_title = match raw_title {
+                        Some(t) => Some(t),
+                        None => match (
+                            row.get_ref(c_kind)?.as_str().ok(),
+                            row.get_ref(c_obs_rec)?.as_str().ok(),
+                        ) {
+                            (Some(k), Some(raw)) => {
+                                obs_title(connection, k, raw, &mut queued_titles)?
+                            }
+                            _ => None,
+                        },
+                    };
+                    let Some(title) = resolved_title else {
+                        break 'walk;
+                    };
+                    let Some((raw_title_id, title_key_id)) = interner.intern_title(&title) else {
+                        break 'walk;
+                    };
+                    if let TargetIdentity::Unbound {
+                        artists: target_artists,
+                        title_key: target_tkey,
+                    } = &target_id
+                        && interner
+                            .title_keys
+                            .get(title_key_id)
+                            .is_some_and(|tk| tk == target_tkey)
+                        && primary_artist.is_some_and(|hid| target_artists.contains(&hid))
+                    {
+                        break 'walk;
+                    }
+                    let (artist_slot, artist_row) = interner.artist_ref(primary_artist);
+                    let entry = unbound.entry((artist_slot, title_key_id)).or_default();
+                    if let Some(ar) = artist_row
+                        && entry.artist_row.is_none_or(|cur| ar < cur)
+                    {
+                        entry.artist_row = Some(ar);
+                    }
+                    entry.tally.add_dated(anchor.local_date);
+                    entry.spellings.add(raw_title_id);
+                    if let Some(aid) = heard_album_id {
+                        entry.albums.add(aid);
+                    }
+                }
+                break 'walk;
             }
-            let (artist_slot, artist_row) = interner.artist_ref(primary_artist);
-            let entry = unbound.entry((artist_slot, title_key_id)).or_default();
-            if let Some(ar) = artist_row
-                && entry.artist_row.is_none_or(|cur| ar < cur)
-            {
-                entry.artist_row = Some(ar);
-            }
-            entry.tally.add_dated(anchor.local_date);
-            entry.spellings.add(raw_title_id);
-            if let Some(aid) = heard_album_id {
-                entry.albums.add(aid);
+            if batch_count < 16 {
+                break 'walk;
             }
         }
     }
@@ -594,13 +595,15 @@ fn neighbors(
             unbound_keys.insert((ak.clone(), tk.clone()));
         }
     }
+    // Omit `lastPlayedBeforeScope` on `history.neighbors`: beside transition
+    // counts it would read as "last transition", which it is not.
     let (b_stats, u_stats) = load_song_lifetime_stats(
         connection,
         listener,
         &bound_rids,
         &unbound_keys,
-        from,
-        to,
+        None,
+        None,
         today,
     )?;
     apply_song_lifetime_stats(&mut rows, &b_stats, &u_stats);

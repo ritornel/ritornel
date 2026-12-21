@@ -18364,26 +18364,26 @@
           ]
         },
         "HeardFilter": {
-          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`.",
+          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`. Evaluated against each entity's own plays (ignoring `scope.subject` and `scope.when`), leaving an entity out only when a future-stamped play or an unknown-date interval could change the answer.",
           "oneOf": [
             {
               "const": "new",
-              "description": "First ever played inside the scope's date range (`fromDate` required; all lifetime counted plays dated).",
+              "description": "First ever played inside the scope's date range (`fromDate` required; every unknown-date interval starts on or after `fromDate`; no future-stamped plays).",
               "type": "string"
             },
             {
               "const": "came_back",
-              "description": "Played in scope after at least [`CAME_BACK_GAP_DAYS`] (365) calendar days away (`fromDate` required; all lifetime counted plays dated).",
+              "description": "Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year away (`fromDate` required; `scope.when` refused as `invalid`; no unknown-date interval falls in the gap or can move either end across the one-year line; no future-stamped plays).",
               "type": "string"
             },
             {
               "const": "only_then",
-              "description": "Every counted play ever falls inside the scope's date range, with at least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate` required; all lifetime counted plays dated).",
+              "description": "Every counted play ever falls inside the scope's date range, with at least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate` required; every unknown-date interval lies inside the dates; no future-stamped plays).",
               "type": "string"
             },
             {
               "const": "gone_quiet",
-              "description": "Not played for at least [`GONE_QUIET_DAYS`] (1,825) calendar days before the server's local today (allowed with any scope; all lifetime counted plays dated).",
+              "description": "Not played for at least [`GONE_QUIET_YEARS`] (5) calendar years before the server's local today (allowed with any scope; every unknown-date interval ends at least five calendar years before today; no future-stamped plays).",
               "type": "string"
             }
           ]
@@ -18612,11 +18612,11 @@
         },
         "HistoryNeighborsParams": {
           "additionalProperties": false,
-          "description": "The params of `history.neighbors`.",
+          "description": "The params of `history.neighbors`. Returns [`HeardSongs`] where each row's `heard.plays` is the number of transitions following (or preceding) the target in the same session (passing over uncounted and excluded plays, and omitting self-transitions without looking further); `heard.days`, `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target plays' dates; `albums[].plays` counts transitions by the neighbour play's album; `heard.lifetime*` are the neighbour song's own history; and `heard.lastPlayedBeforeScope` is omitted.",
           "properties": {
             "direction": {
               "$ref": "#/$defs/toServer/$defs/NeighborDirection",
-              "description": "Whether to rank songs played immediately after (`next`) or immediately before (`previous`) the target song in the same listening session."
+              "description": "Whether to rank the nearest counted, non-excluded songs played after (`next`) or before (`previous`) the target song in the same listening session."
             },
             "limit": {
               "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
@@ -18645,7 +18645,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The order. Most co-occurrences (`plays`) first when left out."
+              "description": "The order. Most transitions (`plays`) first when left out."
             },
             "scope": {
               "$ref": "#/$defs/toServer/$defs/HistoryScope",
@@ -20282,16 +20282,16 @@
           ]
         },
         "NeighborDirection": {
-          "description": "Direction for `history.neighbors`: songs played immediately after (`next`) or immediately before (`previous`) the target song within the same listening session.",
+          "description": "Direction for `history.neighbors`: the nearest counted, non-excluded song played after (`next`) or before (`previous`) the target song within the same listening session.",
           "oneOf": [
             {
               "const": "next",
-              "description": "Songs played immediately after the target song in the same session.",
+              "description": "Nearest counted, non-excluded song played after the target song in the same session.",
               "type": "string"
             },
             {
               "const": "previous",
-              "description": "Songs played immediately before the target song in the same session.",
+              "description": "Nearest counted, non-excluded song played before the target song in the same session.",
               "type": "string"
             }
           ]

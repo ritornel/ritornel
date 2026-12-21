@@ -23,10 +23,11 @@ use crate::history_heard::{
     HeardAlbumTarget, ResolvedHeardArtist, SCROBBLE_SUBJECTS_SQL, SONGS_BOUND_ALL,
     SONGS_BOUND_PAGE_DETAIL, SONGS_DATED_ALL, SONGS_OBS_BY_PLAY, SONGS_UNBOUND_ALL, SongInterner,
     Tally, UnboundSongAcc, artist_canon_key, follow_successor, for_each_counted_play,
-    hydrate_album_art_and_artists, hydrate_song_window, load_album_lifetime_stats,
-    load_artist_images, load_artist_lifetime_stats, load_entity_successors, load_heard_artists,
-    load_song_lifetime_stats, obs_title, parse_date_range, parse_when, revision,
-    scrobble_subject_artist_and_title, select_song_candidates,
+    for_each_grouped_play, hydrate_album_art_and_artists, hydrate_song_window,
+    load_album_lifetime_stats, load_artist_images, load_artist_lifetime_stats,
+    load_entity_successors, load_heard_artists, load_song_lifetime_stats, obs_title,
+    parse_date_range, parse_when, revision, scrobble_subject_artist_and_title,
+    select_song_candidates,
 };
 use crate::{Error, Id, Today};
 
@@ -1433,69 +1434,26 @@ fn search_songs(
             let c_haid = stmt.column_index("heard_artist_id")?;
             let need_when = filter.when.is_some();
 
-            struct PendingItemPlay {
-                pe_id: i64,
-                disp: PlayDisposition,
-                album_id: Option<i64>,
-                item_id: Option<i64>,
-                obs_t: Option<String>,
-                primary: Option<(i64, i64)>,
-            }
             for chunk in item_ids.chunks(500) {
                 let json = serde_json::to_string(chunk)?;
-                let mut rows = stmt.query((listener, &json))?;
-                let mut cur: Option<PendingItemPlay> = None;
-                let mut flush = |entry: PendingItemPlay| {
-                    if !seen_pe.insert(entry.pe_id) {
-                        return;
-                    }
-                    let title = entry
-                        .item_id
-                        .and_then(|id| matching_scrobble_items.get(&id).map(String::as_str))
-                        .or(entry.obs_t.as_deref());
-                    if let Some(raw_title) = title {
-                        tally_unbound_play(
-                            &mut interner,
-                            &mut unbound,
-                            entry.disp,
-                            entry.album_id,
-                            entry.primary.map(|(_, h)| h),
-                            raw_title,
-                        );
-                    }
-                };
-                while let Some(row) = rows.next()? {
-                    let pe_id: i64 = row.get(c_pe)?;
-                    let pa_pair = match (
-                        row.get::<_, Option<i64>>(c_paid)?,
-                        row.get::<_, Option<i64>>(c_haid)?,
-                    ) {
-                        (Some(p), Some(h)) => Some((p, h)),
-                        _ => None,
-                    };
-                    if let Some(ref mut e) = cur
-                        && e.pe_id == pe_id
-                    {
-                        if let Some(pair) = pa_pair
-                            && e.primary.is_none_or(|p| pair.0 < p.0)
+                let rows = stmt.query((listener, &json))?;
+                for_each_grouped_play(
+                    rows,
+                    c_pe,
+                    c_paid,
+                    c_haid,
+                    |row, pe_id| {
+                        let dow = if need_when { row.get(c_dow)? } else { None };
+                        let hour = if need_when { row.get(c_hour)? } else { None };
+                        let Some(disp) =
+                            filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                        else {
+                            return Ok(None);
+                        };
+                        let item_id: Option<i64> = row.get(c_item)?;
+                        let obs_t = if item_id
+                            .is_some_and(|id| matching_scrobble_items.contains_key(&id))
                         {
-                            e.primary = Some(pair);
-                        }
-                        continue;
-                    }
-                    if let Some(prev) = cur.take() {
-                        flush(prev);
-                    }
-                    let dow = if need_when { row.get(c_dow)? } else { None };
-                    let hour = if need_when { row.get(c_hour)? } else { None };
-                    let Some(disp) =
-                        filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
-                    else {
-                        continue;
-                    };
-                    let item_id: Option<i64> = row.get(c_item)?;
-                    let obs_t =
-                        if item_id.is_some_and(|id| matching_scrobble_items.contains_key(&id)) {
                             None
                         } else {
                             let kind = row.get_ref(c_kind)?.as_str().unwrap_or("");
@@ -1503,29 +1461,38 @@ fn search_songs(
                             obs_title(connection, kind, rec, &mut queued_cache)?
                                 .map(std::borrow::Cow::into_owned)
                         };
-                    cur = Some(PendingItemPlay {
-                        pe_id,
-                        disp,
-                        album_id: row.get(c_album)?,
-                        item_id,
-                        obs_t,
-                        primary: pa_pair,
-                    });
-                }
-                if let Some(prev) = cur.take() {
-                    flush(prev);
-                }
+                        Ok(Some((
+                            pe_id,
+                            disp,
+                            row.get::<_, Option<i64>>(c_album)?,
+                            item_id,
+                            obs_t,
+                        )))
+                    },
+                    |(pe_id, disp, album_id, item_id, obs_t), primary_hid| {
+                        if !seen_pe.insert(pe_id) {
+                            return Ok(());
+                        }
+                        let title = item_id
+                            .and_then(|id| matching_scrobble_items.get(&id).map(String::as_str))
+                            .or(obs_t.as_deref());
+                        if let Some(raw_title) = title {
+                            tally_unbound_play(
+                                &mut interner,
+                                &mut unbound,
+                                disp,
+                                album_id,
+                                primary_hid,
+                                raw_title,
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         } else if !filter.dated_only() {
             // Broad query (e.g. single-character): single covering pass over
             // `SONGS_UNBOUND_ALL`, filtering to matching `source_item_id`s.
-            struct PendingScanPlay {
-                pe_id: i64,
-                disp: PlayDisposition,
-                album_id: Option<i64>,
-                item_id: Option<i64>,
-                primary: Option<(i64, i64)>,
-            }
             let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
             let c_pe = stmt.column_index("pe_id")?;
             let c_date = stmt.column_index("local_date")?;
@@ -1534,70 +1501,46 @@ fn search_songs(
             let c_item = stmt.column_index("source_item_id")?;
             let c_paid = stmt.column_index("pa_id")?;
             let c_haid = stmt.column_index("heard_artist_id")?;
-            let mut rows = stmt.query([listener])?;
-            let mut cur: Option<PendingScanPlay> = None;
+            let rows = stmt.query([listener])?;
             let mut fallback: Vec<(i64, PlayDisposition, Option<i64>, Option<i64>)> = Vec::new();
-            let mut flush = |entry: PendingScanPlay| {
-                if let Some(id) = entry.item_id {
-                    if let Some(raw_title) = matching_scrobble_items.get(&id) {
-                        tally_unbound_play(
-                            &mut interner,
-                            &mut unbound,
-                            entry.disp,
-                            entry.album_id,
-                            entry.primary.map(|(_, h)| h),
-                            raw_title,
-                        );
-                    } else if matching_other_items.contains(&id) {
-                        fallback.push((
-                            entry.pe_id,
-                            entry.disp,
-                            entry.album_id,
-                            entry.primary.map(|(_, h)| h),
-                        ));
+            for_each_grouped_play(
+                rows,
+                c_pe,
+                c_paid,
+                c_haid,
+                |row, pe_id| {
+                    let disp = classify_play(
+                        true,
+                        false,
+                        row.get(c_at)?,
+                        row.get(c_date)?,
+                        filter.today.now_ms,
+                    );
+                    Ok(Some((
+                        pe_id,
+                        disp,
+                        row.get::<_, Option<i64>>(c_album)?,
+                        row.get::<_, Option<i64>>(c_item)?,
+                    )))
+                },
+                |(pe_id, disp, album_id, item_id), primary_hid| {
+                    if let Some(id) = item_id {
+                        if let Some(raw_title) = matching_scrobble_items.get(&id) {
+                            tally_unbound_play(
+                                &mut interner,
+                                &mut unbound,
+                                disp,
+                                album_id,
+                                primary_hid,
+                                raw_title,
+                            );
+                        } else if matching_other_items.contains(&id) {
+                            fallback.push((pe_id, disp, album_id, primary_hid));
+                        }
                     }
-                }
-            };
-            while let Some(row) = rows.next()? {
-                let pe_id: i64 = row.get(c_pe)?;
-                let pa_pair = match (
-                    row.get::<_, Option<i64>>(c_paid)?,
-                    row.get::<_, Option<i64>>(c_haid)?,
-                ) {
-                    (Some(p), Some(h)) => Some((p, h)),
-                    _ => None,
-                };
-                if let Some(ref mut e) = cur
-                    && e.pe_id == pe_id
-                {
-                    if let Some(pair) = pa_pair
-                        && e.primary.is_none_or(|p| pair.0 < p.0)
-                    {
-                        e.primary = Some(pair);
-                    }
-                    continue;
-                }
-                if let Some(prev) = cur.take() {
-                    flush(prev);
-                }
-                let disp = classify_play(
-                    true,
-                    false,
-                    row.get(c_at)?,
-                    row.get(c_date)?,
-                    filter.today.now_ms,
-                );
-                cur = Some(PendingScanPlay {
-                    pe_id,
-                    disp,
-                    album_id: row.get(c_album)?,
-                    item_id: row.get(c_item)?,
-                    primary: pa_pair,
-                });
-            }
-            if let Some(prev) = cur.take() {
-                flush(prev);
-            }
+                    Ok(())
+                },
+            )?;
             if !fallback.is_empty() {
                 let by_pe: HashMap<i64, (PlayDisposition, Option<i64>, Option<i64>)> = fallback
                     .iter()
@@ -1690,75 +1633,50 @@ fn search_songs(
         let c_paid = stmt.column_index("pa_id")?;
         let c_haid = stmt.column_index("heard_artist_id")?;
         let need_when = filter.when.is_some();
-        struct PendingObsPlay {
-            pe_id: i64,
-            disp: PlayDisposition,
-            album_id: Option<i64>,
-            title: Option<String>,
-            primary: Option<(i64, i64)>,
-        }
         for chunk in matching_itemless_obs.chunks(500) {
             let json = serde_json::to_string(chunk)?;
-            let mut rows = stmt.query((listener, &json))?;
-            let mut cur: Option<PendingObsPlay> = None;
-            let mut flush = |entry: PendingObsPlay| {
-                if !seen_pe.insert(entry.pe_id) {
-                    return;
-                }
-                if let Some(raw_title) = entry.title {
-                    tally_unbound_play(
-                        &mut interner,
-                        &mut unbound,
-                        entry.disp,
-                        entry.album_id,
-                        entry.primary.map(|(_, h)| h),
-                        &raw_title,
-                    );
-                }
-            };
-            while let Some(row) = rows.next()? {
-                let pe_id: i64 = row.get(c_pe)?;
-                let pa_pair = match (
-                    row.get::<_, Option<i64>>(c_paid)?,
-                    row.get::<_, Option<i64>>(c_haid)?,
-                ) {
-                    (Some(p), Some(h)) => Some((p, h)),
-                    _ => None,
-                };
-                if let Some(ref mut e) = cur
-                    && e.pe_id == pe_id
-                {
-                    if let Some(pair) = pa_pair
-                        && e.primary.is_none_or(|p| pair.0 < p.0)
-                    {
-                        e.primary = Some(pair);
+            let rows = stmt.query((listener, &json))?;
+            for_each_grouped_play(
+                rows,
+                c_pe,
+                c_paid,
+                c_haid,
+                |row, pe_id| {
+                    let dow = if need_when { row.get(c_dow)? } else { None };
+                    let hour = if need_when { row.get(c_hour)? } else { None };
+                    let Some(disp) =
+                        filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                    else {
+                        return Ok(None);
+                    };
+                    let kind = row.get_ref(c_kind)?.as_str().unwrap_or("");
+                    let rec = row.get_ref(c_rec)?.as_str().unwrap_or("");
+                    let title = obs_title(connection, kind, rec, &mut queued_cache)?
+                        .map(std::borrow::Cow::into_owned);
+                    Ok(Some((
+                        pe_id,
+                        disp,
+                        row.get::<_, Option<i64>>(c_album)?,
+                        title,
+                    )))
+                },
+                |(pe_id, disp, album_id, title), primary_hid| {
+                    if !seen_pe.insert(pe_id) {
+                        return Ok(());
                     }
-                    continue;
-                }
-                if let Some(prev) = cur.take() {
-                    flush(prev);
-                }
-                let dow = if need_when { row.get(c_dow)? } else { None };
-                let hour = if need_when { row.get(c_hour)? } else { None };
-                let Some(disp) = filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
-                else {
-                    continue;
-                };
-                let kind = row.get_ref(c_kind)?.as_str().unwrap_or("");
-                let rec = row.get_ref(c_rec)?.as_str().unwrap_or("");
-                let title = obs_title(connection, kind, rec, &mut queued_cache)?
-                    .map(std::borrow::Cow::into_owned);
-                cur = Some(PendingObsPlay {
-                    pe_id,
-                    disp,
-                    album_id: row.get(c_album)?,
-                    title,
-                    primary: pa_pair,
-                });
-            }
-            if let Some(prev) = cur.take() {
-                flush(prev);
-            }
+                    if let Some(raw_title) = title {
+                        tally_unbound_play(
+                            &mut interner,
+                            &mut unbound,
+                            disp,
+                            album_id,
+                            primary_hid,
+                            &raw_title,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
         }
     }
 
