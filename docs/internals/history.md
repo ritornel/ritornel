@@ -280,7 +280,7 @@ Every line leaves out a key with nothing to say rather than writing `null`, exce
 ## Known limits
 
 - When the listener enters a new month before the server, plays dated in that month appear on an existing chart once the server reaches it.
-- The chart can show a blank artist for an unbound device log or a bound import with no library credit. Like recent plays, its lookup of a queued track uses the original track ID even after a merge.
+- The chart can show a blank artist for an unbound device log or a bound import with no library credit. Recent plays' lookup of a queued track uses the original track ID even after a merge.
 - On a counter-based player, a database reset that produces no observable play-count decrease before the next read looks like a manual unheart and clears the device love.
 - If a counter-based player resets its database or jumps past `MAX_PLAUSIBLE_DELTA` while `read_plays` is off and a track is replaced before reads resume, plays and hearts made between that reset or jump and the replace are not imported when reads resume.
 - If a counter-based player resets while `read_plays` is off and no untouched track with recorded plays remains to signal the drop on the next read, a zero-play loved track replaced alongside the reset—or a loved track replaced before the reset whose count catches back up—clears its device love.
