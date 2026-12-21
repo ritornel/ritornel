@@ -532,7 +532,7 @@ impl Upnp {
             .await
             .map(drop)
     }
-    pub(crate) async fn info(&self) -> Result<Info, Error> {
+    async fn fetch_info(&self, with_volume: bool) -> Result<Info, Error> {
         use std::sync::atomic::Ordering::Relaxed;
         // Zero is unprobed. Once GetInfoEx succeeds, a later fault can only
         // trigger a single standard poll, including when two requests overlap.
@@ -556,9 +556,19 @@ impl Upnp {
         if info.uri.is_empty() || info.uri == "NOT_IMPLEMENTED" {
             info.uri = self.media_uri().await?.unwrap_or_default();
         }
-        info.volume = self.volume().await.ok();
-        info.muted = self.muted().await.ok();
+        if with_volume {
+            info.volume = self.volume().await.ok();
+            info.muted = self.muted().await.ok();
+        }
         Ok(info)
+    }
+    pub(crate) async fn info(&self) -> Result<Info, Error> {
+        self.fetch_info(true).await
+    }
+    /// Lighter query for pre-command ownership checks: skips RenderingControl
+    /// volume and mute on standard AVTransport devices.
+    pub(crate) async fn transport_info(&self) -> Result<Info, Error> {
+        self.fetch_info(false).await
     }
     pub(crate) async fn media_uri(&self) -> Result<Option<String>, Error> {
         Ok(self

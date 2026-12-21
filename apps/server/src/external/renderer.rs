@@ -27,8 +27,8 @@ use tokio::{
 mod actor;
 mod state;
 use state::{
-    CloseState, ExpectedState, LoadedSession, LoadedStage, ObserveAction, PendingPause,
-    PlaybackClock, QueuedNext, State, StopGuard, Track, TrackPhase,
+    CloseState, LoadedSession, LoadedStage, ObserveAction, PendingPause, PlaybackClock, QueuedNext,
+    State, Track, TrackPhase, TransportGuard,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -55,7 +55,7 @@ impl Default for Timing {
     }
 }
 
-enum Action {
+enum DirectAction {
     Uri {
         next: bool,
         uri: String,
@@ -63,19 +63,30 @@ enum Action {
     },
     Play,
     Pause,
-    GuardedPause(StopGuard),
     /// Unconditional `Stop` sent only when taking control from an active
     /// competing source immediately before `SetAVTransportURI`.
     StopExternal,
-    /// Server-initiated `Stop` (`unload` / `Drop`): verify fresh renderer state
-    /// first and send `Stop` only if it still holds our media as expected.
-    GuardedStop(StopGuard),
-    /// Idle-close check (`close`): verify fresh renderer state while still loaded;
-    /// send `Stop` only if still holding our paused media, or report takeover.
-    CloseCheck(StopGuard),
     Seek {
         ms: u64,
         clear_next: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guarded {
+    /// `unload` / `Drop`: verify the renderer is still ours before sending `Stop`.
+    Stop,
+    /// Idle close (`close`): verify while still loaded; send `Stop` or observe takeover.
+    Close,
+    /// Handoff `Take` (`pause_for_handoff`): verify still ours before sending `Pause`.
+    Pause,
+}
+
+enum Action {
+    Direct(DirectAction),
+    Guarded {
+        kind: Guarded,
+        guard: TransportGuard,
     },
     Volume,
 }
@@ -132,7 +143,7 @@ impl UpnpBackend {
         Arc::clone(&self.wake)
     }
 
-    pub(crate) fn prepare_actor(
+    fn prepare_actor(
         id: ritornel_contract::Id,
         devices: watch::Receiver<Devices>,
         listener: SocketAddr,
@@ -289,7 +300,7 @@ impl UpnpBackend {
             began: false,
             sampled: None,
         };
-        let action = track.set_uri(next);
+        let action = Action::Direct(track.set_uri(next));
         Ok((track, format, action))
     }
 }
@@ -380,7 +391,7 @@ impl Renderer for UpnpBackend {
         s.reset();
         s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
-            self.send(&mut s, Action::StopExternal);
+            self.send(&mut s, Action::Direct(DirectAction::StopExternal));
         }
         self.send(&mut s, action);
         Ok(format)
@@ -420,7 +431,7 @@ impl Renderer for UpnpBackend {
             if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
                 *pause_retry = None;
             }
-            self.send(&mut s, Action::Play);
+            self.send(&mut s, Action::Direct(DirectAction::Play));
         }
     }
     fn pause(&mut self) {
@@ -440,16 +451,14 @@ impl Renderer for UpnpBackend {
                 *deadline = None;
                 *pause_retry = None;
             }
-            self.send(&mut s, Action::Pause);
+            self.send(&mut s, Action::Direct(DirectAction::Pause));
         }
     }
     fn pause_for_handoff(&mut self) {
         let mut s = lock(&self.shared);
         let now = Instant::now();
         let settle = s.timing.control_settle;
-        let guard = s
-            .loaded()
-            .map(|session| session.stop_guard(now, Some(ExpectedState::Playing)));
+        let guard = s.loaded().map(LoadedSession::transport_guard);
         if let Some(session) = s.loaded_mut() {
             session.close = CloseState::None;
             session.transport.command(false, now + settle);
@@ -464,7 +473,13 @@ impl Renderer for UpnpBackend {
             }
         }
         if let Some(guard) = guard {
-            self.send(&mut s, Action::GuardedPause(guard));
+            self.send(
+                &mut s,
+                Action::Guarded {
+                    kind: Guarded::Pause,
+                    guard,
+                },
+            );
         }
     }
     fn pause_for_shutdown(&mut self) {}
@@ -512,7 +527,7 @@ impl Renderer for UpnpBackend {
             s.phase = TrackPhase::Loaded(Box::new(session));
             self.send(&mut s, load);
             if play {
-                self.send(&mut s, Action::Play);
+                self.send(&mut s, Action::Direct(DirectAction::Play));
             }
             return Ok(());
         }
@@ -554,7 +569,10 @@ impl Renderer for UpnpBackend {
         s.events.push(ended);
         let clear_next = s.discard_next();
         if seek_now {
-            self.send(&mut s, Action::Seek { ms, clear_next });
+            self.send(
+                &mut s,
+                Action::Direct(DirectAction::Seek { ms, clear_next }),
+            );
         } else if clear_next {
             self.send(&mut s, clear_uri());
         }
@@ -584,10 +602,16 @@ impl Renderer for UpnpBackend {
         let guard = s
             .loaded()
             .filter(|session| session.close != CloseState::Ready)
-            .map(|session| session.stop_guard(Instant::now(), None));
+            .map(LoadedSession::transport_guard);
         s.reset();
         if let Some(guard) = guard {
-            self.send(&mut s, Action::GuardedStop(guard));
+            self.send(
+                &mut s,
+                Action::Guarded {
+                    kind: Guarded::Stop,
+                    guard,
+                },
+            );
         }
     }
     fn close(&mut self) -> bool {
@@ -603,9 +627,15 @@ impl Renderer for UpnpBackend {
             }
             CloseState::Checking => false,
             CloseState::None => {
-                let guard = session.stop_guard(Instant::now(), Some(ExpectedState::Paused));
+                let guard = session.transport_guard();
                 session.close = CloseState::Checking;
-                self.send(&mut s, Action::CloseCheck(guard));
+                self.send(
+                    &mut s,
+                    Action::Guarded {
+                        kind: Guarded::Close,
+                        guard,
+                    },
+                );
                 false
             }
         }
@@ -689,14 +719,14 @@ impl Drop for UpnpBackend {
 }
 
 fn clear_uri() -> Action {
-    Action::Uri {
+    Action::Direct(DirectAction::Uri {
         next: true,
         uri: String::new(),
         metadata: String::new(),
-    }
+    })
 }
 
-pub(crate) struct Actor {
+struct Actor {
     id: ritornel_contract::Id,
     devices: watch::Receiver<Devices>,
     listener: SocketAddr,

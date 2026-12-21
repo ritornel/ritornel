@@ -2390,15 +2390,22 @@ async fn already_stopped_renderer_is_not_sent_stop() {
 
 #[tokio::test]
 async fn handoff_pause_verifies_renderer_state_before_pausing() {
-    // 1. Renderer still playing our media receives Pause.
-    let mut r = Rig::new(false).await;
-    r.load(0).await;
-    r.playing().await;
-    r.mock.firmware.lock().unwrap().calls.clear();
-    r.output.pause_for_handoff();
-    r.flush().await;
-    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
-    assert!(r.output.lost().is_none());
+    // 1. Renderer playing or transitioning our media receives Pause.
+    for state in ["PLAYING", "TRANSITIONING"] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.playing().await;
+        r.mock.set("CurrentTransportState", state);
+        r.mock.firmware.lock().unwrap().calls.clear();
+        r.output.pause_for_handoff();
+        r.flush().await;
+        assert_eq!(
+            r.calls("Pause", "InstanceID").len(),
+            1,
+            "expected handoff Pause in state {state}"
+        );
+        assert!(r.output.lost().is_none());
+    }
 
     // 2. Renderer taken over between last poll and handoff receives no Pause and faults.
     let mut r = Rig::new(false).await;
@@ -2413,4 +2420,493 @@ async fn handoff_pause_verifies_renderer_state_before_pausing() {
     let fault = r.output.lost().unwrap().fault.unwrap();
     assert_eq!(fault.reason, OutputProblemReason::TakenOver);
     assert_eq!(fault.source.as_deref(), Some("AirPlay"));
+}
+
+#[tokio::test]
+async fn stop_sends_while_transitioning_on_our_uri() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.output.unload();
+    r.flush().await;
+
+    assert_eq!(r.calls("Stop", "InstanceID").len(), 1);
+    assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn stop_sends_when_paused_locally_but_speaker_resumed_our_uri() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+
+    // Someone pressed play at the speaker before our next poll; listener stops.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.output.unload();
+    r.flush().await;
+
+    assert_eq!(r.calls("Stop", "InstanceID").len(), 1);
+    assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn stop_or_quit_before_playback_confirmed_sends_when_transitioning_on_our_uri() {
+    for at_quit in [false, true] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.mock.set("CurrentTransportState", "TRANSITIONING");
+        r.mock.firmware.lock().unwrap().calls.clear();
+
+        if at_quit {
+            r.output.pause_for_shutdown();
+        }
+        r.output.unload();
+        r.flush().await;
+
+        assert_eq!(
+            r.calls("Stop", "InstanceID").len(),
+            1,
+            "expected Stop while unconfirmed TRANSITIONING (at_quit={at_quit})"
+        );
+        assert!(r.output.lost().is_none());
+    }
+}
+
+#[tokio::test]
+async fn retried_startup_pause_leaving_buffering_device_stopped_is_not_a_takeover() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // Device starts playing; poll triggers RetryPause and the device accepts it.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(1000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+
+    // Buffering device drops to STOPPED instead of PAUSED_PLAYBACK after pause.
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.poll(5000).await;
+
+    assert!(r.output.lost().is_none());
+    assert!(!lock(&r.output.shared).was_taken_over);
+
+    // A subsequent load must not treat the speaker as taken over and send Stop first.
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.output.load(&r.audio, r.facts, &r.meta, 0, 2).unwrap();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn idle_close_superseded_by_cancel_next_still_closes() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    let _next = r.queue().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    // First idle-close tick queues CloseCheck, then cancel_next bumps the serial.
+    assert!(!r.output.close());
+    assert!(r.output.cancel_next());
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+
+    // Next tick must not stay stuck in Checking; it re-checks, stops, and closes.
+    assert!(!r.output.close());
+    r.flush().await;
+    assert_eq!(r.calls("Stop", "InstanceID").len(), 1);
+
+    // Even if a poll fires before Player::tick calls close() again, STOPPED
+    // after our own idle-close Stop must not trigger a false TakenOver.
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+    assert!(r.output.close());
+}
+
+#[tokio::test]
+async fn pause_for_shutdown_queues_nothing_on_upnp() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.output.pause_for_shutdown();
+
+    assert!(
+        r.actor.commands.try_recv().is_err(),
+        "pause_for_shutdown must not queue any actor command on UPnP"
+    );
+    assert!(r.calls("Pause", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn guarded_stop_on_standard_upnp_skips_volume_and_mute() {
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().standard = true;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.output.unload();
+    r.flush().await;
+
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["GetTransportInfo", "GetPositionInfo", "Stop"]);
+}
+
+struct PlayerRig {
+    _scratch: crate::testing::Scratch,
+    _devices: watch::Sender<Devices>,
+    server: ritornel_engine::ServerStore,
+    library: ritornel_engine::LibraryStore,
+    mock: Mock,
+    actor: Actor,
+    player: ritornel_playback::Player,
+    player_id: ritornel_contract::Id,
+    track_id: ritornel_contract::Id,
+    mono: Arc<std::sync::atomic::AtomicI64>,
+    clock: Instant,
+}
+
+impl PlayerRig {
+    async fn new() -> Self {
+        use crate::testing::SetClock;
+        use ritornel_contract::Id;
+        use ritornel_engine::{
+            Command, Fingerprint, JobState, LibraryStore, NewJob, OsEntropy, ScanSettings,
+            ServerStore, WriteRequest, run_scan,
+        };
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Player, PlayerSetup, Timekeeper,
+        };
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        #[derive(Debug)]
+        struct FakeTime(Arc<AtomicI64>);
+        impl Timekeeper for FakeTime {
+            fn mono_ms(&self) -> i64 {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn boot(&self) -> Option<Id> {
+                Some(Id::from_bytes([7; 16]))
+            }
+            fn zone(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let scratch = crate::testing::Scratch::new();
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
+        std::fs::copy(fixture, music.join("a.flac")).unwrap();
+
+        let clock: Arc<dyn ritornel_engine::Clock> = Arc::new(SetClock::at(1_794_776_400_000));
+        let entropy: Arc<dyn ritornel_engine::Entropy> = Arc::new(OsEntropy);
+        let server = ServerStore::open_in_memory(Arc::clone(&clock), Arc::clone(&entropy)).unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (library, _) = LibraryStore::create(
+            &scratch.path().join("library.db"),
+            &identity,
+            WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        )
+        .unwrap();
+        server.claim_library(library.library_id()).unwrap();
+        server.add_root("Music", music.to_str().unwrap()).unwrap();
+        library
+            .add_source(
+                WriteRequest {
+                    method: "sources.add",
+                    command: Some(Command {
+                        id: Id::from_bytes([0xd1; 16]),
+                        fingerprint: Fingerprint::of("sources.add", &[1]),
+                    }),
+                    client: None,
+                },
+                "Music",
+                |source, _| source.public_id.to_string(),
+            )
+            .unwrap();
+        let source = library.sources().unwrap().into_iter().next().unwrap();
+        server
+            .start_job(
+                Command {
+                    id: Id::from_bytes([0xd2; 16]),
+                    fingerprint: Fingerprint::of("library.scan", &[1]),
+                },
+                "library.scan",
+                NewJob {
+                    kind: "scan",
+                    dedupe_key: source.name,
+                    target_kind: "source",
+                    target: source.public_id,
+                    params_json: "{}".to_owned(),
+                    session: None,
+                },
+            )
+            .unwrap();
+        let job = server
+            .claim_job(Id::from_bytes([0xd3; 16]))
+            .unwrap()
+            .unwrap();
+        let row = job.id;
+        run_scan(job, &server, &library, ScanSettings::default()).unwrap();
+        server.finish_job(row, JobState::Succeeded, None).unwrap();
+        let track_id: Id = library
+            .list_tracks(&Default::default())
+            .unwrap()
+            .items
+            .into_iter()
+            .next()
+            .unwrap()
+            .track_id
+            .into();
+
+        let mock = Mock::new().await;
+        let device = mock.device().await;
+        let id = device.player_id;
+        let (devices_tx, devices) = watch::channel(Devices::from([(id, device)]));
+        let (backend, actor) = UpnpBackend::prepare_actor(
+            id,
+            devices,
+            "127.0.0.1:4747".parse().unwrap(),
+            StreamTokens::default(),
+            Timing::default(),
+        )
+        .unwrap();
+        let mono = Arc::new(AtomicI64::new(1_000));
+        let setup = PlayerSetup {
+            server_id: identity.server_id,
+            player_id: id,
+            device: None,
+            platform: None,
+            run: Id::from_bytes([3; 16]),
+            clock,
+            timekeeper: Arc::new(FakeTime(Arc::clone(&mono))),
+            entropy,
+            checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+            close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+        };
+        let (player, _) =
+            Player::restore(setup, Box::new(backend), &server, Some(library.store())).unwrap();
+        Self {
+            _scratch: scratch,
+            _devices: devices_tx,
+            server,
+            library,
+            mock,
+            actor,
+            player,
+            player_id: id,
+            track_id,
+            mono,
+            clock: Instant::now(),
+        }
+    }
+
+    async fn flush(&mut self) {
+        while let Ok(cmd) = self.actor.commands.try_recv() {
+            self.actor.control(cmd).await;
+        }
+    }
+
+    async fn poll(&mut self, advance_ms: u64) {
+        self.clock += Duration::from_millis(advance_ms);
+        let at = self.clock;
+        self.actor.poll(|| at).await;
+    }
+
+    fn req(n: u8, method: &'static str) -> ritornel_playback::Request {
+        use ritornel_contract::Id;
+        use ritornel_engine::{Command, Fingerprint};
+        ritornel_playback::Request {
+            command: Command {
+                id: Id::from_bytes([n; 16]),
+                fingerprint: Fingerprint::of(method, &[n]),
+            },
+            method,
+            answer: Box::new(|_| String::new()),
+        }
+    }
+
+    fn play_track(&mut self, n: u8) {
+        use ritornel_playback::{ContextKind, PlayTracks};
+        self.player
+            .play(
+                Self::req(n, "playback.play"),
+                PlayTracks {
+                    tracks: vec![self.track_id],
+                    start: Some(0),
+                    context: (ContextKind::Manual, None),
+                    actor: None,
+                    shuffle: None,
+                    known: true,
+                },
+                &self.server,
+                Some(self.library.store()),
+            )
+            .unwrap();
+    }
+
+    fn calls(&self, action: &str) -> usize {
+        self.mock
+            .firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(n, _)| n == action)
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn player_idle_close_surfaces_taken_over_problem_without_stopping_new_source() {
+    use crate::external::mock::StartupPauseMode;
+    use ritornel_playback::CLOSE_OUTPUT_AFTER_MS;
+    use std::sync::atomic::Ordering;
+
+    let mut rig = PlayerRig::new().await;
+    rig.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+
+    rig.play_track(10);
+    rig.flush().await;
+    rig.mock.set("CurrentTransportState", "TRANSITIONING");
+    rig.player
+        .pause(PlayerRig::req(11, "playback.pause"), &rig.server)
+        .unwrap();
+    rig.flush().await;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1000).await;
+    rig.poll(5000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    assert!(rig.player.state().output_failing.is_none());
+
+    // Takeover lands between the last poll and the 30 s idle close.
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mono.fetch_add(CLOSE_OUTPUT_AFTER_MS, Ordering::Relaxed);
+
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+
+    assert_eq!(rig.calls("Stop"), 0);
+    let failing = rig.player.state().output_failing.unwrap();
+    assert_eq!(failing.reason, Some(OutputProblemReason::TakenOver));
+}
+
+#[tokio::test]
+async fn player_handoff_take_verifies_renderer_state_before_pausing() {
+    use ritornel_contract::{CommandId, Id, LinkHandoffParams, PlaybackMoveParams, PlayerId};
+
+    // 1. Handoff Take while speaker is TRANSITIONING on our URI still sends Pause.
+    let mut rig = PlayerRig::new().await;
+    rig.play_track(20);
+    rig.flush().await;
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    let entry_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    rig.mock.set("CurrentTransportState", "TRANSITIONING");
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    let mut events = Vec::new();
+    rig.player
+        .handoff(
+            LinkHandoffParams::Take {
+                movement: PlaybackMoveParams {
+                    command_id: CommandId::from(Id::from_bytes([21; 16])),
+                    from_player_id: PlayerId::from(rig.player_id),
+                    to_player_id: PlayerId::from(Id::from_bytes([9; 16])),
+                    entry_id: entry_id.into(),
+                },
+            },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    rig.flush().await;
+    assert_eq!(rig.calls("Pause"), 1);
+    assert!(rig.player.state().output_failing.is_none());
+
+    // 2. Handoff Take after takeover sends no Pause and surfaces TakenOver.
+    let mut rig = PlayerRig::new().await;
+    rig.play_track(30);
+    rig.flush().await;
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    let entry_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    rig.mock.set("PlayMedium", "SPOTIFY");
+    rig.mock.set("TrackURI", "spotify:track:789");
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    let mut events = Vec::new();
+    rig.player
+        .handoff(
+            LinkHandoffParams::Take {
+                movement: PlaybackMoveParams {
+                    command_id: CommandId::from(Id::from_bytes([31; 16])),
+                    from_player_id: PlayerId::from(rig.player_id),
+                    to_player_id: PlayerId::from(Id::from_bytes([9; 16])),
+                    entry_id: entry_id.into(),
+                },
+            },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    rig.flush().await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    assert_eq!(rig.calls("Pause"), 0);
+    let failing = rig.player.state().output_failing.unwrap();
+    assert_eq!(failing.reason, Some(OutputProblemReason::TakenOver));
+    assert_eq!(failing.source.as_deref(), Some("Spotify"));
 }
