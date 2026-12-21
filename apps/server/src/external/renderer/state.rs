@@ -188,6 +188,8 @@ pub(super) struct LoadedSession {
     pub(super) transport: Setting<bool>,
     pub(super) last_rel: Option<u64>,
     pub(super) poll_failed: Option<Instant>,
+    /// Prior own stream URI replaced by a relocation whose endpoint may differ.
+    pub(super) relocated_from: Option<String>,
 }
 
 impl LoadedSession {
@@ -204,6 +206,7 @@ impl LoadedSession {
             transport: Setting::default(),
             last_rel: None,
             poll_failed: None,
+            relocated_from: None,
         }
     }
 }
@@ -440,6 +443,7 @@ impl State {
         let Some(s) = self.loaded_mut() else {
             return Ok(Vec::new());
         };
+        let old_uri = s.current.uri.clone();
         let play = s.transport.value.unwrap_or_else(|| s.stage.is_playing());
         s.current.reissue(tokens, endpoint, ip)?;
         let load = s.current.set_uri(false);
@@ -453,6 +457,7 @@ impl State {
             deadline: None,
             restart_at: Some(s.current.position),
         };
+        s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
         if play {
             actions.push(Action::Play);
@@ -504,18 +509,33 @@ impl State {
         let s = self.loaded()?;
         let owned = s.current.uri == info.uri;
         let joining = s.next.as_ref().is_some_and(|n| n.track.uri == info.uri);
+        let source = info.external_source();
+        let taken_over = source.is_some() || (!joining && !owned);
         if let LoadedStage::Starting {
             activated,
+            deadline,
             restart_at,
-            ..
         } = s.stage
-            && !(activated && owned && (playing || (restart_at.is_none() && paused)))
         {
-            self.startup_failed(now);
-            return None;
+            let ready = activated && owned && (playing || (restart_at.is_none() && paused));
+            // While startup has no running deadline (paused or URI-only reload),
+            // keep tolerating stale STOPPED/NO_MEDIA_PRESENT/TRANSITIONING
+            // samples and stale URIs from Ritornel's own prior stream grants,
+            // while still recognizing another source actively playing or paused.
+            let stale_own_uri = !owned
+                && (info
+                    .uri
+                    .starts_with(&format!("http://{}/v1/stream/", s.current.endpoint))
+                    || s.relocated_from.as_deref() == Some(info.uri.as_str()));
+            let confirmed_takeover = deadline.is_none()
+                && (playing || paused)
+                && (source.is_some() || (taken_over && !info.uri.is_empty() && !stale_own_uri));
+            if !ready && !confirmed_takeover {
+                self.startup_failed(now);
+                return None;
+            }
         }
-        let source = info.external_source();
-        if source.is_some() || (!joining && !owned) {
+        if taken_over {
             self.fail(RenderError::output(
                 OutputProblemReason::TakenOver,
                 source.or_else(|| upnp::source_label(&info.track_source).map(str::to_owned)),
@@ -581,6 +601,7 @@ impl State {
                     playing: true,
                     clock,
                 };
+                s.relocated_from = None;
             } else if paused {
                 *deadline = None;
             }
