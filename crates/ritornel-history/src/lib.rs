@@ -76,7 +76,10 @@ pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, Sendi
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
 pub use history_heard::find_names_again;
 pub use history_pages::Today;
-pub use history_plays::{HistoryPlayEntry, HistoryPlaysPage};
+pub use history_plays::{
+    HistoryPlayEntry, HistoryPlaysPage, HistorySessionEntry, HistorySessionPlayEntry,
+    HistorySessionResult, HistorySessionsResult,
+};
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{

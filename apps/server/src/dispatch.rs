@@ -2478,6 +2478,16 @@ impl Core {
                     self.history_plays(stores, &params)
                 })
             }
+            MethodId::HistorySessionsCall => self.run_stored::<methods::HistorySessionsCall>(
+                external,
+                params,
+                |stores, params| self.history_sessions(stores, &params),
+            ),
+            MethodId::HistorySessionCall => self.run_stored::<methods::HistorySessionCall>(
+                external,
+                params,
+                |stores, params| self.history_session(stores, &params),
+            ),
             MethodId::HistoryRebuild => {
                 self.run_stored::<methods::HistoryRebuild>(external, params, |stores, params| {
                     self.history_rebuild(stores, session, &params)

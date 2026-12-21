@@ -14,17 +14,18 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
-    HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent, HistorySetTimeZones,
-    HistorySongs, HistorySpanCall, HistoryStreamCall, HistoryTimeZones,
+    HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent, HistorySessionCall,
+    HistorySessionsCall, HistorySetTimeZones, HistorySongs, HistorySpanCall, HistoryStreamCall,
+    HistoryTimeZones,
 };
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
     HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
-    HistoryPlaysContext, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, HistoryScope, HistorySpan, HistorySpanParams, HistoryStream,
-    HistorySubject, HistoryWhen, ListKind, ListParams, NoParams, OnThisDay, OnThisDayParams, Play,
-    PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams, SpanGranularity, SpanTopKind,
-    TimeZonePeriod, TimeZonePeriods, Weekday,
+    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope,
+    HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams, NoParams,
+    OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId,
+    SetTimeZonesParams, SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -812,20 +813,6 @@ fn render_plays(result: &HistoryPlays) -> String {
     if result.plays.is_empty() {
         return "No plays matched.\n".to_owned();
     }
-    let session_map: std::collections::HashMap<
-        PlayId,
-        &ritornel_client::contract::HistoryPlaySession,
-    > = result
-        .sessions
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|s| s.session_start_play_id.map(|id| (id, s)))
-        .collect();
-    let fallback_session = result.sessions.as_deref().and_then(|list| match list {
-        [only] => Some(only),
-        _ => None,
-    });
     let mut text = String::new();
     let mut last_session: Option<Option<PlayId>> = None;
     for (idx, entry) in result.plays.iter().enumerate() {
@@ -834,28 +821,82 @@ fn render_plays(result: &HistoryPlays) -> String {
             if idx > 0 {
                 text.push('\n');
             }
-            let meta = entry
-                .session_start_play_id
-                .and_then(|id| session_map.get(&id).copied())
-                .or(fallback_session);
-            if let Some(meta) = meta {
-                let mut header = match meta.play_count {
-                    Some(n) => format!("--- session ({n} plays"),
-                    None => "--- session (long".to_owned(),
-                };
-                if let Some(m) = meta.matched_count {
-                    header.push_str(&format!(", {m} matched"));
-                }
-                if meta.clipped_before || meta.clipped_after {
-                    header.push_str(", clipped");
-                }
-                header.push_str(") ---\n");
-                text.push_str(&header);
-            } else {
-                text.push_str("--- session ---\n");
-            }
+            text.push_str("--- session ---\n");
             last_session = Some(entry.session_start_play_id);
         }
+        text.push_str(&render_play(&entry.play));
+    }
+    if let Some(older) = &result.older {
+        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    }
+    if let Some(newer) = &result.newer {
+        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    }
+    text
+}
+
+fn render_sessions(result: &HistorySessions) -> String {
+    if result.sessions.is_empty() {
+        return "No sessions matched.\n".to_owned();
+    }
+    let mut text = String::new();
+    for (idx, session) in result.sessions.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        let mut header = match session.play_count {
+            Some(n) => format!("--- session ({n} plays"),
+            None => "--- session (long".to_owned(),
+        };
+        if let Some(m) = session.matched_count {
+            header.push_str(&format!(", {m} matched"));
+        }
+        if let Some(omitted) = session.omitted_matches {
+            header.push_str(&format!(", {omitted} omitted matches"));
+        }
+        header.push_str(") ---\n");
+        text.push_str(&header);
+        for (pidx, entry) in session.plays.iter().enumerate() {
+            if let Some(gap) = entry.omitted_before {
+                text.push_str(&format!("  ... {gap} more ...\n"));
+            } else if pidx == 0 && session.clipped_before {
+                text.push_str("  ... more earlier ...\n");
+            }
+            if let Some(matched) = entry.matched {
+                text.push_str(if matched { "* " } else { "  " });
+            }
+            text.push_str(&render_play(&entry.play));
+        }
+        if let Some(gap) = session.omitted_after {
+            text.push_str(&format!("  ... {gap} more ...\n"));
+        } else if session.clipped_after {
+            text.push_str("  ... more later ...\n");
+        }
+    }
+    if let Some(older) = &result.older {
+        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    }
+    if let Some(newer) = &result.newer {
+        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    }
+    text
+}
+
+fn render_session_page(result: &HistorySessionPage) -> String {
+    if result.plays.is_empty() {
+        return "No plays in session page.\n".to_owned();
+    }
+    let mut text = String::new();
+    let mut header = match result.play_count {
+        Some(n) => format!("--- session ({n} plays"),
+        None => "--- session (page".to_owned(),
+    };
+    if let Some(m) = result.matched_count {
+        header.push_str(&format!(", {m} matched"));
+    }
+    header.push_str(") ---\n");
+    text.push_str(&header);
+    for entry in &result.plays {
         if let Some(matched) = entry.matched {
             text.push_str(if matched { "* " } else { "  " });
         }
@@ -1144,15 +1185,6 @@ pub(crate) fn history(
                         .map_err(|_| Error::Nothing("around must be a valid PlayId"))
                 })
                 .transpose()?;
-            let session_start_play_id = args
-                .session
-                .as_deref()
-                .map(|raw| {
-                    raw.parse::<PlayId>()
-                        .map_err(|_| Error::Nothing("session must be a valid PlayId"))
-                })
-                .transpose()?;
-            let context = args.sessions.then_some(HistoryPlaysContext::Sessions);
             let before = args.before.as_deref().map(parse_cursor).transpose()?;
             let after = args.after.as_deref().map(parse_cursor).transpose()?;
             let found = server::ask(&args.server, env, async |client| {
@@ -1168,9 +1200,7 @@ pub(crate) fn history(
                 };
                 let params = HistoryPlaysParams {
                     around_play_id,
-                    session_start_play_id,
                     scope,
-                    context,
                     before,
                     after,
                     limit: args.limit,
@@ -1178,6 +1208,69 @@ pub(crate) fn history(
                 client.call::<HistoryPlaysCall>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, render_plays)
+        }
+        Some(HistoryCommand::Sessions(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let around_play_id = args
+                .around
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("around must be a valid PlayId"))
+                })
+                .transpose()?;
+            let before = args.before.as_deref().map(parse_cursor).transpose()?;
+            let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySessionsCall>(
+                    client,
+                    "server does not support history.sessions (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
+                    Ok(s) => s.unwrap_or_default(),
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySessionsParams {
+                    scope,
+                    around_play_id,
+                    before,
+                    after,
+                    limit: args.limit,
+                };
+                client.call::<HistorySessionsCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_sessions)
+        }
+        Some(HistoryCommand::Session(args)) => {
+            let play_id = args
+                .play_id
+                .parse::<PlayId>()
+                .map_err(|_| Error::Nothing("play_id must be a valid PlayId"))?;
+            let before = args.before.as_deref().map(parse_cursor).transpose()?;
+            let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySessionCall>(
+                    client,
+                    "server does not support history.session (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySessionParams {
+                    play_id,
+                    subject,
+                    before,
+                    after,
+                    limit: args.limit,
+                };
+                client.call::<HistorySessionCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_session_page)
         }
         Some(HistoryCommand::Stream(args)) => {
             let found = server::ask(args, env, async |client| {
@@ -1584,6 +1677,8 @@ mod tests {
         assert!(require_method::<HistorySongs>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistorySpanCall>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistoryPlaysCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySessionsCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySessionCall>(&v19_hub, "v20").is_err());
 
         // v20 satellite forwarding to a v19 hub: v20 history methods still refused.
         let sat_to_v19 = negotiate(json!({
@@ -1606,6 +1701,8 @@ mod tests {
         assert!(require_method::<HistorySongs>(&sat_to_v19, "v20").is_err());
         assert!(require_method::<HistorySpanCall>(&sat_to_v19, "v20").is_err());
         assert!(require_method::<HistoryPlaysCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySessionsCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySessionCall>(&sat_to_v19, "v20").is_err());
 
         // v20 hub: all v20 methods allowed.
         let v20_hub = negotiate(json!({
@@ -1623,5 +1720,7 @@ mod tests {
         assert!(require_method::<HistorySongs>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistorySpanCall>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistoryPlaysCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySessionsCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySessionCall>(&v20_hub, "v20").is_ok());
     }
 }

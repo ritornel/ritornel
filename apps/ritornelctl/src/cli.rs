@@ -621,6 +621,10 @@ pub(crate) enum HistoryCommand {
     Span(SpanArgs),
     /// Show chronological plays with session boundaries.
     Plays(PlaysArgs),
+    /// Show listening sessions containing a subject.
+    Sessions(SessionsArgs),
+    /// Open one listening session in full from any play inside it.
+    Session(SessionArgs),
     /// Show the listening stream by year first heard.
     Stream(ServerArgs),
     /// Show plays on this date across the years.
@@ -744,15 +748,8 @@ pub(crate) struct SpanArgs {
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PlaysArgs {
     /// Center on one play by its PlayId.
-    #[arg(long, conflicts_with = "session", value_name = "play_id")]
+    #[arg(long, value_name = "play_id")]
     pub(crate) around: Option<String>,
-    /// Open one listening session by its sessionStartPlayId.
-    #[arg(long, conflicts_with_all = ["around", "sessions"], value_name = "play_id")]
-    pub(crate) session: Option<String>,
-    /// Return whole sessions containing matching plays (requires a subject;
-    /// `--limit` counts sessions).
-    #[arg(long, conflicts_with = "session")]
-    pub(crate) sessions: bool,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
     /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
@@ -761,11 +758,53 @@ pub(crate) struct PlaysArgs {
     /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
     #[arg(long, conflicts_with = "before", value_name = "cursor")]
     pub(crate) after: Option<String>,
-    /// How many plays (or sessions with `--sessions`).
+    /// How many plays.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SessionsArgs {
+    /// Center on the session containing this PlayId.
+    #[arg(long, value_name = "play_id")]
+    pub(crate) around: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    pub(crate) before: Option<String>,
+    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    pub(crate) after: Option<String>,
+    /// How many sessions.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SessionArgs {
+    /// Any PlayId belonging to the listening session to open.
+    #[arg(value_name = "play_id")]
+    pub(crate) play_id: String,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    pub(crate) before: Option<String>,
+    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
+    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    pub(crate) after: Option<String>,
+    /// How many plays on this page.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
+    pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }

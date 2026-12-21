@@ -150,6 +150,8 @@ export const METHODS = {
   "history.span": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.songs": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.sessions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.session": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.timeZones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.setTimeZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -276,6 +278,8 @@ export type MethodMap = {
   "history.span": { params: HistorySpanParams; result: HistorySpan };
   "history.songs": { params: HeardListParams; result: HeardSongs };
   "history.plays": { params: HistoryPlaysParams; result: HistoryPlays };
+  "history.sessions": { params: HistorySessionsParams; result: HistorySessions };
+  "history.session": { params: HistorySessionParams; result: HistorySessionPage };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
   "history.timeZones": { params: NoParams; result: TimeZonePeriods };
   "history.setTimeZones": { params: SetTimeZonesParams; result: TimeZonesSet };
@@ -4625,12 +4629,6 @@ export type HistoryPlay = {
    */
   firstArtistPlay: boolean,
   /**
-   * Whether this play matched `scope` when returning whole-session context
-   * (`context: "sessions"`, or `sessionStartPlayId` with `scope.subject`).
-   * Left out otherwise.
-   */
-  matched?: boolean,
-  /**
    * The play. Its ID is computed, and a client that meets one it does
    * not know reads again.
    */
@@ -4694,55 +4692,6 @@ export type HistoryPlay = {
 };
 
 /**
- * Summary of one listening session returned by `history.plays` when `context`
- * is `"sessions"` or `sessionStartPlayId` is set.
- */
-export type HistoryPlaySession = {
-  /**
-   * The `playId` of the play that started this listening session. Omitted
-   * when the session's start lies more than [`MAX_SESSION_WALK`] plays
-   * earlier (`clippedBefore` is `true`); never names a play whose
-   * `sessionStart` is `false`.
-   */
-  sessionStartPlayId?: `play_${string}`,
-  /**
-   * Total plays in the entire session (counted and uncounted, including any
-   * plays omitted by window clipping). Omitted when the session extends
-   * beyond [`MAX_SESSION_WALK`] plays in either direction.
-   */
-  playCount?: number,
-  /**
-   * Number of plays in this session that matched `scope`. Present whenever
-   * `scope.subject` was provided; left out otherwise.
-   */
-  matchedCount?: number,
-  /**
-   * Start instant of the first play in the session (`None` for an undated
-   * single-play session or when truncated before by [`MAX_SESSION_WALK`]).
-   */
-  startedAtMs?: number,
-  /**
-   * Estimated end instant of the last play in the session (following the
-   * session-gap rule: `playedAtMs + playedMs`, falling back to
-   * `durationMs`, then `playedAtMs`; `None` for an undated play or when
-   * truncated after by [`MAX_SESSION_WALK`]).
-   */
-  endedAtMs?: number,
-  /**
-   * Whether plays in this session before the first returned play were
-   * omitted to stay within the per-session cap, by pagination, or by
-   * [`MAX_SESSION_WALK`].
-   */
-  clippedBefore: boolean,
-  /**
-   * Whether plays in this session after the last returned play were omitted
-   * to stay within the per-session cap, by pagination, or by
-   * [`MAX_SESSION_WALK`].
-   */
-  clippedAfter: boolean,
-};
-
-/**
  * The result of `history.plays`.
  */
 export type HistoryPlays = {
@@ -4751,18 +4700,11 @@ export type HistoryPlays = {
    */
   plays: Array<HistoryPlay>,
   /**
-   * Per-session summaries in chronological order when `context` is
-   * `"sessions"` or `sessionStartPlayId` is set. Left out otherwise.
-   */
-  sessions?: Array<HistoryPlaySession>,
-  /**
-   * Cursor to pass as `before` to load older plays or sessions, when more
-   * exist.
+   * Cursor to pass as `before` to load older plays, when more exist.
    */
   older?: PlayCursor,
   /**
-   * Cursor to pass as `after` to load newer plays or sessions, when more
-   * exist.
+   * Cursor to pass as `after` to load newer plays, when more exist.
    */
   newer?: PlayCursor,
   /**
@@ -4772,58 +4714,32 @@ export type HistoryPlays = {
 };
 
 /**
- * How `history.plays` returns plays matching `scope.subject`.
- */
-export type HistoryPlaysContext = "plays" | "sessions";
-
-/**
  * The params of `history.plays`.
  */
 export type HistoryPlaysParams = {
   /**
    * Open a chronological window centered on this play. Cannot be combined
-   * with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, `after`,
-   * or `sessionStartPlayId` (may be combined with `scope.subject` and
-   * `context`).
+   * with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or
+   * `after` (may be combined with `scope.subject`).
    */
   aroundPlayId?: `play_${string}`,
-  /**
-   * Load the plays of one listening session by its `sessionStartPlayId` (to
-   * open a clipped session in one call). Cannot be combined with
-   * `aroundPlayId`, `context`, `scope.fromDate`, `scope.toDate`, or
-   * `scope.when`; may be combined with `scope.subject` (to flag `matched`),
-   * `before`/`after`, and `limit` (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).
-   */
-  sessionStartPlayId?: `play_${string}`,
   /**
    * Shared time and music scope (dates, time-of-week, and optional artist,
    * album, or song).
    */
   scope?: HistoryScope,
   /**
-   * Return only matching plays (`"plays"`, the default) or whole sessions
-   * containing a match (`"sessions"`, requires `scope.subject`). In
-   * `"sessions"` mode each session expands up to [`MAX_SESSION_EXPAND`]
-   * plays before its first match and after its last match (at most
-   * [`MAX_SESSION_PLAYS`] per session), and the response stops on a session
-   * boundary at [`MAX_PLAYS`] total plays while always returning at least
-   * one session.
-   */
-  context?: HistoryPlaysContext,
-  /**
-   * Load plays (or sessions when `context` is `"sessions"`) strictly older
-   * than this cursor (cannot be combined with `after` or `aroundPlayId`).
+   * Load plays strictly older than this cursor (cannot be combined with
+   * `after` or `aroundPlayId`).
    */
   before?: PlayCursor,
   /**
-   * Load plays (or sessions when `context` is `"sessions"`) strictly newer
-   * than this cursor (cannot be combined with `before` or `aroundPlayId`).
+   * Load plays strictly newer than this cursor (cannot be combined with
+   * `before` or `aroundPlayId`).
    */
   after?: PlayCursor,
   /**
-   * How many plays to return (default 50, max [`MAX_PLAYS`]), or how many
-   * sessions when `context` is `"sessions"` (default
-   * [`DEFAULT_PLAY_SESSIONS`], max [`MAX_PLAY_SESSIONS`]).
+   * How many plays to return (default 50, max [`MAX_PLAYS`]).
    */
   limit?: number,
 };
@@ -4927,6 +4843,323 @@ export type HistoryScope = {
 };
 
 /**
+ * One listening session returned by `history.sessions`, carrying its header
+ * and nested plays (each matching play with up to [`SESSION_MATCH_CONTEXT`]
+ * neighbours on either side, merged when overlapping, with exact gap counts).
+ */
+export type HistorySession = {
+  /**
+   * The `playId` of the play that started this listening session. Omitted
+   * when the session's start lies more than [`MAX_SESSION_WALK`] plays
+   * earlier (`clippedBefore` is `true`); never names a play whose
+   * `sessionStart` is `false`.
+   */
+  sessionStartPlayId?: `play_${string}`,
+  /**
+   * Total plays in the entire session (counted and uncounted, including
+   * omitted plays). Omitted when the session extends beyond
+   * [`MAX_SESSION_WALK`] plays in either direction.
+   */
+  playCount?: number,
+  /**
+   * Total plays of `scope.subject` in this session (across the whole
+   * session, regardless of date bounds or `when`). Omitted only when the
+   * session extends beyond [`MAX_SESSION_WALK`] plays in either direction.
+   */
+  matchedCount?: number,
+  /**
+   * Exact count of matching plays in this session that were omitted from
+   * `plays` because the per-session play cap ([`MAX_SESSION_PLAYS`]) was
+   * reached. Omitted when zero or when `matchedCount` is unknown. Call
+   * `history.session` with any play's `playId` and the same `subject` to
+   * page through the entire session.
+   */
+  omittedMatches?: number,
+  /**
+   * Start instant of the first play in the session (`None` for an undated
+   * single-play session or when truncated before by [`MAX_SESSION_WALK`]).
+   */
+  startedAtMs?: number,
+  /**
+   * Estimated end instant of the last play in the session (following the
+   * session-gap rule: `playedAtMs + playedMs`, falling back to
+   * `durationMs`, then `playedAtMs`; `None` for an undated play or when
+   * truncated after by [`MAX_SESSION_WALK`]).
+   */
+  endedAtMs?: number,
+  /**
+   * Exact count of plays in this session omitted after the last returned
+   * play. Left out when zero, or when the session continues beyond
+   * [`MAX_SESSION_WALK`] plays (`clippedAfter: true`).
+   */
+  omittedAfter?: number,
+  /**
+   * Whether any plays in this session before the first returned play were
+   * omitted (either with an exact count in `plays[0].omittedBefore`, or
+   * because the session started beyond [`MAX_SESSION_WALK`] plays).
+   */
+  clippedBefore: boolean,
+  /**
+   * Whether any plays in this session after the last returned play were
+   * omitted (either with an exact count in `omittedAfter`, or because the
+   * session continues beyond [`MAX_SESSION_WALK`] plays).
+   */
+  clippedAfter: boolean,
+  /**
+   * Returned plays of this session in chronological order (oldest first).
+   */
+  plays: Array<HistorySessionPlay>,
+};
+
+/**
+ * The result of `history.session`.
+ */
+export type HistorySessionPage = {
+  /**
+   * The `playId` of the play that started this listening session, when
+   * within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.
+   */
+  sessionStartPlayId?: `play_${string}`,
+  /**
+   * Total plays in the session when the complete session fits within
+   * [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on
+   * cursor pages or when truncated by [`MAX_SESSION_WALK`]).
+   */
+  playCount?: number,
+  /**
+   * Total plays of `subject` in the session when `subject` was given and
+   * the complete session fits within [`MAX_SESSION_WALK`] plays (present on
+   * the initial open; omitted on cursor pages or when truncated).
+   */
+  matchedCount?: number,
+  /**
+   * Start instant of the session when the session start is known.
+   */
+  startedAtMs?: number,
+  /**
+   * Estimated end instant of the session when the session end is known.
+   */
+  endedAtMs?: number,
+  /**
+   * Plays on this page in chronological order (oldest first).
+   */
+  plays: Array<HistorySessionPlay>,
+  /**
+   * Cursor to pass as `before` to load earlier plays in this session, when
+   * more exist.
+   */
+  older?: PlayCursor,
+  /**
+   * Cursor to pass as `after` to load later plays in this session, when
+   * more exist.
+   */
+  newer?: PlayCursor,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
+ * The params of `history.session`.
+ */
+export type HistorySessionParams = {
+  /**
+   * Any `playId` belonging to the listening session to open (for example
+   * `session.sessionStartPlayId ?? session.plays[0].playId`).
+   */
+  playId: `play_${string}`,
+  /**
+   * Optional subject used to flag `matched` on each play in the session
+   * (same meaning as in `history.sessions`).
+   */
+  subject?: HistorySubject,
+  /**
+   * Load earlier plays in this session strictly before this cursor (cannot
+   * be combined with `after`).
+   */
+  before?: PlayCursor,
+  /**
+   * Load later plays in this session strictly after this cursor (cannot be
+   * combined with `before`).
+   */
+  after?: PlayCursor,
+  /**
+   * How many plays to return on this page (default [`MAX_PLAYS`], max
+   * [`MAX_PLAYS`]).
+   */
+  limit?: number,
+};
+
+/**
+ * One play inside a listening session returned by `history.sessions` or
+ * `history.session`.
+ */
+export type HistorySessionPlay = {
+  /**
+   * Whether this play begins a new listening session (30 minutes or more
+   * after the previous play ended; never split at midnight). Always exact.
+   */
+  sessionStart: boolean,
+  /**
+   * The `playId` of the play that started this play's listening session,
+   * when within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.
+   */
+  sessionStartPlayId?: `play_${string}`,
+  /**
+   * Whether this play is the listener's earliest counted, dated play of its
+   * song across all time.
+   */
+  firstSongPlay: boolean,
+  /**
+   * Whether this play is the listener's earliest counted, dated play of its
+   * primary (first-credited) artist across all time.
+   */
+  firstArtistPlay: boolean,
+  /**
+   * Zero-based index of this play inside its listening session, when the
+   * session start lies within [`MAX_SESSION_WALK`] plays; omitted beyond.
+   */
+  position?: number,
+  /**
+   * Exact count of plays in this session omitted immediately before this
+   * play (either before the first returned play or in a gap between two
+   * match windows in `history.sessions`). Left out when zero, or when the
+   * session started beyond [`MAX_SESSION_WALK`] plays (`clippedBefore:
+   * true`).
+   */
+  omittedBefore?: number,
+  /**
+   * Whether this play is of the requested `subject` (identical in
+   * `history.sessions` and `history.session`; omitted in `history.session`
+   * when no `subject` was given).
+   */
+  matched?: boolean,
+  /**
+   * The play. Its ID is computed, and a client that meets one it does
+   * not know reads again.
+   */
+  playId: `play_${string}`,
+  /**
+   * When it was: when it began for a listen, or worked out from its end
+   * for a stream or a player's log. Left out for a play with no date.
+   */
+  playedAtMs?: number,
+  /**
+   * Its local date, as `YYYY-MM-DD`, in `zoneName`.
+   */
+  localDate?: string,
+  /**
+   * Its local hour.
+   */
+  localHour?: number,
+  /**
+   * The zone its local date is in.
+   */
+  zoneName?: string,
+  /**
+   * That zone's offset from UTC then, in minutes.
+   */
+  utcOffsetMinutes?: number,
+  /**
+   * Which clock its time rests on: `hub_age` or `server_wall` for a
+   * listen, `source_utc` for a play another service reported, `device_wall`
+   * or `device_offset` for a player's log, or `none` for an undated play.
+   */
+  clockBasis: string,
+  /**
+   * What it was of.
+   */
+  track: PlayedTrack,
+  /**
+   * Audio rendered, over every listen of it. Left out where played time is
+   * not known, such as a scrobble or a player's log.
+   */
+  playedMs?: number,
+  /**
+   * The track's length.
+   */
+  durationMs?: number,
+  /**
+   * What became of it.
+   */
+  outcome: PlayOutcome,
+  /**
+   * Whether it counts, by the play rule.
+   */
+  counts: boolean,
+  /**
+   * Whether it is excluded.
+   */
+  excluded: boolean,
+  /**
+   * The captures behind it, the first first.
+   */
+  captures: Array<PlayedCapture>,
+};
+
+/**
+ * The result of `history.sessions`.
+ */
+export type HistorySessions = {
+  /**
+   * Listening sessions in chronological order (oldest first), each carrying
+   * its own header and nested plays.
+   */
+  sessions: Array<HistorySession>,
+  /**
+   * Cursor to pass as `before` (without date bounds) to load older sessions
+   * for the same subject, when more exist across all dates.
+   */
+  older?: PlayCursor,
+  /**
+   * Cursor to pass as `after` (without date bounds) to load newer sessions
+   * for the same subject, when more exist across all dates.
+   */
+  newer?: PlayCursor,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
+ * The params of `history.sessions`.
+ */
+export type HistorySessionsParams = {
+  /**
+   * Shared time and music scope (`subject` is required; `fromDate`,
+   * `toDate`, and `when` select which sessions come back while `matched` on
+   * every play means "this play is of `scope.subject`"). Date bounds
+   * (`fromDate`/`toDate`) pick the landing range and cannot be combined
+   * with `before`, `after`, or `aroundPlayId`; returned `older`/`newer`
+   * cursors always page across all dates.
+   */
+  scope: HistoryScope,
+  /**
+   * Center on the session containing this play. Cannot be combined with
+   * `scope.fromDate`, `scope.toDate`, `before`, or `after`.
+   */
+  aroundPlayId?: `play_${string}`,
+  /**
+   * Load sessions strictly older than this cursor (cannot be combined with
+   * `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+   */
+  before?: PlayCursor,
+  /**
+   * Load sessions strictly newer than this cursor (cannot be combined with
+   * `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+   */
+  after?: PlayCursor,
+  /**
+   * How many sessions to return (default [`DEFAULT_PLAY_SESSIONS`], max
+   * [`MAX_PLAY_SESSIONS`]). Responses also stop on a session boundary at
+   * [`MAX_PLAYS`] total plays while always returning at least one session.
+   */
+  limit?: number,
+};
+
+/**
  * The result of `history.span`.
  */
 export type HistorySpan = {
@@ -4982,9 +5215,13 @@ export type HistorySpanParams = {
   by: SpanGranularity,
   /**
    * Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-   * Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by:
-   * "day"` with no `scope.subject`, both `fromDate` and `toDate` are
-   * required and must span at most 64 calendar days.
+   * For `by: "day"` and `by: "month"`, both `fromDate` and `toDate` are
+   * required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar
+   * days or calendar months respectively (independent of the data). For
+   * `by: "year"` and `by: "hour"`, date bounds are optional. Requesting the
+   * same kind as `scope.subject` is defined (for example, `topKind:
+   * "artists"` under an artist subject returns that artist plus co-credited
+   * artists).
    */
   topKind?: SpanTopKind,
   /**

@@ -9,11 +9,12 @@ use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
     ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HeardSongs, HistoryAlbumParams,
     HistoryArtistParams, HistoryOf, HistoryPlay, HistoryPlays, HistoryPlaysParams,
-    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySpan, HistorySpanParams,
-    HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedCapture,
-    PlayedTrack, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError,
-    SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams,
-    TrackLove,
+    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySession, HistorySessionPage,
+    HistorySessionParams, HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome,
+    PlayedCapture, PlayedTrack, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams,
+    RpcError, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail,
+    TrackGetParams, TrackLove,
 };
 use ritornel_engine::{Id, LibraryStore, PlayRow, Today, ZonePeriodRow, unsigned};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
@@ -361,10 +362,106 @@ impl Core {
                     session_start_play_id: entry.session_start_play_id.map(Into::into),
                     first_song_play: entry.first_song_play,
                     first_artist_play: entry.first_artist_play,
+                })
+                .collect(),
+            older: page.older.map(|c| PlayCursor {
+                played_at_ms: c.at_ms,
+                play_id: c.play_id.into(),
+            }),
+            newer: page.newer.map(|c| PlayCursor {
+                played_at_ms: c.at_ms,
+                play_id: c.play_id.into(),
+            }),
+            library_revision: page.library_revision,
+        })
+    }
+
+    pub(super) fn history_sessions(
+        &self,
+        stores: &Stores,
+        params: &HistorySessionsParams,
+    ) -> Result<HistorySessions, RpcError> {
+        let today = self.today();
+        let page = self.library(stores, |library| {
+            library
+                .history()
+                .history_sessions(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })?;
+        Ok(HistorySessions {
+            sessions: page
+                .sessions
+                .into_iter()
+                .map(|s| HistorySession {
+                    session_start_play_id: s.session_start_play_id.map(Into::into),
+                    play_count: s.play_count,
+                    matched_count: s.matched_count,
+                    omitted_matches: s.omitted_matches,
+                    started_at_ms: s.started_at_ms,
+                    ended_at_ms: s.ended_at_ms,
+                    omitted_after: s.omitted_after,
+                    clipped_before: s.clipped_before,
+                    clipped_after: s.clipped_after,
+                    plays: s
+                        .plays
+                        .into_iter()
+                        .map(|entry| HistorySessionPlay {
+                            play: play(entry.play),
+                            session_start: entry.session_start,
+                            session_start_play_id: entry.session_start_play_id.map(Into::into),
+                            first_song_play: entry.first_song_play,
+                            first_artist_play: entry.first_artist_play,
+                            position: entry.position,
+                            omitted_before: entry.omitted_before,
+                            matched: entry.matched,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            older: page.older.map(|c| PlayCursor {
+                played_at_ms: c.at_ms,
+                play_id: c.play_id.into(),
+            }),
+            newer: page.newer.map(|c| PlayCursor {
+                played_at_ms: c.at_ms,
+                play_id: c.play_id.into(),
+            }),
+            library_revision: page.library_revision,
+        })
+    }
+
+    pub(super) fn history_session(
+        &self,
+        stores: &Stores,
+        params: &HistorySessionParams,
+    ) -> Result<HistorySessionPage, RpcError> {
+        let today = self.today();
+        let page = self.library(stores, |library| {
+            library
+                .history()
+                .history_session(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })?;
+        Ok(HistorySessionPage {
+            session_start_play_id: page.session_start_play_id.map(Into::into),
+            play_count: page.play_count,
+            matched_count: page.matched_count,
+            started_at_ms: page.started_at_ms,
+            ended_at_ms: page.ended_at_ms,
+            plays: page
+                .plays
+                .into_iter()
+                .map(|entry| HistorySessionPlay {
+                    play: play(entry.play),
+                    session_start: entry.session_start,
+                    session_start_play_id: entry.session_start_play_id.map(Into::into),
+                    first_song_play: entry.first_song_play,
+                    first_artist_play: entry.first_artist_play,
+                    position: entry.position,
+                    omitted_before: entry.omitted_before,
                     matched: entry.matched,
                 })
                 .collect(),
-            sessions: page.sessions,
             older: page.older.map(|c| PlayCursor {
                 played_at_ms: c.at_ms,
                 play_id: c.play_id.into(),

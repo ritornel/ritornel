@@ -482,8 +482,18 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_counted",
         ),
         (
+            "SONGS_BOUND_ALL_HOUR",
+            crate::history_heard::SONGS_BOUND_ALL_HOUR,
+            "play_event_counted",
+        ),
+        (
             "SONGS_UNBOUND_ALL",
             crate::history_heard::SONGS_UNBOUND_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL_HOUR",
+            crate::history_heard::SONGS_UNBOUND_ALL_HOUR,
             "play_event_counted",
         ),
         (
@@ -715,6 +725,16 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "SUBJECT_RECORDING_UNCOUNTED_ARTIST",
             crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_ARTIST,
             "play_event_artist_heard",
+        ),
+        (
+            "PLAY_ARTISTS_IN_BATCH",
+            crate::history_plays::PLAY_ARTISTS_IN_BATCH,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "PLAY_SUBJECT_COLS_BATCH",
+            crate::history_plays::PLAY_SUBJECT_COLS_BATCH,
+            "INTEGER PRIMARY KEY",
         ),
         (
             "ARTIST_PREDECESSORS_BATCH",

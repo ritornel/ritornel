@@ -1,13 +1,13 @@
-//! `history.plays`: chronological play log over a date range, around a play,
-//! or scoped to an artist, album, or song, with bidirectional cursors and
-//! 30-minute end-to-start session boundaries.
+//! `history.plays`, `history.sessions`, and `history.session`: chronological
+//! play logs, collapsed subject-scoped listening sessions with exact gap
+//! counts, and full session paging with 30-minute end-to-start boundaries.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
-    DEFAULT_PLAY_SESSIONS, HistoryPlaySession, HistoryPlaysContext, HistoryPlaysParams,
-    HistorySubject, MAX_PLAY_SESSIONS, MAX_PLAYS, MAX_SESSION_EXPAND, MAX_SESSION_PLAYS,
-    MAX_SESSION_WALK as CONTRACT_MAX_SESSION_WALK, TrackId,
+    DEFAULT_PLAY_SESSIONS, HistoryPlaysParams, HistorySessionParams, HistorySessionsParams,
+    HistorySubject, MAX_PLAY_SESSIONS, MAX_PLAYS, MAX_SESSION_PLAYS,
+    MAX_SESSION_WALK as CONTRACT_MAX_SESSION_WALK, SESSION_MATCH_CONTEXT, TrackId,
 };
 use ritornel_domain::history::{
     PlayDisposition, SessionPlay, WhenFilter, classify_play, start_of_day_ms, starts_session,
@@ -265,6 +265,24 @@ pub(crate) const SUBJECT_RECORDING_UNCOUNTED_ARTIST: &str = subject_plays_sql!(
        AND pa.listener_id = ?1 AND pe.recording_id = ?2"
 );
 
+/// Page-scoped artist membership lookup for `history.session` subject
+/// matching (`sqlite_autoindex_play_event_artist_1`).
+pub(crate) const PLAY_ARTISTS_IN_BATCH: &str = concat!(
+    "SELECT pa.play_event_id AS pe_id, pa.heard_artist_id AS ha_id, pa.id AS pa_id ",
+    "FROM play_event_artist pa ",
+    "WHERE pa.play_event_id IN (SELECT value FROM json_each(?1))"
+);
+
+/// Page-scoped album and canonical recording lookup for `history.session`
+/// subject matching (`INTEGER PRIMARY KEY`).
+pub(crate) const PLAY_SUBJECT_COLS_BATCH: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.heard_album_id AS album_id, ",
+    "coalesce(sr.successor_id, pe.recording_id) AS canonical_rec ",
+    "FROM play_event pe ",
+    "LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id ",
+    "WHERE pe.id IN (SELECT value FROM json_each(?1))"
+);
+
 /// One play in [`HistoryPlaysPage`] with its session identity and first-ever
 /// marks.
 #[derive(Debug)]
@@ -281,8 +299,6 @@ pub struct HistoryPlayEntry {
     /// Whether this is the listener's earliest counted, dated play of its
     /// primary (first-credited) artist.
     pub first_artist_play: bool,
-    /// Whether this play matched `scope` when returning whole-session context.
-    pub matched: Option<bool>,
 }
 
 /// Result of [`crate::History::history_plays`].
@@ -290,14 +306,99 @@ pub struct HistoryPlayEntry {
 pub struct HistoryPlaysPage {
     /// Plays in chronological order (oldest first).
     pub plays: Vec<HistoryPlayEntry>,
-    /// Per-session summaries in chronological order when whole-session context
-    /// or `sessionStartPlayId` was requested.
-    pub sessions: Option<Vec<HistoryPlaySession>>,
-    /// Cursor to pass as `before` to fetch older plays or sessions, when more
-    /// exist.
+    /// Cursor to pass as `before` to fetch older plays, when more exist.
     pub older: Option<PlayCursor>,
-    /// Cursor to pass as `after` to fetch newer plays or sessions, when more
-    /// exist.
+    /// Cursor to pass as `after` to fetch newer plays, when more exist.
+    pub newer: Option<PlayCursor>,
+    /// Library revision at the read snapshot.
+    pub library_revision: u64,
+}
+
+/// One play inside a listening session returned by [`HistorySessionsResult`]
+/// or [`HistorySessionResult`].
+#[derive(Debug)]
+pub struct HistorySessionPlayEntry {
+    /// Hydrated play row.
+    pub play: PlayRow,
+    /// Whether this play starts a new listening session.
+    pub session_start: bool,
+    /// `play_id` of the play that started this play's listening session, when
+    /// within `MAX_SESSION_WALK` (4,096) plays; `None` beyond that bound.
+    pub session_start_play_id: Option<Id>,
+    /// Whether this is the listener's earliest counted, dated play of its song.
+    pub first_song_play: bool,
+    /// Whether this is the listener's earliest counted, dated play of its
+    /// primary (first-credited) artist.
+    pub first_artist_play: bool,
+    /// Zero-based index inside the listening session, when the session start
+    /// lies within `MAX_SESSION_WALK` plays.
+    pub position: Option<u64>,
+    /// Exact count of plays in this session omitted immediately before this
+    /// play (before the first returned window or between two match windows).
+    pub omitted_before: Option<u64>,
+    /// Whether this play is of the requested `subject` (`None` in
+    /// `history.session` when no `subject` was given).
+    pub matched: Option<bool>,
+}
+
+/// One listening session in [`HistorySessionsResult`].
+#[derive(Debug)]
+pub struct HistorySessionEntry {
+    /// Start play ID when within `MAX_SESSION_WALK` plays.
+    pub session_start_play_id: Option<Id>,
+    /// Total plays in the session when not truncated by `MAX_SESSION_WALK`.
+    pub play_count: Option<u64>,
+    /// Total plays of `scope.subject` in this session when not truncated.
+    pub matched_count: Option<u64>,
+    /// Exact count of matches omitted by `MAX_SESSION_PLAYS`, when non-zero.
+    pub omitted_matches: Option<u64>,
+    /// Start instant of the session when known.
+    pub started_at_ms: Option<i64>,
+    /// Estimated end instant of the session when known.
+    pub ended_at_ms: Option<i64>,
+    /// Exact count of plays omitted after the last returned play, when known
+    /// and non-zero.
+    pub omitted_after: Option<u64>,
+    /// Whether plays before the first returned play were omitted.
+    pub clipped_before: bool,
+    /// Whether plays after the last returned play were omitted.
+    pub clipped_after: bool,
+    /// Returned plays of this session in chronological order (oldest first).
+    pub plays: Vec<HistorySessionPlayEntry>,
+}
+
+/// Result of [`crate::History::history_sessions`].
+#[derive(Debug)]
+pub struct HistorySessionsResult {
+    /// Listening sessions in chronological order (oldest first).
+    pub sessions: Vec<HistorySessionEntry>,
+    /// Cursor to pass as `before` (without date bounds) to load older sessions.
+    pub older: Option<PlayCursor>,
+    /// Cursor to pass as `after` (without date bounds) to load newer sessions.
+    pub newer: Option<PlayCursor>,
+    /// Library revision at the read snapshot.
+    pub library_revision: u64,
+}
+
+/// Result of [`crate::History::history_session`].
+#[derive(Debug)]
+pub struct HistorySessionResult {
+    /// Start play ID when within `MAX_SESSION_WALK` plays.
+    pub session_start_play_id: Option<Id>,
+    /// Total plays in the session on the initial open when not truncated.
+    pub play_count: Option<u64>,
+    /// Total plays of `subject` in the session on the initial open when
+    /// `subject` was given and not truncated.
+    pub matched_count: Option<u64>,
+    /// Start instant of the session when known.
+    pub started_at_ms: Option<i64>,
+    /// Estimated end instant of the session when known.
+    pub ended_at_ms: Option<i64>,
+    /// Plays on this page in chronological order (oldest first).
+    pub plays: Vec<HistorySessionPlayEntry>,
+    /// Cursor to pass as `before` to load earlier plays in this session.
+    pub older: Option<PlayCursor>,
+    /// Cursor to pass as `after` to load later plays in this session.
     pub newer: Option<PlayCursor>,
     /// Library revision at the read snapshot.
     pub library_revision: u64,
@@ -565,6 +666,7 @@ fn queued_capture_duration(
 #[derive(Clone, Copy)]
 struct SessionOrigin {
     start_id: Option<Id>,
+    start_at_ms: Option<i64>,
     dist: usize,
 }
 
@@ -582,6 +684,7 @@ fn walk_session_start(
     let Some(mut cursor_at) = cur_key.at_ms else {
         let origin = SessionOrigin {
             start_id: Some(Id::from_bytes(cur_key.uuid)),
+            start_at_ms: None,
             dist: 0,
         };
         cache.insert(cur_key.id, origin);
@@ -610,8 +713,10 @@ fn walk_session_start(
         for (prev_key, prev_sp) in batch {
             if starts_session(Some(prev_sp), later) {
                 let start_id = Id::from_bytes(later_uuid);
+                let start_at_ms = later.started_at_ms;
                 let origin = SessionOrigin {
                     start_id: Some(start_id),
+                    start_at_ms,
                     dist: walked,
                 };
                 cache.insert(cur_key.id, origin);
@@ -620,6 +725,7 @@ fn walk_session_start(
                         id,
                         SessionOrigin {
                             start_id: Some(start_id),
+                            start_at_ms,
                             dist: walked.saturating_sub(i + 1),
                         },
                     );
@@ -629,17 +735,21 @@ fn walk_session_start(
             let step = walked + 1;
             if let Some(&cached) = cache.get(&prev_key.id) {
                 let cur_dist = cached.dist.saturating_add(step);
+                let within = cur_dist <= MAX_SESSION_WALK;
                 let origin = SessionOrigin {
-                    start_id: cached.start_id.filter(|_| cur_dist <= MAX_SESSION_WALK),
+                    start_id: cached.start_id.filter(|_| within),
+                    start_at_ms: cached.start_at_ms.filter(|_| within),
                     dist: cur_dist,
                 };
                 cache.insert(cur_key.id, origin);
                 for (i, id) in visited.into_iter().enumerate() {
                     let d = cached.dist.saturating_add(step - (i + 1));
+                    let w = d <= MAX_SESSION_WALK;
                     cache.insert(
                         id,
                         SessionOrigin {
-                            start_id: cached.start_id.filter(|_| d <= MAX_SESSION_WALK),
+                            start_id: cached.start_id.filter(|_| w),
+                            start_at_ms: cached.start_at_ms.filter(|_| w),
                             dist: d,
                         },
                     );
@@ -650,6 +760,7 @@ fn walk_session_start(
             if walked > MAX_SESSION_WALK {
                 let origin = SessionOrigin {
                     start_id: None,
+                    start_at_ms: None,
                     dist: MAX_SESSION_WALK + 1,
                 };
                 cache.insert(cur_key.id, origin);
@@ -667,8 +778,10 @@ fn walk_session_start(
     }
     // Reached the start of the listener's timeline within `MAX_SESSION_WALK`.
     let start_id = Id::from_bytes(later_uuid);
+    let start_at_ms = later.started_at_ms;
     let origin = SessionOrigin {
         start_id: Some(start_id),
+        start_at_ms,
         dist: walked,
     };
     cache.insert(cur_key.id, origin);
@@ -677,6 +790,7 @@ fn walk_session_start(
             id,
             SessionOrigin {
                 start_id: Some(start_id),
+                start_at_ms,
                 dist: walked.saturating_sub(i + 1),
             },
         );
@@ -1125,6 +1239,14 @@ struct PageMeta {
     library_revision: u64,
 }
 
+#[derive(Clone, Copy)]
+struct SubjectPlay {
+    key: PlayKey,
+    local_date: Option<i64>,
+    local_dow: Option<i64>,
+    local_hour: Option<i64>,
+}
+
 fn drain_subject_ids(
     connection: &Connection,
     sql: &str,
@@ -1132,7 +1254,7 @@ fn drain_subject_ids(
     ids: &[i64],
     bounds: FilterBounds,
     seen: &mut HashSet<i64>,
-    out: &mut Vec<PlayKey>,
+    out: &mut Vec<SubjectPlay>,
 ) -> Result<(), Error> {
     let mut stmt = connection.prepare_cached(sql)?;
     for &id in ids {
@@ -1153,7 +1275,6 @@ fn finish_page(
     if keys.is_empty() {
         return Ok(HistoryPlaysPage {
             plays: Vec::new(),
-            sessions: None,
             older: None,
             newer: None,
             library_revision: meta.library_revision,
@@ -1193,12 +1314,15 @@ fn finish_page(
             let origin = if is_start {
                 SessionOrigin {
                     start_id: Some(Id::from_bytes(key.uuid)),
+                    start_at_ms: cur_sp.started_at_ms,
                     dist: 0,
                 }
             } else {
                 let dist = prev_origin.dist.saturating_add(1);
+                let within = dist <= MAX_SESSION_WALK;
                 SessionOrigin {
-                    start_id: prev_origin.start_id.filter(|_| dist <= MAX_SESSION_WALK),
+                    start_id: prev_origin.start_id.filter(|_| within),
+                    start_at_ms: prev_origin.start_at_ms.filter(|_| within),
                     dist,
                 }
             };
@@ -1220,14 +1344,12 @@ fn finish_page(
                     session_start_play_id: origin.start_id,
                     first_song_play,
                     first_artist_play,
-                    matched: None,
                 }
             },
         )
         .collect();
     Ok(HistoryPlaysPage {
         plays,
-        sessions: None,
         older: keys.first().filter(|_| meta.has_older).map(|k| k.cursor()),
         newer: keys.last().filter(|_| meta.has_newer).map(|k| k.cursor()),
         library_revision: meta.library_revision,
@@ -1236,7 +1358,7 @@ fn finish_page(
 
 fn push_subject_row(
     seen: &mut HashSet<i64>,
-    rows_out: &mut Vec<PlayKey>,
+    rows_out: &mut Vec<SubjectPlay>,
     bounds: FilterBounds,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<()> {
@@ -1253,20 +1375,25 @@ fn push_subject_row(
             return Ok(());
         }
     }
-    rows_out.push(PlayKey {
-        id,
-        at_ms,
-        uuid: row.get("uuid")?,
+    rows_out.push(SubjectPlay {
+        key: PlayKey {
+            id,
+            at_ms,
+            uuid: row.get("uuid")?,
+        },
+        local_date: row.get("local_date")?,
+        local_dow: row.get("local_dow")?,
+        local_hour: row.get("local_hour")?,
     });
     Ok(())
 }
 
-fn load_subject_plays(
+fn load_subject_plays_with_meta(
     connection: &Connection,
     listener: i64,
     subject: &HistorySubject,
     bounds: FilterBounds,
-) -> Result<Vec<PlayKey>, Error> {
+) -> Result<Vec<SubjectPlay>, Error> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     match resolve_subject(connection, subject)? {
@@ -1345,8 +1472,110 @@ fn load_subject_plays(
             }
         }
     }
-    out.sort_unstable_by_key(|k| k.sort_key());
+    out.sort_unstable_by_key(|sp| sp.key.sort_key());
     Ok(out)
+}
+
+fn load_subject_plays(
+    connection: &Connection,
+    listener: i64,
+    subject: &HistorySubject,
+    bounds: FilterBounds,
+) -> Result<Vec<PlayKey>, Error> {
+    Ok(
+        load_subject_plays_with_meta(connection, listener, subject, bounds)?
+            .into_iter()
+            .map(|sp| sp.key)
+            .collect(),
+    )
+}
+
+/// Checks which plays among `play_ids` belong to `subject` without scanning
+/// all-time plays of `subject` (O(`play_ids.len()`) via primary-key and
+/// autoindex batch lookups).
+fn match_subject_on_plays(
+    connection: &Connection,
+    resolved: &ResolvedSubject,
+    play_ids: &[i64],
+) -> Result<HashSet<i64>, Error> {
+    if play_ids.is_empty() || matches!(resolved, ResolvedSubject::Empty) {
+        return Ok(HashSet::new());
+    }
+    let json = serde_json::to_string(play_ids)?;
+    let mut matched = HashSet::new();
+    match resolved {
+        ResolvedSubject::Empty => {}
+        ResolvedSubject::Artists(ha_ids) => {
+            let want: HashSet<i64> = ha_ids.iter().copied().collect();
+            let mut stmt = connection.prepare_cached(PLAY_ARTISTS_IN_BATCH)?;
+            let mut rows = stmt.query([&json])?;
+            while let Some(row) = rows.next()? {
+                let pe_id: i64 = row.get("pe_id")?;
+                let ha_id: i64 = row.get("ha_id")?;
+                if want.contains(&ha_id) {
+                    matched.insert(pe_id);
+                }
+            }
+        }
+        ResolvedSubject::Albums(ha_ids) => {
+            let want: HashSet<i64> = ha_ids.iter().copied().collect();
+            let mut stmt = connection.prepare_cached(PLAY_SUBJECT_COLS_BATCH)?;
+            let mut rows = stmt.query([&json])?;
+            while let Some(row) = rows.next()? {
+                if let Some(aid) = row.get::<_, Option<i64>>("album_id")?
+                    && want.contains(&aid)
+                {
+                    matched.insert(row.get("pe_id")?);
+                }
+            }
+        }
+        ResolvedSubject::Recording(cid) => {
+            let mut stmt = connection.prepare_cached(PLAY_SUBJECT_COLS_BATCH)?;
+            let mut rows = stmt.query([&json])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, Option<i64>>("canonical_rec")? == Some(*cid) {
+                    matched.insert(row.get("pe_id")?);
+                }
+            }
+        }
+        ResolvedSubject::UnboundSong { artists, title_key } => {
+            let mut unbound_ids = Vec::new();
+            {
+                let mut stmt = connection.prepare_cached(PLAY_SUBJECT_COLS_BATCH)?;
+                let mut rows = stmt.query([&json])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, Option<i64>>("canonical_rec")?.is_none() {
+                        unbound_ids.push(row.get::<_, i64>("pe_id")?);
+                    }
+                }
+            }
+            if !unbound_ids.is_empty() {
+                let ujson = serde_json::to_string(&unbound_ids)?;
+                let mut primary: HashMap<i64, (i64, i64)> = HashMap::new();
+                {
+                    let mut stmt = connection.prepare_cached(PLAY_ARTISTS_IN_BATCH)?;
+                    let mut rows = stmt.query([&ujson])?;
+                    while let Some(row) = rows.next()? {
+                        let pe_id: i64 = row.get("pe_id")?;
+                        let pa_id: i64 = row.get("pa_id")?;
+                        let ha_id: i64 = row.get("ha_id")?;
+                        if primary.get(&pe_id).is_none_or(|&(cur, _)| pa_id < cur) {
+                            primary.insert(pe_id, (pa_id, ha_id));
+                        }
+                    }
+                }
+                let mut unbound = UnboundSongResolver::default();
+                for (pe_id, (_, ha_id)) in primary {
+                    if artists.contains(&ha_id)
+                        && unbound.matches_subject(connection, pe_id, artists, title_key)?
+                    {
+                        matched.insert(pe_id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(matched)
 }
 
 fn row_to_session_play(
@@ -1540,81 +1769,191 @@ fn expand_session(
     })
 }
 
-/// Computes the inclusive-start, exclusive-end window `[lo..hi)` of plays to
-/// return for one session under `MAX_SESSION_EXPAND` and `MAX_SESSION_PLAYS`.
-fn session_window(
+/// Builds merged per-match play windows `[lo..hi)` around every matching index
+/// in `matched_indices` with [`SESSION_MATCH_CONTEXT`] neighbours on each side,
+/// keeping total plays within [`MAX_SESSION_PLAYS`].
+fn build_session_windows(
     len: usize,
-    first_match: usize,
-    last_match: usize,
+    matched_indices: &[usize],
     anchor_idx: Option<usize>,
-) -> (usize, usize) {
-    let expand = MAX_SESSION_EXPAND as usize;
+) -> Vec<(usize, usize)> {
+    if len == 0 || matched_indices.is_empty() {
+        return Vec::new();
+    }
+    let radius = SESSION_MATCH_CONTEXT as usize;
     let cap = MAX_SESSION_PLAYS as usize;
-    let mut lo = first_match.saturating_sub(expand);
-    let mut hi = last_match.saturating_add(1).saturating_add(expand).min(len);
-    if hi - lo <= cap {
-        return (lo, hi);
-    }
-    if let Some(a) = anchor_idx {
-        let half = cap / 2;
-        lo = a.saturating_sub(half).min(len.saturating_sub(cap));
-        hi = (lo + cap).min(len);
-        return (lo, hi);
-    }
-    let span = last_match - first_match + 1;
-    if span <= cap {
-        let spare = cap - span;
-        let avail_before = first_match;
-        let avail_after = len.saturating_sub(last_match + 1);
-        let want_before = spare / 2;
-        let want_after = spare - want_before;
-        let mut take_before = want_before.min(avail_before);
-        let mut take_after = want_after.min(avail_after);
-        let rem = spare - take_before - take_after;
-        if rem > 0 {
-            let extra_after = (avail_after - take_after).min(rem);
-            take_after += extra_after;
-            take_before += (avail_before - take_before).min(rem - extra_after);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &m in matched_indices {
+        let lo = m.saturating_sub(radius);
+        let hi = m.saturating_add(radius + 1).min(len);
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
         }
-        lo = first_match - take_before;
-        hi = last_match + 1 + take_after;
-    } else {
-        lo = first_match.saturating_sub(2).min(len.saturating_sub(cap));
-        hi = (lo + cap).min(len);
     }
-    (lo, hi)
+    let total: usize = merged.iter().map(|&(lo, hi)| hi - lo).sum();
+    if total <= cap {
+        return merged;
+    }
+    let Some(anchor) = anchor_idx else {
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for (lo, hi) in merged {
+            let wlen = hi - lo;
+            if kept.is_empty() && wlen > cap {
+                kept.push((lo, lo + cap));
+                break;
+            }
+            if used + wlen > cap {
+                break;
+            }
+            kept.push((lo, hi));
+            used += wlen;
+        }
+        return kept;
+    };
+    let center_pos = merged
+        .iter()
+        .position(|&(lo, hi)| anchor >= lo && anchor < hi)
+        .unwrap_or_else(|| {
+            merged
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(lo, hi))| {
+                    if anchor < lo {
+                        lo - anchor
+                    } else {
+                        anchor.saturating_sub(hi.saturating_sub(1))
+                    }
+                })
+                .map_or(0, |(idx, _)| idx)
+        });
+    let Some(&(c_lo, c_hi)) = merged.get(center_pos) else {
+        return Vec::new();
+    };
+    if c_hi - c_lo > cap {
+        let half = cap / 2;
+        let max_lo = c_hi.saturating_sub(cap);
+        let lo = anchor.saturating_sub(half).clamp(c_lo, max_lo);
+        return vec![(lo, (lo + cap).min(c_hi))];
+    }
+    let mut used = c_hi - c_lo;
+    let mut left = center_pos;
+    let mut right = center_pos;
+    let mut left_done = left == 0;
+    let mut right_done = right + 1 >= merged.len();
+    while !left_done || !right_done {
+        if !left_done {
+            if left == 0 {
+                left_done = true;
+            } else if let Some(&(lo, hi)) = merged.get(left - 1)
+                && used + (hi - lo) <= cap
+            {
+                left -= 1;
+                used += hi - lo;
+            } else {
+                left_done = true;
+            }
+        }
+        if !right_done {
+            if let Some(&(lo, hi)) = merged.get(right + 1)
+                && used + (hi - lo) <= cap
+            {
+                right += 1;
+                used += hi - lo;
+            } else {
+                right_done = true;
+            }
+        }
+    }
+    merged.get(left..=right).unwrap_or_default().to_vec()
 }
 
-/// One selected session with its computed return window `[win_start..win_end)`.
+/// One selected session with its computed merged play windows and exact gap
+/// metadata.
 struct WindowedSession {
     expanded: ExpandedSession,
-    win_start: usize,
-    win_end: usize,
+    /// `(abs_idx, omitted_before)` for each play to emit in chronological order.
+    selected: Vec<(usize, Option<u64>)>,
     matched_count: Option<u64>,
+    omitted_matches: Option<u64>,
+    omitted_after: Option<u64>,
+    clipped_before: bool,
+    clipped_after: bool,
 }
 
 impl WindowedSession {
     fn win_len(&self) -> usize {
-        self.win_end.saturating_sub(self.win_start)
+        self.selected.len()
     }
+}
 
-    fn summary(&self) -> HistoryPlaySession {
-        HistoryPlaySession {
-            session_start_play_id: (!self.expanded.walk_hit_before)
-                .then(|| self.expanded.start_play_id().into()),
-            play_count: (!self.expanded.walk_hit_before && !self.expanded.walk_hit_after)
-                .then_some(self.expanded.plays.len() as u64),
-            matched_count: self.matched_count,
-            started_at_ms: (!self.expanded.walk_hit_before)
-                .then(|| self.expanded.sessions.first().and_then(|s| s.started_at_ms))
-                .flatten(),
-            ended_at_ms: (!self.expanded.walk_hit_after)
-                .then(|| self.expanded.sessions.last().and_then(|s| s.ended_at_ms()))
-                .flatten(),
-            clipped_before: self.win_start > 0 || self.expanded.walk_hit_before,
-            clipped_after: self.win_end < self.expanded.plays.len() || self.expanded.walk_hit_after,
+fn build_windowed_session(
+    expanded: ExpandedSession,
+    all_subject_ids: &HashSet<i64>,
+    anchor_play_id: Option<i64>,
+) -> Option<WindowedSession> {
+    let mut matched_indices = Vec::new();
+    for (idx, k) in expanded.plays.iter().enumerate() {
+        if all_subject_ids.contains(&k.id) {
+            matched_indices.push(idx);
         }
     }
+    if matched_indices.is_empty() {
+        return None;
+    }
+    let anchor_idx = anchor_play_id.and_then(|aid| expanded.plays.iter().position(|k| k.id == aid));
+    let windows = build_session_windows(expanded.plays.len(), &matched_indices, anchor_idx);
+    if windows.is_empty() {
+        return None;
+    }
+    let len = expanded.plays.len();
+    let mut selected: Vec<(usize, Option<u64>)> = Vec::new();
+    let mut returned_matches = 0usize;
+    let mut prev_hi: Option<usize> = None;
+    for &(lo, hi) in &windows {
+        for idx in lo..hi {
+            let omitted_before = if idx == lo {
+                match prev_hi {
+                    None => (!expanded.walk_hit_before && lo > 0).then_some(lo as u64),
+                    Some(prev) => (lo > prev).then_some((lo - prev) as u64),
+                }
+            } else {
+                None
+            };
+            if let Some(k) = expanded.plays.get(idx)
+                && all_subject_ids.contains(&k.id)
+            {
+                returned_matches += 1;
+            }
+            selected.push((idx, omitted_before));
+        }
+        prev_hi = Some(hi);
+    }
+    let first_lo = windows.first().map_or(0, |&(lo, _)| lo);
+    let last_hi = windows.last().map_or(len, |&(_, hi)| hi);
+    let clipped_before = first_lo > 0 || expanded.walk_hit_before;
+    let clipped_after = last_hi < len || expanded.walk_hit_after;
+    let omitted_after =
+        (!expanded.walk_hit_after && last_hi < len).then_some((len - last_hi) as u64);
+    let complete = !expanded.walk_hit_before && !expanded.walk_hit_after;
+    let matched_count = complete.then_some(matched_indices.len() as u64);
+    let omitted_matches = complete
+        .then(|| matched_indices.len().saturating_sub(returned_matches))
+        .filter(|&n| n > 0)
+        .map(|n| n as u64);
+    Some(WindowedSession {
+        expanded,
+        selected,
+        matched_count,
+        omitted_matches,
+        omitted_after,
+        clipped_before,
+        clipped_after,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1625,38 +1964,44 @@ struct PlaysCtx<'a> {
     library_revision: u64,
 }
 
-fn finish_session_page(
+#[derive(Clone, Copy)]
+struct SessionRowMeta {
+    session_start: bool,
+    session_start_play_id: Option<Id>,
+    position: Option<u64>,
+    omitted_before: Option<u64>,
+}
+
+fn finish_sessions_page(
     ctx: PlaysCtx<'_>,
     chosen: Vec<WindowedSession>,
-    matched_ids: Option<&HashSet<i64>>,
+    all_subject_ids: &HashSet<i64>,
     older: Option<PlayCursor>,
     newer: Option<PlayCursor>,
-) -> Result<HistoryPlaysPage, Error> {
+) -> Result<HistorySessionsResult, Error> {
     let total_rows: usize = chosen.iter().map(WindowedSession::win_len).sum();
     let mut keys = Vec::with_capacity(total_rows);
-    let mut row_meta: Vec<(bool, Option<Id>)> = Vec::with_capacity(total_rows);
-    let mut summaries = Vec::with_capacity(chosen.len());
+    let mut row_meta: Vec<SessionRowMeta> = Vec::with_capacity(total_rows);
+    let mut session_lengths = Vec::with_capacity(chosen.len());
     let mut session_cache: HashMap<i64, SessionOrigin> = HashMap::new();
     let mut queued_dur_cache: HashMap<TrackId, Option<i64>> = HashMap::new();
+
     for ws in &chosen {
-        summaries.push(ws.summary());
         let start_id = ws.expanded.start_play_id();
-        let slice = ws
-            .expanded
-            .plays
-            .get(ws.win_start..ws.win_end)
-            .unwrap_or_default();
-        let sp_slice = ws
-            .expanded
-            .sessions
-            .get(ws.win_start..ws.win_end)
-            .unwrap_or_default();
-        for (offset, (&k, &sp)) in slice.iter().zip(sp_slice.iter()).enumerate() {
-            let abs_idx = ws.win_start + offset;
-            let (is_start, row_start_id) = if !ws.expanded.walk_hit_before {
+        let mut count = 0usize;
+        for &(abs_idx, omitted_before) in &ws.selected {
+            let (Some(&k), Some(&sp)) = (
+                ws.expanded.plays.get(abs_idx),
+                ws.expanded.sessions.get(abs_idx),
+            ) else {
+                continue;
+            };
+            let (session_start, session_start_play_id, position) = if !ws.expanded.walk_hit_before {
+                let within = abs_idx <= MAX_SESSION_WALK;
                 (
                     abs_idx == 0,
-                    (abs_idx <= MAX_SESSION_WALK).then_some(start_id),
+                    within.then_some(start_id),
+                    within.then_some(abs_idx as u64),
                 )
             } else {
                 let (is_s, origin) = walk_session_start(
@@ -1667,267 +2012,207 @@ fn finish_session_page(
                     &mut session_cache,
                     &mut queued_dur_cache,
                 )?;
-                (is_s, origin.start_id)
+                let pos = origin.start_id.map(|_| origin.dist as u64);
+                (is_s, origin.start_id, pos)
             };
             keys.push(k);
-            row_meta.push((is_start, row_start_id));
+            row_meta.push(SessionRowMeta {
+                session_start,
+                session_start_play_id,
+                position,
+                omitted_before,
+            });
+            count += 1;
         }
+        session_lengths.push(count);
     }
+
     if keys.is_empty() {
-        return Ok(HistoryPlaysPage {
-            plays: Vec::new(),
-            sessions: Some(summaries),
+        return Ok(HistorySessionsResult {
+            sessions: Vec::new(),
             older,
             newer,
             library_revision: ctx.library_revision,
         });
     }
+
     let page_ids: Vec<i64> = keys.iter().map(|k| k.id).collect();
     let rows: Vec<PlayRow> = hydrate_plays(ctx.connection, &page_ids)?
         .into_iter()
         .map(|(row, _)| row)
         .collect();
     let marks = compute_first_marks(ctx.connection, ctx.listener, &keys, &rows, ctx.today)?;
-    let plays = rows
+    let mut flat_plays = rows
         .into_iter()
         .zip(keys.iter())
         .zip(row_meta)
         .zip(marks)
         .map(
-            |(
-                ((play, key), (session_start, session_start_play_id)),
-                (first_song_play, first_artist_play),
-            )| HistoryPlayEntry {
+            |(((play, key), meta), (first_song_play, first_artist_play))| HistorySessionPlayEntry {
                 play,
-                session_start,
-                session_start_play_id,
+                session_start: meta.session_start,
+                session_start_play_id: meta.session_start_play_id,
                 first_song_play,
                 first_artist_play,
-                matched: matched_ids.map(|set| set.contains(&key.id)),
+                position: meta.position,
+                omitted_before: meta.omitted_before,
+                matched: Some(all_subject_ids.contains(&key.id)),
             },
-        )
-        .collect();
-    Ok(HistoryPlaysPage {
-        plays,
-        sessions: Some(summaries),
+        );
+
+    let mut sessions = Vec::with_capacity(chosen.len());
+    for (ws, count) in chosen.into_iter().zip(session_lengths) {
+        let plays: Vec<HistorySessionPlayEntry> = flat_plays.by_ref().take(count).collect();
+        let complete = !ws.expanded.walk_hit_before && !ws.expanded.walk_hit_after;
+        let session_start_play_id =
+            (!ws.expanded.walk_hit_before).then(|| ws.expanded.start_play_id());
+        let play_count = complete.then_some(ws.expanded.plays.len() as u64);
+        let started_at_ms = (!ws.expanded.walk_hit_before)
+            .then(|| ws.expanded.sessions.first().and_then(|s| s.started_at_ms))
+            .flatten();
+        let ended_at_ms = (!ws.expanded.walk_hit_after)
+            .then(|| ws.expanded.sessions.last().and_then(|s| s.ended_at_ms()))
+            .flatten();
+        sessions.push(HistorySessionEntry {
+            session_start_play_id,
+            play_count,
+            matched_count: ws.matched_count,
+            omitted_matches: ws.omitted_matches,
+            started_at_ms,
+            ended_at_ms,
+            omitted_after: ws.omitted_after,
+            clipped_before: ws.clipped_before,
+            clipped_after: ws.clipped_after,
+            plays,
+        });
+    }
+
+    Ok(HistorySessionsResult {
+        sessions,
         older,
         newer,
         library_revision: ctx.library_revision,
     })
 }
 
-fn read_session_by_start(
-    ctx: PlaysCtx<'_>,
-    start_id: ritornel_contract::PlayId,
-    subject: Option<&HistorySubject>,
-    before: Option<PlayCursor>,
-    after: Option<PlayCursor>,
-    limit: usize,
-) -> Result<HistoryPlaysPage, Error> {
-    let anchor: PlayKey = ctx
-        .connection
-        .prepare_cached(PLAY_BY_UUID)?
-        .query_row((start_id.as_bytes(), ctx.listener), |row| {
-            Ok(PlayKey {
-                id: row.get("pe_id")?,
-                at_ms: row.get("at_ms")?,
-                uuid: row.get("uuid")?,
-            })
-        })
-        .optional()?
-        .ok_or(Error::NotFound("no such play"))?;
-    let mut queued_dur_cache = HashMap::new();
-    let expanded = if anchor.at_ms.is_none() {
-        ExpandedSession {
-            plays: vec![anchor],
-            sessions: vec![SessionPlay {
-                started_at_ms: None,
-                played_ms: None,
-                duration_ms: None,
-            }],
-            walk_hit_before: false,
-            walk_hit_after: false,
-        }
-    } else {
-        let (_, anchor_sp) = {
-            let mut stmt = ctx.connection.prepare_cached(PLAY_SESSION_ROW)?;
-            let mut rows = stmt.query([anchor.id])?;
-            let Some(row) = rows.next()? else {
-                return Err(Error::NotFound("no such play"));
-            };
-            row_to_session_play(ctx.connection, row, &mut queued_dur_cache)?
-        };
-        let cursor_at = anchor.at_ms.unwrap_or(0);
-        // Verify `anchor` truly starts a listening session (`sessionStart == true`).
-        let prev_sp = {
-            let mut stmt = ctx.connection.prepare_cached(PLAYS_PREV_SESSION_BATCH)?;
-            let mut rows = stmt.query((ctx.listener, cursor_at, anchor.uuid, 1_i64))?;
-            rows.next()?
-                .map(|row| row_to_session_play(ctx.connection, row, &mut queued_dur_cache))
-                .transpose()?
-                .map(|(_, sp)| sp)
-        };
-        if !starts_session(prev_sp, anchor_sp) {
-            return Err(Error::Invalid(
-                "sessionStartPlayId does not name a session start",
-            ));
-        }
-        let mut plays = vec![anchor];
-        let mut sessions = vec![anchor_sp];
-        let mut walk_hit_after = false;
-        let mut earlier = anchor_sp;
-        let mut cur_at = cursor_at;
-        let mut cur_uuid = anchor.uuid;
-        let mut walked = 0usize;
-        let mut stmt = ctx.connection.prepare_cached(PLAYS_NEXT_SESSION_BATCH)?;
-        'fwd: while walked <= MAX_SESSION_WALK {
-            let mut batch = Vec::with_capacity(SESSION_WALK_BATCH as usize);
-            let mut rows = stmt.query((ctx.listener, cur_at, cur_uuid, SESSION_WALK_BATCH))?;
-            while let Some(row) = rows.next()? {
-                batch.push(row_to_session_play(
-                    ctx.connection,
-                    row,
-                    &mut queued_dur_cache,
-                )?);
-            }
-            drop(rows);
-            if batch.is_empty() {
-                break;
-            }
-            let full_batch = batch.len() == SESSION_WALK_BATCH as usize;
-            for (next_key, next_sp) in batch {
-                if starts_session(Some(earlier), next_sp) {
-                    break 'fwd;
-                }
-                if walked == MAX_SESSION_WALK {
-                    walk_hit_after = true;
-                    break 'fwd;
-                }
-                plays.push(next_key);
-                sessions.push(next_sp);
-                earlier = next_sp;
-                cur_at = next_key.at_ms.unwrap_or(0);
-                cur_uuid = next_key.uuid;
-                walked += 1;
-            }
-            if !full_batch {
-                break;
-            }
-        }
-        ExpandedSession {
-            plays,
-            sessions,
-            walk_hit_before: false,
-            walk_hit_after,
-        }
-    };
-    let matched_ids: Option<HashSet<i64>> = match subject {
-        Some(sub) => {
-            let unconstrained = FilterBounds {
-                from: None,
-                to: None,
-                when: None,
-                min_ms: i64::MIN,
-                max_ms: i64::MAX,
-                dated_only: false,
-            };
-            let set: HashSet<i64> =
-                load_subject_plays(ctx.connection, ctx.listener, sub, unconstrained)?
-                    .into_iter()
-                    .map(|k| k.id)
-                    .collect();
-            Some(set)
-        }
-        None => None,
-    };
-    let matched_count = matched_ids.as_ref().map(|set| {
-        expanded
-            .plays
-            .iter()
-            .filter(|k| set.contains(&k.id))
-            .count() as u64
-    });
-    let cursor_key = |c: PlayCursor| (c.at_ms.is_some(), c.at_ms, *c.play_id.as_bytes());
-    let len = expanded.plays.len();
-    let (win_start, win_end) = if let Some(cursor) = before {
-        let end = expanded
-            .plays
-            .partition_point(|k| k.sort_key() < cursor_key(cursor));
-        (end.saturating_sub(limit), end)
-    } else if let Some(cursor) = after {
-        let start = expanded
-            .plays
-            .partition_point(|k| k.sort_key() <= cursor_key(cursor));
-        (start, (start + limit).min(len))
-    } else {
-        (0, limit.min(len))
-    };
-    let slice = expanded.plays.get(win_start..win_end).unwrap_or_default();
-    let older = (win_start > 0)
-        .then(|| slice.first().map(|k| k.cursor()))
-        .flatten();
-    let newer = (win_end < len)
-        .then(|| slice.last().map(|k| k.cursor()))
-        .flatten();
-    let ws = WindowedSession {
-        expanded,
-        win_start,
-        win_end,
-        matched_count,
-    };
-    finish_session_page(ctx, vec![ws], matched_ids.as_ref(), older, newer)
-}
+fn read_sessions(
+    connection: &Connection,
+    listener: Id,
+    params: &HistorySessionsParams,
+    today: Today,
+) -> Result<HistorySessionsResult, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
 
-fn build_windowed_session(
-    expanded: ExpandedSession,
-    all_ids: &HashSet<i64>,
-    anchor_play_id: Option<i64>,
-) -> Option<WindowedSession> {
-    let mut first_m: Option<usize> = None;
-    let mut last_m: usize = 0;
-    let mut matched_count: u64 = 0;
-    for (idx, k) in expanded.plays.iter().enumerate() {
-        if all_ids.contains(&k.id) {
-            if first_m.is_none() {
-                first_m = Some(idx);
-            }
-            last_m = idx;
-            matched_count += 1;
-        }
+    let scope = &params.scope;
+    let Some(subject) = scope.subject.as_ref() else {
+        return Err(Error::Invalid("history.sessions requires scope.subject"));
+    };
+    if params.before.is_some() && params.after.is_some() {
+        return Err(Error::Invalid("give before or after, not both"));
     }
-    let first_m = first_m?;
-    let anchor_idx = anchor_play_id.and_then(|aid| expanded.plays.iter().position(|k| k.id == aid));
-    let (win_start, win_end) = session_window(expanded.plays.len(), first_m, last_m, anchor_idx);
-    Some(WindowedSession {
-        expanded,
-        win_start,
-        win_end,
-        matched_count: Some(matched_count),
-    })
-}
+    let has_dates = scope.from_date.is_some() || scope.to_date.is_some();
+    if params.around_play_id.is_some()
+        && (params.before.is_some() || params.after.is_some() || has_dates)
+    {
+        return Err(Error::Invalid(
+            "aroundPlayId cannot be combined with date bounds or cursors",
+        ));
+    }
+    if has_dates && (params.before.is_some() || params.after.is_some()) {
+        return Err(Error::Invalid(
+            "date bounds cannot be combined with before or after cursors",
+        ));
+    }
 
-fn read_subject_sessions(
-    ctx: PlaysCtx<'_>,
-    subject: &HistorySubject,
-    bounds: FilterBounds,
-    params: &HistoryPlaysParams,
-    before: Option<PlayCursor>,
-    after: Option<PlayCursor>,
-) -> Result<HistoryPlaysPage, Error> {
-    let all = load_subject_plays(ctx.connection, ctx.listener, subject, bounds)?;
-    if all.is_empty() {
+    let (from, to) = parse_date_range(scope.from_date.as_deref(), scope.to_date.as_deref())?;
+    let when = parse_when(scope.when.as_ref())?;
+    let to_cursor = |c: ritornel_contract::PlayCursor| PlayCursor {
+        at_ms: c.played_at_ms,
+        play_id: c.play_id.into(),
+    };
+    let before = params.before.map(to_cursor);
+    let after = params.after.map(to_cursor);
+    let ctx = PlaysCtx {
+        connection,
+        listener,
+        today,
+        library_revision,
+    };
+
+    let unconstrained = FilterBounds {
+        from: None,
+        to: None,
+        when: None,
+        min_ms: i64::MIN,
+        max_ms: i64::MAX,
+        dated_only: false,
+    };
+    let all_subject = load_subject_plays_with_meta(connection, listener, subject, unconstrained)?;
+    if all_subject.is_empty() {
         if params.around_play_id.is_some() {
             return Err(Error::NotFound("no such play for this subject"));
         }
-        return Ok(HistoryPlaysPage {
-            plays: Vec::new(),
-            sessions: Some(Vec::new()),
+        return Ok(HistorySessionsResult {
+            sessions: Vec::new(),
             older: None,
             newer: None,
-            library_revision: ctx.library_revision,
+            library_revision,
         });
     }
-    let all_ids: HashSet<i64> = all.iter().map(|k| k.id).collect();
+
+    // `matched` on every returned play always means "this play is of `subject`".
+    let all_subject_ids: HashSet<i64> = all_subject.iter().map(|sp| sp.key.id).collect();
+    // Plays of `subject` qualifying under `when` across ALL dates (for cursors).
+    let when_plays: Vec<PlayKey> = all_subject
+        .iter()
+        .filter(|sp| match when {
+            None => true,
+            Some(w) => {
+                sp.key.at_ms.is_some_and(|at| at <= today.now_ms)
+                    && sp.local_date.is_some()
+                    && w.matches(sp.local_dow, sp.local_hour)
+            }
+        })
+        .map(|sp| sp.key)
+        .collect();
+    if when_plays.is_empty() {
+        if params.around_play_id.is_some() {
+            return Err(Error::NotFound("no such play for this subject"));
+        }
+        return Ok(HistorySessionsResult {
+            sessions: Vec::new(),
+            older: None,
+            newer: None,
+            library_revision,
+        });
+    }
+    // Plays qualifying for initial landing when `fromDate`/`toDate` are set.
+    let landing_plays: Vec<PlayKey> = if from.is_some() || to.is_some() {
+        all_subject
+            .iter()
+            .filter(|sp| {
+                let Some(at) = sp.key.at_ms else {
+                    return false;
+                };
+                if at > today.now_ms {
+                    return false;
+                }
+                let Some(date) = sp.local_date else {
+                    return false;
+                };
+                if from.is_some_and(|f| date < f) || to.is_some_and(|t| date > t) {
+                    return false;
+                }
+                when.is_none_or(|w| w.matches(sp.local_dow, sp.local_hour))
+            })
+            .map(|sp| sp.key)
+            .collect()
+    } else {
+        when_plays.clone()
+    };
+
     let session_limit = params
         .limit
         .unwrap_or(DEFAULT_PLAY_SESSIONS)
@@ -1937,10 +2222,9 @@ fn read_subject_sessions(
     let mut queued_dur_cache = HashMap::new();
 
     let chosen: Vec<WindowedSession> = if let Some(around) = params.around_play_id {
-        let target: PlayKey = ctx
-            .connection
+        let target: PlayKey = connection
             .prepare_cached(PLAY_BY_UUID)?
-            .query_row((around.as_bytes(), ctx.listener), |row| {
+            .query_row((around.as_bytes(), listener), |row| {
                 Ok(PlayKey {
                     id: row.get("pe_id")?,
                     at_ms: row.get("at_ms")?,
@@ -1949,9 +2233,13 @@ fn read_subject_sessions(
             })
             .optional()?
             .ok_or(Error::NotFound("no such play for this subject"))?;
-        let center_exp =
-            expand_session(ctx.connection, ctx.listener, target, &mut queued_dur_cache)?;
-        let Some(center) = build_windowed_session(center_exp, &all_ids, Some(target.id)) else {
+        let center_exp = expand_session(connection, listener, target, &mut queued_dur_cache)?;
+        let when_ids: HashSet<i64> = when_plays.iter().map(|k| k.id).collect();
+        if !center_exp.plays.iter().any(|k| when_ids.contains(&k.id)) {
+            return Err(Error::NotFound("no such play for this subject"));
+        }
+        let Some(center) = build_windowed_session(center_exp, &all_subject_ids, Some(target.id))
+        else {
             return Err(Error::NotFound("no such play for this subject"));
         };
         let Some(center_first) = center.expanded.first_key() else {
@@ -1961,77 +2249,87 @@ fn read_subject_sessions(
             return Err(Error::NotFound("no such play for this subject"));
         };
 
-        let mut older_list = Vec::new();
-        let mut idx = all.partition_point(|k| k.sort_key() < center_first.sort_key());
-        while idx > 0 && older_list.len() < session_limit.saturating_sub(1) {
-            let Some(&anchor) = all.get(idx - 1) else {
-                break;
-            };
-            let exp = expand_session(ctx.connection, ctx.listener, anchor, &mut queued_dur_cache)?;
-            let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
-            idx = all
-                .get(..idx)
-                .unwrap_or_default()
-                .partition_point(|k| k.sort_key() < first_sort);
-            if let Some(ws) = build_windowed_session(exp, &all_ids, None) {
-                older_list.push(ws);
-            }
-        }
-
-        let mut newer_list = Vec::new();
-        let mut nidx = all.partition_point(|k| k.sort_key() <= center_last.sort_key());
-        while nidx < all.len() && newer_list.len() < session_limit.saturating_sub(1) {
-            let Some(&anchor) = all.get(nidx) else {
-                break;
-            };
-            let exp = expand_session(ctx.connection, ctx.listener, anchor, &mut queued_dur_cache)?;
-            let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
-            nidx += all
-                .get(nidx..)
-                .unwrap_or_default()
-                .partition_point(|k| k.sort_key() <= last_sort);
-            if let Some(ws) = build_windowed_session(exp, &all_ids, None) {
-                newer_list.push(ws);
-            }
-        }
-
-        let (take_before, take_after) =
-            around_split(older_list.len(), newer_list.len(), session_limit);
-        older_list.truncate(take_before);
-        newer_list.truncate(take_after);
-
-        // Enforce the whole-response play cap outward from `center`.
-        let mut used = center.win_len();
+        // Alternate expanding older and newer sessions outward from `center`,
+        // stopping immediately once either `session_limit` or `max_plays` hits.
+        let mut o_idx = when_plays.partition_point(|k| k.sort_key() < center_first.sort_key());
+        let mut n_idx = when_plays.partition_point(|k| k.sort_key() <= center_last.sort_key());
+        let mut cur_oldest_first = center_first.sort_key();
+        let mut cur_newest_last = center_last.sort_key();
         let mut kept_older = Vec::new();
         let mut kept_newer = Vec::new();
-        let mut oi = 0usize;
-        let mut ni = 0usize;
-        let mut o_iter = older_list.into_iter();
-        let mut n_iter = newer_list.into_iter();
-        let mut next_o = o_iter.next();
-        let mut next_n = n_iter.next();
-        loop {
-            let mut progressed = false;
-            if let Some(ws) = next_o.take()
-                && used + ws.win_len() <= max_plays
-            {
-                used += ws.win_len();
-                kept_older.push(ws);
-                oi += 1;
-                next_o = o_iter.next();
-                progressed = true;
+        let mut used = center.win_len();
+        let mut total_sessions = 1usize;
+        let mut older_done = o_idx == 0;
+        let mut newer_done = n_idx >= when_plays.len();
+
+        while total_sessions < session_limit && (!older_done || !newer_done) {
+            if !older_done && total_sessions < session_limit {
+                let mut added = false;
+                while o_idx > 0 {
+                    let Some(&anchor) = when_plays.get(o_idx - 1) else {
+                        older_done = true;
+                        break;
+                    };
+                    let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+                    let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+                    let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+                    o_idx = when_plays
+                        .get(..o_idx)
+                        .unwrap_or_default()
+                        .partition_point(|k| k.sort_key() < first_sort);
+                    if last_sort >= cur_oldest_first {
+                        continue;
+                    }
+                    if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
+                        if used + ws.win_len() > max_plays {
+                            older_done = true;
+                        } else {
+                            cur_oldest_first = first_sort;
+                            used += ws.win_len();
+                            kept_older.push(ws);
+                            total_sessions += 1;
+                            added = true;
+                        }
+                        break;
+                    }
+                }
+                if !added && o_idx == 0 {
+                    older_done = true;
+                }
             }
-            if let Some(ws) = next_n.take()
-                && used + ws.win_len() <= max_plays
-            {
-                used += ws.win_len();
-                kept_newer.push(ws);
-                ni += 1;
-                next_n = n_iter.next();
-                progressed = true;
-            }
-            if !progressed || (oi >= take_before && ni >= take_after) {
-                break;
+            if !newer_done && total_sessions < session_limit {
+                let mut added = false;
+                while n_idx < when_plays.len() {
+                    let Some(&anchor) = when_plays.get(n_idx) else {
+                        newer_done = true;
+                        break;
+                    };
+                    let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+                    let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+                    let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+                    n_idx += when_plays
+                        .get(n_idx..)
+                        .unwrap_or_default()
+                        .partition_point(|k| k.sort_key() <= last_sort);
+                    if first_sort <= cur_newest_last {
+                        continue;
+                    }
+                    if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
+                        if used + ws.win_len() > max_plays {
+                            newer_done = true;
+                        } else {
+                            cur_newest_last = last_sort;
+                            used += ws.win_len();
+                            kept_newer.push(ws);
+                            total_sessions += 1;
+                            added = true;
+                        }
+                        break;
+                    }
+                }
+                if !added && n_idx >= when_plays.len() {
+                    newer_done = true;
+                }
             }
         }
         kept_older.reverse();
@@ -2040,53 +2338,124 @@ fn read_subject_sessions(
         out.push(center);
         out.extend(kept_newer);
         out
-    } else if after.is_some() || (before.is_none() && bounds.from.is_some()) {
-        let mut idx = match after {
-            Some(c) => all.partition_point(|k| k.sort_key() <= cursor_key(c)),
-            None => 0,
-        };
+    } else if let Some(c) = after {
+        let c_key = cursor_key(c);
+        let mut idx = when_plays.partition_point(|k| k.sort_key() <= c_key);
         let mut out: Vec<WindowedSession> = Vec::new();
         let mut used = 0usize;
-        while idx < all.len() && out.len() < session_limit {
-            let Some(&anchor) = all.get(idx) else {
+        let mut prev_last = c_key;
+        while idx < when_plays.len() && out.len() < session_limit {
+            let Some(&anchor) = when_plays.get(idx) else {
                 break;
             };
-            let exp = expand_session(ctx.connection, ctx.listener, anchor, &mut queued_dur_cache)?;
+            let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+            let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
             let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
-            idx += all
+            idx += when_plays
                 .get(idx..)
                 .unwrap_or_default()
                 .partition_point(|k| k.sort_key() <= last_sort);
-            if let Some(ws) = build_windowed_session(exp, &all_ids, None) {
+            // Skip if `after` (or a previously emitted session) landed inside
+            // this session, so cursors never duplicate or split a session.
+            if first_sort <= prev_last {
+                continue;
+            }
+            if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
                 if !out.is_empty() && used + ws.win_len() > max_plays {
                     break;
                 }
+                prev_last = last_sort;
+                used += ws.win_len();
+                out.push(ws);
+            }
+        }
+        out
+    } else if let Some(c) = before {
+        let c_key = cursor_key(c);
+        let mut idx = when_plays.partition_point(|k| k.sort_key() < c_key);
+        let mut out: Vec<WindowedSession> = Vec::new();
+        let mut used = 0usize;
+        let mut next_first = c_key;
+        while idx > 0 && out.len() < session_limit {
+            let Some(&anchor) = when_plays.get(idx - 1) else {
+                break;
+            };
+            let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+            let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+            let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+            idx = when_plays
+                .get(..idx)
+                .unwrap_or_default()
+                .partition_point(|k| k.sort_key() < first_sort);
+            // Skip if `before` (or a previously emitted session) landed inside
+            // this session.
+            if last_sort >= next_first {
+                continue;
+            }
+            if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
+                if !out.is_empty() && used + ws.win_len() > max_plays {
+                    break;
+                }
+                next_first = first_sort;
+                used += ws.win_len();
+                out.push(ws);
+            }
+        }
+        out.reverse();
+        out
+    } else if from.is_some() {
+        let mut idx = 0usize;
+        let mut out: Vec<WindowedSession> = Vec::new();
+        let mut used = 0usize;
+        let mut prev_last: Option<(bool, Option<i64>, [u8; 16])> = None;
+        while idx < landing_plays.len() && out.len() < session_limit {
+            let Some(&anchor) = landing_plays.get(idx) else {
+                break;
+            };
+            let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+            let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+            let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+            idx += landing_plays
+                .get(idx..)
+                .unwrap_or_default()
+                .partition_point(|k| k.sort_key() <= last_sort);
+            if prev_last.is_some_and(|p| first_sort <= p) {
+                continue;
+            }
+            if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
+                if !out.is_empty() && used + ws.win_len() > max_plays {
+                    break;
+                }
+                prev_last = Some(last_sort);
                 used += ws.win_len();
                 out.push(ws);
             }
         }
         out
     } else {
-        let mut idx = match before {
-            Some(c) => all.partition_point(|k| k.sort_key() < cursor_key(c)),
-            None => all.len(),
-        };
+        let mut idx = landing_plays.len();
         let mut out: Vec<WindowedSession> = Vec::new();
         let mut used = 0usize;
+        let mut next_first: Option<(bool, Option<i64>, [u8; 16])> = None;
         while idx > 0 && out.len() < session_limit {
-            let Some(&anchor) = all.get(idx - 1) else {
+            let Some(&anchor) = landing_plays.get(idx - 1) else {
                 break;
             };
-            let exp = expand_session(ctx.connection, ctx.listener, anchor, &mut queued_dur_cache)?;
+            let exp = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
             let first_sort = exp.first_key().map_or(anchor.sort_key(), PlayKey::sort_key);
-            idx = all
+            let last_sort = exp.last_key().map_or(anchor.sort_key(), PlayKey::sort_key);
+            idx = landing_plays
                 .get(..idx)
                 .unwrap_or_default()
                 .partition_point(|k| k.sort_key() < first_sort);
-            if let Some(ws) = build_windowed_session(exp, &all_ids, None) {
+            if next_first.is_some_and(|n| last_sort >= n) {
+                continue;
+            }
+            if let Some(ws) = build_windowed_session(exp, &all_subject_ids, None) {
                 if !out.is_empty() && used + ws.win_len() > max_plays {
                     break;
                 }
+                next_first = Some(first_sort);
                 used += ws.win_len();
                 out.push(ws);
             }
@@ -2095,11 +2464,14 @@ fn read_subject_sessions(
         out
     };
 
+    // Cursors are computed across ALL dates (`when_plays`), so landing on a
+    // date still lets the client scroll both older and newer without limits.
     let older = chosen
         .first()
         .and_then(|s| s.expanded.first_key())
         .and_then(|first| {
-            all.first()
+            when_plays
+                .first()
                 .is_some_and(|earliest| earliest.sort_key() < first.sort_key())
                 .then(|| first.cursor())
         });
@@ -2107,12 +2479,370 @@ fn read_subject_sessions(
         .last()
         .and_then(|s| s.expanded.last_key())
         .and_then(|last| {
-            all.last()
+            when_plays
+                .last()
                 .is_some_and(|latest| latest.sort_key() > last.sort_key())
                 .then(|| last.cursor())
         });
 
-    finish_session_page(ctx, chosen, Some(&all_ids), older, newer)
+    finish_sessions_page(ctx, chosen, &all_subject_ids, older, newer)
+}
+
+fn read_session(
+    connection: &Connection,
+    listener: Id,
+    params: &HistorySessionParams,
+    today: Today,
+) -> Result<HistorySessionResult, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
+
+    if params.before.is_some() && params.after.is_some() {
+        return Err(Error::Invalid("give before or after, not both"));
+    }
+    let resolved_subject = params
+        .subject
+        .as_ref()
+        .map(|s| resolve_subject(connection, s))
+        .transpose()?;
+    let anchor: PlayKey = connection
+        .prepare_cached(PLAY_BY_UUID)?
+        .query_row((params.play_id.as_bytes(), listener), |row| {
+            Ok(PlayKey {
+                id: row.get("pe_id")?,
+                at_ms: row.get("at_ms")?,
+                uuid: row.get("uuid")?,
+            })
+        })
+        .optional()?
+        .ok_or(Error::NotFound("no such play"))?;
+    let limit = params.limit.unwrap_or(MAX_PLAYS).clamp(1, MAX_PLAYS) as usize;
+    let mut queued_dur_cache = HashMap::new();
+
+    // Undated plays are single-play sessions.
+    if anchor.at_ms.is_none() {
+        if params.before.is_some() || params.after.is_some() {
+            return Ok(HistorySessionResult {
+                session_start_play_id: Some(Id::from_bytes(anchor.uuid)),
+                play_count: Some(1),
+                matched_count: None,
+                started_at_ms: None,
+                ended_at_ms: None,
+                plays: Vec::new(),
+                older: None,
+                newer: None,
+                library_revision,
+            });
+        }
+        let matched_set = resolved_subject
+            .as_ref()
+            .map(|res| match_subject_on_plays(connection, res, &[anchor.id]))
+            .transpose()?;
+        let rows: Vec<PlayRow> = hydrate_plays(connection, &[anchor.id])?
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        let marks = compute_first_marks(connection, listener, &[anchor], &rows, today)?;
+        let plays = rows
+            .into_iter()
+            .zip(marks)
+            .map(
+                |(play, (first_song_play, first_artist_play))| HistorySessionPlayEntry {
+                    play,
+                    session_start: true,
+                    session_start_play_id: Some(Id::from_bytes(anchor.uuid)),
+                    first_song_play,
+                    first_artist_play,
+                    position: Some(0),
+                    omitted_before: None,
+                    matched: matched_set.as_ref().map(|s| s.contains(&anchor.id)),
+                },
+            )
+            .collect();
+        return Ok(HistorySessionResult {
+            session_start_play_id: Some(Id::from_bytes(anchor.uuid)),
+            play_count: Some(1),
+            matched_count: matched_set.as_ref().map(|s| s.len() as u64),
+            started_at_ms: None,
+            ended_at_ms: None,
+            plays,
+            older: None,
+            newer: None,
+            library_revision,
+        });
+    }
+
+    // Cursor paging (`after` / `before`): walk strictly within the session in
+    // O(limit) so sessions of arbitrary length page cleanly to either end.
+    if params.after.is_some() || params.before.is_some() {
+        let is_after = params.after.is_some();
+        let cursor = params
+            .after
+            .or(params.before)
+            .ok_or(Error::Invalid("missing cursor"))?;
+        let cur_key: PlayKey = connection
+            .prepare_cached(PLAY_BY_UUID)?
+            .query_row((cursor.play_id.as_bytes(), listener), |row| {
+                Ok(PlayKey {
+                    id: row.get("pe_id")?,
+                    at_ms: row.get("at_ms")?,
+                    uuid: row.get("uuid")?,
+                })
+            })
+            .optional()?
+            .ok_or(Error::NotFound("no such play"))?;
+        let Some(cur_at) = cur_key.at_ms else {
+            return Ok(HistorySessionResult {
+                session_start_play_id: None,
+                play_count: None,
+                matched_count: None,
+                started_at_ms: None,
+                ended_at_ms: None,
+                plays: Vec::new(),
+                older: None,
+                newer: None,
+                library_revision,
+            });
+        };
+        let (_, cur_sp) = {
+            let mut stmt = connection.prepare_cached(PLAY_SESSION_ROW)?;
+            let mut rows = stmt.query([cur_key.id])?;
+            let Some(row) = rows.next()? else {
+                return Err(Error::NotFound("no such play"));
+            };
+            row_to_session_play(connection, row, &mut queued_dur_cache)?
+        };
+        let mut collected: Vec<(PlayKey, SessionPlay)> = Vec::with_capacity(limit + 1);
+        let mut step_at = cur_at;
+        let mut step_uuid = cur_key.uuid;
+        let mut edge_sp = cur_sp;
+        let sql = if is_after {
+            PLAYS_NEXT_SESSION_BATCH
+        } else {
+            PLAYS_PREV_SESSION_BATCH
+        };
+        let mut stmt = connection.prepare_cached(sql)?;
+        'walk: while collected.len() <= limit {
+            let want =
+                i64::try_from((limit + 1 - collected.len()).min(SESSION_WALK_BATCH as usize))
+                    .unwrap_or(SESSION_WALK_BATCH);
+            let mut batch = Vec::with_capacity(want as usize);
+            let mut rows = stmt.query((listener, step_at, step_uuid, want))?;
+            while let Some(row) = rows.next()? {
+                batch.push(row_to_session_play(connection, row, &mut queued_dur_cache)?);
+            }
+            drop(rows);
+            if batch.is_empty() {
+                break;
+            }
+            let full = batch.len() == want as usize;
+            for (next_key, next_sp) in batch {
+                let broke = if is_after {
+                    starts_session(Some(edge_sp), next_sp)
+                } else {
+                    starts_session(Some(next_sp), edge_sp)
+                };
+                if broke {
+                    break 'walk;
+                }
+                collected.push((next_key, next_sp));
+                edge_sp = next_sp;
+                step_at = next_key.at_ms.unwrap_or(0);
+                step_uuid = next_key.uuid;
+                if collected.len() > limit {
+                    break 'walk;
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        let has_more_in_dir = collected.len() > limit;
+        if has_more_in_dir {
+            collected.pop();
+        }
+        if !is_after {
+            collected.reverse();
+        }
+        if collected.is_empty() {
+            return Ok(HistorySessionResult {
+                session_start_play_id: None,
+                play_count: None,
+                matched_count: None,
+                started_at_ms: None,
+                ended_at_ms: None,
+                plays: Vec::new(),
+                older: None,
+                newer: None,
+                library_revision,
+            });
+        }
+        let has_older = if is_after { true } else { has_more_in_dir };
+        let has_newer = if is_after { has_more_in_dir } else { true };
+        let keys: Vec<PlayKey> = collected.iter().map(|&(k, _)| k).collect();
+        let page_ids: Vec<i64> = keys.iter().map(|k| k.id).collect();
+        let matched_set = resolved_subject
+            .as_ref()
+            .map(|res| match_subject_on_plays(connection, res, &page_ids))
+            .transpose()?;
+        let mut session_cache = HashMap::new();
+        let (first_key, first_sp) = collected
+            .first()
+            .copied()
+            .ok_or(Error::NotFound("no such play"))?;
+        let (first_is_start, first_origin) = walk_session_start(
+            connection,
+            listener,
+            first_key,
+            first_sp,
+            &mut session_cache,
+            &mut queued_dur_cache,
+        )?;
+        let rows: Vec<PlayRow> = hydrate_plays(connection, &page_ids)?
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        let marks = compute_first_marks(connection, listener, &keys, &rows, today)?;
+        let plays: Vec<HistorySessionPlayEntry> = rows
+            .into_iter()
+            .enumerate()
+            .zip(keys.iter())
+            .zip(marks)
+            .map(
+                |(((idx, play), key), (first_song_play, first_artist_play))| {
+                    let d = first_origin.dist.saturating_add(idx);
+                    let within = d <= MAX_SESSION_WALK;
+                    let start_id = first_origin.start_id.filter(|_| within);
+                    HistorySessionPlayEntry {
+                        play,
+                        session_start: idx == 0 && first_is_start,
+                        session_start_play_id: start_id,
+                        first_song_play,
+                        first_artist_play,
+                        position: start_id.map(|_| d as u64),
+                        omitted_before: None,
+                        matched: matched_set.as_ref().map(|s| s.contains(&key.id)),
+                    }
+                },
+            )
+            .collect();
+        let older = has_older
+            .then(|| keys.first().copied().map(PlayKey::cursor))
+            .flatten();
+        let newer = has_newer
+            .then(|| keys.last().copied().map(PlayKey::cursor))
+            .flatten();
+        return Ok(HistorySessionResult {
+            session_start_play_id: first_origin.start_id,
+            play_count: None,
+            matched_count: None,
+            started_at_ms: first_origin.start_at_ms,
+            ended_at_ms: None,
+            plays,
+            older,
+            newer,
+            library_revision,
+        });
+    }
+
+    // Initial open (no cursor): expand around `anchor` up to `MAX_SESSION_WALK`
+    // in each direction, starting the page at the session start (or earliest
+    // reached play if the session started beyond `MAX_SESSION_WALK`).
+    let expanded = expand_session(connection, listener, anchor, &mut queued_dur_cache)?;
+    let complete = !expanded.walk_hit_before && !expanded.walk_hit_after;
+    let win_end = limit.min(expanded.plays.len());
+    let slice_keys = expanded.plays.get(..win_end).unwrap_or_default();
+    let slice_ids: Vec<i64> = slice_keys.iter().map(|k| k.id).collect();
+    let (matched_set, matched_count) = match resolved_subject.as_ref() {
+        Some(res) if complete => {
+            let all_ids: Vec<i64> = expanded.plays.iter().map(|k| k.id).collect();
+            let set = match_subject_on_plays(connection, res, &all_ids)?;
+            let count = set.len() as u64;
+            (Some(set), Some(count))
+        }
+        Some(res) => {
+            let set = match_subject_on_plays(connection, res, &slice_ids)?;
+            (Some(set), None)
+        }
+        None => (None, None),
+    };
+    let rows: Vec<PlayRow> = hydrate_plays(connection, &slice_ids)?
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    let marks = compute_first_marks(connection, listener, slice_keys, &rows, today)?;
+    let start_id = expanded.start_play_id();
+    let mut session_cache = HashMap::new();
+    let mut row_meta = Vec::with_capacity(slice_keys.len());
+    for (idx, &k) in slice_keys.iter().enumerate() {
+        if !expanded.walk_hit_before {
+            let within = idx <= MAX_SESSION_WALK;
+            row_meta.push((
+                idx == 0,
+                within.then_some(start_id),
+                within.then_some(idx as u64),
+            ));
+        } else if let Some(&sp) = expanded.sessions.get(idx) {
+            let (is_s, origin) = walk_session_start(
+                connection,
+                listener,
+                k,
+                sp,
+                &mut session_cache,
+                &mut queued_dur_cache,
+            )?;
+            row_meta.push((
+                is_s,
+                origin.start_id,
+                origin.start_id.map(|_| origin.dist as u64),
+            ));
+        }
+    }
+    let plays: Vec<HistorySessionPlayEntry> = rows
+        .into_iter()
+        .zip(slice_keys.iter())
+        .zip(row_meta)
+        .zip(marks)
+        .map(
+            |(
+                ((play, key), (session_start, session_start_play_id, position)),
+                (first_song_play, first_artist_play),
+            )| HistorySessionPlayEntry {
+                play,
+                session_start,
+                session_start_play_id,
+                first_song_play,
+                first_artist_play,
+                position,
+                omitted_before: None,
+                matched: matched_set.as_ref().map(|s| s.contains(&key.id)),
+            },
+        )
+        .collect();
+    let older = expanded
+        .walk_hit_before
+        .then(|| slice_keys.first().copied().map(PlayKey::cursor))
+        .flatten();
+    let newer = (win_end < expanded.plays.len() || expanded.walk_hit_after)
+        .then(|| slice_keys.last().copied().map(PlayKey::cursor))
+        .flatten();
+
+    Ok(HistorySessionResult {
+        session_start_play_id: (!expanded.walk_hit_before).then_some(start_id),
+        play_count: complete.then_some(expanded.plays.len() as u64),
+        matched_count,
+        started_at_ms: (!expanded.walk_hit_before)
+            .then(|| expanded.sessions.first().and_then(|s| s.started_at_ms))
+            .flatten(),
+        ended_at_ms: (!expanded.walk_hit_after)
+            .then(|| expanded.sessions.last().and_then(|s| s.ended_at_ms()))
+            .flatten(),
+        plays,
+        older,
+        newer,
+        library_revision,
+    })
 }
 
 fn read_plays(
@@ -2131,44 +2861,11 @@ fn read_plays(
     if params.before.is_some() && params.after.is_some() {
         return Err(Error::Invalid("give before or after, not both"));
     }
-    if let Some(session_start_id) = params.session_start_play_id {
-        if params.around_play_id.is_some() || params.context.is_some() || has_time_filter {
-            return Err(Error::Invalid(concat!(
-                "sessionStartPlayId cannot be combined with aroundPlayId, ",
-                "context, date bounds, or when"
-            )));
-        }
-        let limit = params.limit.unwrap_or(MAX_PLAYS).clamp(1, MAX_PLAYS) as usize;
-        let to_cursor = |c: ritornel_contract::PlayCursor| PlayCursor {
-            at_ms: c.played_at_ms,
-            play_id: c.play_id.into(),
-        };
-        let ctx = PlaysCtx {
-            connection,
-            listener,
-            today,
-            library_revision,
-        };
-        return read_session_by_start(
-            ctx,
-            session_start_id,
-            scope.and_then(|s| s.subject.as_ref()),
-            params.before.map(to_cursor),
-            params.after.map(to_cursor),
-            limit,
-        );
-    }
     if params.around_play_id.is_some()
         && (params.before.is_some() || params.after.is_some() || has_time_filter)
     {
         return Err(Error::Invalid(
             "aroundPlayId cannot be combined with date bounds, when, or cursors",
-        ));
-    }
-    let want_sessions = params.context == Some(HistoryPlaysContext::Sessions);
-    if want_sessions && scope.and_then(|s| s.subject.as_ref()).is_none() {
-        return Err(Error::Invalid(
-            "context \"sessions\" requires scope.subject",
         ));
     }
 
@@ -2209,15 +2906,6 @@ fn read_plays(
     let after = params.after.map(to_cursor);
 
     if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
-        if want_sessions {
-            let ctx = PlaysCtx {
-                connection,
-                listener,
-                today,
-                library_revision,
-            };
-            return read_subject_sessions(ctx, subject, bounds, params, before, after);
-        }
         let all = load_subject_plays(connection, listener, subject, bounds)?;
         let cursor_key = |c: PlayCursor| (c.at_ms.is_some(), c.at_ms, *c.play_id.as_bytes());
         let (start, end) = if let Some(around) = params.around_play_id {
@@ -2370,5 +3058,28 @@ impl crate::History<'_> {
         today: Today,
     ) -> Result<HistoryPlaysPage, Error> {
         self.read_snapshot(move |connection| read_plays(connection, listener, &params, today))
+    }
+
+    /// `history.sessions`: listening sessions containing a subject, each with
+    /// its header, nested match windows with neighbours, exact gap counts, and
+    /// bidirectional all-dates cursors.
+    pub fn history_sessions(
+        &self,
+        listener: Id,
+        params: HistorySessionsParams,
+        today: Today,
+    ) -> Result<HistorySessionsResult, Error> {
+        self.read_snapshot(move |connection| read_sessions(connection, listener, &params, today))
+    }
+
+    /// `history.session`: open one listening session in full from any play
+    /// inside it and page through it to either end.
+    pub fn history_session(
+        &self,
+        listener: Id,
+        params: HistorySessionParams,
+        today: Today,
+    ) -> Result<HistorySessionResult, Error> {
+        self.read_snapshot(move |connection| read_session(connection, listener, &params, today))
     }
 }

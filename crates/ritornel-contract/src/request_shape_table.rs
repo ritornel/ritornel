@@ -16,6 +16,8 @@ fn method_shape(method: &str) -> &'static Shape {
         "history.artists" => &HEARD_LIST_PARAMS,
         "history.plays" => &HISTORY_PLAYS_PARAMS,
         "history.recent" => &HISTORY_RECENT_PARAMS,
+        "history.session" => &HISTORY_SESSION_PARAMS,
+        "history.sessions" => &HISTORY_SESSIONS_PARAMS,
         "history.setTimeZones" => &SET_TIME_ZONES_PARAMS,
         "history.songs" => &HEARD_LIST_PARAMS,
         "history.span" => &HISTORY_SPAN_PARAMS,
@@ -127,6 +129,18 @@ static HISTORY_RECENT_PARAMS: Shape = Object(&[
 static HISTORY_SCOPE: Shape = Object(&[
     ("subject", &Nullable(&HISTORY_SUBJECT)),
     ("when", &Nullable(&OBJECT)),
+]);
+
+static HISTORY_SESSIONS_PARAMS: Shape = Object(&[
+    ("after", &Nullable(&OBJECT)),
+    ("before", &Nullable(&OBJECT)),
+    ("scope", &HISTORY_SCOPE),
+]);
+
+static HISTORY_SESSION_PARAMS: Shape = Object(&[
+    ("after", &Nullable(&OBJECT)),
+    ("before", &Nullable(&OBJECT)),
+    ("subject", &Nullable(&HISTORY_SUBJECT)),
 ]);
 
 static HISTORY_SPAN_PARAMS: Shape = Object(&[

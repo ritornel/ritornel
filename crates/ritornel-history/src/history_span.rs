@@ -17,7 +17,7 @@ use rusqlite::Connection;
 use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, PLAY_ARTISTS_LOOKUP, PlayScope,
     ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject, SmallCounts, SmallDays, SongInterner,
-    SongPlayKind, Tally, UnboundSongResolver, best_spelling, build_song_albums,
+    SongPlaySink, Tally, UnboundSongPlay, UnboundSongResolver, best_spelling, build_song_albums,
     canonical_recording, for_each_counted_play, for_each_song_play, hydrate_album_art_and_artists,
     load_artist_images, load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers,
     parse_date_range, parse_when, resolve_heard_albums_index, resolve_heard_albums_meta,
@@ -79,6 +79,12 @@ fn inclusive_calendar_days(from: i64, to: i64) -> Option<i64> {
     Some(i64::from(start.until(end).ok()?.get_days()) + 1)
 }
 
+fn inclusive_calendar_months(from: i64, to: i64) -> i64 {
+    let (fy, fm) = (from / 10_000, (from / 100) % 100);
+    let (ty, tm) = (to / 10_000, (to / 100) % 100);
+    (ty - fy) * 12 + (tm - fm) + 1
+}
+
 impl SpanAcc {
     fn add(
         &mut self,
@@ -86,36 +92,24 @@ impl SpanAcc {
         local_hour: Option<i64>,
         by: SpanGranularity,
         layer: Option<LayerKey>,
-        max_buckets: Option<usize>,
-    ) -> Result<Option<i64>, Error> {
+    ) -> Option<i64> {
         match disposition {
-            PlayDisposition::Uncounted => Ok(None),
+            PlayDisposition::Uncounted => None,
             PlayDisposition::Undated => {
                 self.tally.add_undated();
                 self.undated += 1;
-                Ok(None)
+                None
             }
             PlayDisposition::Dated { local_date, .. } => {
                 self.tally.add_dated(local_date);
-                let Some(key) = bucket_key(local_date, local_hour, by) else {
-                    return Ok(None);
-                };
-                if let Some(max) = max_buckets
-                    && !self.buckets.contains_key(&key)
-                    && self.buckets.len() >= max
-                {
-                    return Err(Error::Invalid(concat!(
-                        "topKind allows at most 64 buckets; ",
-                        "narrow the date range or use a coarser granularity"
-                    )));
-                }
+                let key = bucket_key(local_date, local_hour, by)?;
                 let bucket = self.buckets.entry(key).or_default();
                 bucket.plays += 1;
                 bucket.days.insert(local_date);
                 if let Some(layer) = layer {
                     *bucket.layers.entry(layer).or_default() += 1;
                 }
-                Ok(Some(key))
+                Some(key)
             }
         }
     }
@@ -428,13 +422,19 @@ fn resolve_top_songs(
     let bound_meta = load_bound_songs_meta(connection, &bound_list)?;
     let empty_artist = ResolvedHeardArtist::default();
 
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum SongTie {
+        Unbound(String, String),
+        Bound(i64),
+    }
+
     struct RankedSong {
         bound_rid: Option<i64>,
         subject: HistorySubject,
         name: String,
         artist_name: String,
         artist: Option<HistorySubject>,
-        tie: i64,
+        tie: SongTie,
         plays: u64,
         albums: SmallCounts<i64>,
     }
@@ -463,7 +463,7 @@ fn resolve_top_songs(
                         name: meta.title.clone(),
                         artist_name: meta.artist_name.clone(),
                         artist,
-                        tie: rid,
+                        tie: SongTie::Bound(rid),
                         plays: acc.plays,
                         albums: acc.albums,
                     });
@@ -478,13 +478,16 @@ fn resolve_top_songs(
                         .get(title_key_id)
                         .cloned()
                         .unwrap_or_default();
+                    if artist.key.is_empty() || tkey.is_empty() {
+                        continue;
+                    }
                     rows.push(RankedSong {
                         bound_rid: None,
-                        subject: HistorySubject::song_keys(artist.key.clone(), tkey),
+                        subject: HistorySubject::song_keys(artist.key.clone(), tkey.clone()),
                         name: interner.best_spelling(&acc.spellings),
                         artist_name: artist.name.clone(),
                         artist: artist.subject(),
-                        tie: -1,
+                        tie: SongTie::Unbound(artist.key.clone(), tkey),
                         plays: acc.plays,
                         albums: acc.albums,
                     });
@@ -790,23 +793,40 @@ fn read_span(
     )?;
     let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let by = params.by;
-    let max_buckets = params.top_kind.map(|_| MAX_SPAN_TOP_BUCKETS as usize);
 
-    if params.top_kind.is_some()
-        && by == SpanGranularity::Day
-        && scope.and_then(|s| s.subject.as_ref()).is_none()
-    {
-        let span_ok = match (from, to) {
-            (Some(f), Some(t)) => {
-                inclusive_calendar_days(f, t).is_some_and(|d| d <= i64::from(MAX_SPAN_TOP_BUCKETS))
+    // Request-only bucket guard for `topKind`: `day` and `month` require date
+    // bounds spanning at most 64 calendar buckets; `year` and `hour` always
+    // pass, independent of how many days or months have plays.
+    if params.top_kind.is_some() {
+        match by {
+            SpanGranularity::Day => {
+                let span_ok = match (from, to) {
+                    (Some(f), Some(t)) => inclusive_calendar_days(f, t)
+                        .is_some_and(|d| d <= i64::from(MAX_SPAN_TOP_BUCKETS)),
+                    _ => false,
+                };
+                if !span_ok {
+                    return Err(Error::Invalid(concat!(
+                        "topKind on day buckets requires fromDate and toDate ",
+                        "spanning at most 64 calendar days"
+                    )));
+                }
             }
-            _ => false,
-        };
-        if !span_ok {
-            return Err(Error::Invalid(concat!(
-                "topKind on day buckets without a subject requires ",
-                "fromDate and toDate spanning at most 64 days"
-            )));
+            SpanGranularity::Month => {
+                let span_ok = match (from, to) {
+                    (Some(f), Some(t)) => {
+                        inclusive_calendar_months(f, t) <= i64::from(MAX_SPAN_TOP_BUCKETS)
+                    }
+                    _ => false,
+                };
+                if !span_ok {
+                    return Err(Error::Invalid(concat!(
+                        "topKind on month buckets requires fromDate and toDate ",
+                        "spanning at most 64 calendar months"
+                    )));
+                }
+            }
+            SpanGranularity::Year | SpanGranularity::Hour => {}
         }
     }
 
@@ -845,7 +865,6 @@ fn read_span(
 
     if params.top_kind == Some(SpanTopKind::Songs) {
         let mut interner = SongInterner::new(connection)?;
-        let mut buckets: HashMap<i64, BucketSongs> = HashMap::new();
         let is_artist_subject = matches!(resolved_subject, Some(ResolvedSubject::Artists(_)));
         let is_album_subject = matches!(resolved_subject, Some(ResolvedSubject::Albums(_)));
         struct UnboundLayerHit {
@@ -854,73 +873,137 @@ fn read_span(
             raw_title_id: usize,
             title_key_id: usize,
         }
-        let mut unbound_layer_hits: Vec<UnboundLayerHit> = Vec::new();
-        for_each_song_play(
-            connection,
-            listener,
-            resolved_subject.as_ref(),
-            filter,
-            &mut interner,
-            |ev| {
-                let layer = if !matches!(ev.disposition, PlayDisposition::Dated { .. }) {
+        struct SpanSongsSink<const NEED_HOUR: bool> {
+            acc: SpanAcc,
+            buckets: HashMap<i64, BucketSongs>,
+            unbound_layer_hits: Vec<UnboundLayerHit>,
+            by: SpanGranularity,
+            is_artist_subject: bool,
+            is_album_subject: bool,
+        }
+        impl<const NEED_HOUR: bool> SongPlaySink for SpanSongsSink<NEED_HOUR> {
+            const NEED_HOUR: bool = NEED_HOUR;
+
+            #[inline]
+            fn on_bound(
+                &mut self,
+                disposition: PlayDisposition,
+                local_hour: Option<i64>,
+                heard_album_id: Option<i64>,
+                cid: i64,
+            ) {
+                let layer = if !matches!(disposition, PlayDisposition::Dated { .. }) {
                     None
-                } else if is_artist_subject {
-                    ev.heard_album_id.map(LayerKey::HeardAlbum)
-                } else if is_album_subject {
-                    match &ev.song {
-                        SongPlayKind::Bound(cid) => Some(LayerKey::Recording(*cid)),
-                        SongPlayKind::Unbound { .. } | SongPlayKind::Unresolved => None,
-                    }
+                } else if self.is_artist_subject {
+                    heard_album_id.map(LayerKey::HeardAlbum)
+                } else if self.is_album_subject {
+                    Some(LayerKey::Recording(cid))
                 } else {
                     None
                 };
-                let Some(key) = acc.add(ev.disposition, ev.local_hour, by, layer, max_buckets)?
-                else {
-                    return Ok(());
+                let Some(key) = self.acc.add(disposition, local_hour, self.by, layer) else {
+                    return;
                 };
-                let entry = buckets.entry(key).or_default();
-                match ev.song {
-                    SongPlayKind::Bound(cid) => {
-                        let s = entry.bound.entry(cid).or_default();
-                        s.plays += 1;
-                        if let Some(aid) = ev.heard_album_id {
-                            s.albums.add(aid);
-                        }
-                    }
-                    SongPlayKind::Unbound {
-                        artist_slot,
-                        artist_row,
-                        raw_title_id,
-                        title_key_id,
-                    } => {
-                        if is_album_subject {
-                            unbound_layer_hits.push(UnboundLayerHit {
-                                key,
-                                artist_row,
-                                raw_title_id,
-                                title_key_id,
-                            });
-                        }
-                        let s = entry
-                            .unbound
-                            .entry((artist_slot, title_key_id))
-                            .or_default();
-                        s.plays += 1;
-                        if let Some(ar) = artist_row
-                            && s.artist_row.is_none_or(|cur| ar < cur)
-                        {
-                            s.artist_row = Some(ar);
-                        }
-                        s.spellings.add(raw_title_id);
-                        if let Some(aid) = ev.heard_album_id {
-                            s.albums.add(aid);
-                        }
-                    }
-                    SongPlayKind::Unresolved => {}
+                let s = self
+                    .buckets
+                    .entry(key)
+                    .or_default()
+                    .bound
+                    .entry(cid)
+                    .or_default();
+                s.plays += 1;
+                if let Some(aid) = heard_album_id {
+                    s.albums.add(aid);
                 }
-                Ok(())
-            },
-        )?;
+            }
+
+            #[inline]
+            fn on_unbound(
+                &mut self,
+                disposition: PlayDisposition,
+                local_hour: Option<i64>,
+                heard_album_id: Option<i64>,
+                song: UnboundSongPlay,
+            ) {
+                let layer = if matches!(disposition, PlayDisposition::Dated { .. })
+                    && self.is_artist_subject
+                {
+                    heard_album_id.map(LayerKey::HeardAlbum)
+                } else {
+                    None
+                };
+                let Some(key) = self.acc.add(disposition, local_hour, self.by, layer) else {
+                    return;
+                };
+                if self.is_album_subject {
+                    self.unbound_layer_hits.push(UnboundLayerHit {
+                        key,
+                        artist_row: song.artist_row,
+                        raw_title_id: song.raw_title_id,
+                        title_key_id: song.title_key_id,
+                    });
+                }
+                let s = self
+                    .buckets
+                    .entry(key)
+                    .or_default()
+                    .unbound
+                    .entry((song.artist_slot, song.title_key_id))
+                    .or_default();
+                s.plays += 1;
+                if let Some(ar) = song.artist_row
+                    && s.artist_row.is_none_or(|cur| ar < cur)
+                {
+                    s.artist_row = Some(ar);
+                }
+                s.spellings.add(song.raw_title_id);
+                if let Some(aid) = heard_album_id {
+                    s.albums.add(aid);
+                }
+            }
+
+            #[inline]
+            fn on_unresolved(&mut self, disposition: PlayDisposition, local_hour: Option<i64>) {
+                let _ = self.acc.add(disposition, local_hour, self.by, None);
+            }
+        }
+        let (mut acc, buckets, unbound_layer_hits) = if by == SpanGranularity::Hour {
+            let mut sink = SpanSongsSink::<true> {
+                acc,
+                buckets: HashMap::new(),
+                unbound_layer_hits: Vec::new(),
+                by,
+                is_artist_subject,
+                is_album_subject,
+            };
+            for_each_song_play(
+                connection,
+                listener,
+                resolved_subject.as_ref(),
+                filter,
+                &mut interner,
+                &mut sink,
+            )?;
+            (sink.acc, sink.buckets, sink.unbound_layer_hits)
+        } else {
+            let mut sink = SpanSongsSink::<false> {
+                acc,
+                buckets: HashMap::new(),
+                unbound_layer_hits: Vec::new(),
+                by,
+                is_artist_subject,
+                is_album_subject,
+            };
+            for_each_song_play(
+                connection,
+                listener,
+                resolved_subject.as_ref(),
+                filter,
+                &mut interner,
+                &mut sink,
+            )?;
+            (sink.acc, sink.buckets, sink.unbound_layer_hits)
+        };
         for hit in unbound_layer_hits {
             let akey = hit
                 .artist_row
@@ -976,7 +1059,7 @@ fn read_span(
     match resolved_subject.as_ref() {
         None => {
             for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
-                let key = acc.add(play.disposition, play.local_hour, by, None, max_buckets)?;
+                let key = acc.add(play.disposition, play.local_hour, by, None);
                 if want_top_albums && let (Some(key), Some(aid)) = (key, play.heard_album_id) {
                     *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
                 }
@@ -1042,8 +1125,7 @@ fn read_span(
                         play.local_hour,
                         by,
                         play.heard_album_id.map(LayerKey::HeardAlbum),
-                        max_buckets,
-                    )?;
+                    );
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
                             *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
@@ -1090,7 +1172,7 @@ fn read_span(
                     } else {
                         None
                     };
-                    let key = acc.add(play.disposition, play.local_hour, by, layer, max_buckets)?;
+                    let key = acc.add(play.disposition, play.local_hour, by, layer);
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
                             *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
@@ -1114,7 +1196,7 @@ fn read_span(
                 PlayScope::Recording(*cid),
                 filter,
                 |play| {
-                    let key = acc.add(play.disposition, play.local_hour, by, None, max_buckets)?;
+                    let key = acc.add(play.disposition, play.local_hour, by, None);
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
                             *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
@@ -1143,8 +1225,7 @@ fn read_span(
                         return Ok(());
                     }
                     if unbound.matches_subject(connection, play.id, artists, title_key)? {
-                        let key =
-                            acc.add(play.disposition, play.local_hour, by, None, max_buckets)?;
+                        let key = acc.add(play.disposition, play.local_hour, by, None);
                         if let Some(key) = key {
                             if want_top_albums && let Some(aid) = play.heard_album_id {
                                 *top_albums.entry(key).or_default().entry(aid).or_default() += 1;

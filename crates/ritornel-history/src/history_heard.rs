@@ -1321,6 +1321,16 @@ pub(crate) const COUNTED_PLAYS_ALL: &str = counted_plays_sql!(
 /// `play_event_counted` without joining observations or artist links.
 pub(crate) const SONGS_BOUND_ALL: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.heard_album_id AS heard_album_id, pe.recording_id AS recording_id ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+    "AND pe.recording_id IS NOT NULL"
+);
+
+/// Variant of [`SONGS_BOUND_ALL`] that also reads `pe.local_hour` for
+/// `history.span(by: "hour", topKind: "songs")`.
+pub(crate) const SONGS_BOUND_ALL_HOUR: &str = concat!(
+    "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_hour AS local_hour, ",
     "pe.heard_album_id AS heard_album_id, pe.recording_id AS recording_id ",
     "FROM play_event pe INDEXED BY play_event_counted ",
@@ -1334,6 +1344,18 @@ pub(crate) const SONGS_BOUND_ALL: &str = concat!(
 /// `history_observation`. Rows for the same `pe.id` arrive consecutively so
 /// multi-artist plays resolve minimum `pa.id` in Rust.
 pub(crate) const SONGS_UNBOUND_ALL: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.heard_album_id AS heard_album_id, pe.source_item_id AS source_item_id, ",
+    "pa.id AS pa_id, pa.heard_artist_id AS heard_artist_id ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
+    "WHERE pe.listener_id = ?1 AND pe.recording_id IS NULL ",
+    "AND pe.counts = 1 AND pe.excluded = 0"
+);
+
+/// Variant of [`SONGS_UNBOUND_ALL`] that also reads `pe.local_hour` for
+/// `history.span(by: "hour", topKind: "songs")`.
+pub(crate) const SONGS_UNBOUND_ALL_HOUR: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_hour AS local_hour, ",
     "pe.heard_album_id AS heard_album_id, pe.source_item_id AS source_item_id, ",
@@ -3291,26 +3313,38 @@ struct UnboundSongAcc {
 }
 
 /// Song identity emitted by [`for_each_song_play`] for one counted play.
-pub(crate) enum SongPlayKind {
-    /// Bound play resolved to its canonical `recording.id`.
-    Bound(i64),
-    /// Unbound play resolved through [`SongInterner`].
-    Unbound {
-        artist_slot: usize,
-        artist_row: Option<(bool, i64)>,
-        raw_title_id: usize,
-        title_key_id: usize,
-    },
-    /// Counted unbound play whose title could not be resolved.
-    Unresolved,
+/// Interned unbound song identity streamed to [`SongPlaySink::on_unbound`].
+#[derive(Clone, Copy)]
+pub(crate) struct UnboundSongPlay {
+    pub(crate) artist_slot: usize,
+    pub(crate) artist_row: Option<(bool, i64)>,
+    pub(crate) raw_title_id: usize,
+    pub(crate) title_key_id: usize,
 }
 
-/// One counted play streamed by [`for_each_song_play`].
-pub(crate) struct SongPlayEvent {
-    pub(crate) disposition: PlayDisposition,
-    pub(crate) local_hour: Option<i64>,
-    pub(crate) heard_album_id: Option<i64>,
-    pub(crate) song: SongPlayKind,
+/// Infallible monomorphized sink for [`for_each_song_play`] so `history.songs`
+/// and `history.span(topKind: "songs")` share the scan with zero per-play
+/// closure/Result overhead and skip decoding `local_hour` when unneeded.
+pub(crate) trait SongPlaySink {
+    const NEED_HOUR: bool;
+
+    fn on_bound(
+        &mut self,
+        disposition: PlayDisposition,
+        local_hour: Option<i64>,
+        heard_album_id: Option<i64>,
+        cid: i64,
+    );
+
+    fn on_unbound(
+        &mut self,
+        disposition: PlayDisposition,
+        local_hour: Option<i64>,
+        heard_album_id: Option<i64>,
+        song: UnboundSongPlay,
+    );
+
+    fn on_unresolved(&mut self, disposition: PlayDisposition, local_hour: Option<i64>);
 }
 
 /// Unhydrated song candidate held until after top-K selection.
@@ -3608,18 +3642,27 @@ pub(crate) fn load_bound_songs_meta(
 /// Streams unfiltered lifetime plays for song aggregation using
 /// `SONGS_BOUND_ALL`, `SONGS_UNBOUND_ALL`, `SCROBBLE_SUBJECTS_SQL`, and
 /// batched `SONGS_OBS_BY_PLAY` fallback for non-`scrobble_subject` plays.
-fn scan_lifetime_songs(
+fn scan_lifetime_songs<S: SongPlaySink>(
     connection: &Connection,
     listener: i64,
     today: Today,
     successors: &HashMap<i64, i64>,
     interner: &mut SongInterner,
-    on_play: &mut impl FnMut(SongPlayEvent) -> Result<(), Error>,
+    sink: &mut S,
 ) -> Result<(), Error> {
-    let mut bound_stmt = connection.prepare_cached(SONGS_BOUND_ALL)?;
+    let bound_sql = if S::NEED_HOUR {
+        SONGS_BOUND_ALL_HOUR
+    } else {
+        SONGS_BOUND_ALL
+    };
+    let mut bound_stmt = connection.prepare_cached(bound_sql)?;
     let c_date = bound_stmt.column_index("local_date")?;
     let c_at = bound_stmt.column_index("at_ms")?;
-    let c_hour = bound_stmt.column_index("local_hour")?;
+    let c_hour = if S::NEED_HOUR {
+        Some(bound_stmt.column_index("local_hour")?)
+    } else {
+        None
+    };
     let c_album = bound_stmt.column_index("heard_album_id")?;
     let c_rec = bound_stmt.column_index("recording_id")?;
     let mut rows = bound_stmt.query([listener])?;
@@ -3628,20 +3671,28 @@ fn scan_lifetime_songs(
             classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
         let rec: i64 = row.get(c_rec)?;
         let cid = successors.get(&rec).copied().unwrap_or(rec);
-        on_play(SongPlayEvent {
-            disposition,
-            local_hour: row.get(c_hour)?,
-            heard_album_id: row.get(c_album)?,
-            song: SongPlayKind::Bound(cid),
-        })?;
+        let local_hour = match c_hour {
+            Some(c) => row.get(c)?,
+            None => None,
+        };
+        sink.on_bound(disposition, local_hour, row.get(c_album)?, cid);
     }
 
     let subjects = interner.load_scrobble_subjects(connection)?;
-    let mut unbound_stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
+    let unbound_sql = if S::NEED_HOUR {
+        SONGS_UNBOUND_ALL_HOUR
+    } else {
+        SONGS_UNBOUND_ALL
+    };
+    let mut unbound_stmt = connection.prepare_cached(unbound_sql)?;
     let c_pe = unbound_stmt.column_index("pe_id")?;
     let c_date = unbound_stmt.column_index("local_date")?;
     let c_at = unbound_stmt.column_index("at_ms")?;
-    let c_hour = unbound_stmt.column_index("local_hour")?;
+    let c_hour = if S::NEED_HOUR {
+        Some(unbound_stmt.column_index("local_hour")?)
+    } else {
+        None
+    };
     let c_album = unbound_stmt.column_index("heard_album_id")?;
     let c_item = unbound_stmt.column_index("source_item_id")?;
     let c_pa_id = unbound_stmt.column_index("pa_id")?;
@@ -3649,28 +3700,6 @@ fn scan_lifetime_songs(
     let mut rows = unbound_stmt.query([listener])?;
     let mut fallback_plays: Vec<PendingUnbound> = Vec::new();
     let mut pending: Option<PendingUnbound> = None;
-
-    let mut flush = |done: PendingUnbound| -> Result<(), Error> {
-        if let Some(sid) = done.source_item_id
-            && let Some(&(raw_title_id, title_key_id)) = subjects.get(&sid)
-        {
-            let (artist_slot, artist_row) = interner.artist_ref(done.best_pa.map(|(_, hid)| hid));
-            on_play(SongPlayEvent {
-                disposition: done.disposition,
-                local_hour: done.local_hour,
-                heard_album_id: done.heard_album_id,
-                song: SongPlayKind::Unbound {
-                    artist_slot,
-                    artist_row,
-                    raw_title_id,
-                    title_key_id,
-                },
-            })?;
-        } else {
-            fallback_plays.push(done);
-        }
-        Ok(())
-    };
 
     while let Some(row) = rows.next()? {
         let pe_id: i64 = row.get(c_pe)?;
@@ -3692,21 +3721,60 @@ fn scan_lifetime_songs(
             continue;
         }
         if let Some(done) = pending.take() {
-            flush(done)?;
+            if let Some(sid) = done.source_item_id
+                && let Some(&(raw_title_id, title_key_id)) = subjects.get(&sid)
+            {
+                let (artist_slot, artist_row) =
+                    interner.artist_ref(done.best_pa.map(|(_, hid)| hid));
+                sink.on_unbound(
+                    done.disposition,
+                    done.local_hour,
+                    done.heard_album_id,
+                    UnboundSongPlay {
+                        artist_slot,
+                        artist_row,
+                        raw_title_id,
+                        title_key_id,
+                    },
+                );
+            } else {
+                fallback_plays.push(done);
+            }
         }
         let disposition =
             classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+        let local_hour = match c_hour {
+            Some(c) => row.get(c)?,
+            None => None,
+        };
         pending = Some(PendingUnbound {
             pe_id,
             disposition,
-            local_hour: row.get(c_hour)?,
+            local_hour,
             heard_album_id: row.get(c_album)?,
             source_item_id: row.get(c_item)?,
             best_pa: pa_pair,
         });
     }
     if let Some(done) = pending.take() {
-        flush(done)?;
+        if let Some(sid) = done.source_item_id
+            && let Some(&(raw_title_id, title_key_id)) = subjects.get(&sid)
+        {
+            let (artist_slot, artist_row) = interner.artist_ref(done.best_pa.map(|(_, hid)| hid));
+            sink.on_unbound(
+                done.disposition,
+                done.local_hour,
+                done.heard_album_id,
+                UnboundSongPlay {
+                    artist_slot,
+                    artist_row,
+                    raw_title_id,
+                    title_key_id,
+                },
+            );
+        } else {
+            fallback_plays.push(done);
+        }
     }
 
     if !fallback_plays.is_empty() {
@@ -3727,35 +3795,29 @@ fn scan_lifetime_songs(
                     continue;
                 };
                 handled.insert(pe_id);
-                let song = if let Some((raw_title_id, title_key_id)) =
+                if let Some((raw_title_id, title_key_id)) =
                     interner.resolve_obs_row(connection, row, &obs_cols)?
                 {
                     let (artist_slot, artist_row) =
                         interner.artist_ref(play.best_pa.map(|(_, hid)| hid));
-                    SongPlayKind::Unbound {
-                        artist_slot,
-                        artist_row,
-                        raw_title_id,
-                        title_key_id,
-                    }
+                    sink.on_unbound(
+                        play.disposition,
+                        play.local_hour,
+                        play.heard_album_id,
+                        UnboundSongPlay {
+                            artist_slot,
+                            artist_row,
+                            raw_title_id,
+                            title_key_id,
+                        },
+                    );
                 } else {
-                    SongPlayKind::Unresolved
-                };
-                on_play(SongPlayEvent {
-                    disposition: play.disposition,
-                    local_hour: play.local_hour,
-                    heard_album_id: play.heard_album_id,
-                    song,
-                })?;
+                    sink.on_unresolved(play.disposition, play.local_hour);
+                }
             }
             for play in chunk {
                 if !handled.contains(&play.pe_id) {
-                    on_play(SongPlayEvent {
-                        disposition: play.disposition,
-                        local_hour: play.local_hour,
-                        heard_album_id: play.heard_album_id,
-                        song: SongPlayKind::Unresolved,
-                    })?;
+                    sink.on_unresolved(play.disposition, play.local_hour);
                 }
             }
         }
@@ -3766,13 +3828,13 @@ fn scan_lifetime_songs(
 /// Streams every counted play in `(subject, filter)` together with its resolved
 /// song identity (canonical recording ID or interned unbound song), shared by
 /// `history.songs` and `history.span(topKind: "songs")`.
-pub(crate) fn for_each_song_play(
+pub(crate) fn for_each_song_play<S: SongPlaySink>(
     connection: &Connection,
     listener: i64,
     subject: Option<&ResolvedSubject>,
     filter: CountedFilter,
     interner: &mut SongInterner,
-    mut on_play: impl FnMut(SongPlayEvent) -> Result<(), Error>,
+    sink: &mut S,
 ) -> Result<(), Error> {
     if matches!(subject, Some(ResolvedSubject::Empty)) {
         return Ok(());
@@ -3784,12 +3846,8 @@ pub(crate) fn for_each_song_play(
             PlayScope::Recording(*cid),
             filter,
             |play| {
-                on_play(SongPlayEvent {
-                    disposition: play.disposition,
-                    local_hour: play.local_hour,
-                    heard_album_id: play.heard_album_id,
-                    song: SongPlayKind::Bound(*cid),
-                })
+                sink.on_bound(play.disposition, play.local_hour, play.heard_album_id, *cid);
+                Ok(())
             },
         );
     }
@@ -3801,7 +3859,7 @@ pub(crate) fn for_each_song_play(
             filter.today,
             &successors,
             interner,
-            &mut on_play,
+            sink,
         );
     }
     let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
@@ -3825,7 +3883,11 @@ pub(crate) fn for_each_song_play(
     };
     let mut stmt = connection.prepare_cached(sql)?;
     let c_pe = stmt.column_index("pe_id")?;
-    let c_hour = stmt.column_index("local_hour")?;
+    let c_hour = if S::NEED_HOUR {
+        Some(stmt.column_index("local_hour")?)
+    } else {
+        None
+    };
     let c_album = stmt.column_index("heard_album_id")?;
     let c_rec = stmt.column_index("recording_id")?;
     let obs_cols = ObsCols {
@@ -3845,7 +3907,10 @@ pub(crate) fn for_each_song_play(
             let Some(disposition) = filter.classify_row(row)? else {
                 continue;
             };
-            let local_hour: Option<i64> = row.get(c_hour)?;
+            let local_hour: Option<i64> = match c_hour {
+                Some(c) => row.get(c)?,
+                None => None,
+            };
             let heard_album_id: Option<i64> = row.get(c_album)?;
             let rec: Option<i64> = row.get(c_rec)?;
             if let Some((allowed_artists, want_title)) = unbound_filter {
@@ -3861,46 +3926,38 @@ pub(crate) fn for_each_song_play(
                     && interner.title_keys.get(title_key_id).map(String::as_str) == Some(want_title)
                 {
                     let (artist_slot, artist_row) = interner.artist_ref(primary);
-                    on_play(SongPlayEvent {
+                    sink.on_unbound(
                         disposition,
                         local_hour,
                         heard_album_id,
-                        song: SongPlayKind::Unbound {
+                        UnboundSongPlay {
                             artist_slot,
                             artist_row,
                             raw_title_id,
                             title_key_id,
                         },
-                    })?;
+                    );
                 }
             } else if let Some(rec) = rec {
                 let cid = successors.get(&rec).copied().unwrap_or(rec);
-                on_play(SongPlayEvent {
+                sink.on_bound(disposition, local_hour, heard_album_id, cid);
+            } else if let Some((raw_title_id, title_key_id)) =
+                interner.resolve_obs_row(connection, row, &obs_cols)?
+            {
+                let (artist_slot, artist_row) = interner.artist_ref(row.get(c_primary)?);
+                sink.on_unbound(
                     disposition,
                     local_hour,
                     heard_album_id,
-                    song: SongPlayKind::Bound(cid),
-                })?;
-            } else {
-                let song = if let Some((raw_title_id, title_key_id)) =
-                    interner.resolve_obs_row(connection, row, &obs_cols)?
-                {
-                    let (artist_slot, artist_row) = interner.artist_ref(row.get(c_primary)?);
-                    SongPlayKind::Unbound {
+                    UnboundSongPlay {
                         artist_slot,
                         artist_row,
                         raw_title_id,
                         title_key_id,
-                    }
-                } else {
-                    SongPlayKind::Unresolved
-                };
-                on_play(SongPlayEvent {
-                    disposition,
-                    local_hour,
-                    heard_album_id,
-                    song,
-                })?;
+                    },
+                );
+            } else {
+                sink.on_unresolved(disposition, local_hour);
             }
         }
         Ok(())
@@ -3933,6 +3990,57 @@ pub(crate) fn for_each_song_play(
     Ok(())
 }
 
+struct SongsListSink {
+    bound: HashMap<i64, BoundSongAcc>,
+    unbound: HashMap<(usize, usize), UnboundSongAcc>,
+}
+
+impl SongPlaySink for SongsListSink {
+    const NEED_HOUR: bool = false;
+
+    #[inline]
+    fn on_bound(
+        &mut self,
+        disposition: PlayDisposition,
+        _local_hour: Option<i64>,
+        heard_album_id: Option<i64>,
+        cid: i64,
+    ) {
+        let entry = self.bound.entry(cid).or_default();
+        entry.tally.add_disposition(disposition);
+        if let Some(id) = heard_album_id {
+            entry.albums.add(id);
+        }
+    }
+
+    #[inline]
+    fn on_unbound(
+        &mut self,
+        disposition: PlayDisposition,
+        _local_hour: Option<i64>,
+        heard_album_id: Option<i64>,
+        song: UnboundSongPlay,
+    ) {
+        let entry = self
+            .unbound
+            .entry((song.artist_slot, song.title_key_id))
+            .or_default();
+        if let Some(ar) = song.artist_row
+            && entry.artist_row.is_none_or(|cur| ar < cur)
+        {
+            entry.artist_row = Some(ar);
+        }
+        entry.spellings.add(song.raw_title_id);
+        entry.tally.add_disposition(disposition);
+        if let Some(id) = heard_album_id {
+            entry.albums.add(id);
+        }
+    }
+
+    #[inline]
+    fn on_unresolved(&mut self, _disposition: PlayDisposition, _local_hour: Option<i64>) {}
+}
+
 /// Every song heard in the queried period, ranked by recording when bound or
 /// by `(artistKey, titleKey)` when unbound, with every album it was heard on.
 fn songs(
@@ -3951,51 +4059,24 @@ fn songs(
         });
     };
     let mut interner = SongInterner::new(connection)?;
-    let mut bound: HashMap<i64, BoundSongAcc> = HashMap::new();
-    let mut unbound: HashMap<(usize, usize), UnboundSongAcc> = HashMap::new();
+    let mut sink = SongsListSink {
+        bound: HashMap::new(),
+        unbound: HashMap::new(),
+    };
     for_each_song_play(
         connection,
         listener,
         subject.as_ref(),
         filter,
         &mut interner,
-        |ev| {
-            match ev.song {
-                SongPlayKind::Bound(cid) => {
-                    let entry = bound.entry(cid).or_default();
-                    entry.tally.add_disposition(ev.disposition);
-                    if let Some(id) = ev.heard_album_id {
-                        entry.albums.add(id);
-                    }
-                }
-                SongPlayKind::Unbound {
-                    artist_slot,
-                    artist_row,
-                    raw_title_id,
-                    title_key_id,
-                } => {
-                    let entry = unbound.entry((artist_slot, title_key_id)).or_default();
-                    if let Some(ar) = artist_row
-                        && entry.artist_row.is_none_or(|cur| ar < cur)
-                    {
-                        entry.artist_row = Some(ar);
-                    }
-                    entry.spellings.add(raw_title_id);
-                    entry.tally.add_disposition(ev.disposition);
-                    if let Some(id) = ev.heard_album_id {
-                        entry.albums.add(id);
-                    }
-                }
-                SongPlayKind::Unresolved => {}
-            }
-            Ok(())
-        },
+        &mut sink,
     )?;
 
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
-    let (window, strictly_before, total) = select_song_window(bound, unbound, order, offset, limit);
+    let (window, strictly_before, total) =
+        select_song_window(sink.bound, sink.unbound, order, offset, limit);
     if window.is_empty() {
         return Ok(HeardSongs {
             songs: Vec::new(),

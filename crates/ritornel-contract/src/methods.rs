@@ -629,6 +629,17 @@ methods! {
     HistoryPlaysCall: "history.plays", Query, needs: [LibraryRead],
     HistoryPlaysParams => HistoryPlays, on_satellite: Forward, since: 20;
 
+    /// `history.sessions`: listening sessions containing a subject, each with
+    /// its header, nested match windows with neighbours, exact gap counts, and
+    /// bidirectional all-dates cursors.
+    HistorySessionsCall: "history.sessions", Query, needs: [LibraryRead],
+    HistorySessionsParams => HistorySessions, on_satellite: Forward, since: 20;
+
+    /// `history.session`: open one listening session in full from any play
+    /// inside it and page through it to either end.
+    HistorySessionCall: "history.session", Query, needs: [LibraryRead],
+    HistorySessionParams => HistorySessionPage, on_satellite: Forward, since: 20;
+
     /// `history.rebuild`: drops the plays and derives them again from what
     /// the sources reported, in one transaction, or says what that would
     /// change.
@@ -1087,6 +1098,8 @@ mod tests {
                 "history.span",
                 "history.songs",
                 "history.plays",
+                "history.sessions",
+                "history.session",
                 "history.rebuild",
                 "history.timeZones",
                 "history.setTimeZones",

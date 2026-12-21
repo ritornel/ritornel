@@ -1042,9 +1042,13 @@ pub struct HistorySpanParams {
     /// Bucket granularity: `year`, `month`, `day`, or `hour`.
     pub by: SpanGranularity,
     /// Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-    /// Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by:
-    /// "day"` with no `scope.subject`, both `fromDate` and `toDate` are
-    /// required and must span at most 64 calendar days.
+    /// For `by: "day"` and `by: "month"`, both `fromDate` and `toDate` are
+    /// required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar
+    /// days or calendar months respectively (independent of the data). For
+    /// `by: "year"` and `by: "hour"`, date bounds are optional. Requesting the
+    /// same kind as `scope.subject` is defined (for example, `topKind:
+    /// "artists"` under an artist subject returns that artist plus co-credited
+    /// artists).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_kind: Option<SpanTopKind>,
     /// How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
@@ -1251,85 +1255,26 @@ pub struct HeardSongs {
     pub library_revision: u64,
 }
 
-/// How many sessions `history.plays` returns when `context` is `"sessions"`
-/// and `limit` is omitted.
+/// How many sessions `history.sessions` returns when `limit` is omitted.
 pub const DEFAULT_PLAY_SESSIONS: u32 = 20;
 
-/// Maximum number of sessions `history.plays` returns in one call when
-/// `context` is `"sessions"`.
+/// Maximum number of sessions `history.sessions` returns in one call.
 pub const MAX_PLAY_SESSIONS: u32 = 50;
 
-/// Maximum plays expanded before the first match and after the last match
-/// inside a single session when `context` is `"sessions"`.
-pub const MAX_SESSION_EXPAND: u32 = 50;
+/// Number of neighbouring plays included on each side of a matching play in
+/// `history.sessions` (merged when overlapping or adjacent).
+pub const SESSION_MATCH_CONTEXT: u32 = 2;
 
-/// Maximum plays returned for any single session when `context` is
-/// `"sessions"`.
+/// Maximum plays returned for any single session in `history.sessions`.
 pub const MAX_SESSION_PLAYS: u32 = 200;
 
-/// Maximum plays returned across one `history.plays` response.
+/// Maximum plays returned across one `history.plays`, `history.sessions`, or
+/// `history.session` response.
 pub const MAX_PLAYS: u32 = 500;
 
-/// Maximum number of preceding (or following) in-session plays `history.plays`
-/// walks to resolve `sessionStartPlayId` or expand a whole session.
+/// Maximum number of preceding (or following) in-session plays walked to
+/// resolve `sessionStartPlayId` or expand a listening session's boundaries.
 pub const MAX_SESSION_WALK: u32 = 4_096;
-
-/// How `history.plays` returns plays matching `scope.subject`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryPlaysContext {
-    /// Return only the matching plays themselves (the default).
-    #[default]
-    Plays,
-    /// Return whole listening sessions that contain at least one matching play,
-    /// paged on session boundaries (`limit` counts sessions, default
-    /// [`DEFAULT_PLAY_SESSIONS`], at most [`MAX_PLAY_SESSIONS`]). Requires
-    /// `scope.subject`.
-    Sessions,
-}
-
-/// Summary of one listening session returned by `history.plays` when `context`
-/// is `"sessions"` or `sessionStartPlayId` is set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, ts(optional_fields))]
-pub struct HistoryPlaySession {
-    /// The `playId` of the play that started this listening session. Omitted
-    /// when the session's start lies more than [`MAX_SESSION_WALK`] plays
-    /// earlier (`clippedBefore` is `true`); never names a play whose
-    /// `sessionStart` is `false`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_start_play_id: Option<PlayId>,
-    /// Total plays in the entire session (counted and uncounted, including any
-    /// plays omitted by window clipping). Omitted when the session extends
-    /// beyond [`MAX_SESSION_WALK`] plays in either direction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub play_count: Option<u64>,
-    /// Number of plays in this session that matched `scope`. Present whenever
-    /// `scope.subject` was provided; left out otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matched_count: Option<u64>,
-    /// Start instant of the first play in the session (`None` for an undated
-    /// single-play session or when truncated before by [`MAX_SESSION_WALK`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<i64>,
-    /// Estimated end instant of the last play in the session (following the
-    /// session-gap rule: `playedAtMs + playedMs`, falling back to
-    /// `durationMs`, then `playedAtMs`; `None` for an undated play or when
-    /// truncated after by [`MAX_SESSION_WALK`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at_ms: Option<i64>,
-    /// Whether plays in this session before the first returned play were
-    /// omitted to stay within the per-session cap, by pagination, or by
-    /// [`MAX_SESSION_WALK`].
-    pub clipped_before: bool,
-    /// Whether plays in this session after the last returned play were omitted
-    /// to stay within the per-session cap, by pagination, or by
-    /// [`MAX_SESSION_WALK`].
-    pub clipped_after: bool,
-}
 
 /// One play in `history.plays`: a [`Play`] with its session identity and
 /// first-ever marks.
@@ -1362,12 +1307,6 @@ pub struct HistoryPlay {
     /// excluded, undated, zoneless, or future-dated plays, or when an earlier
     /// undated counted play of the artist may exist).
     pub first_artist_play: bool,
-    /// Whether this play matched `scope` when returning whole-session context
-    /// (`context: "sessions"`, or `sessionStartPlayId` with `scope.subject`).
-    /// Left out otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub matched: Option<bool>,
 }
 
 /// The params of `history.plays`.
@@ -1377,50 +1316,31 @@ pub struct HistoryPlay {
 #[cfg_attr(test, ts(optional_fields))]
 pub struct HistoryPlaysParams {
     /// Open a chronological window centered on this play. Cannot be combined
-    /// with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, `after`,
-    /// or `sessionStartPlayId` (may be combined with `scope.subject` and
-    /// `context`).
+    /// with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or
+    /// `after` (may be combined with `scope.subject`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub around_play_id: Option<PlayId>,
-    /// Load the plays of one listening session by its `sessionStartPlayId` (to
-    /// open a clipped session in one call). Cannot be combined with
-    /// `aroundPlayId`, `context`, `scope.fromDate`, `scope.toDate`, or
-    /// `scope.when`; may be combined with `scope.subject` (to flag `matched`),
-    /// `before`/`after`, and `limit` (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_start_play_id: Option<PlayId>,
     /// Shared time and music scope (dates, time-of-week, and optional artist,
     /// album, or song).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<HistoryScope>,
-    /// Return only matching plays (`"plays"`, the default) or whole sessions
-    /// containing a match (`"sessions"`, requires `scope.subject`). In
-    /// `"sessions"` mode each session expands up to [`MAX_SESSION_EXPAND`]
-    /// plays before its first match and after its last match (at most
-    /// [`MAX_SESSION_PLAYS`] per session), and the response stops on a session
-    /// boundary at [`MAX_PLAYS`] total plays while always returning at least
-    /// one session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<HistoryPlaysContext>,
-    /// Load plays (or sessions when `context` is `"sessions"`) strictly older
-    /// than this cursor (cannot be combined with `after` or `aroundPlayId`).
+    /// Load plays strictly older than this cursor (cannot be combined with
+    /// `after` or `aroundPlayId`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_play_cursor_opt"
     )]
     pub before: Option<PlayCursor>,
-    /// Load plays (or sessions when `context` is `"sessions"`) strictly newer
-    /// than this cursor (cannot be combined with `before` or `aroundPlayId`).
+    /// Load plays strictly newer than this cursor (cannot be combined with
+    /// `before` or `aroundPlayId`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_play_cursor_opt"
     )]
     pub after: Option<PlayCursor>,
-    /// How many plays to return (default 50, max [`MAX_PLAYS`]), or how many
-    /// sessions when `context` is `"sessions"` (default
-    /// [`DEFAULT_PLAY_SESSIONS`], max [`MAX_PLAY_SESSIONS`]).
+    /// How many plays to return (default 50, max [`MAX_PLAYS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
@@ -1433,16 +1353,252 @@ pub struct HistoryPlaysParams {
 pub struct HistoryPlays {
     /// Plays in chronological order (oldest first).
     pub plays: Vec<HistoryPlay>,
-    /// Per-session summaries in chronological order when `context` is
-    /// `"sessions"` or `sessionStartPlayId` is set. Left out otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sessions: Option<Vec<HistoryPlaySession>>,
-    /// Cursor to pass as `before` to load older plays or sessions, when more
-    /// exist.
+    /// Cursor to pass as `before` to load older plays, when more exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub older: Option<PlayCursor>,
-    /// Cursor to pass as `after` to load newer plays or sessions, when more
-    /// exist.
+    /// Cursor to pass as `after` to load newer plays, when more exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<PlayCursor>,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
+/// One play inside a listening session returned by `history.sessions` or
+/// `history.session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySessionPlay {
+    /// The play, in the same shape as `history.recent`.
+    #[serde(flatten)]
+    pub play: Play,
+    /// Whether this play begins a new listening session (30 minutes or more
+    /// after the previous play ended; never split at midnight). Always exact.
+    pub session_start: bool,
+    /// The `playId` of the play that started this play's listening session,
+    /// when within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub session_start_play_id: Option<PlayId>,
+    /// Whether this play is the listener's earliest counted, dated play of its
+    /// song across all time.
+    pub first_song_play: bool,
+    /// Whether this play is the listener's earliest counted, dated play of its
+    /// primary (first-credited) artist across all time.
+    pub first_artist_play: bool,
+    /// Zero-based index of this play inside its listening session, when the
+    /// session start lies within [`MAX_SESSION_WALK`] plays; omitted beyond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub position: Option<u64>,
+    /// Exact count of plays in this session omitted immediately before this
+    /// play (either before the first returned play or in a gap between two
+    /// match windows in `history.sessions`). Left out when zero, or when the
+    /// session started beyond [`MAX_SESSION_WALK`] plays (`clippedBefore:
+    /// true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub omitted_before: Option<u64>,
+    /// Whether this play is of the requested `subject` (identical in
+    /// `history.sessions` and `history.session`; omitted in `history.session`
+    /// when no `subject` was given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub matched: Option<bool>,
+}
+
+/// One listening session returned by `history.sessions`, carrying its header
+/// and nested plays (each matching play with up to [`SESSION_MATCH_CONTEXT`]
+/// neighbours on either side, merged when overlapping, with exact gap counts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySession {
+    /// The `playId` of the play that started this listening session. Omitted
+    /// when the session's start lies more than [`MAX_SESSION_WALK`] plays
+    /// earlier (`clippedBefore` is `true`); never names a play whose
+    /// `sessionStart` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_start_play_id: Option<PlayId>,
+    /// Total plays in the entire session (counted and uncounted, including
+    /// omitted plays). Omitted when the session extends beyond
+    /// [`MAX_SESSION_WALK`] plays in either direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
+    /// Total plays of `scope.subject` in this session (across the whole
+    /// session, regardless of date bounds or `when`). Omitted only when the
+    /// session extends beyond [`MAX_SESSION_WALK`] plays in either direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_count: Option<u64>,
+    /// Exact count of matching plays in this session that were omitted from
+    /// `plays` because the per-session play cap ([`MAX_SESSION_PLAYS`]) was
+    /// reached. Omitted when zero or when `matchedCount` is unknown. Call
+    /// `history.session` with any play's `playId` and the same `subject` to
+    /// page through the entire session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_matches: Option<u64>,
+    /// Start instant of the first play in the session (`None` for an undated
+    /// single-play session or when truncated before by [`MAX_SESSION_WALK`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// Estimated end instant of the last play in the session (following the
+    /// session-gap rule: `playedAtMs + playedMs`, falling back to
+    /// `durationMs`, then `playedAtMs`; `None` for an undated play or when
+    /// truncated after by [`MAX_SESSION_WALK`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    /// Exact count of plays in this session omitted after the last returned
+    /// play. Left out when zero, or when the session continues beyond
+    /// [`MAX_SESSION_WALK`] plays (`clippedAfter: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_after: Option<u64>,
+    /// Whether any plays in this session before the first returned play were
+    /// omitted (either with an exact count in `plays[0].omittedBefore`, or
+    /// because the session started beyond [`MAX_SESSION_WALK`] plays).
+    pub clipped_before: bool,
+    /// Whether any plays in this session after the last returned play were
+    /// omitted (either with an exact count in `omittedAfter`, or because the
+    /// session continues beyond [`MAX_SESSION_WALK`] plays).
+    pub clipped_after: bool,
+    /// Returned plays of this session in chronological order (oldest first).
+    pub plays: Vec<HistorySessionPlay>,
+}
+
+/// The params of `history.sessions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySessionsParams {
+    /// Shared time and music scope (`subject` is required; `fromDate`,
+    /// `toDate`, and `when` select which sessions come back while `matched` on
+    /// every play means "this play is of `scope.subject`"). Date bounds
+    /// (`fromDate`/`toDate`) pick the landing range and cannot be combined
+    /// with `before`, `after`, or `aroundPlayId`; returned `older`/`newer`
+    /// cursors always page across all dates.
+    pub scope: HistoryScope,
+    /// Center on the session containing this play. Cannot be combined with
+    /// `scope.fromDate`, `scope.toDate`, `before`, or `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_play_id: Option<PlayId>,
+    /// Load sessions strictly older than this cursor (cannot be combined with
+    /// `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub before: Option<PlayCursor>,
+    /// Load sessions strictly newer than this cursor (cannot be combined with
+    /// `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub after: Option<PlayCursor>,
+    /// How many sessions to return (default [`DEFAULT_PLAY_SESSIONS`], max
+    /// [`MAX_PLAY_SESSIONS`]). Responses also stop on a session boundary at
+    /// [`MAX_PLAYS`] total plays while always returning at least one session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The result of `history.sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySessions {
+    /// Listening sessions in chronological order (oldest first), each carrying
+    /// its own header and nested plays.
+    pub sessions: Vec<HistorySession>,
+    /// Cursor to pass as `before` (without date bounds) to load older sessions
+    /// for the same subject, when more exist across all dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older: Option<PlayCursor>,
+    /// Cursor to pass as `after` (without date bounds) to load newer sessions
+    /// for the same subject, when more exist across all dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<PlayCursor>,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
+/// The params of `history.session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySessionParams {
+    /// Any `playId` belonging to the listening session to open (for example
+    /// `session.sessionStartPlayId ?? session.plays[0].playId`).
+    pub play_id: PlayId,
+    /// Optional subject used to flag `matched` on each play in the session
+    /// (same meaning as in `history.sessions`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_history_subject_opt"
+    )]
+    pub subject: Option<HistorySubject>,
+    /// Load earlier plays in this session strictly before this cursor (cannot
+    /// be combined with `after`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub before: Option<PlayCursor>,
+    /// Load later plays in this session strictly after this cursor (cannot be
+    /// combined with `before`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
+    pub after: Option<PlayCursor>,
+    /// How many plays to return on this page (default [`MAX_PLAYS`], max
+    /// [`MAX_PLAYS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The result of `history.session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct HistorySessionPage {
+    /// The `playId` of the play that started this listening session, when
+    /// within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_start_play_id: Option<PlayId>,
+    /// Total plays in the session when the complete session fits within
+    /// [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on
+    /// cursor pages or when truncated by [`MAX_SESSION_WALK`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
+    /// Total plays of `subject` in the session when `subject` was given and
+    /// the complete session fits within [`MAX_SESSION_WALK`] plays (present on
+    /// the initial open; omitted on cursor pages or when truncated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_count: Option<u64>,
+    /// Start instant of the session when the session start is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// Estimated end instant of the session when the session end is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    /// Plays on this page in chronological order (oldest first).
+    pub plays: Vec<HistorySessionPlay>,
+    /// Cursor to pass as `before` to load earlier plays in this session, when
+    /// more exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older: Option<PlayCursor>,
+    /// Cursor to pass as `after` to load later plays in this session, when
+    /// more exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer: Option<PlayCursor>,
     /// The library revision this was read at.

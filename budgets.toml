@@ -98,17 +98,19 @@ max_replica_virtual_tables = 1
 
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
-# Contract v20: +3 for history.span, history.songs, and history.plays.
-max_rpcs = 119
+# Contract v20: +3 for history.span, history.songs, and history.plays;
+# +2 for history.sessions and history.session.
+max_rpcs = 121
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
 # Contract v20: +16 for History span, songs, plays, time-of-week, subject, and stream artist refs;
-# +2 for whole-session context on history.plays (HistoryPlaysContext, HistoryPlaySession);
-# +2 for per-bucket top subjects on history.span (SpanTopKind, SpanTopItem).
-max_wire_types = 522
+# +2 for per-bucket top subjects on history.span (SpanTopKind, SpanTopItem);
+# +6 for history.sessions and history.session (HistorySessionPlay, HistorySession,
+# HistorySessionsParams, HistorySessions, HistorySessionParams, HistorySessionPage).
+max_wire_types = 526
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -151,7 +153,8 @@ shipped = false
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
-max_loc = 8450
+# Dedicated `history sessions` and `history session` subcommands with gap counts raise it to 8,471.
+max_loc = 8471
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -223,8 +226,10 @@ shipped = true
 # per-bucket top subjects (artists, albums, songs) and shared song-play streaming on history.span raise it to 19,773;
 # uniform subject resolution and page-scoped album artwork/artistSubject verification raise it to 20,160;
 # distance-aware 4,096-play sessionStartPlayId invariance and start verification raise it to 20,313;
-# primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,380.
-max_loc = 20380
+# primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,380;
+# dedicated history.sessions and history.session reads (per-match windows, gap counts, O(limit) session paging,
+# batched subject matching), request-only 64-bucket span guard, and lean lifetime song scan raise it to 21,143.
+max_loc = 21143
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

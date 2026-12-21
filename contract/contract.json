@@ -6340,10 +6340,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "matched": {
-              "description": "Whether this play matched `scope` when returning whole-session context (`context: \"sessions\"`, or `sessionStartPlayId` with `scope.subject`). Left out otherwise.",
-              "type": "boolean"
-            },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/PlayOutcome",
               "description": "What became of it."
@@ -6403,52 +6399,6 @@
           ],
           "type": "object"
         },
-        "HistoryPlaySession": {
-          "description": "Summary of one listening session returned by `history.plays` when `context` is `\"sessions\"` or `sessionStartPlayId` is set.",
-          "properties": {
-            "clippedAfter": {
-              "description": "Whether plays in this session after the last returned play were omitted to stay within the per-session cap, by pagination, or by [`MAX_SESSION_WALK`].",
-              "type": "boolean"
-            },
-            "clippedBefore": {
-              "description": "Whether plays in this session before the first returned play were omitted to stay within the per-session cap, by pagination, or by [`MAX_SESSION_WALK`].",
-              "type": "boolean"
-            },
-            "endedAtMs": {
-              "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`; `None` for an undated play or when truncated after by [`MAX_SESSION_WALK`]).",
-              "format": "int64",
-              "type": "integer"
-            },
-            "matchedCount": {
-              "description": "Number of plays in this session that matched `scope`. Present whenever `scope.subject` was provided; left out otherwise.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "playCount": {
-              "description": "Total plays in the entire session (counted and uncounted, including any plays omitted by window clipping). Omitted when the session extends beyond [`MAX_SESSION_WALK`] plays in either direction.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "sessionStartPlayId": {
-              "description": "The `playId` of the play that started this listening session. Omitted when the session's start lies more than [`MAX_SESSION_WALK`] plays earlier (`clippedBefore` is `true`); never names a play whose `sessionStart` is `false`.",
-              "pattern": "^play_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "play"
-            },
-            "startedAtMs": {
-              "description": "Start instant of the first play in the session (`None` for an undated single-play session or when truncated before by [`MAX_SESSION_WALK`]).",
-              "format": "int64",
-              "type": "integer"
-            }
-          },
-          "required": [
-            "clippedBefore",
-            "clippedAfter"
-          ],
-          "type": "object"
-        },
         "HistoryPlays": {
           "description": "The result of `history.plays`.",
           "properties": {
@@ -6460,23 +6410,16 @@
             },
             "newer": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `after` to load newer plays or sessions, when more exist."
+              "description": "Cursor to pass as `after` to load newer plays, when more exist."
             },
             "older": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `before` to load older plays or sessions, when more exist."
+              "description": "Cursor to pass as `before` to load older plays, when more exist."
             },
             "plays": {
               "description": "Plays in chronological order (oldest first).",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/HistoryPlay"
-              },
-              "type": "array"
-            },
-            "sessions": {
-              "description": "Per-session summaries in chronological order when `context` is `\"sessions\"` or `sessionStartPlayId` is set. Left out otherwise.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/HistoryPlaySession"
               },
               "type": "array"
             }
@@ -6546,6 +6489,283 @@
             "before",
             "after",
             "changed"
+          ],
+          "type": "object"
+        },
+        "HistorySession": {
+          "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side, merged when overlapping, with exact gap counts).",
+          "properties": {
+            "clippedAfter": {
+              "description": "Whether any plays in this session after the last returned play were omitted (either with an exact count in `omittedAfter`, or because the session continues beyond [`MAX_SESSION_WALK`] plays).",
+              "type": "boolean"
+            },
+            "clippedBefore": {
+              "description": "Whether any plays in this session before the first returned play were omitted (either with an exact count in `plays[0].omittedBefore`, or because the session started beyond [`MAX_SESSION_WALK`] plays).",
+              "type": "boolean"
+            },
+            "endedAtMs": {
+              "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`; `None` for an undated play or when truncated after by [`MAX_SESSION_WALK`]).",
+              "format": "int64",
+              "type": "integer"
+            },
+            "matchedCount": {
+              "description": "Total plays of `scope.subject` in this session (across the whole session, regardless of date bounds or `when`). Omitted only when the session extends beyond [`MAX_SESSION_WALK`] plays in either direction.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "omittedAfter": {
+              "description": "Exact count of plays in this session omitted after the last returned play. Left out when zero, or when the session continues beyond [`MAX_SESSION_WALK`] plays (`clippedAfter: true`).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "omittedMatches": {
+              "description": "Exact count of matching plays in this session that were omitted from `plays` because the per-session play cap ([`MAX_SESSION_PLAYS`]) was reached. Omitted when zero or when `matchedCount` is unknown. Call `history.session` with any play's `playId` and the same `subject` to page through the entire session.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "playCount": {
+              "description": "Total plays in the entire session (counted and uncounted, including omitted plays). Omitted when the session extends beyond [`MAX_SESSION_WALK`] plays in either direction.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "plays": {
+              "description": "Returned plays of this session in chronological order (oldest first).",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HistorySessionPlay"
+              },
+              "type": "array"
+            },
+            "sessionStartPlayId": {
+              "description": "The `playId` of the play that started this listening session. Omitted when the session's start lies more than [`MAX_SESSION_WALK`] plays earlier (`clippedBefore` is `true`); never names a play whose `sessionStart` is `false`.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "startedAtMs": {
+              "description": "Start instant of the first play in the session (`None` for an undated single-play session or when truncated before by [`MAX_SESSION_WALK`]).",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "clippedBefore",
+            "clippedAfter",
+            "plays"
+          ],
+          "type": "object"
+        },
+        "HistorySessionPage": {
+          "description": "The result of `history.session`.",
+          "properties": {
+            "endedAtMs": {
+              "description": "Estimated end instant of the session when the session end is known.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "matchedCount": {
+              "description": "Total plays of `subject` in the session when `subject` was given and the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on cursor pages or when truncated).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "newer": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `after` to load later plays in this session, when more exist."
+            },
+            "older": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `before` to load earlier plays in this session, when more exist."
+            },
+            "playCount": {
+              "description": "Total plays in the session when the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on cursor pages or when truncated by [`MAX_SESSION_WALK`]).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "plays": {
+              "description": "Plays on this page in chronological order (oldest first).",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HistorySessionPlay"
+              },
+              "type": "array"
+            },
+            "sessionStartPlayId": {
+              "description": "The `playId` of the play that started this listening session, when within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "startedAtMs": {
+              "description": "Start instant of the session when the session start is known.",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "plays",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "HistorySessionPlay": {
+          "description": "One play inside a listening session returned by `history.sessions` or `history.session`.",
+          "properties": {
+            "captures": {
+              "description": "The captures behind it, the first first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PlayedCapture"
+              },
+              "type": "array"
+            },
+            "clockBasis": {
+              "description": "Which clock its time rests on: `hub_age` or `server_wall` for a listen, `source_utc` for a play another service reported, `device_wall` or `device_offset` for a player's log, or `none` for an undated play.",
+              "type": "string"
+            },
+            "counts": {
+              "description": "Whether it counts, by the play rule.",
+              "type": "boolean"
+            },
+            "durationMs": {
+              "description": "The track's length.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "excluded": {
+              "description": "Whether it is excluded.",
+              "type": "boolean"
+            },
+            "firstArtistPlay": {
+              "description": "Whether this play is the listener's earliest counted, dated play of its primary (first-credited) artist across all time.",
+              "type": "boolean"
+            },
+            "firstSongPlay": {
+              "description": "Whether this play is the listener's earliest counted, dated play of its song across all time.",
+              "type": "boolean"
+            },
+            "localDate": {
+              "description": "Its local date, as `YYYY-MM-DD`, in `zoneName`.",
+              "type": "string"
+            },
+            "localHour": {
+              "description": "Its local hour.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "matched": {
+              "description": "Whether this play is of the requested `subject` (identical in `history.sessions` and `history.session`; omitted in `history.session` when no `subject` was given).",
+              "type": "boolean"
+            },
+            "omittedBefore": {
+              "description": "Exact count of plays in this session omitted immediately before this play (either before the first returned play or in a gap between two match windows in `history.sessions`). Left out when zero, or when the session started beyond [`MAX_SESSION_WALK`] plays (`clippedBefore: true`).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outcome": {
+              "$ref": "#/$defs/fromServer/$defs/PlayOutcome",
+              "description": "What became of it."
+            },
+            "playId": {
+              "description": "The play. Its ID is computed, and a client that meets one it does not know reads again.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "playedAtMs": {
+              "description": "When it was: when it began for a listen, or worked out from its end for a stream or a player's log. Left out for a play with no date.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "playedMs": {
+              "description": "Audio rendered, over every listen of it. Left out where played time is not known, such as a scrobble or a player's log.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "position": {
+              "description": "Zero-based index of this play inside its listening session, when the session start lies within [`MAX_SESSION_WALK`] plays; omitted beyond.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sessionStart": {
+              "description": "Whether this play begins a new listening session (30 minutes or more after the previous play ended; never split at midnight). Always exact.",
+              "type": "boolean"
+            },
+            "sessionStartPlayId": {
+              "description": "The `playId` of the play that started this play's listening session, when within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "track": {
+              "$ref": "#/$defs/fromServer/$defs/PlayedTrack",
+              "description": "What it was of."
+            },
+            "utcOffsetMinutes": {
+              "description": "That zone's offset from UTC then, in minutes.",
+              "format": "int32",
+              "type": "integer"
+            },
+            "zoneName": {
+              "description": "The zone its local date is in.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "playId",
+            "clockBasis",
+            "track",
+            "outcome",
+            "counts",
+            "excluded",
+            "captures",
+            "sessionStart",
+            "firstSongPlay",
+            "firstArtistPlay"
+          ],
+          "type": "object"
+        },
+        "HistorySessions": {
+          "description": "The result of `history.sessions`.",
+          "properties": {
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "newer": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `after` (without date bounds) to load newer sessions for the same subject, when more exist across all dates."
+            },
+            "older": {
+              "$ref": "#/$defs/fromServer/$defs/PlayCursor",
+              "description": "Cursor to pass as `before` (without date bounds) to load older sessions for the same subject, when more exist across all dates."
+            },
+            "sessions": {
+              "description": "Listening sessions in chronological order (oldest first), each carrying its own header and nested plays.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HistorySession"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "sessions",
+            "libraryRevision"
           ],
           "type": "object"
         },
@@ -18161,21 +18381,6 @@
           ],
           "type": "object"
         },
-        "HistoryPlaysContext": {
-          "description": "How `history.plays` returns plays matching `scope.subject`.",
-          "oneOf": [
-            {
-              "const": "plays",
-              "description": "Return only the matching plays themselves (the default).",
-              "type": "string"
-            },
-            {
-              "const": "sessions",
-              "description": "Return whole listening sessions that contain at least one matching play, paged on session boundaries (`limit` counts sessions, default [`DEFAULT_PLAY_SESSIONS`], at most [`MAX_PLAY_SESSIONS`]). Requires `scope.subject`.",
-              "type": "string"
-            }
-          ]
-        },
         "HistoryPlaysParams": {
           "additionalProperties": false,
           "description": "The params of `history.plays`.",
@@ -18189,10 +18394,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays (or sessions when `context` is `\"sessions\"`) strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
+              "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
             },
             "aroundPlayId": {
-              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, `after`, or `sessionStartPlayId` (may be combined with `scope.subject` and `context`).",
+              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18209,21 +18414,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays (or sessions when `context` is `\"sessions\"`) strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
-            },
-            "context": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/HistoryPlaysContext"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Return only matching plays (`\"plays\"`, the default) or whole sessions containing a match (`\"sessions\"`, requires `scope.subject`). In `\"sessions\"` mode each session expands up to [`MAX_SESSION_EXPAND`] plays before its first match and after its last match (at most [`MAX_SESSION_PLAYS`] per session), and the response stops on a session boundary at [`MAX_PLAYS`] total plays while always returning at least one session."
+              "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
             },
             "limit": {
-              "description": "How many plays to return (default 50, max [`MAX_PLAYS`]), or how many sessions when `context` is `\"sessions\"` (default [`DEFAULT_PLAY_SESSIONS`], max [`MAX_PLAY_SESSIONS`]).",
+              "description": "How many plays to return (default 50, max [`MAX_PLAYS`]).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18241,15 +18435,6 @@
                 }
               ],
               "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
-            },
-            "sessionStartPlayId": {
-              "description": "Load the plays of one listening session by its `sessionStartPlayId` (to open a clipped session in one call). Cannot be combined with `aroundPlayId`, `context`, `scope.fromDate`, `scope.toDate`, or `scope.when`; may be combined with `scope.subject` (to flag `matched`), `before`/`after`, and `limit` (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).",
-              "pattern": "^play_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "play"
             }
           },
           "type": "object"
@@ -18345,6 +18530,118 @@
           },
           "type": "object"
         },
+        "HistorySessionParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.session`.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load later plays in this session strictly after this cursor (cannot be combined with `before`)."
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load earlier plays in this session strictly before this cursor (cannot be combined with `after`)."
+            },
+            "limit": {
+              "description": "How many plays to return on this page (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "playId": {
+              "description": "Any `playId` belonging to the listening session to open (for example `session.sessionStartPlayId ?? session.plays[0].playId`).",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "subject": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistorySubject"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional subject used to flag `matched` on each play in the session (same meaning as in `history.sessions`)."
+            }
+          },
+          "required": [
+            "playId"
+          ],
+          "type": "object"
+        },
+        "HistorySessionsParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.sessions`.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load sessions strictly newer than this cursor (cannot be combined with `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`)."
+            },
+            "aroundPlayId": {
+              "description": "Center on the session containing this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `before`, or `after`.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "play"
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/PlayCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Load sessions strictly older than this cursor (cannot be combined with `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`)."
+            },
+            "limit": {
+              "description": "How many sessions to return (default [`DEFAULT_PLAY_SESSIONS`], max [`MAX_PLAY_SESSIONS`]). Responses also stop on a session boundary at [`MAX_PLAYS`] total plays while always returning at least one session.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "scope": {
+              "$ref": "#/$defs/toServer/$defs/HistoryScope",
+              "description": "Shared time and music scope (`subject` is required; `fromDate`, `toDate`, and `when` select which sessions come back while `matched` on every play means \"this play is of `scope.subject`\"). Date bounds (`fromDate`/`toDate`) pick the landing range and cannot be combined with `before`, `after`, or `aroundPlayId`; returned `older`/`newer` cursors always page across all dates."
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
         "HistorySpanParams": {
           "additionalProperties": false,
           "description": "The params of `history.span`.",
@@ -18373,7 +18670,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional per-bucket top subjects (`artists`, `albums`, or `songs`). Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by: \"day\"` with no `scope.subject`, both `fromDate` and `toDate` are required and must span at most 64 calendar days."
+              "description": "Optional per-bucket top subjects (`artists`, `albums`, or `songs`). For `by: \"day\"` and `by: \"month\"`, both `fromDate` and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar days or calendar months respectively (independent of the data). For `by: \"year\"` and `by: \"hour\"`, date bounds are optional. Requesting the same kind as `scope.subject` is defined (for example, `topKind: \"artists\"` under an artist subject returns that artist plus co-credited artists)."
             },
             "topLimit": {
               "description": "How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`], default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.",
@@ -24205,6 +24502,44 @@
         "$ref": "#/$defs/fromServer/$defs/RecordingHistory"
       },
       "since": 18
+    },
+    "history.session": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistorySessionParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HistorySessionPage"
+      },
+      "since": 20
+    },
+    "history.sessions": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistorySessionsParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HistorySessions"
+      },
+      "since": 20
     },
     "history.setTimeZones": {
       "kind": "command",

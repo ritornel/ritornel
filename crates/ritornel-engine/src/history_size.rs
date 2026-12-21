@@ -185,48 +185,102 @@ impl Mix {
     }
 }
 
-/// Imports `plays` invented plays, from 2008 to the library's present, two
-/// thirds of them of music the library does not have (matching a long scrobble
+/// Imports `plays` invented plays, from 2008 to the library's present, grouped
+/// into realistic listening sessions (ordinary 3–25 play sessions, occasional
+/// 120–300 play sessions, and two 1,200-play marathon sessions at full size).
+/// Two thirds are of music the library does not have (matching a long scrobble
 /// history), the rest leaning on a few favourites as a real history does.
 fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Duration {
     let tracks = tracks(library);
     let mut mix = Mix(7);
     let start_s = 1_199_145_600; // 2008-01-01
     let end_s = NOW / 1000 - 86_400;
-    let step = (end_s - start_s) / i64::try_from(plays).unwrap();
+
+    // Partition `plays` into sessions with realistic lengths.
+    let mut sessions: Vec<usize> = Vec::new();
+    let mut remaining = plays;
+    let mut marathon_placed = 0usize;
+    while remaining > 0 {
+        let len = if plays >= 10_000
+            && ((marathon_placed == 0 && remaining <= (plays * 2) / 3)
+                || (marathon_placed == 1 && remaining <= plays / 20))
+            && remaining >= 1_200
+        {
+            marathon_placed += 1;
+            1_200
+        } else if plays >= 10_000 && mix.next().is_multiple_of(80) && remaining >= 120 {
+            (120 + usize::try_from(mix.next() % 181).unwrap()).min(remaining)
+        } else {
+            (3 + usize::try_from(mix.next() % 23).unwrap()).min(remaining)
+        };
+        sessions.push(len);
+        remaining -= len;
+    }
+
+    // Assign within-session spacing (3–5 min) and distribute inter-session gaps
+    // evenly across `start_s..end_s` so every month from 2008 to 2026 has plays
+    // and consecutive sessions are always separated by > 1 hour.
+    let mut intra_steps: Vec<i64> = Vec::with_capacity(plays);
+    let mut total_intra_s: i64 = 0;
+    for &len in &sessions {
+        for j in 0..len {
+            let step = if j == 0 {
+                0
+            } else {
+                180 + i64::try_from(mix.next() % 121).unwrap()
+            };
+            intra_steps.push(step);
+            total_intra_s += step;
+        }
+    }
+    let gap_count = i64::try_from(sessions.len().saturating_sub(1))
+        .unwrap()
+        .max(1);
+    let inter_gap_s = ((end_s - start_s - total_intra_s) / gap_count).max(3_600);
+
     let began = Instant::now();
     let mut batch = Vec::new();
-    for n in 0..plays {
-        let roll = mix.next();
-        let pick = if !roll.is_multiple_of(3) {
-            tracks.len() + usize::try_from(mix.next() % 1_000_000).unwrap()
-        } else {
-            // Squared, so the low end of the library is played most.
-            let x = (mix.next() % 10_000) as f64 / 10_000.0;
-            (x * x * tracks.len() as f64) as usize
-        };
-        let at = start_s + i64::try_from(n).unwrap() * step;
-        batch.push(record(&tracks, pick, at, n));
-        if batch.len() == 5_000 || n + 1 == plays {
-            let from = batch.first().unwrap().played_at_ms;
-            let to = batch.last().unwrap().played_at_ms + 1000;
-            let records = std::mem::take(&mut batch);
-            let stored = library
-                .history()
-                .ingest(Observations::Imports {
-                    account,
-                    batch: &Batch {
-                        records,
-                        span: Span {
-                            from_ms: from,
-                            to_ms: to,
+    let mut cur_s = start_s;
+    let mut n = 0usize;
+    for (s_idx, &len) in sessions.iter().enumerate() {
+        if s_idx > 0 {
+            cur_s += inter_gap_s;
+        }
+        for j in 0..len {
+            if j > 0 {
+                cur_s += intra_steps[n];
+            }
+            let roll = mix.next();
+            let pick = if !roll.is_multiple_of(3) {
+                tracks.len() + usize::try_from(mix.next() % 1_000_000).unwrap()
+            } else {
+                // Squared, so the low end of the library is played most.
+                let x = (mix.next() % 10_000) as f64 / 10_000.0;
+                (x * x * tracks.len() as f64) as usize
+            };
+            batch.push(record(&tracks, pick, cur_s, n));
+            n += 1;
+            if batch.len() == 5_000 || n == plays {
+                let from = batch.first().unwrap().played_at_ms;
+                let to = batch.last().unwrap().played_at_ms + 1000;
+                let records = std::mem::take(&mut batch);
+                let stored = library
+                    .history()
+                    .ingest(Observations::Imports {
+                        account,
+                        batch: &Batch {
+                            records,
+                            span: Span {
+                                from_ms: from,
+                                to_ms: to,
+                            },
+                            cursor: format!("{{\"readBefore\":{}}}", to / 1000),
                         },
-                        cursor: format!("{{\"readBefore\":{}}}", to / 1000),
-                    },
-                    full: false,
-                })
-                .unwrap();
-            assert!(matches!(stored, IngestOutcome::Imports(_)));
+                        full: false,
+                    })
+                    .unwrap();
+                assert!(matches!(stored, IngestOutcome::Imports(_)));
+            }
         }
     }
     began.elapsed()
@@ -636,24 +690,54 @@ fn imported_size() {
             500
         );
     });
+    let mut open_play_id = None;
     let artist_sessions = slowest(5, || {
         let res = store
             .history()
-            .history_plays(
+            .history_sessions(
                 listener,
-                ritornel_contract::HistoryPlaysParams {
-                    scope: Some(ritornel_contract::HistoryScope {
+                ritornel_contract::HistorySessionsParams {
+                    scope: ritornel_contract::HistoryScope {
                         subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
                         ..ritornel_contract::HistoryScope::default()
-                    }),
-                    context: Some(ritornel_contract::HistoryPlaysContext::Sessions),
+                    },
                     limit: Some(20),
-                    ..ritornel_contract::HistoryPlaysParams::default()
+                    ..ritornel_contract::HistorySessionsParams::default()
                 },
                 today,
             )
             .unwrap();
-        assert!(!res.sessions.unwrap_or_default().is_empty());
+        assert!(!res.sessions.is_empty());
+        assert!(
+            res.sessions.iter().any(|s| s.play_count.unwrap_or(0) > 1),
+            "expected multi-play sessions in 250k fixture"
+        );
+        if open_play_id.is_none() {
+            open_play_id = res
+                .sessions
+                .iter()
+                .max_by_key(|s| s.play_count.unwrap_or(0))
+                .and_then(|s| s.plays.first())
+                .map(|p| p.play.play_id);
+        }
+    });
+    let open_play_id = open_play_id.unwrap();
+    let open_session_with_subject = slowest(5, || {
+        let res = store
+            .history()
+            .history_session(
+                listener,
+                ritornel_contract::HistorySessionParams {
+                    play_id: open_play_id.into(),
+                    subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                    before: None,
+                    after: None,
+                    limit: Some(500),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.plays.is_empty());
     });
     let rare_rec = counts
         .iter()
@@ -664,23 +748,22 @@ fn imported_size() {
     let rare_song_sessions = slowest(5, || {
         let res = store
             .history()
-            .history_plays(
+            .history_sessions(
                 listener,
-                ritornel_contract::HistoryPlaysParams {
-                    scope: Some(ritornel_contract::HistoryScope {
+                ritornel_contract::HistorySessionsParams {
+                    scope: ritornel_contract::HistoryScope {
                         subject: Some(ritornel_contract::HistorySubject::song_recording(
                             rare_rec.into(),
                         )),
                         ..ritornel_contract::HistoryScope::default()
-                    }),
-                    context: Some(ritornel_contract::HistoryPlaysContext::Sessions),
+                    },
                     limit: Some(20),
-                    ..ritornel_contract::HistoryPlaysParams::default()
+                    ..ritornel_contract::HistorySessionsParams::default()
                 },
                 today,
             )
             .unwrap();
-        assert!(!res.sessions.unwrap_or_default().is_empty());
+        assert!(!res.sessions.is_empty());
     });
     let lifetime_hours_span = slowest(5, || {
         assert!(
@@ -799,6 +882,40 @@ fn imported_size() {
             .unwrap();
         assert!(res.buckets.iter().all(|b| b.top.is_some()));
     });
+    let span_top_artists_hours_all = slowest(3, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: None,
+                    by: ritornel_contract::SpanGranularity::Hour,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.buckets.is_empty());
+        assert!(res.buckets.iter().all(|b| b.top.is_some()));
+    });
+    let span_top_songs_hours_all = slowest(3, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: None,
+                    by: ritornel_contract::SpanGranularity::Hour,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.buckets.is_empty());
+        assert!(res.buckets.iter().all(|b| b.top.is_some()));
+    });
     // Worst-case 4,096-step session walk on a second listener in the 250k DB
     // (leaves `listener`'s 250,000 plays untouched).
     let marathon_listener = Id::from_bytes([0x42; 16]);
@@ -875,11 +992,14 @@ fn imported_size() {
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day / per-hour span: {lifetime_days_span:?} / {lifetime_hours_span:?}\n\
          plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
-         whole-session (heavy artist / rare song): {artist_sessions:?} / {rare_song_sessions:?}\n\
+         whole-session (heavy artist / rare song / open): {artist_sessions:?} / \
+         {rare_song_sessions:?} / {open_session_with_subject:?}\n\
          span top artists (years / 1y months / 1m days): {span_top_artists_years_all:?} / \
          {span_top_artists_months_year:?} / {span_top_artists_days_month:?}\n\
          span top heavy artist (albums years / songs 1m days): \
          {span_top_albums_years_artist:?} / {span_top_songs_days_artist:?}\n\
+         span top all-time hours (artists / songs): \
+         {span_top_artists_hours_all:?} / {span_top_songs_hours_all:?}\n\
          session walk to 4,096 bound (50-play tail): {session_walk_bound:?}",
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
@@ -938,6 +1058,10 @@ fn imported_size() {
         "rare-song whole-session page too slow: {rare_song_sessions:?}"
     );
     assert!(
+        open_session_with_subject.as_millis() < 100,
+        "open session with subject too slow: {open_session_with_subject:?}"
+    );
+    assert!(
         lifetime_hours_span.as_millis() < 500,
         "lifetime per-hour span too slow: {lifetime_hours_span:?}"
     );
@@ -960,6 +1084,14 @@ fn imported_size() {
     assert!(
         span_top_songs_days_artist.as_millis() < 50,
         "span top songs by day (heavy artist, 1 month) too slow: {span_top_songs_days_artist:?}"
+    );
+    assert!(
+        span_top_artists_hours_all.as_millis() < 450,
+        "span top artists by hour (all time) too slow: {span_top_artists_hours_all:?}"
+    );
+    assert!(
+        span_top_songs_hours_all.as_millis() < 450,
+        "span top songs by hour (all time) too slow: {span_top_songs_hours_all:?}"
     );
     assert!(
         session_walk_bound.as_millis() < 150,
