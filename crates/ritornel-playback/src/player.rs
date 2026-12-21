@@ -2258,7 +2258,11 @@ impl Player {
     fn pause_output(&mut self, server: &ServerStore, expected: Option<Id>) -> Result<(), Error> {
         match &self.phase {
             Phase::Playing(_) => {
-                self.renderer.pause();
+                if expected.is_some() {
+                    self.renderer.pause_for_handoff();
+                } else {
+                    self.renderer.pause();
+                }
                 self.take_in();
                 if expected.is_some_and(|id| {
                     self.phase.active().is_some_and(|a| a.ran_out.is_some())
@@ -3750,7 +3754,7 @@ impl Player {
     /// [`save_failing`](Self::save_failing).
     pub fn shutdown(&mut self, server: &ServerStore) -> Result<Vec<PlayerEvent>, Error> {
         self.sync(server);
-        self.renderer.pause();
+        self.renderer.pause_for_shutdown();
         self.recorder.handoff_pause = self
             .taken_at
             .filter(|(id, _)| Some(*id) == self.open_listen())

@@ -825,6 +825,17 @@ pub trait Renderer: Debug + Send {
     /// Pauses it. The frames already on their way are faded out and
     /// counted; nothing more is handed to the output until `play`.
     fn pause(&mut self);
+    /// Pauses playback when handing off to another player. Defaults to
+    /// [`pause`](Self::pause); remote renderers can verify ownership first.
+    fn pause_for_handoff(&mut self) {
+        self.pause();
+    }
+    /// Silences playback during clean shutdown right before [`unload`](Self::unload).
+    /// Defaults to [`pause`](Self::pause); remote renderers that stop in `unload`
+    /// override this as a no-op so shutdown sends no separate unguarded `Pause`.
+    fn pause_for_shutdown(&mut self) {
+        self.pause();
+    }
     /// Plays the track of span `of` from `position_ms`, as span `span`, in
     /// place of whatever plays now, and lets a track queued to follow go.
     /// Naming the track keeps the player's choice even if the output has

@@ -27,9 +27,40 @@ use tokio::{
 mod actor;
 mod state;
 use state::{
-    LoadedSession, LoadedStage, ObserveAction, PendingPause, PlaybackClock, QueuedNext, State,
-    Track, TrackPhase,
+    LoadedSession, LoadedStage, ObserveAction, OurUris, PendingPause, PlaybackClock, QueuedNext,
+    State, Track, TrackPhase,
 };
+
+// External-renderer timing and settle constants (inherited conservative defaults
+// unless noted):
+/// Active playback/startup/pending-pause poll cadence; drives remote event & EOF latency.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Scales `Timing::poll` while paused or idle (5 s default); bounds paused traffic & takeover lag.
+pub(super) const PAUSED_POLL_MULTIPLIER: u32 = 5;
+/// Inherited default startup wait before first audio fetch (`Unreachable`). Observed on a
+/// WiiM Pro Plus: loads show `STOPPED` (`RelTime == TrackDuration`) for 0.25-0.9 s first.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Inherited default startup wait after first fetch (`Lost`) and `pause_retry` lifetime.
+const BUFFERING_TIMEOUT: Duration = Duration::from_secs(30);
+/// Inherited default post-seek settle window ignoring stale position / transient `STOPPED`.
+/// Observed on a WiiM Pro Plus: seeks stay `PLAYING` with 1-sample lag and ~0.7 s reply.
+const SEEK_SETTLE: Duration = Duration::from_secs(3);
+/// Inherited default post-command echo suppression & post-pause settle window.
+const CONTROL_SETTLE: Duration = Duration::from_secs(4);
+/// Post-gapless-join window ignoring trailing `RelTime` from the prior track.
+const CARRY_SETTLE: Duration = Duration::from_millis(2500);
+/// Consecutive poll failures tolerated before faulting active/paused playback.
+const POLL_GRACE: Duration = Duration::from_secs(18);
+/// Per-attempt timeout for a pre-command ownership probe before retrying or failing closed.
+const GUARD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Single retry delay for a failed pre-command ownership probe before failing closed.
+const GUARD_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Margin from track duration within which `STOPPED` drains instead of faulting `TakenOver`.
+pub(super) const EOF_MARGIN_MS: u64 = 2_000;
+/// Whole-second `RelTime` rounding slack for playhead credit and remote seeks.
+pub(super) const CLOCK_SLACK_MS: u64 = 1_500;
+/// Maximum `Pause` retries during startup if refused, unanswered, or deferred while connecting.
+pub(super) const MAX_PAUSE_RETRIES: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
@@ -40,17 +71,21 @@ pub(crate) struct Timing {
     pub poll_grace: Duration,
     pub control_settle: Duration,
     pub carry_settle: Duration,
+    pub guard_probe_timeout: Duration,
+    pub guard_retry: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            poll: Duration::from_secs(1),
-            buffering: Duration::from_secs(30),
-            poll_grace: Duration::from_secs(18),
-            control_settle: Duration::from_secs(4),
-            carry_settle: Duration::from_millis(2500),
-            startup: Duration::from_secs(5),
-            seek_settle: Duration::from_secs(3),
+            poll: POLL_INTERVAL,
+            buffering: BUFFERING_TIMEOUT,
+            poll_grace: POLL_GRACE,
+            control_settle: CONTROL_SETTLE,
+            carry_settle: CARRY_SETTLE,
+            startup: STARTUP_TIMEOUT,
+            seek_settle: SEEK_SETTLE,
+            guard_probe_timeout: GUARD_PROBE_TIMEOUT,
+            guard_retry: GUARD_RETRY_DELAY,
         }
     }
 }
@@ -63,17 +98,34 @@ enum Action {
     },
     Play,
     Pause,
-    Stop,
+    /// Unconditional `Stop` sent only when taking control from an active
+    /// competing source immediately before `SetAVTransportURI`.
+    StopExternal,
     Seek {
         ms: u64,
         clear_next: bool,
     },
-    Volume,
 }
-struct Command {
-    epoch: u64,
-    serial: u64,
-    action: Action,
+
+enum Guarded {
+    /// `unload` / `Drop`: verify the speaker is still playing our URI before `Stop`.
+    Stop(OurUris),
+    /// Handoff `Take` (`pause_for_handoff`): verify against the live session before `Pause`.
+    Pause,
+}
+
+enum Command {
+    Volume,
+    Direct {
+        epoch: u64,
+        serial: u64,
+        action: Action,
+    },
+    Guarded {
+        epoch: u64,
+        serial: u64,
+        kind: Guarded,
+    },
 }
 type Shared = Arc<Mutex<State>>;
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -214,10 +266,24 @@ impl UpnpBackend {
         s.serial = s.serial.wrapping_add(1);
         if self
             .commands
-            .send(Command {
+            .send(Command::Direct {
                 epoch: s.epoch,
                 serial: s.serial,
                 action,
+            })
+            .is_err()
+        {
+            s.fail(unreachable("the renderer control task has stopped"));
+        }
+    }
+    fn send_guarded(&self, s: &mut State, kind: Guarded) {
+        s.serial = s.serial.wrapping_add(1);
+        if self
+            .commands
+            .send(Command::Guarded {
+                epoch: s.epoch,
+                serial: s.serial,
+                kind,
             })
             .is_err()
         {
@@ -282,6 +348,26 @@ impl UpnpBackend {
         };
         let action = track.set_uri(next);
         Ok((track, format, action))
+    }
+
+    fn pause_with(&mut self, handoff: bool) {
+        let mut s = lock(&self.shared);
+        let settle = s.timing.control_settle;
+        if let Some(session) = s.loaded_mut() {
+            session.transport.command(false, Instant::now() + settle);
+            session.pause_retry = None;
+            session.handoff_paused = handoff;
+            // An intentional pause can leave a buffering device at STOPPED.
+            // Keep observing its URI while the startup deadline is suspended.
+            if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
+                *deadline = None;
+            }
+            if handoff {
+                self.send_guarded(&mut s, Guarded::Pause);
+            } else {
+                self.send(&mut s, Action::Pause);
+            }
+        }
     }
 }
 /// Where a device at `ip` fetches audio from a hub listening at `listener`.
@@ -371,7 +457,7 @@ impl Renderer for UpnpBackend {
         s.reset();
         s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
-            self.send(&mut s, Action::Stop);
+            self.send(&mut s, Action::StopExternal);
         }
         self.send(&mut s, action);
         Ok(format)
@@ -392,7 +478,7 @@ impl Renderer for UpnpBackend {
         let Some(session) = s.loaded_mut().filter(|session| session.next.is_none()) else {
             return Ok(None);
         };
-        let advertised = session.stage.is_playing();
+        let advertised = session.stage.is_playing() && !session.handoff_paused;
         session.next = Some(QueuedNext {
             track: Box::new(track),
             advertised,
@@ -407,31 +493,18 @@ impl Renderer for UpnpBackend {
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
             session.transport.command(true, Instant::now() + settle);
-            if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
-                *pause_retry = None;
-            }
+            session.pause_retry = None;
+            session.handoff_paused = false;
             self.send(&mut s, Action::Play);
         }
     }
     fn pause(&mut self) {
-        let mut s = lock(&self.shared);
-        let settle = s.timing.control_settle;
-        if let Some(session) = s.loaded_mut() {
-            session.transport.command(false, Instant::now() + settle);
-            // An intentional pause can leave a buffering device at STOPPED.
-            // Keep observing its URI while the startup deadline is suspended.
-            if let LoadedStage::Starting {
-                deadline,
-                pause_retry,
-                ..
-            } = &mut session.stage
-            {
-                *deadline = None;
-                *pause_retry = None;
-            }
-            self.send(&mut s, Action::Pause);
-        }
+        self.pause_with(false);
     }
+    fn pause_for_handoff(&mut self) {
+        self.pause_with(true);
+    }
+    fn pause_for_shutdown(&mut self) {}
     fn seek(&mut self, of: u64, ms: u64, span: u64) -> Result<(), RenderError> {
         // A poll may promote next while metadata is read. Resolve the named span
         // again under the lock before committing the verified seek.
@@ -544,14 +617,22 @@ impl Renderer for UpnpBackend {
     }
     fn unload(&mut self) {
         let mut s = lock(&self.shared);
-        let stop = s.loaded().is_some();
+        let uris = s.loaded().map(LoadedSession::our_uris);
         s.reset();
-        if stop {
-            self.send(&mut s, Action::Stop);
+        if let Some(uris) = uris {
+            self.send_guarded(&mut s, Guarded::Stop(uris));
         }
     }
     fn close(&mut self) -> bool {
-        self.unload();
+        let mut s = lock(&self.shared);
+        // Preserve an unreported fault so Player::tick delivers it instead of
+        // silently resetting the session on idle close.
+        if matches!(s.phase, TrackPhase::Faulted { .. }) {
+            return false;
+        }
+        // Idle close runs only when paused or unloaded: release server state
+        // and stream leases without sending any transport command to the speaker.
+        s.reset();
         true
     }
     fn drain(&mut self) -> Vec<Event> {
@@ -606,11 +687,7 @@ impl Renderer for UpnpBackend {
         let (v, m) = waiting.unwrap_or_default();
         s.pending_volume = Some((volume.or(v), muted.or(m)));
         if waiting.is_none() {
-            let _ = self.commands.send(Command {
-                epoch: s.epoch,
-                serial: s.serial,
-                action: Action::Volume,
-            });
+            let _ = self.commands.send(Command::Volume);
         }
     }
     fn set_open_cancel(&mut self, cancel: Arc<OpenCancel>) {
