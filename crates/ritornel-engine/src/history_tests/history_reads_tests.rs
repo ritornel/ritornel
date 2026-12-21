@@ -7333,29 +7333,14 @@ fn merged_recording_and_heavy_unbound_artist_agree_across_history_reads() {
 
     // Pick two distinct recordings in the library, scrobble both, then merge old -> new via
     // `entity_successor` WITHOUT rewriting `play_event.recording_id`.
-    let (
-        old_id,
-        old_uuid,
-        old_artist,
-        old_album,
-        old_title,
-        new_id,
-        new_uuid,
-        new_artist,
-        new_album,
-        new_title,
-    ): (
-        i64,
-        [u8; 16],
-        String,
-        String,
-        String,
-        i64,
-        [u8; 16],
-        String,
-        String,
-        String,
-    ) = library
+    struct RecRow {
+        id: i64,
+        uuid: [u8; 16],
+        artist: String,
+        album: String,
+        title: String,
+    }
+    let (old_rec, new_rec): (RecRow, RecRow) = library
         .read(|c| {
             let mut stmt = c.prepare(
                 "SELECT r.id, r.public_uuid, ac.display_text, rel.display_title, ta.display_title
@@ -7367,19 +7352,36 @@ fn merged_recording_and_heavy_unbound_artist_agree_across_history_reads() {
                  ORDER BY r.id
                  LIMIT 2",
             )?;
-            let mut rows: Vec<(i64, [u8; 16], String, String, String)> = stmt
+            let mut rows: Vec<RecRow> = stmt
                 .query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok(RecRow {
+                        id: r.get(0)?,
+                        uuid: r.get(1)?,
+                        artist: r.get(2)?,
+                        album: r.get(3)?,
+                        title: r.get(4)?,
+                    })
                 })?
                 .collect::<Result<_, _>>()?;
             let second = rows.pop().unwrap();
             let first = rows.pop().unwrap();
-            Ok((
-                first.0, first.1, first.2, first.3, first.4, second.0, second.1, second.2,
-                second.3, second.4,
-            ))
+            Ok((first, second))
         })
         .unwrap();
+    let (old_id, old_uuid, old_artist, old_album, old_title) = (
+        old_rec.id,
+        old_rec.uuid,
+        old_rec.artist,
+        old_rec.album,
+        old_rec.title,
+    );
+    let (new_id, new_uuid, new_artist, new_album, new_title) = (
+        new_rec.id,
+        new_rec.uuid,
+        new_rec.artist,
+        new_rec.album,
+        new_rec.title,
+    );
 
     let day1 = ritornel_domain::history::start_of_day_ms(20260501, "UTC").unwrap() + 12 * HOUR;
     let day2 = day1 + 2 * DAY;
