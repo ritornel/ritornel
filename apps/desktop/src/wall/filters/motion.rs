@@ -7,17 +7,23 @@ pub(super) struct Slide {
     pub value: f32,
     target: f32,
     start: Option<(Instant, f32)>,
+    #[cfg(test)]
+    clock: Option<Instant>,
 }
 
 impl Slide {
     /// Keep intercepting input, but let local reads finish without flashing a veil.
     pub(super) fn dim(&mut self, pending: Option<Instant>, now: Instant, reduced: bool) -> bool {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         let waiting = pending.is_some_and(|start| since(start, now) >= 80.);
         let target = if waiting { 0.38 } else { 0. };
         self.advance(target, now, reduced) || (pending.is_some() && !waiting)
     }
 
     pub(super) fn advance(&mut self, target: f32, now: Instant, reduced: bool) -> bool {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(now);
         if self.target != target {
             self.start = Some((now, self.value));
             self.target = target;
@@ -41,10 +47,16 @@ impl Slide {
     }
 
     #[cfg(test)]
-    pub(super) fn backdate(&mut self, by: std::time::Duration) {
-        if let Some((at, _)) = &mut self.start {
-            *at -= by;
-        }
+    pub(super) fn pin_clock(&mut self, at: Instant) {
+        self.clock = Some(at);
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_clock(&mut self, by: std::time::Duration) {
+        let Some(at) = &mut self.clock else {
+            unreachable!("Slide::advance_clock requires pin_clock first");
+        };
+        *at += by;
     }
 }
 
@@ -98,5 +110,24 @@ mod tests {
         assert_eq!(s.value, 0.);
         assert!(!s.advance(208., t, true));
         assert_eq!(s.value, 208.);
+    }
+
+    #[test]
+    fn pinned_clock_ignores_wall_clock_advances() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(60);
+        let mut s = Slide::default();
+        s.pin_clock(t);
+        assert!(s.advance(204., later, false));
+        assert_eq!(s.value, 0.);
+        s.advance_clock(Duration::from_millis(40));
+        assert!(s.advance(204., later, false));
+        let mid = s.value;
+        assert!(mid > 0. && mid < 204., "{mid}");
+        assert!(s.advance(204., later + Duration::from_secs(60), false));
+        assert_eq!(s.value, mid);
+        s.advance_clock(Duration::from_millis(240));
+        assert!(!s.advance(204., later, false));
+        assert_eq!(s.value, 204.);
     }
 }

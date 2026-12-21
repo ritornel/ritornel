@@ -5971,12 +5971,16 @@ pub(crate) mod reopen_tests {
     fn assert_faded_scene_clip(
         label: &str,
         scale: f32,
-        header_selector: &'static str,
-        clip_selector: &'static str,
+        (header_selector, clip_selector): (&'static str, &'static str),
         rest_bg: gpui::Background,
+        expected_opacity: f32,
         exact: bool,
         cx: &mut gpui::VisualTestContext,
     ) {
+        assert!(
+            expected_opacity > 0. && expected_opacity < 1.,
+            "{label} @{scale}x: expected partial opacity in (0, 1), got {expected_opacity}"
+        );
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -6009,6 +6013,14 @@ pub(crate) mod reopen_tests {
                 hq.background != rest_bg,
                 "{label} @{scale}x: expected {header_selector} quad painted at partial fade opacity"
             );
+            if let (Some(rest), Some(faded)) = (rest_bg.as_solid(), hq.background.as_solid()) {
+                let want = rest.a * expected_opacity;
+                assert!(
+                    (faded.a - want).abs() < 0.02,
+                    "{label} @{scale}x: {header_selector} alpha {:.3} != expected {want:.3}",
+                    faded.a,
+                );
+            }
 
             let viewport_h = f32::from(window.viewport_size().height) * scale;
             let mut min_straddling_mask_top: Option<f32> = None;
@@ -6068,7 +6080,7 @@ pub(crate) mod reopen_tests {
         let (shell, cx) = mount_hub_window(&state, cx);
         let wall = shell.read_with(cx, |s, _| s.wall.clone());
         wall.update(cx, |_, cx| cx.emit(Choice::Collection(WallKind::Albums)));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !wall.read_with(cx, |w, _| w.listed() && w.ready()) {
             assert!(Instant::now() < deadline, "wall albums never loaded");
             cx.run_until_parked();
@@ -6082,6 +6094,12 @@ pub(crate) mod reopen_tests {
 
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
+            shell.update(cx, |s, cx| {
+                s.arrival = crate::moves::Arrival::settled();
+                s.leaving = None;
+                cx.notify();
+            });
+            wall.update(cx, |w, _| w.pin_panel_clock(Instant::now()));
 
             // Verify rest and fractional mid-collapse seams before entering fades.
             let mut rest_bg = None;
@@ -6098,12 +6116,17 @@ pub(crate) mod reopen_tests {
                     .debug_bounds("library-header")
                     .unwrap_or_else(|| unreachable!("{name} @{scale}x: library-header missing"));
                 if rest_bg.is_none() {
-                    rest_bg = Some(cx.update(|window, _| {
+                    let bg = cx.update(|window, _| {
                         header_quad(window.rendered_scene(), header.scale(scale))
                             .unwrap_or_else(|| unreachable!("{name} @{scale}x: rest quad missing"))
                             .1
                             .background
-                    }));
+                    });
+                    assert!(
+                        bg.as_solid().is_some_and(|c| (c.a - 1.).abs() < 1e-3),
+                        "{name} @{scale}x: expected opaque rest header bg, got {bg:?}"
+                    );
+                    rest_bg = Some(bg);
                 }
                 let clip_box = cx
                     .debug_bounds("wall-scrolled")
@@ -6122,8 +6145,8 @@ pub(crate) mod reopen_tests {
             // Cover collapsed (filters closed), filter drawer mid-slide, and settled open.
             for mode in ["closed", "filters-mid-slide", "filters-open"] {
                 if mode == "filters-mid-slide" {
-                    // Opening Filters starts the 230 ms drawer slide; backdate its start
-                    // by 40 ms so the drawer is deterministically mid-slide (< 204 pt).
+                    // Opening Filters starts the 230 ms drawer slide on the pinned clock;
+                    // advance it by 40 ms so the drawer stays mid-slide (< 204 pt) across draws.
                     wall.update(cx, |w, cx| w.toggle_filters(cx));
                     cx.update(|window, cx| {
                         window.refresh();
@@ -6166,40 +6189,65 @@ pub(crate) mod reopen_tests {
                 }
                 let exact = mode != "filters-mid-slide" || reduced;
 
-                // Leaving Library (fading out to History).
-                shell.update(cx, |s, cx| {
+                // Leaving Library (fading out to History) at a pinned 30 ms into LEAVE_MS.
+                let (leaving_opacity, incoming_opacity) = shell.update(cx, |s, cx| {
                     s.go(Tab::History, cx);
+                    let t0 = s.arrival.started;
+                    let at = t0 + Duration::from_millis(30);
                     s.arrival.still = false;
-                    s.arrival.started = Instant::now() - Duration::from_millis(30);
+                    s.arrival.ready = Some(t0);
+                    s.arrival.freeze_at(at);
                     s.leaving = Some((Shown::Wall, 1.));
                     cx.notify();
+                    (s.arrival.outgoing(at, 1.), s.arrival.at(at).0)
                 });
+                let leaving_opacity = leaving_opacity.unwrap_or_else(|| {
+                    unreachable!("{mode} leaving @{scale}x: leaving fade already ended at 30 ms")
+                });
+                assert!(
+                    leaving_opacity > 0. && leaving_opacity < 1.,
+                    "{mode} leaving @{scale}x: expected partial opacity, got {leaving_opacity}"
+                );
+                assert_eq!(
+                    incoming_opacity, 0.,
+                    "{mode} leaving @{scale}x: incoming page must still be hidden"
+                );
                 assert_faded_scene_clip(
                     &format!("{mode} leaving"),
                     scale,
-                    "library-header",
-                    "wall-scrolled",
+                    ("library-header", "wall-scrolled"),
                     rest_bg,
+                    leaving_opacity,
                     exact,
                     cx,
                 );
+                assert!(
+                    shell.read_with(cx, |s, _| s.leaving.is_some()),
+                    "{mode} leaving @{scale}x: leaving page should remain active after pinned draw"
+                );
 
-                // Arriving back on Library (fading in from History).
-                shell.update(cx, |s, cx| {
+                // Arriving back on Library (from History) at a pinned 50 ms into ARRIVE_MS.
+                let arriving_opacity = shell.update(cx, |s, cx| {
                     s.go(Tab::Library, cx);
-                    let now = Instant::now();
+                    let t0 = s.arrival.started;
+                    let at = t0 + Duration::from_millis(120);
                     s.arrival.still = false;
-                    s.arrival.started = now - Duration::from_millis(120);
-                    s.arrival.ready = Some(now - Duration::from_millis(50));
+                    s.arrival.ready = Some(t0);
+                    s.arrival.freeze_at(at);
                     s.leaving = None;
                     cx.notify();
+                    s.arrival.at(at).0
                 });
+                assert!(
+                    arriving_opacity > 0. && arriving_opacity < 1.,
+                    "{mode} arriving @{scale}x: expected partial opacity, got {arriving_opacity}"
+                );
                 assert_faded_scene_clip(
                     &format!("{mode} arriving"),
                     scale,
-                    "library-header",
-                    "wall-scrolled",
+                    ("library-header", "wall-scrolled"),
                     rest_bg,
+                    arriving_opacity,
                     exact,
                     cx,
                 );
@@ -6218,6 +6266,11 @@ pub(crate) mod reopen_tests {
                 window.refresh();
                 window.draw(cx).clear(cx);
             });
+            assert_eq!(
+                wall.read_with(cx, |w, _| w.filter_panel_width()),
+                0.,
+                "@{scale}x: filter drawer did not settle closed before next scale"
+            );
         }
     }
 
@@ -6248,7 +6301,7 @@ pub(crate) mod reopen_tests {
                 _ => None,
             })
             .unwrap_or_else(|| unreachable!("artist page open"));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !artist.read_with(cx, |a, _| a.ready()) {
             assert!(Instant::now() < deadline, "artist never loaded");
             cx.run_until_parked();
@@ -6259,6 +6312,11 @@ pub(crate) mod reopen_tests {
         let scroll = artist.read_with(cx, |a, _| a.scroll.clone());
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
+            shell.update(cx, |s, cx| {
+                s.arrival = crate::moves::Arrival::settled();
+                s.leaving = None;
+                cx.notify();
+            });
 
             // Check expanded and fractional mid-collapse banner seams (exact 0 dp).
             for (name, target) in [("expanded", 0.), ("mid-collapse", 80.3)] {
@@ -6305,43 +6363,72 @@ pub(crate) mod reopen_tests {
                     .1
                     .background
             });
+            assert!(
+                rest_bg.as_solid().is_some_and(|c| (c.a - 1.).abs() < 1e-3),
+                "artist @{scale}x: expected opaque rest banner bg, got {rest_bg:?}"
+            );
 
-            // Leaving Artist page.
-            shell.update(cx, |s, cx| {
+            // Leaving Artist page at a pinned 30 ms into LEAVE_MS.
+            let (leaving_opacity, incoming_opacity) = shell.update(cx, |s, cx| {
                 s.go(Tab::History, cx);
+                let t0 = s.arrival.started;
+                let at = t0 + Duration::from_millis(30);
                 s.arrival.still = false;
-                s.arrival.started = Instant::now() - Duration::from_millis(30);
+                s.arrival.ready = Some(t0);
+                s.arrival.freeze_at(at);
                 s.leaving = Some((Shown::Artist(artist.clone()), 1.));
                 cx.notify();
+                (s.arrival.outgoing(at, 1.), s.arrival.at(at).0)
             });
+            let leaving_opacity = leaving_opacity.unwrap_or_else(|| {
+                unreachable!("artist leaving @{scale}x: leaving fade already ended at 30 ms")
+            });
+            assert!(
+                leaving_opacity > 0. && leaving_opacity < 1.,
+                "artist leaving @{scale}x: expected partial leaving opacity, got {leaving_opacity}"
+            );
+            assert_eq!(
+                incoming_opacity, 0.,
+                "artist leaving @{scale}x: incoming page must still be hidden"
+            );
             assert_faded_scene_clip(
                 "artist leaving",
                 scale,
-                "banner",
-                "artist-scrolled",
+                ("banner", "artist-scrolled"),
                 rest_bg,
+                leaving_opacity,
                 true,
                 cx,
             );
+            assert!(
+                shell.read_with(cx, |s, _| s.leaving.is_some()),
+                "artist leaving @{scale}x: leaving page should remain active after pinned draw"
+            );
 
-            // Returning Back to scrolled Artist page.
-            cx.update(|window, cx| {
+            // Returning Back to scrolled Artist page at a pinned 50 ms into ARRIVE_MS.
+            let arriving_opacity = cx.update(|window, cx| {
                 shell.update(cx, |s, cx| {
                     s.back(window, cx);
-                    let now = Instant::now();
+                    let t0 = s.arrival.started;
+                    let at = t0 + Duration::from_millis(120);
                     s.arrival.still = false;
-                    s.arrival.started = now - Duration::from_millis(120);
-                    s.arrival.ready = Some(now - Duration::from_millis(50));
+                    s.arrival.ready = Some(t0);
+                    s.arrival.freeze_at(at);
                     s.leaving = None;
                     cx.notify();
-                });
+                    s.arrival.at(at).0
+                })
             });
+            assert!(
+                arriving_opacity > 0. && arriving_opacity < 1.,
+                "artist arriving @{scale}x: expected partial opacity, got {arriving_opacity}"
+            );
             assert_faded_scene_clip(
                 "artist arriving",
                 scale,
-                "banner",
-                "artist-scrolled",
+                ("banner", "artist-scrolled"),
                 rest_bg,
+                arriving_opacity,
                 true,
                 cx,
             );

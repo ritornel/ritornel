@@ -370,10 +370,19 @@ impl Wall {
     }
 
     #[cfg(test)]
+    pub(crate) fn pin_panel_clock(&mut self, at: Instant) {
+        self.panel.terms.pin_clock(at);
+        self.panel.body.pin_clock(at);
+        self.panel.scroll_start.pin_clock(at);
+        self.panel.veil.pin_clock(at);
+    }
+
+    #[cfg(test)]
     pub(crate) fn advance_panel_clock(&mut self, by: Duration) {
-        self.panel.terms.backdate(by);
-        self.panel.body.backdate(by);
-        self.panel.scroll_start.backdate(by);
+        self.panel.terms.advance_clock(by);
+        self.panel.body.advance_clock(by);
+        self.panel.scroll_start.advance_clock(by);
+        self.panel.veil.advance_clock(by);
     }
 
     /// Clears and drops the inline filter search field, discarding any active
