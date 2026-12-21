@@ -48,7 +48,9 @@
 # building, so that feature pull requests do not each edit this file. When
 # that period ends, re-measure and set every line cap tight again; the rule
 # against shaping code to fit a cap still holds.
-max_shipped_loc = 205000
+# History v20 session reshape, optional-subject sessions, keyed lookups, and
+# fast unbound-song subject scans raise it to 205,003 (+3).
+max_shipped_loc = 205003
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -233,8 +235,9 @@ shipped = true
 # all-time History read optimizations (single-pass play_event_counted stream and span reads, index-ordered
 # artists/albums top-K streaming, and two-pass page-only songs hydration) raise it to 22,767;
 # optional-subject history.sessions, empty-landing cursors, anchor-centered long-session opens,
-# cross-session cursor checks, keyed heard_artist lookups, and merged-recording alignment raise it to 23,452.
-max_loc = 23452
+# cross-session cursor checks, keyed heard_artist lookups, merged-recording alignment, and
+# source_item-joined unbound-song subject scans raise it to 23,473.
+max_loc = 23473
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

@@ -235,6 +235,15 @@ pub(crate) const SUBJECT_ARTIST_PLAYS: &str = subject_plays_sql!(
      WHERE pa.heard_artist_id = ?1 AND pa.listener_id = ?2"
 );
 
+pub(crate) const SUBJECT_UNBOUND_SONG_PLAYS: &str = subject_plays_sql!(
+    ", pe.recording_id AS recording_id, si.item_kind AS item_kind, \
+     si.provider_key AS provider_key",
+    "FROM play_event_artist pa INDEXED BY play_event_artist_heard \
+     CROSS JOIN play_event pe ON pe.id = pa.play_event_id \
+     LEFT JOIN source_item si ON si.id = pe.source_item_id \
+     WHERE pa.heard_artist_id = ?1 AND pa.listener_id = ?2"
+);
+
 pub(crate) const SUBJECT_ALBUM_PLAYS: &str = subject_plays_sql!(
     "",
     "FROM play_event pe INDEXED BY play_event_heard_album \
@@ -1451,8 +1460,8 @@ fn load_subject_plays_with_meta(
             }
         }
         ResolvedSubject::UnboundSong { artists, title_key } => {
-            let mut stmt = connection.prepare_cached(SUBJECT_ARTIST_PLAYS)?;
-            let mut unbound = UnboundSongResolver::default();
+            let mut stmt = connection.prepare_cached(SUBJECT_UNBOUND_SONG_PLAYS)?;
+            let mut queued_cache: HashMap<TrackId, Option<String>> = HashMap::new();
             for &ha_id in &artists {
                 let mut rows = stmt.query((ha_id, listener))?;
                 while let Some(row) = rows.next()? {
@@ -1463,7 +1472,20 @@ fn load_subject_plays_with_meta(
                     if seen.contains(&pe_id) {
                         continue;
                     }
-                    if unbound.matches_subject(connection, pe_id, &artists, &title_key)? {
+                    let item_kind: Option<String> = row.get("item_kind")?;
+                    let provider_key: Option<String> = row.get("provider_key")?;
+                    if unbound_row_title_key(
+                        connection,
+                        pe_id,
+                        item_kind.as_deref(),
+                        provider_key.as_deref(),
+                        &mut queued_cache,
+                    )?
+                    .as_deref()
+                        == Some(title_key.as_str())
+                        && primary_artist_row(connection, pe_id)?
+                            .is_some_and(|p| artists.contains(&p))
+                    {
                         push_subject_row(&mut seen, &mut out, bounds, row)?;
                     }
                 }

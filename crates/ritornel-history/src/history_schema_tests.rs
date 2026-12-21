@@ -732,6 +732,11 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_artist_heard",
         ),
         (
+            "SUBJECT_UNBOUND_SONG_PLAYS",
+            crate::history_plays::SUBJECT_UNBOUND_SONG_PLAYS,
+            "play_event_artist_heard",
+        ),
+        (
             "SUBJECT_ALBUM_PLAYS",
             crate::history_plays::SUBJECT_ALBUM_PLAYS,
             "play_event_heard_album",
