@@ -39,6 +39,13 @@ impl Slide {
         self.value = target;
         false
     }
+
+    #[cfg(test)]
+    pub(super) fn backdate(&mut self, by: std::time::Duration) {
+        if let Some((at, _)) = &mut self.start {
+            *at -= by;
+        }
+    }
 }
 
 #[cfg(test)]

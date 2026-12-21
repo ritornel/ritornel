@@ -369,6 +369,13 @@ impl Wall {
         self.panel.body.value
     }
 
+    #[cfg(test)]
+    pub(crate) fn advance_panel_clock(&mut self, by: Duration) {
+        self.panel.terms.backdate(by);
+        self.panel.body.backdate(by);
+        self.panel.scroll_start.backdate(by);
+    }
+
     /// Clears and drops the inline filter search field, discarding any active
     /// OS IME composition session before the field disappears.
     pub(crate) fn close_filter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

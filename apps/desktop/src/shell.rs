@@ -6122,17 +6122,21 @@ pub(crate) mod reopen_tests {
             // Cover collapsed (filters closed), filter drawer mid-slide, and settled open.
             for mode in ["closed", "filters-mid-slide", "filters-open"] {
                 if mode == "filters-mid-slide" {
-                    // Opening Filters starts the 230 ms drawer slide; wait briefly so the
-                    // drawer is genuinely mid-slide (fractional height < 204 pt).
+                    // Opening Filters starts the 230 ms drawer slide; backdate its start
+                    // by 40 ms so the drawer is deterministically mid-slide (< 204 pt).
                     wall.update(cx, |w, cx| w.toggle_filters(cx));
                     cx.update(|window, cx| {
                         window.refresh();
                         window.draw(cx).clear(cx);
                     });
-                    std::thread::sleep(Duration::from_millis(35));
+                    wall.update(cx, |w, _| {
+                        w.advance_panel_clock(Duration::from_millis(40));
+                    });
                 } else if mode == "filters-open" {
-                    // Let the 230 ms open slide finish so the drawer settles at its full 204 pt.
-                    std::thread::sleep(Duration::from_millis(240));
+                    // Advance past the 230 ms open slide so the drawer settles at 204 pt.
+                    wall.update(cx, |w, _| {
+                        w.advance_panel_clock(Duration::from_millis(240));
+                    });
                 }
                 wall.update(cx, |w, cx| {
                     w.top = 90.;
@@ -6200,13 +6204,15 @@ pub(crate) mod reopen_tests {
                 );
             }
 
-            // Let the 175 ms close slide finish before the next scale pass.
+            // Advance past the 175 ms close slide before the next scale pass.
             wall.update(cx, |w, cx| w.toggle_filters(cx));
             cx.update(|window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
             });
-            std::thread::sleep(Duration::from_millis(190));
+            wall.update(cx, |w, _| {
+                w.advance_panel_clock(Duration::from_millis(190));
+            });
             cx.update(|window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);

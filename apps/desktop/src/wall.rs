@@ -8176,7 +8176,9 @@ mod tests {
                 w.top = 90.;
             });
             draw(&wall, &fake, 1, cx);
-            std::thread::sleep(Duration::from_millis(40));
+            wall.update(cx, |w, _| {
+                w.advance_panel_clock(Duration::from_millis(40));
+            });
             draw(&wall, &fake, 1, cx);
             let mid_h = wall.read_with(cx, |w, _| w.panel_height());
             assert!(
