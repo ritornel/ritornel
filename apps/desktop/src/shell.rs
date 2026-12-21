@@ -6080,7 +6080,7 @@ pub(crate) mod reopen_tests {
             cx.notify();
         });
 
-        for scale in [1.0f32, 2.0] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
 
             // Verify rest and fractional mid-collapse seams before entering fades.
@@ -6257,7 +6257,7 @@ pub(crate) mod reopen_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         let scroll = artist.read_with(cx, |a, _| a.scroll.clone());
-        for scale in [1.0f32, 2.0] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
 
             // Check expanded and fractional mid-collapse banner seams (exact 0 dp).

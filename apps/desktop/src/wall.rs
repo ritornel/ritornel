@@ -3453,10 +3453,13 @@ impl Wall {
         if let Some(veil) = self.result_transition() {
             children.push(veil);
         }
-        // Only the part below the header can paint or answer input.
-        let mask = ((header_height(top.max(self.scroll_start())) + self.panel_height() + 1.)
-            * scale)
+        // Only the part below the header can paint or answer input. GPUI snaps
+        // the 1 pt hairline border via `round_half_toward_zero(scale).max(1.)`,
+        // which is `(scale - 0.5).ceil().max(1.)` device pixels.
+        let hairline = (scale - 0.5).ceil().max(1.);
+        let mask = (((header_height(top.max(self.scroll_start())) + self.panel_height()) * scale)
             .ceil()
+            + hairline)
             / scale;
         let scrolled = div()
             .debug_selector(|| "wall-scrolled".into())
@@ -8133,7 +8136,7 @@ mod tests {
             });
         };
 
-        for scale in [1.0f32, 2.0] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
 
             // Artists: at rest, fractional mid-collapse heights, and collapsed.
