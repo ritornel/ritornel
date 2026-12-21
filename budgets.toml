@@ -59,8 +59,10 @@
 # checkpoint-3 review fixes (calendar-year/interval filters, zoneless landings,
 # look-past history.neighbors, songs_two_pass dated+filtered fast path, net of
 # for_each_grouped_play / load_keyed_series / load_keyed_lifetime_stats /
-# walk_unbound_song_artists deletions) raise it to 210,114 (+244).
-max_shipped_loc = 210114
+# walk_unbound_song_artists deletions) raise it to 210,114 (+244);
+# history.span day_hour granularity, bucket first/last instants, and all-music
+# first_played_year cohort layers raise it to 210,718 (+604).
+max_shipped_loc = 210718
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -126,8 +128,9 @@ max_rpcs = 123
 # +4 for lifetime filters, per-row series, and history.neighbors (HeardFilter,
 # PeriodPlays, NeighborDirection, HistoryNeighborsParams);
 # +3 for HistorySpan.about and history.search (SpanSubject, HistorySearchParams,
-# HistorySearchResults).
-max_wire_types = 533
+# HistorySearchResults);
+# +1 for all-music history.span cohort layers (SpanLayers).
+max_wire_types = 534
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -174,8 +177,9 @@ shipped = true
 # empty-landing cursor printing and session-level omittedBefore/omittedAfter rendering raise it to 8,478;
 # `--filter`/`--series-by` flags and `history neighbors` subcommand raise it to 8,571;
 # optional `play_id` handling on `history session` raises it to 8,578;
-# `history search` subcommand and `history span` `about` header raise it to 8,683.
-max_loc = 8683
+# `history search` subcommand and `history span` `about` header raise it to 8,683;
+# `day-hour` granularity and `--layers first-played-year` raise it to 8,692 (+9).
+max_loc = 8692
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -264,8 +268,10 @@ shipped = true
 # checkpoint-3 review fixes (calendar-year/interval filters, zoneless landings,
 # look-past history.neighbors, songs_two_pass dated+filtered fast path, net of
 # for_each_grouped_play / load_keyed_series / load_keyed_lifetime_stats /
-# walk_unbound_song_artists deletions) raise it to 28,212 (+244).
-max_loc = 28212
+# walk_unbound_song_artists deletions) raise it to 28,212 (+244);
+# history.span day_hour granularity, bucket first/last instants, and all-music
+# first_played_year cohort layers raise it to 28,789 (+577).
+max_loc = 28789
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

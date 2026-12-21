@@ -61,8 +61,8 @@ use ritornel_contract::{
     ArtistId, CAME_BACK_GAP_YEARS, DEFAULT_HEARD, DominantColor, GONE_QUIET_YEARS, Heard,
     HeardAlbum, HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder,
     HeardSong, HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS,
-    MAX_SERIES_LIMIT, ONLY_THEN_MIN_PLAYS, PeriodPlays, ReleaseGroupId, SongAlbum, SpanGranularity,
-    SpanSubject, TrackId,
+    MAX_SERIES_LIMIT, MAX_SPAN_DAY_HOUR_DAYS, ONLY_THEN_MIN_PLAYS, PeriodPlays, ReleaseGroupId,
+    SongAlbum, SpanGranularity, SpanSubject, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -3250,6 +3250,12 @@ pub(crate) fn calendar_days_between(from: i64, to: i64) -> Option<i64> {
     Some(i64::from(start.until(end).ok()?.get_days()))
 }
 
+/// Whether `by` reads `local_hour` (`hour` or `day_hour`).
+#[inline]
+pub(crate) const fn span_needs_hour(by: SpanGranularity) -> bool {
+    matches!(by, SpanGranularity::Hour | SpanGranularity::DayHour)
+}
+
 /// Bucket integer key matching `history.span`'s granularity rules.
 #[inline]
 pub(crate) fn span_bucket_key(
@@ -3261,6 +3267,9 @@ pub(crate) fn span_bucket_key(
         SpanGranularity::Year => Some(local_date / 10_000),
         SpanGranularity::Month => Some(local_date / 100),
         SpanGranularity::Day => Some(local_date),
+        SpanGranularity::DayHour => local_hour
+            .filter(|&h| (0..24).contains(&h))
+            .map(|h| local_date * 100 + h),
         SpanGranularity::Hour => local_hour.filter(|&h| (0..24).contains(&h)),
     }
 }
@@ -3271,6 +3280,9 @@ pub(crate) fn format_span_period(key: i64, by: SpanGranularity) -> String {
         SpanGranularity::Year => format!("{key:04}"),
         SpanGranularity::Month => format!("{:04}-{:02}", key / 100, key % 100),
         SpanGranularity::Day => crate::history_pages::date(key),
+        SpanGranularity::DayHour => {
+            format!("{}T{:02}", crate::history_pages::date(key / 100), key % 100)
+        }
         SpanGranularity::Hour => format!("{key:02}"),
     }
 }
@@ -3664,6 +3676,18 @@ fn validate_heard_list_params(
                 return Err(Error::Invalid(concat!(
                     "seriesBy 'day' requires scope.fromDate and scope.toDate ",
                     "spanning at most 366 calendar days"
+                )));
+            }
+        } else if by == SpanGranularity::DayHour {
+            let span_ok = match (from, to) {
+                (Some(f), Some(t)) => calendar_days_between(f, t)
+                    .is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_DAY_HOUR_DAYS)),
+                _ => false,
+            };
+            if !span_ok {
+                return Err(Error::Invalid(concat!(
+                    "seriesBy 'day_hour' requires scope.fromDate and scope.toDate ",
+                    "spanning at most 64 calendar days"
                 )));
             }
         }
@@ -4841,7 +4865,7 @@ fn load_keyed_series<K: Eq + Hash + Copy>(
         if !hid_to_slot.is_empty() {
             let hids: Vec<i64> = hid_to_slot.keys().copied().collect();
             let json = serde_json::to_string(&hids)?;
-            let need_cols = filter.when.is_some() || by == SpanGranularity::Hour;
+            let need_cols = filter.when.is_some() || span_needs_hour(by);
             let sql = if need_cols { sql_with_when } else { sql_simple };
             let mut stmt = connection.prepare_cached(sql)?;
             let c_key = stmt.column_index("key_id")?;
@@ -6769,7 +6793,7 @@ fn songs_two_pass(
     let track_days = order == HeardOrder::Days;
     let dated_scope = filter.dated_only();
     let need_when = filter.when.is_some();
-    let need_hour_series = params.series_by == Some(SpanGranularity::Hour);
+    let need_hour_series = params.series_by.is_some_and(span_needs_hour);
     let need_cols = need_when || need_hour_series;
 
     let heard_artists = load_heard_artists(connection)?;

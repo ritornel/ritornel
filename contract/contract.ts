@@ -4381,9 +4381,11 @@ export type HeardListParams = {
   filter?: HeardFilter,
   /**
    * Optional per-row sparkline bucket granularity (`year`, `month`, `day`,
-   * or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` also
-   * requires `scope.fromDate` and `scope.toDate` spanning at most
-   * [`MAX_SERIES_DAYS`] (366) calendar days.
+   * `day_hour`, or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100);
+   * `day` requires `scope.fromDate` and `scope.toDate` spanning at most
+   * [`MAX_SERIES_DAYS`] (366) calendar days; `day_hour` requires
+   * `scope.fromDate` and `scope.toDate` spanning at most
+   * [`MAX_SPAN_DAY_HOUR_DAYS`] (64) calendar days.
    */
   seriesBy?: SpanGranularity,
 };
@@ -5412,12 +5414,15 @@ export type HistorySpan = {
    */
   undated: number,
   /**
-   * Non-empty year, month, day, or hour buckets, in ascending order.
+   * Non-empty year, month, day, day-hour, or hour buckets, in ascending
+   * order.
    */
   buckets: Array<SpanBucket>,
   /**
-   * Sub-series referenced by [`SpanBucket::layers`], ordered by total plays
-   * descending. Empty when there is no subject or a song subject.
+   * Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays
+   * descending for artist/album subjects, or chronologically by cohort year
+   * ascending for all-music `layers: "first_played_year"`. Empty when there
+   * is no subject and no `layers`, or for a song subject.
    */
   series: Array<SpanSeries>,
   /**
@@ -5436,18 +5441,18 @@ export type HistorySpanParams = {
    */
   scope?: HistoryScope,
   /**
-   * Bucket granularity: `year`, `month`, `day`, or `hour`.
+   * Bucket granularity: `year`, `month`, `day`, `day_hour`, or `hour`.
    */
   by: SpanGranularity,
   /**
    * Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-   * For `by: "day"` and `by: "month"`, both `fromDate` and `toDate` are
-   * required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar
-   * days or calendar months respectively (independent of the data). For
-   * `by: "year"` and `by: "hour"`, date bounds are optional. Requesting the
-   * same kind as `scope.subject` is defined (for example, `topKind:
-   * "artists"` under an artist subject returns that artist plus co-credited
-   * artists).
+   * For `by: "day"`, `by: "month"`, and `by: "day_hour"`, both `fromDate`
+   * and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`]
+   * (64) calendar buckets (64 days, 64 months, or 2 calendar days = 48
+   * hours respectively, independent of the data). For `by: "year"` and
+   * `by: "hour"`, date bounds are optional. Requesting the same kind as
+   * `scope.subject` is defined (for example, `topKind: "artists"` under an
+   * artist subject returns that artist plus co-credited artists).
    */
   topKind?: SpanTopKind,
   /**
@@ -5455,6 +5460,11 @@ export type HistorySpanParams = {
    * default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.
    */
   topLimit?: number,
+  /**
+   * Optional layer breakdown for all-music spans (`first_played_year`).
+   * Refused as `invalid` when `scope.subject` is present.
+   */
+  layers?: SpanLayers,
 };
 
 /**
@@ -8704,7 +8714,8 @@ export type Penalties = {
 export type PeriodPlays = {
   /**
    * Bucket label matching [`SpanBucket::period`]: `YYYY` (`year`),
-   * `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), or `00`..`23` (`hour`).
+   * `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), `YYYY-MM-DDTHH`
+   * (`day_hour`), or `00`..`23` (`hour`).
    */
   period: string,
   /**
@@ -11604,13 +11615,14 @@ export type SourcesList = {
 };
 
 /**
- * One non-empty year, month, day, or local hour-of-day bucket in
+ * One non-empty year, month, day, day-hour, or local hour-of-day bucket in
  * [`HistorySpan`].
  */
 export type SpanBucket = {
   /**
    * Bucket label: `YYYY` when grouped by `year`, `YYYY-MM` by `month`,
-   * `YYYY-MM-DD` by `day`, or `00`..`23` (local hour of day) by `hour`.
+   * `YYYY-MM-DD` by `day`, `YYYY-MM-DDTHH` by `day_hour`, or `00`..`23`
+   * (local hour of day) by `hour`.
    */
   period: string,
   /**
@@ -11622,9 +11634,20 @@ export type SpanBucket = {
    */
   days: number,
   /**
+   * UTC instant (Unix milliseconds) of the earliest counted, dated play in
+   * this bucket within `scope`. Present on every non-empty bucket.
+   */
+  firstPlayedAtMs?: number,
+  /**
+   * UTC instant (Unix milliseconds) of the latest counted, dated play in
+   * this bucket within `scope`. Present on every non-empty bucket.
+   */
+  lastPlayedAtMs?: number,
+  /**
    * Breakdown by [`HistorySpan::series`] when the query has an artist or
-   * album subject (empty otherwise). For an artist subject, plays with no
-   * album contribute to `plays` and are omitted from `layers`.
+   * album subject, or `layers: "first_played_year"` for all music (empty
+   * otherwise). For an artist subject, plays with no album contribute to
+   * `plays` and are omitted from `layers`.
    */
   layers: Array<SpanLayerPlays>,
   /**
@@ -11638,7 +11661,7 @@ export type SpanBucket = {
 /**
  * Bucket granularity for `history.span`.
  */
-export type SpanGranularity = "year" | "month" | "day" | "hour";
+export type SpanGranularity = "year" | "month" | "day" | "day_hour" | "hour";
 
 /**
  * One series's play count inside a [`SpanBucket`].
@@ -11655,16 +11678,24 @@ export type SpanLayerPlays = {
 };
 
 /**
- * One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a
- * song of an album.
+ * Optional series breakdown for all-music `history.span` reads (when
+ * `scope.subject` is absent).
+ */
+export type SpanLayers = "first_played_year";
+
+/**
+ * One sub-series of a [`HistorySpan`]: a record of an artist, a song of an
+ * album, or an artist first-played-year cohort (`layers: "first_played_year"`).
  */
 export type SpanSeries = {
   /**
    * Canonical History reference, accepted verbatim as `scope.subject`.
+   * Omitted for all-music cohort series (`layers: "first_played_year"`).
    */
-  subject: HistorySubject,
+  subject?: HistorySubject,
   /**
-   * Display name of the record or song.
+   * Display name of the record or song, or the four-digit cohort year
+   * (`YYYY`) for `layers: "first_played_year"`.
    */
   name: string,
   /**

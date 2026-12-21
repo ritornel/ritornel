@@ -1531,11 +1531,13 @@ public struct HistorySessionsParams: Codable, Hashable, Sendable {
 
 public struct HistorySpanParams: Codable, Hashable, Sendable {
     public var by: SpanGranularity
+    public var layers: SpanLayers?
     public var scope: HistoryScope?
     public var topKind: SpanTopKind?
     public var topLimit: Int64?
-    public init(by: SpanGranularity, scope: HistoryScope? = nil, topKind: SpanTopKind? = nil, topLimit: Int64? = nil) {
+    public init(by: SpanGranularity, layers: SpanLayers? = nil, scope: HistoryScope? = nil, topKind: SpanTopKind? = nil, topLimit: Int64? = nil) {
         self.by = by
+        self.layers = layers
         self.scope = scope
         self.topKind = topKind
         self.topLimit = topLimit
@@ -3282,7 +3284,12 @@ public enum SpanGranularity: String, Codable, Hashable, Sendable {
     case year = "year"
     case month = "month"
     case day = "day"
+    case dayHour = "day_hour"
     case hour = "hour"
+}
+
+public enum SpanLayers: String, Codable, Hashable, Sendable {
+    case firstPlayedYear = "first_played_year"
 }
 
 public enum SpanTopKind: String, Codable, Hashable, Sendable {
@@ -8685,12 +8692,16 @@ public struct SourcesList: Codable, Hashable, Sendable {
 
 public struct SpanBucket: Codable, Hashable, Sendable {
     public var days: Int64
+    public var firstPlayedAtMs: Int64?
+    public var lastPlayedAtMs: Int64?
     public var layers: [SpanLayerPlays]
     public var period: String
     public var plays: Int64
     public var top: [SpanTopItem]?
-    public init(days: Int64, layers: [SpanLayerPlays], period: String, plays: Int64, top: [SpanTopItem]? = nil) {
+    public init(days: Int64, firstPlayedAtMs: Int64? = nil, lastPlayedAtMs: Int64? = nil, layers: [SpanLayerPlays], period: String, plays: Int64, top: [SpanTopItem]? = nil) {
         self.days = days
+        self.firstPlayedAtMs = firstPlayedAtMs
+        self.lastPlayedAtMs = lastPlayedAtMs
         self.layers = layers
         self.period = period
         self.plays = plays
@@ -8712,8 +8723,8 @@ public struct SpanSeries: Codable, Hashable, Sendable {
     public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
-    public var subject: HistorySubject
-    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+    public var subject: HistorySubject?
+    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject? = nil) {
         self.dominantColor = dominantColor
         self.imageId = imageId
         self.name = name

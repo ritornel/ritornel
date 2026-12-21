@@ -710,10 +710,10 @@ pub(crate) struct HeardArgs {
         value_name = "filter"
     )]
     pub(crate) filter: Option<String>,
-    /// Per-row sparkline granularity: year, month, day, or hour.
+    /// Per-row sparkline granularity: year, month, day, day-hour, or hour.
     #[arg(
         long,
-        value_parser = ["year", "month", "day", "hour"],
+        value_parser = ["year", "month", "day", "day-hour", "hour"],
         value_name = "by"
     )]
     pub(crate) series_by: Option<String>,
@@ -746,8 +746,8 @@ pub(crate) struct SubjectArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SpanArgs {
-    /// Bucket granularity: year, month, day, or hour.
-    #[arg(long, value_parser = ["year", "month", "day", "hour"], value_name = "by")]
+    /// Bucket granularity: year, month, day, day-hour, or hour.
+    #[arg(long, value_parser = ["year", "month", "day", "day-hour", "hour"], value_name = "by")]
     pub(crate) by: Option<String>,
     /// Include the top subjects per bucket: artists, albums, or songs.
     #[arg(long, value_parser = ["artists", "albums", "songs"], value_name = "kind")]
@@ -755,6 +755,9 @@ pub(crate) struct SpanArgs {
     /// How many top subjects per bucket (1 to 5, default 3; requires `--top`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=5), value_name = "n")]
     pub(crate) top_limit: Option<u32>,
+    /// Split all-music buckets into layers (`first-played-year`).
+    #[arg(long, value_parser = ["first-played-year"], value_name = "layers")]
+    pub(crate) layers: Option<String>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
     #[command(flatten)]

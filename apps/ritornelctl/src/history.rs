@@ -26,8 +26,8 @@ use ritornel_client::contract::{
     HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
     HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams,
     NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
-    RecordingId, SetTimeZonesParams, SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods,
-    Weekday,
+    RecordingId, SetTimeZonesParams, SpanGranularity, SpanLayers, SpanTopKind, TimeZonePeriod,
+    TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -604,6 +604,7 @@ async fn heard_params(
         Some("year") => Some(SpanGranularity::Year),
         Some("month") => Some(SpanGranularity::Month),
         Some("day") => Some(SpanGranularity::Day),
+        Some("day-hour") => Some(SpanGranularity::DayHour),
         Some("hour") => Some(SpanGranularity::Hour),
         _ => None,
     };
@@ -1237,6 +1238,7 @@ pub(crate) fn history(
             let by = match args.by.as_deref() {
                 Some("year") => SpanGranularity::Year,
                 Some("day") => SpanGranularity::Day,
+                Some("day-hour") => SpanGranularity::DayHour,
                 Some("hour") => SpanGranularity::Hour,
                 _ => SpanGranularity::Month,
             };
@@ -1247,6 +1249,10 @@ pub(crate) fn history(
                 _ => None,
             };
             let top_limit = args.top_limit;
+            let layers = match args.layers.as_deref() {
+                Some("first-played-year") => Some(SpanLayers::FirstPlayedYear),
+                _ => None,
+            };
             let found = server::ask(&args.server, env, async |client| {
                 if let Err(err) = require_method::<HistorySpanCall>(
                     client,
@@ -1263,6 +1269,7 @@ pub(crate) fn history(
                     by,
                     top_kind,
                     top_limit,
+                    layers,
                 };
                 client.call::<HistorySpanCall>(&params).await.map(Ok)
             })??;

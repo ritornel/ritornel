@@ -2662,6 +2662,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
                 by: ritornel_contract::SpanGranularity::Month,
                 top_kind: None,
                 top_limit: None,
+                layers: None,
             },
             rig.today(),
         )
@@ -2691,6 +2692,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
                 by: ritornel_contract::SpanGranularity::Year,
                 top_kind: None,
                 top_limit: None,
+                layers: None,
             },
             rig.today(),
         )
@@ -2712,6 +2714,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
                 by: ritornel_contract::SpanGranularity::Day,
                 top_kind: None,
                 top_limit: None,
+                layers: None,
             },
             rig.today(),
         )
@@ -2729,6 +2732,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
                 by: ritornel_contract::SpanGranularity::Hour,
                 top_kind: None,
                 top_limit: None,
+                layers: None,
             },
             rig.today(),
         )
@@ -2987,6 +2991,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                     by,
                     top_kind: None,
                     top_limit: None,
+                    layers: None,
                 },
                 rig.today(),
             )
@@ -3000,6 +3005,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                     by,
                     top_kind: None,
                     top_limit: None,
+                    layers: None,
                 },
                 rig.today(),
             )
@@ -3019,6 +3025,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                     by,
                     top_kind: Some(ritornel_contract::SpanTopKind::Artists),
                     top_limit: Some(3),
+                    layers: None,
                 },
                 rig.today(),
             )
@@ -3032,6 +3039,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                     by,
                     top_kind: Some(ritornel_contract::SpanTopKind::Artists),
                     top_limit: Some(3),
+                    layers: None,
                 },
                 rig.today(),
             )
@@ -3733,4 +3741,190 @@ fn focused_neighbors_self_transition_and_session_boundary() {
         )
         .unwrap();
     assert_eq!(prev.total, 0);
+}
+
+#[test]
+fn span_cohorts_follow_merges_guest_first_year_and_unlinked_plays_matching_stream() {
+    use ritornel_contract::{HistoryScope, HistorySpanParams, SpanGranularity, SpanLayers};
+
+    let rig = rig();
+    rig.record(&["Old Alias"], "Early LP", &["Origin"]);
+    rig.record(&["Canon Band"], "Later LP", &["Return"]);
+    rig.record(&["Guest Star"], "Solo LP", &["Solo"]);
+
+    // Distinct years: 1500 days back (2022), 1050 days back (2023), 300 days back (2026).
+    rig.ingest(vec![
+        scrobble(1500, "Old Alias", "Early LP", "Origin"),
+        scrobble(1050, "Canon Band", "Later LP", "Return"),
+        scrobble(300, "Canon Band", "Later LP", "Return"),
+        scrobble(300, "Guest Star", "Solo LP", "Solo"),
+        scrobble(300, "Stream Only", "Web LP", "Cloud"),
+    ]);
+
+    let t_duet = T0 - 1050 * DAY;
+    let t_blank = T0 - 300 * DAY;
+    let ymd_utc = |ms: i64| {
+        ritornel_domain::history::local_time(ms, "UTC")
+            .unwrap()
+            .date
+    };
+    let duet_ymd = ymd_utc(t_duet);
+    let blank_ymd = ymd_utc(t_blank);
+    let blank_year = i32::try_from(blank_ymd / 10_000).unwrap();
+    let old_year = i32::try_from(ymd_utc(T0 - 1500 * DAY) / 10_000).unwrap();
+    let duet_year = i32::try_from(duet_ymd / 10_000).unwrap();
+    assert!(old_year < duet_year && duet_year < blank_year);
+
+    rig.library
+        .write(
+            request("test.merge_and_duet")
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let conn = write.connection();
+                let old_id: i64 = conn.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Old Alias'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let canon_id: i64 = conn.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Canon Band'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let rev = write.rev();
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev) \
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (old_id, canon_id, rev),
+                )?;
+                crate::history_store::catalog_changed(write, None)?;
+
+                // Attach Guest Star as second artist on the 2023 Canon Band play
+                // (so Guest Star's earliest play is as a guest on that duet).
+                let listener_key: i64 =
+                    conn.query_row("SELECT id FROM listener LIMIT 1", [], |r| r.get(0))?;
+                let guest_ha: i64 = conn.query_row(
+                    "SELECT ha.id FROM heard_artist ha \
+                     JOIN artist a ON a.id = coalesce(ha.artist_id, ha.library_artist_id) \
+                     WHERE a.display_name = 'Guest Star' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let duet_pe: i64 = conn.query_row(
+                    "SELECT id FROM play_event WHERE listener_id = ?1 AND event_at_ms = ?2 LIMIT 1",
+                    (listener_key, t_duet),
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO play_event_artist \
+                     (play_event_id, heard_artist_id, listener_id, counted, local_date_ymd, \
+                      event_at_ms, rev) \
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                    (duet_pe, guest_ha, listener_key, duet_ymd, t_duet, rev),
+                )?;
+
+                // Add one unlinked (blank-artist) dated play in `blank_year` so the
+                // dated fallback path runs and is checked against history.stream.
+                conn.execute(
+                    "INSERT INTO play_event \
+                     (public_uuid, listener_id, event_at_ms, local_date_ymd, local_hour, \
+                      local_dow, clock_basis, time_anchor, zone_basis, calendar_basis, \
+                      evidence_class, outcome, counts, count_basis, play_rule_version, \
+                      grouper_version, excluded, is_ours, rev) \
+                     VALUES (?1, ?2, ?3, ?4, 14, 2, 'source_utc', 'start', 'assumed', \
+                             'zone', 'observed', 'listened', 1, 'source_verdict', \
+                             2, 7, 0, 1, ?5)",
+                    ([0xAAu8; 16], listener_key, t_blank, blank_ymd, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let stream = rig
+        .history()
+        .history_stream(rig.listener, rig.today())
+        .unwrap();
+    let span_all = rig
+        .history()
+        .history_span(
+            rig.listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
+                layers: Some(SpanLayers::FirstPlayedYear),
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let span_dated = rig
+        .history()
+        .history_span(
+            rig.listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    from_date: Some(format!("{blank_year:04}-01-01")),
+                    to_date: Some(format!("{blank_year:04}-12-31")),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: Some(SpanLayers::FirstPlayedYear),
+            },
+            rig.today(),
+        )
+        .unwrap();
+
+    let from_ym = stream.from_month.as_deref().unwrap();
+    let fy: i32 = from_ym[..4].parse().unwrap();
+    let fm: i32 = from_ym[5..7].parse().unwrap();
+    let mut stream_target: std::collections::BTreeMap<i32, u64> = Default::default();
+    for layer in &stream.layers {
+        for (i, &n) in layer.plays.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let m0 = fy * 12 + (fm - 1) + i as i32;
+            if m0.div_euclid(12) == blank_year {
+                *stream_target.entry(layer.year).or_default() += n;
+            }
+        }
+    }
+    let year_prefix = format!("{blank_year:04}-");
+    let span_from_all: std::collections::BTreeMap<i32, u64> = span_all
+        .buckets
+        .iter()
+        .filter(|b| b.period.starts_with(&year_prefix))
+        .flat_map(|b| b.layers.iter())
+        .fold(Default::default(), |mut acc, l| {
+            let y: i32 = span_all.series[l.series as usize].name.parse().unwrap();
+            *acc.entry(y).or_default() += l.plays;
+            acc
+        });
+    let span_from_dated: std::collections::BTreeMap<i32, u64> = span_dated
+        .series
+        .iter()
+        .map(|s| (s.name.parse::<i32>().unwrap(), s.plays))
+        .collect();
+
+    assert_eq!(span_from_all, stream_target);
+    assert_eq!(span_from_dated, stream_target);
+    assert_eq!(
+        span_from_dated.get(&old_year).copied(),
+        Some(1),
+        "merged Canon Band inherits Old Alias's earliest cohort year"
+    );
+    assert_eq!(
+        span_from_dated.get(&duet_year).copied(),
+        Some(1),
+        "Guest Star inherits cohort year from earlier guest duet"
+    );
+    assert_eq!(
+        span_from_dated.get(&blank_year).copied(),
+        Some(2),
+        "Stream Only + unlinked blank play land in their own first year"
+    );
 }

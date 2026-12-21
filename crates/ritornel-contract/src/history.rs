@@ -619,7 +619,8 @@ pub enum HeardFilter {
 #[serde(rename_all = "camelCase")]
 pub struct PeriodPlays {
     /// Bucket label matching [`SpanBucket::period`]: `YYYY` (`year`),
-    /// `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), or `00`..`23` (`hour`).
+    /// `YYYY-MM` (`month`), `YYYY-MM-DD` (`day`), `YYYY-MM-DDTHH`
+    /// (`day_hour`), or `00`..`23` (`hour`).
     pub period: String,
     /// Counted, dated plays of this row in scope falling in this bucket.
     pub plays: u64,
@@ -652,9 +653,11 @@ pub struct HeardListParams {
     #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
     pub filter: Option<HeardFilter>,
     /// Optional per-row sparkline bucket granularity (`year`, `month`, `day`,
-    /// or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` also
-    /// requires `scope.fromDate` and `scope.toDate` spanning at most
-    /// [`MAX_SERIES_DAYS`] (366) calendar days.
+    /// `day_hour`, or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100);
+    /// `day` requires `scope.fromDate` and `scope.toDate` spanning at most
+    /// [`MAX_SERIES_DAYS`] (366) calendar days; `day_hour` requires
+    /// `scope.fromDate` and `scope.toDate` spanning at most
+    /// [`MAX_SPAN_DAY_HOUR_DAYS`] (64) calendar days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, schemars(extend("x-ritornel-since" = 20)))]
     pub series_by: Option<SpanGranularity>,
@@ -1100,8 +1103,13 @@ pub enum SpanGranularity {
     Month,
     /// One bucket per calendar day (`YYYY-MM-DD`).
     Day,
-    /// One bucket per local hour of day (`00`..`23`), evaluated in each play's
-    /// own zone.
+    /// One bucket per local calendar day and wall-clock hour
+    /// (`YYYY-MM-DDTHH`, `00`..`23` in each play's own zone). Requires
+    /// `scope.fromDate` and `scope.toDate` spanning at most
+    /// [`MAX_SPAN_DAY_HOUR_DAYS`] (64) inclusive calendar days.
+    DayHour,
+    /// One bucket per local hour of day (`00`..`23`) summed across the scope,
+    /// evaluated in each play's own zone.
     Hour,
 }
 
@@ -1113,6 +1121,9 @@ pub const MAX_SPAN_TOP: u32 = 5;
 /// Maximum number of buckets allowed when `topKind` is requested on
 /// `history.span`.
 pub const MAX_SPAN_TOP_BUCKETS: u32 = 64;
+/// Maximum number of inclusive calendar days allowed when `by` (or `seriesBy`)
+/// is `day_hour` (`YYYY-MM-DDTHH`, at most 64 × 24 = 1,536 sparse cells).
+pub const MAX_SPAN_DAY_HOUR_DAYS: u32 = 64;
 
 /// Which kind of subject fills each bucket's `top` list on `history.span`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1127,6 +1138,17 @@ pub enum SpanTopKind {
     Songs,
 }
 
+/// Optional series breakdown for all-music `history.span` reads (when
+/// `scope.subject` is absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SpanLayers {
+    /// Split each bucket by the calendar year each play's primary artist was
+    /// first played across all time (matching `history.stream` cohorts).
+    FirstPlayedYear,
+}
+
 /// The params of `history.span`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1137,22 +1159,26 @@ pub struct HistorySpanParams {
     /// album, or song).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<HistoryScope>,
-    /// Bucket granularity: `year`, `month`, `day`, or `hour`.
+    /// Bucket granularity: `year`, `month`, `day`, `day_hour`, or `hour`.
     pub by: SpanGranularity,
     /// Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-    /// For `by: "day"` and `by: "month"`, both `fromDate` and `toDate` are
-    /// required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar
-    /// days or calendar months respectively (independent of the data). For
-    /// `by: "year"` and `by: "hour"`, date bounds are optional. Requesting the
-    /// same kind as `scope.subject` is defined (for example, `topKind:
-    /// "artists"` under an artist subject returns that artist plus co-credited
-    /// artists).
+    /// For `by: "day"`, `by: "month"`, and `by: "day_hour"`, both `fromDate`
+    /// and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`]
+    /// (64) calendar buckets (64 days, 64 months, or 2 calendar days = 48
+    /// hours respectively, independent of the data). For `by: "year"` and
+    /// `by: "hour"`, date bounds are optional. Requesting the same kind as
+    /// `scope.subject` is defined (for example, `topKind: "artists"` under an
+    /// artist subject returns that artist plus co-credited artists).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_kind: Option<SpanTopKind>,
     /// How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
     /// default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_limit: Option<u32>,
+    /// Optional layer breakdown for all-music spans (`first_played_year`).
+    /// Refused as `invalid` when `scope.subject` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<SpanLayers>,
 }
 
 /// One top subject inside a [`SpanBucket`].
@@ -1194,15 +1220,19 @@ pub struct SpanTopItem {
     pub plays: u64,
 }
 
-/// One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a
-/// song of an album.
+/// One sub-series of a [`HistorySpan`]: a record of an artist, a song of an
+/// album, or an artist first-played-year cohort (`layers: "first_played_year"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SpanSeries {
     /// Canonical History reference, accepted verbatim as `scope.subject`.
-    pub subject: HistorySubject,
-    /// Display name of the record or song.
+    /// Omitted for all-music cohort series (`layers: "first_played_year"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub subject: Option<HistorySubject>,
+    /// Display name of the record or song, or the four-digit cohort year
+    /// (`YYYY`) for `layers: "first_played_year"`.
     pub name: String,
     /// Cover art for this series, when linked to the library and present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1228,22 +1258,34 @@ pub struct SpanLayerPlays {
     pub plays: u64,
 }
 
-/// One non-empty year, month, day, or local hour-of-day bucket in
+/// One non-empty year, month, day, day-hour, or local hour-of-day bucket in
 /// [`HistorySpan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SpanBucket {
     /// Bucket label: `YYYY` when grouped by `year`, `YYYY-MM` by `month`,
-    /// `YYYY-MM-DD` by `day`, or `00`..`23` (local hour of day) by `hour`.
+    /// `YYYY-MM-DD` by `day`, `YYYY-MM-DDTHH` by `day_hour`, or `00`..`23`
+    /// (local hour of day) by `hour`.
     pub period: String,
     /// Total counted plays in this bucket.
     pub plays: u64,
     /// Distinct local listening dates (`YYYY-MM-DD`) in this bucket.
     pub days: u64,
+    /// UTC instant (Unix milliseconds) of the earliest counted, dated play in
+    /// this bucket within `scope`. Present on every non-empty bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub first_played_at_ms: Option<i64>,
+    /// UTC instant (Unix milliseconds) of the latest counted, dated play in
+    /// this bucket within `scope`. Present on every non-empty bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_played_at_ms: Option<i64>,
     /// Breakdown by [`HistorySpan::series`] when the query has an artist or
-    /// album subject (empty otherwise). For an artist subject, plays with no
-    /// album contribute to `plays` and are omitted from `layers`.
+    /// album subject, or `layers: "first_played_year"` for all music (empty
+    /// otherwise). For an artist subject, plays with no album contribute to
+    /// `plays` and are omitted from `layers`.
     pub layers: Vec<SpanLayerPlays>,
     /// Top subjects in this bucket when `topKind` was requested (at most
     /// `topLimit`, default 3), ordered by plays descending. Omitted when
@@ -1330,10 +1372,13 @@ pub struct HistorySpan {
     /// Counted plays without an eligible local date (undated, no zone, or
     /// stamped after now). Zero when a date bound or `when` filter is set.
     pub undated: u64,
-    /// Non-empty year, month, day, or hour buckets, in ascending order.
+    /// Non-empty year, month, day, day-hour, or hour buckets, in ascending
+    /// order.
     pub buckets: Vec<SpanBucket>,
-    /// Sub-series referenced by [`SpanBucket::layers`], ordered by total plays
-    /// descending. Empty when there is no subject or a song subject.
+    /// Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays
+    /// descending for artist/album subjects, or chronologically by cohort year
+    /// ascending for all-music `layers: "first_played_year"`. Empty when there
+    /// is no subject and no `layers`, or for a song subject.
     pub series: Vec<SpanSeries>,
     /// The library revision this was read at.
     pub library_revision: u64,

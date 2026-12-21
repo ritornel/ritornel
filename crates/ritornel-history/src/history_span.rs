@@ -7,23 +7,28 @@ use std::collections::{BTreeSet, HashMap};
 
 use ritornel_contract::{
     DEFAULT_SPAN_TOP, DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId,
-    MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId, SpanBucket, SpanGranularity, SpanLayerPlays,
-    SpanSeries, SpanSubject, SpanTopItem, SpanTopKind,
+    MAX_SPAN_DAY_HOUR_DAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId, SpanBucket,
+    SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanSubject, SpanTopItem, SpanTopKind,
 };
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_store::HistorySnapshotToken;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, FastHashMap, FastHashSet,
     PLAY_ARTISTS_LOOKUP, PlayScope, ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject,
     SmallCounts, SongInterner, SongPlaySink, UnboundSongPlay, UnboundSongResolver, best_spelling,
     build_song_albums, canonical_recording, describe_subject, for_each_counted_play,
-    for_each_song_play, hydrate_album_art_and_artists, load_artist_images, load_bound_songs_meta,
-    load_heard_artists, load_recording_fallback_covers, parse_date_range, parse_when,
-    resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
+    for_each_song_play, format_span_period, hydrate_album_art_and_artists, load_artist_images,
+    load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers, parse_date_range,
+    parse_when, resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
+    span_bucket_key, span_needs_hour,
 };
 use crate::history_pages::date;
+use crate::history_stream::{
+    NO_ARTIST, RiverArtistRegistry, STREAM_PLAYS_WITH_ARTISTS_SQL, fallback_unlinked_plays,
+    month_of, register_river_artists,
+};
 use crate::{Error, Id, Today};
 
 /// Lightweight all-time scan for `history.span` (`scope: None`, no `topKind`,
@@ -54,11 +59,50 @@ pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
     "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
 );
 
+/// Date-bounded all-music scan for `history.span` with `layers:
+/// "first_played_year"`, driving `counted_date` into `play_event_artist`'s
+/// covering unique index so rows for the same `pe.id` arrive consecutively.
+pub(crate) const SPAN_DATED_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_dow AS local_dow, pe.local_hour AS local_hour, ",
+    "pe.heard_album_id AS heard_album_id, pa.id AS link_id, pa.heard_artist_id AS ha_id ",
+    "FROM play_event pe INDEXED BY counted_date ",
+    "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+    "AND pe.local_date_ymd IS NOT NULL ",
+    "AND pe.local_date_ymd >= ?2 AND pe.local_date_ymd <= ?3"
+);
+
+/// All-time scan for `history.span` with `layers: "first_played_year"` (when
+/// neither `fromDate` nor `toDate` is set), preserving undated/zoneless rows
+/// for `HistorySpan.plays`/`undated` while computing exact first-played-year
+/// cohorts in one pass.
+pub(crate) const SPAN_ALL_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_dow AS local_dow, pe.local_hour AS local_hour, ",
+    "pe.heard_album_id AS heard_album_id, pa.id AS link_id, pa.heard_artist_id AS ha_id ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
+);
+
+/// Single covering-index seek on `play_event_artist_listed` for one
+/// `heard_artist_id`'s earliest counted, dated play at or before `now_ms`.
+pub(crate) const ARTIST_FIRST_DATED_PLAY_SQL: &str = concat!(
+    "SELECT local_date_ymd ",
+    "FROM play_event_artist INDEXED BY play_event_artist_listed ",
+    "WHERE listener_id = ?1 AND counted = 1 AND heard_artist_id = ?2 ",
+    "AND local_date_ymd IS NOT NULL AND event_at_ms <= ?3 ",
+    "ORDER BY local_date_ymd ASC ",
+    "LIMIT 1"
+);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LayerKey {
     HeardAlbum(i64),
     Recording(i64),
     UnboundSong(String, String),
+    CohortYear(i32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,10 +111,11 @@ enum SeriesId {
     UnboundAlbum(i64),
     Recording(i64),
     UnboundSong(String, String),
+    CohortYear(i32),
 }
 
 /// Distinct-day tracker specialised by [`SpanGranularity`]: zero heap
-/// allocations for `Day`, `Month`, and `Year` buckets.
+/// allocations for `Day`, `DayHour`, `Month`, and `Year` buckets.
 enum BucketDays {
     Day,
     Month(u32),
@@ -82,7 +127,7 @@ impl BucketDays {
     #[inline]
     fn new(by: SpanGranularity) -> Self {
         match by {
-            SpanGranularity::Day => Self::Day,
+            SpanGranularity::Day | SpanGranularity::DayHour => Self::Day,
             SpanGranularity::Month => Self::Month(0),
             SpanGranularity::Year => Self::Year([0; 12]),
             SpanGranularity::Hour => Self::Hour(FastHashSet::default()),
@@ -128,6 +173,8 @@ impl BucketDays {
 struct BucketAcc {
     plays: u64,
     days: BucketDays,
+    first_at_ms: i64,
+    last_at_ms: i64,
     layers: HashMap<LayerKey, u64>,
 }
 
@@ -137,6 +184,8 @@ impl BucketAcc {
         Self {
             plays: 0,
             days: BucketDays::new(by),
+            first_at_ms: i64::MAX,
+            last_at_ms: i64::MIN,
             layers: HashMap::new(),
         }
     }
@@ -147,24 +196,15 @@ struct SpanAcc {
     plays: u64,
     first: Option<i64>,
     last: Option<i64>,
-    /// Populated only for `SpanGranularity::Hour`, where calendar days can
-    /// overlap across hour buckets or have `local_hour IS NULL`. For `Year`,
-    /// `Month`, and `Day`, buckets partition dated plays cleanly so total days
-    /// is the exact sum of bucket days with zero `HashSet` work.
+    /// Populated for `SpanGranularity::Hour` and `SpanGranularity::DayHour`,
+    /// where multiple buckets can share a calendar day (or a dated play may
+    /// lack `local_hour`). For `Year`, `Month`, and `Day`, buckets partition
+    /// dated plays cleanly so total days is the exact sum of bucket days with
+    /// zero `HashSet` work.
     hour_days: FastHashSet<i32>,
     undated: u64,
     buckets: FastHashMap<i64, BucketAcc>,
     unbound_titles: HashMap<(String, String), HashMap<String, u64>>,
-}
-
-#[inline]
-fn bucket_key(local_date: i64, local_hour: Option<i64>, by: SpanGranularity) -> Option<i64> {
-    match by {
-        SpanGranularity::Year => Some(local_date / 10_000),
-        SpanGranularity::Month => Some(local_date / 100),
-        SpanGranularity::Day => Some(local_date),
-        SpanGranularity::Hour => local_hour.filter(|&h| (0..24).contains(&h)),
-    }
 }
 
 fn inclusive_calendar_days(from: i64, to: i64) -> Option<i64> {
@@ -203,7 +243,7 @@ impl SpanAcc {
                 self.undated += 1;
                 None
             }
-            PlayDisposition::Dated { local_date, .. } => {
+            PlayDisposition::Dated { at_ms, local_date } => {
                 self.plays += 1;
                 if self.first.is_none() || self.first.is_some_and(|f| local_date < f) {
                     self.first = Some(local_date);
@@ -211,17 +251,23 @@ impl SpanAcc {
                 if self.last.is_none() || self.last.is_some_and(|l| local_date > l) {
                     self.last = Some(local_date);
                 }
-                if by == SpanGranularity::Hour {
+                if span_needs_hour(by) {
                     self.hour_days
                         .insert(i32::try_from(local_date).unwrap_or(0));
                 }
-                let key = bucket_key(local_date, local_hour, by)?;
+                let key = span_bucket_key(local_date, local_hour, by)?;
                 let bucket = self
                     .buckets
                     .entry(key)
                     .or_insert_with(|| BucketAcc::new(by));
                 bucket.plays += 1;
                 bucket.days.insert(local_date);
+                if at_ms < bucket.first_at_ms {
+                    bucket.first_at_ms = at_ms;
+                }
+                if at_ms > bucket.last_at_ms {
+                    bucket.last_at_ms = at_ms;
+                }
                 if let Some(layer) = layer {
                     *bucket.layers.entry(layer).or_default() += 1;
                 }
@@ -259,15 +305,6 @@ enum TopAcc {
         interner: Box<SongInterner>,
         buckets: FastHashMap<i64, BucketSongs>,
     },
-}
-
-fn format_period(key: i64, by: SpanGranularity) -> String {
-    match by {
-        SpanGranularity::Year => format!("{key:04}"),
-        SpanGranularity::Month => format!("{:04}-{:02}", key / 100, key % 100),
-        SpanGranularity::Day => date(key),
-        SpanGranularity::Hour => format!("{key:02}"),
-    }
 }
 
 fn tally_play_artists(
@@ -714,7 +751,7 @@ fn finalize_span(
                 LayerKey::Recording(id) => {
                     rec_ids.insert(*id);
                 }
-                LayerKey::UnboundSong(..) => {}
+                LayerKey::UnboundSong(..) | LayerKey::CohortYear(_) => {}
             }
         }
     }
@@ -794,7 +831,7 @@ fn finalize_span(
                     (
                         sid,
                         SpanSeries {
-                            subject: info.subject(),
+                            subject: Some(info.subject()),
                             name: info.name.clone(),
                             image_id: info.image_id,
                             dominant_color: info.dominant_color,
@@ -807,7 +844,7 @@ fn finalize_span(
                     (
                         SeriesId::Recording(*rid),
                         SpanSeries {
-                            subject: HistorySubject::song_recording(*rec_id),
+                            subject: Some(HistorySubject::song_recording(*rec_id)),
                             name: title.clone(),
                             image_id: art.map(|(img, _)| img),
                             dominant_color: art.and_then(|(_, c)| c),
@@ -818,7 +855,7 @@ fn finalize_span(
                 LayerKey::UnboundSong(ak, tk) => Some((
                     SeriesId::UnboundSong(ak.clone(), tk.clone()),
                     SpanSeries {
-                        subject: HistorySubject::song_keys(ak.clone(), tk.clone()),
+                        subject: Some(HistorySubject::song_keys(ak.clone(), tk.clone())),
                         name: acc
                             .unbound_titles
                             .get(&(ak.clone(), tk.clone()))
@@ -826,6 +863,16 @@ fn finalize_span(
                             .unwrap_or_default(),
                         image_id: scoped_album_art.map(|(img, _)| img),
                         dominant_color: scoped_album_art.and_then(|(_, c)| c),
+                        plays: 0,
+                    },
+                )),
+                LayerKey::CohortYear(year) => Some((
+                    SeriesId::CohortYear(*year),
+                    SpanSeries {
+                        subject: None,
+                        name: format!("{year:04}"),
+                        image_id: None,
+                        dominant_color: None,
                         plays: 0,
                     },
                 )),
@@ -837,16 +884,32 @@ fn finalize_span(
         }
         let bucket_days = bucket.days.count();
         total_bucket_days += bucket_days;
-        merged_buckets.push((*period_key, bucket.plays, bucket_days, merged));
+        let first_at_ms = (bucket.first_at_ms != i64::MAX).then_some(bucket.first_at_ms);
+        let last_at_ms = (bucket.last_at_ms != i64::MIN).then_some(bucket.last_at_ms);
+        merged_buckets.push((
+            *period_key,
+            bucket.plays,
+            bucket_days,
+            first_at_ms,
+            last_at_ms,
+            merged,
+        ));
     }
 
     let mut ranked: Vec<(SeriesId, SpanSeries)> = totals.into_iter().collect();
-    ranked.sort_by(|a, b| {
-        b.1.plays
-            .cmp(&a.1.plays)
-            .then_with(|| a.1.name.cmp(&b.1.name))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    let is_cohort_series = ranked
+        .first()
+        .is_some_and(|(sid, _)| matches!(sid, SeriesId::CohortYear(_)));
+    if is_cohort_series {
+        ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        ranked.sort_by(|a, b| {
+            b.1.plays
+                .cmp(&a.1.plays)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
     let mut index_of: HashMap<SeriesId, u32> = HashMap::with_capacity(ranked.len());
     let mut series = Vec::with_capacity(ranked.len());
     for (idx, (sid, item)) in ranked.into_iter().enumerate() {
@@ -856,31 +919,35 @@ fn finalize_span(
 
     let buckets = merged_buckets
         .into_iter()
-        .map(|(period_key, plays, days, merged)| {
-            let mut layers: Vec<SpanLayerPlays> = merged
-                .into_iter()
-                .filter_map(|(sid, plays)| {
-                    Some(SpanLayerPlays {
-                        series: *index_of.get(&sid)?,
-                        plays,
+        .map(
+            |(period_key, plays, days, first_played_at_ms, last_played_at_ms, merged)| {
+                let mut layers: Vec<SpanLayerPlays> = merged
+                    .into_iter()
+                    .filter_map(|(sid, plays)| {
+                        Some(SpanLayerPlays {
+                            series: *index_of.get(&sid)?,
+                            plays,
+                        })
                     })
-                })
-                .collect();
-            layers.sort_unstable_by_key(|l| l.series);
-            let top = top_by_bucket
-                .as_mut()
-                .map(|m| m.remove(&period_key).unwrap_or_default());
-            SpanBucket {
-                period: format_period(period_key, by),
-                plays,
-                days,
-                layers,
-                top,
-            }
-        })
+                    .collect();
+                layers.sort_unstable_by_key(|l| l.series);
+                let top = top_by_bucket
+                    .as_mut()
+                    .map(|m| m.remove(&period_key).unwrap_or_default());
+                SpanBucket {
+                    period: format_span_period(period_key, by),
+                    plays,
+                    days,
+                    first_played_at_ms,
+                    last_played_at_ms,
+                    layers,
+                    top,
+                }
+            },
+        )
         .collect();
 
-    let total_days = if by == SpanGranularity::Hour {
+    let total_days = if span_needs_hour(by) {
         acc.hour_days.len() as u64
     } else {
         total_bucket_days
@@ -896,6 +963,454 @@ fn finalize_span(
         series,
         library_revision,
     })
+}
+
+/// Scans `STREAM_PLAYS_WITH_ARTISTS_SQL` plus `fallback_unlinked_plays` so
+/// `reg.first_month` and any unlinked plays match `history.stream` identically.
+fn resolve_all_time_cohorts(
+    connection: &Connection,
+    listener: i64,
+    today: Today,
+    heard_artists: &HashMap<i64, ResolvedHeardArtist>,
+    reg: &mut RiverArtistRegistry,
+) -> Result<FastHashMap<i64, u32>, Error> {
+    let mut unlinked: Vec<(i64, i64)> = Vec::new();
+    {
+        let mut stmt = connection.prepare_cached(STREAM_PLAYS_WITH_ARTISTS_SQL)?;
+        let c_pe = stmt.column_index("pe_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let c_link = stmt.column_index("link_id")?;
+        let c_ha = stmt.column_index("ha_id")?;
+        let mut rows = stmt.query([listener])?;
+        let mut cur_pe = i64::MIN;
+        let mut cur_month = i64::MIN;
+        let mut cur_eligible = false;
+        let mut best_link = i64::MAX;
+        let mut best_artist = NO_ARTIST;
+        while let Some(row) = rows.next()? {
+            let pe_id: i64 = row.get(c_pe)?;
+            if pe_id != cur_pe {
+                if cur_eligible && best_artist == NO_ARTIST {
+                    unlinked.push((cur_pe, cur_month));
+                }
+                cur_pe = pe_id;
+                best_link = i64::MAX;
+                best_artist = NO_ARTIST;
+                if let PlayDisposition::Dated { local_date, .. } =
+                    classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms)
+                {
+                    cur_month = month_of(local_date);
+                    cur_eligible = true;
+                } else {
+                    cur_eligible = false;
+                }
+            }
+            if !cur_eligible {
+                continue;
+            }
+            if let (Some(link_id), Some(ha_id)) = (
+                row.get::<_, Option<i64>>(c_link)?,
+                row.get::<_, Option<i64>>(c_ha)?,
+            ) && let Some(artist_idx) = reg.ha_to_idx.get(ha_id, NO_ARTIST)
+            {
+                if let Some(slot) = reg.first_month.get_mut(artist_idx as usize)
+                    && cur_month < *slot
+                {
+                    *slot = cur_month;
+                }
+                if link_id < best_link {
+                    best_link = link_id;
+                    best_artist = artist_idx;
+                }
+            }
+        }
+        if cur_eligible && best_artist == NO_ARTIST {
+            unlinked.push((cur_pe, cur_month));
+        }
+    }
+    let mut unlinked_artist = FastHashMap::default();
+    if !unlinked.is_empty() {
+        let extra = fallback_unlinked_plays(
+            connection,
+            &unlinked,
+            heard_artists,
+            &mut reg.index_by_key,
+            &mut reg.entries,
+            &mut reg.first_month,
+        )?;
+        for (&(pe_id, _), &(_, artist_idx)) in unlinked.iter().zip(extra.iter()) {
+            unlinked_artist.insert(pe_id, artist_idx);
+        }
+    }
+    Ok(unlinked_artist)
+}
+
+/// Applies resolved artist first-played-year cohorts onto `acc.buckets`.
+fn apply_cohort_layers(
+    plays: &[(i64, u32, i64)],
+    first_month: &[i64],
+    unlinked_map: &FastHashMap<i64, u32>,
+    acc: &mut SpanAcc,
+) {
+    for &(key, artist_idx, pe_id) in plays {
+        let resolved_idx = if artist_idx != NO_ARTIST {
+            artist_idx
+        } else if let Some(&idx) = unlinked_map.get(&pe_id) {
+            idx
+        } else {
+            continue;
+        };
+        let Some(&found) = first_month.get(resolved_idx as usize) else {
+            continue;
+        };
+        if found == i64::MAX {
+            continue;
+        }
+        let year = i32::try_from(found.div_euclid(12)).unwrap_or(0);
+        if let Some(bucket) = acc.buckets.get_mut(&key) {
+            *bucket.layers.entry(LayerKey::CohortYear(year)).or_default() += 1;
+        }
+    }
+}
+
+/// Output accumulators updated by [`populate_all_music_cohorts`].
+struct CohortTargets<'a> {
+    populate_acc: bool,
+    acc: &'a mut SpanAcc,
+    top_artists: Option<&'a mut FastHashMap<i64, FastHashMap<i64, u64>>>,
+    top_albums: Option<&'a mut FastHashMap<i64, FastHashMap<i64, u64>>>,
+}
+
+impl CohortTargets<'_> {
+    fn record_play(
+        &mut self,
+        disp: PlayDisposition,
+        hour: Option<i64>,
+        by: SpanGranularity,
+        album: Option<i64>,
+        ha_ids: &[i64],
+    ) -> Option<i64> {
+        let key = if self.populate_acc {
+            self.acc.add(disp, hour, by, None)
+        } else if let PlayDisposition::Dated { local_date, .. } = disp {
+            span_bucket_key(local_date, hour, by)
+        } else {
+            None
+        }?;
+        if let (Some(ta), Some(aid)) = (self.top_albums.as_deref_mut(), album) {
+            *ta.entry(key).or_default().entry(aid).or_default() += 1;
+        }
+        if let Some(ta) = self.top_artists.as_deref_mut() {
+            let bucket = ta.entry(key).or_default();
+            for &ha_id in ha_ids {
+                *bucket.entry(ha_id).or_default() += 1;
+            }
+        }
+        Some(key)
+    }
+}
+
+/// Populates all-music `layers: "first_played_year"` cohorts onto `targets.acc`
+/// (and optionally populates `acc`, `top_artists`, and `top_albums` in the
+/// same pass when `targets.populate_acc` is `true`).
+fn populate_all_music_cohorts(
+    connection: &Connection,
+    listener: i64,
+    filter: CountedFilter,
+    by: SpanGranularity,
+    targets: &mut CohortTargets<'_>,
+) -> Result<(), Error> {
+    let heard_artists = load_heard_artists(connection)?;
+    let mut reg = register_river_artists(&heard_artists);
+    let need_when = filter.when.is_some();
+    let need_hour = need_when || span_needs_hour(by);
+    let want_top_artists = targets.top_artists.is_some();
+    let want_top_albums = targets.top_albums.is_some();
+
+    if filter.from.is_some() || filter.to.is_some() {
+        let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
+        let mut dated_plays: Vec<(i64, u32, i64)> = Vec::new();
+        let mut used_artists = vec![false; reg.entries.len()];
+        let mut has_unlinked = false;
+        let mut cur_ha_ids: Vec<i64> = Vec::new();
+
+        {
+            let mut stmt = connection.prepare_cached(SPAN_DATED_PLAYS_WITH_ARTISTS_SQL)?;
+            let c_pe = stmt.column_index("pe_id")?;
+            let c_date = stmt.column_index("local_date")?;
+            let c_at = stmt.column_index("at_ms")?;
+            let c_dow = stmt.column_index("local_dow")?;
+            let c_hour = stmt.column_index("local_hour")?;
+            let c_album = stmt.column_index("heard_album_id")?;
+            let c_link = stmt.column_index("link_id")?;
+            let c_ha = stmt.column_index("ha_id")?;
+            let mut rows = stmt.query((listener, lo, hi))?;
+
+            let mut cur_pe = i64::MIN;
+            let mut cur_disp: Option<PlayDisposition> = None;
+            let mut cur_hour: Option<i64> = None;
+            let mut cur_album: Option<i64> = None;
+            let mut best_link = i64::MAX;
+            let mut best_artist = NO_ARTIST;
+
+            let mut flush_play = |pe_id: i64,
+                                  disp: Option<PlayDisposition>,
+                                  hour: Option<i64>,
+                                  album: Option<i64>,
+                                  best_artist: u32,
+                                  ha_ids: &mut Vec<i64>| {
+                if let Some(disp) = disp
+                    && let Some(key) = targets.record_play(disp, hour, by, album, ha_ids)
+                {
+                    if best_artist != NO_ARTIST {
+                        if let Some(flag) = used_artists.get_mut(best_artist as usize) {
+                            *flag = true;
+                        }
+                    } else {
+                        has_unlinked = true;
+                    }
+                    dated_plays.push((key, best_artist, pe_id));
+                }
+                ha_ids.clear();
+            };
+
+            while let Some(row) = rows.next()? {
+                let pe_id: i64 = row.get(c_pe)?;
+                if pe_id != cur_pe {
+                    flush_play(
+                        cur_pe,
+                        cur_disp,
+                        cur_hour,
+                        cur_album,
+                        best_artist,
+                        &mut cur_ha_ids,
+                    );
+                    cur_pe = pe_id;
+                    best_link = i64::MAX;
+                    best_artist = NO_ARTIST;
+                    cur_hour = if need_hour { row.get(c_hour)? } else { None };
+                    let dow = if need_when { row.get(c_dow)? } else { None };
+                    cur_disp =
+                        filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, cur_hour);
+                    cur_album = if cur_disp.is_some() && want_top_albums {
+                        row.get(c_album)?
+                    } else {
+                        None
+                    };
+                }
+                if cur_disp.is_none() {
+                    continue;
+                }
+                if let (Some(link_id), Some(ha_id)) = (
+                    row.get::<_, Option<i64>>(c_link)?,
+                    row.get::<_, Option<i64>>(c_ha)?,
+                ) {
+                    if want_top_artists {
+                        cur_ha_ids.push(ha_id);
+                    }
+                    if let Some(artist_idx) = reg.ha_to_idx.get(ha_id, NO_ARTIST)
+                        && link_id < best_link
+                    {
+                        best_link = link_id;
+                        best_artist = artist_idx;
+                    }
+                }
+            }
+            flush_play(
+                cur_pe,
+                cur_disp,
+                cur_hour,
+                cur_album,
+                best_artist,
+                &mut cur_ha_ids,
+            );
+        }
+
+        if dated_plays.is_empty() {
+            return Ok(());
+        }
+
+        let unlinked_map = if has_unlinked {
+            resolve_all_time_cohorts(connection, listener, filter.today, &heard_artists, &mut reg)?
+        } else {
+            let mut stmt = connection.prepare_cached(ARTIST_FIRST_DATED_PLAY_SQL)?;
+            for (artist_idx, &used) in used_artists.iter().enumerate() {
+                if !used {
+                    continue;
+                }
+                let mut earliest = i64::MAX;
+                if let Some(hids) = reg.idx_to_hids.get(artist_idx) {
+                    for &ha_id in hids {
+                        if let Some(ymd) = stmt
+                            .query_row((listener, ha_id, filter.today.now_ms), |r| {
+                                r.get::<_, i64>(0)
+                            })
+                            .optional()?
+                        {
+                            let m = month_of(ymd);
+                            if m < earliest {
+                                earliest = m;
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = reg.first_month.get_mut(artist_idx) {
+                    *slot = earliest;
+                }
+            }
+            FastHashMap::default()
+        };
+
+        apply_cohort_layers(&dated_plays, &reg.first_month, &unlinked_map, targets.acc);
+        return Ok(());
+    }
+
+    // All-time (no date bounds): single pass over `SPAN_ALL_PLAYS_WITH_ARTISTS_SQL`
+    // computes both all-time `first_month` for every artist and scoped bucket plays.
+    let mut scoped_plays: Vec<(i64, u32, i64)> = Vec::new();
+    let mut all_unlinked: Vec<(i64, i64)> = Vec::new();
+    let mut cur_ha_ids: Vec<i64> = Vec::new();
+    {
+        let mut stmt = connection.prepare_cached(SPAN_ALL_PLAYS_WITH_ARTISTS_SQL)?;
+        let c_pe = stmt.column_index("pe_id")?;
+        let c_date = stmt.column_index("local_date")?;
+        let c_at = stmt.column_index("at_ms")?;
+        let c_dow = stmt.column_index("local_dow")?;
+        let c_hour = stmt.column_index("local_hour")?;
+        let c_album = stmt.column_index("heard_album_id")?;
+        let c_link = stmt.column_index("link_id")?;
+        let c_ha = stmt.column_index("ha_id")?;
+        let mut rows = stmt.query([listener])?;
+
+        let mut cur_pe = i64::MIN;
+        let mut cur_disp = PlayDisposition::Uncounted;
+        let mut cur_month = i64::MIN;
+        let mut cur_hour: Option<i64> = None;
+        let mut cur_album: Option<i64> = None;
+        let mut cur_in_when = false;
+        let mut best_link = i64::MAX;
+        let mut best_artist = NO_ARTIST;
+
+        let mut flush_all = |pe_id: i64,
+                             disp: PlayDisposition,
+                             month: i64,
+                             hour: Option<i64>,
+                             album: Option<i64>,
+                             in_when: bool,
+                             best_artist: u32,
+                             ha_ids: &mut Vec<i64>| {
+            match disp {
+                PlayDisposition::Uncounted => {}
+                PlayDisposition::Undated => {
+                    if targets.populate_acc && !filter.dated_only() {
+                        let _ = targets.acc.add(PlayDisposition::Undated, None, by, None);
+                    }
+                }
+                PlayDisposition::Dated { .. } => {
+                    if best_artist == NO_ARTIST {
+                        all_unlinked.push((pe_id, month));
+                    }
+                    if in_when && let Some(key) = targets.record_play(disp, hour, by, album, ha_ids)
+                    {
+                        scoped_plays.push((key, best_artist, pe_id));
+                    }
+                }
+            }
+            ha_ids.clear();
+        };
+
+        while let Some(row) = rows.next()? {
+            let pe_id: i64 = row.get(c_pe)?;
+            if pe_id != cur_pe {
+                flush_all(
+                    cur_pe,
+                    cur_disp,
+                    cur_month,
+                    cur_hour,
+                    cur_album,
+                    cur_in_when,
+                    best_artist,
+                    &mut cur_ha_ids,
+                );
+                cur_pe = pe_id;
+                best_link = i64::MAX;
+                best_artist = NO_ARTIST;
+                cur_disp = classify_play(
+                    true,
+                    false,
+                    row.get(c_at)?,
+                    row.get(c_date)?,
+                    filter.today.now_ms,
+                );
+                if let PlayDisposition::Dated { local_date, .. } = cur_disp {
+                    cur_month = month_of(local_date);
+                    cur_hour = if need_hour { row.get(c_hour)? } else { None };
+                    let dow = if need_when { row.get(c_dow)? } else { None };
+                    cur_in_when = filter.when.is_none_or(|w| w.matches(dow, cur_hour));
+                    cur_album = if cur_in_when && want_top_albums {
+                        row.get(c_album)?
+                    } else {
+                        None
+                    };
+                } else {
+                    cur_in_when = false;
+                    cur_hour = None;
+                    cur_album = None;
+                }
+            }
+            if !matches!(cur_disp, PlayDisposition::Dated { .. }) {
+                continue;
+            }
+            if let (Some(link_id), Some(ha_id)) = (
+                row.get::<_, Option<i64>>(c_link)?,
+                row.get::<_, Option<i64>>(c_ha)?,
+            ) {
+                if cur_in_when && want_top_artists {
+                    cur_ha_ids.push(ha_id);
+                }
+                if let Some(artist_idx) = reg.ha_to_idx.get(ha_id, NO_ARTIST) {
+                    if let Some(slot) = reg.first_month.get_mut(artist_idx as usize)
+                        && cur_month < *slot
+                    {
+                        *slot = cur_month;
+                    }
+                    if link_id < best_link {
+                        best_link = link_id;
+                        best_artist = artist_idx;
+                    }
+                }
+            }
+        }
+        flush_all(
+            cur_pe,
+            cur_disp,
+            cur_month,
+            cur_hour,
+            cur_album,
+            cur_in_when,
+            best_artist,
+            &mut cur_ha_ids,
+        );
+    }
+
+    let mut unlinked_map = FastHashMap::default();
+    if !all_unlinked.is_empty() {
+        let extra = fallback_unlinked_plays(
+            connection,
+            &all_unlinked,
+            &heard_artists,
+            &mut reg.index_by_key,
+            &mut reg.entries,
+            &mut reg.first_month,
+        )?;
+        for (&(pe_id, _), &(_, artist_idx)) in all_unlinked.iter().zip(extra.iter()) {
+            unlinked_map.insert(pe_id, artist_idx);
+        }
+    }
+
+    apply_cohort_layers(&scoped_plays, &reg.first_month, &unlinked_map, targets.acc);
+    Ok(())
 }
 
 fn read_span(
@@ -920,6 +1435,11 @@ fn read_span(
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
     let scope = params.scope.as_ref();
+    if params.layers.is_some() && scope.and_then(|s| s.subject.as_ref()).is_some() {
+        return Err(Error::Invalid(
+            "layers cannot be combined with scope.subject",
+        ));
+    }
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
@@ -927,9 +1447,25 @@ fn read_span(
     let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let by = params.by;
 
-    // Request-only bucket guard for `topKind`: `day` and `month` require date
-    // bounds spanning at most 64 calendar buckets; `year` and `hour` always
-    // pass, independent of how many days or months have plays.
+    // Request-only date guard for `day_hour`: requires both date bounds
+    // spanning at most 64 inclusive calendar days (up to 1,536 sparse cells).
+    if by == SpanGranularity::DayHour {
+        let span_ok = match (from, to) {
+            (Some(f), Some(t)) => inclusive_calendar_days(f, t)
+                .is_some_and(|d| d <= i64::from(MAX_SPAN_DAY_HOUR_DAYS)),
+            _ => false,
+        };
+        if !span_ok {
+            return Err(Error::Invalid(concat!(
+                "by 'day_hour' requires fromDate and toDate ",
+                "spanning at most 64 calendar days"
+            )));
+        }
+    }
+
+    // Request-only bucket guard for `topKind`: `day`, `month`, and `day_hour`
+    // require date bounds spanning at most 64 calendar buckets; `year` and
+    // `hour` always pass, independent of how many days or months have plays.
     if params.top_kind.is_some() {
         match by {
             SpanGranularity::Day => {
@@ -959,9 +1495,23 @@ fn read_span(
                     )));
                 }
             }
+            SpanGranularity::DayHour => {
+                let span_ok = match (from, to) {
+                    (Some(f), Some(t)) => inclusive_calendar_days(f, t)
+                        .is_some_and(|d| d.saturating_mul(24) <= i64::from(MAX_SPAN_TOP_BUCKETS)),
+                    _ => false,
+                };
+                if !span_ok {
+                    return Err(Error::Invalid(concat!(
+                        "topKind on day_hour buckets requires fromDate and toDate ",
+                        "spanning at most 2 calendar days (64 buckets)"
+                    )));
+                }
+            }
             SpanGranularity::Year | SpanGranularity::Hour => {}
         }
     }
+    let want_cohorts = params.layers == Some(SpanLayers::FirstPlayedYear);
 
     let filter = CountedFilter {
         from,
@@ -1107,7 +1657,7 @@ fn read_span(
                 let _ = self.acc.add(disposition, local_hour, self.by, None);
             }
         }
-        let (mut acc, buckets, unbound_layer_hits) = if by == SpanGranularity::Hour {
+        let (mut acc, buckets, unbound_layer_hits) = if span_needs_hour(by) {
             let mut sink = SpanSongsSink::<true> {
                 acc,
                 buckets: FastHashMap::default(),
@@ -1174,6 +1724,15 @@ fn read_span(
                     .or_default() += 1;
             }
         }
+        if want_cohorts {
+            let mut targets = CohortTargets {
+                populate_acc: false,
+                acc: &mut acc,
+                top_artists: None,
+                top_albums: None,
+            };
+            populate_all_music_cohorts(connection, listener, filter, by, &mut targets)?;
+        }
         return finalize_span(
             connection,
             listener,
@@ -1197,12 +1756,21 @@ fn read_span(
     let want_top_albums = params.top_kind == Some(SpanTopKind::Albums);
 
     match resolved_subject.as_ref() {
+        None if want_cohorts => {
+            let mut targets = CohortTargets {
+                populate_acc: true,
+                acc: &mut acc,
+                top_artists: want_top_artists.then_some(&mut top_artists),
+                top_albums: want_top_albums.then_some(&mut top_albums),
+            };
+            populate_all_music_cohorts(connection, listener, filter, by, &mut targets)?;
+        }
         None => {
             if !filter.dated_only()
                 && !want_top_albums
-                && (!want_top_artists || by != SpanGranularity::Hour)
+                && (!want_top_artists || !span_needs_hour(by))
             {
-                let need_hour = by == SpanGranularity::Hour;
+                let need_hour = span_needs_hour(by);
                 let sql = if need_hour {
                     SPAN_ALL_PLAYS_HOUR_SQL
                 } else {
@@ -1244,7 +1812,7 @@ fn read_span(
                             today.now_ms,
                         );
                         if let PlayDisposition::Dated { local_date, .. } = disposition
-                            && let Some(key) = bucket_key(local_date, None, by)
+                            && let Some(key) = span_bucket_key(local_date, None, by)
                         {
                             let ha_id: i64 = row.get(c_key)?;
                             *top_artists
@@ -1310,7 +1878,7 @@ fn read_span(
                         let dow: Option<i64> = if need_when { row.get(c_dow)? } else { None };
                         if let Some(PlayDisposition::Dated { local_date, .. }) =
                             filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
-                            && let Some(key) = bucket_key(local_date, hour, by)
+                            && let Some(key) = span_bucket_key(local_date, hour, by)
                         {
                             let ha_id: i64 = row.get(c_key)?;
                             *top_artists

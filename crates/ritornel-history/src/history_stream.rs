@@ -27,7 +27,7 @@ use crate::{Error, Id, Today};
 const NAMED: usize = 3;
 
 /// Sentinel for an unlinked or missing artist index in `IdMap<u32>`.
-const NO_ARTIST: u32 = u32::MAX;
+pub(crate) const NO_ARTIST: u32 = u32::MAX;
 
 /// Every counted, dated play of listener `?1` together with its `play_event_artist`
 /// links in one pass: drives `play_event` in `play_event_counted` order (nearly
@@ -44,7 +44,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
 
 /// Canonical identity of one artist on the river.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RiverArtistKey {
+pub(crate) enum RiverArtistKey {
     Library(i64),
     Named(i64),
     Fallback(String),
@@ -54,10 +54,71 @@ enum RiverArtistKey {
 /// Stored metadata for one river artist; [`HistorySubject`] is built lazily
 /// only for the few artists that actually appear in a month's top 3.
 #[derive(Default)]
-struct RiverArtistEntry {
-    name: String,
-    artist_id: Option<ArtistId>,
-    key: String,
+pub(crate) struct RiverArtistEntry {
+    pub(crate) name: String,
+    pub(crate) artist_id: Option<ArtistId>,
+    pub(crate) key: String,
+}
+
+/// Shared artist registration state built in deterministic `heard_artist.id`
+/// order, used by both `history.stream` and `history.span(layers: first_played_year)`.
+pub(crate) struct RiverArtistRegistry {
+    pub(crate) index_by_key: FastHashMap<RiverArtistKey, u32>,
+    pub(crate) entries: Vec<RiverArtistEntry>,
+    pub(crate) first_month: Vec<i64>,
+    pub(crate) ha_to_idx: IdMap<u32>,
+    pub(crate) idx_to_hids: Vec<Vec<i64>>,
+}
+
+/// Registers every `heard_artist` row in ascending ID order so river indices
+/// are deterministic across calls and maps both `ha_id -> idx` and
+/// `idx -> Vec<ha_id>`.
+pub(crate) fn register_river_artists(
+    heard_artists: &HashMap<i64, ResolvedHeardArtist>,
+) -> RiverArtistRegistry {
+    let mut index_by_key: FastHashMap<RiverArtistKey, u32> =
+        FastHashMap::with_capacity_and_hasher(heard_artists.len(), Default::default());
+    let mut entries: Vec<RiverArtistEntry> = Vec::with_capacity(heard_artists.len());
+    let mut first_month: Vec<i64> = Vec::with_capacity(heard_artists.len());
+    let mut idx_to_hids: Vec<Vec<i64>> = Vec::with_capacity(heard_artists.len());
+    let mut ha_pairs: Vec<(i64, u32)> = Vec::with_capacity(heard_artists.len());
+    let mut ordered_heard: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+        .iter()
+        .map(|(&ha_id, info)| (ha_id, info))
+        .collect();
+    ordered_heard.sort_unstable_by_key(|&(ha_id, _)| ha_id);
+    for (ha_id, info) in ordered_heard {
+        let key = match info.canonical_artist {
+            Some(cid) => RiverArtistKey::Library(cid),
+            None => RiverArtistKey::Named(ha_id),
+        };
+        let idx = match index_by_key.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
+                entries.push(RiverArtistEntry {
+                    name: info.name.clone(),
+                    artist_id: info.artist_id,
+                    key: info.key.clone(),
+                });
+                first_month.push(i64::MAX);
+                idx_to_hids.push(Vec::new());
+                index_by_key.insert(key, idx);
+                idx
+            }
+        };
+        if let Some(hids) = idx_to_hids.get_mut(idx as usize) {
+            hids.push(ha_id);
+        }
+        ha_pairs.push((ha_id, idx));
+    }
+    RiverArtistRegistry {
+        index_by_key,
+        entries,
+        first_month,
+        ha_to_idx: IdMap::from_pairs(ha_pairs, NO_ARTIST),
+        idx_to_hids,
+    }
 }
 
 impl RiverArtistEntry {
@@ -78,7 +139,7 @@ type Layering = (Vec<u64>, Vec<FastHashMap<u32, u64>>);
 
 /// A month as a number that counts up by one a month.
 #[inline]
-fn month_of(date: i64) -> i64 {
+pub(crate) fn month_of(date: i64) -> i64 {
     (date / 10_000) * 12 + (date / 100 % 100 - 1)
 }
 
@@ -149,7 +210,7 @@ fn credit_id_for(
 /// Fallback for dated plays with no `play_event_artist` rows yet (such as
 /// pre-upgrade unbound captures or display-text-only bound credits before a
 /// rebuild runs), preserving artist attribution without requiring a migration.
-fn fallback_unlinked_plays(
+pub(crate) fn fallback_unlinked_plays(
     connection: &Connection,
     unlinked: &[(i64, i64)],
     heard_artists: &HashMap<i64, ResolvedHeardArtist>,
@@ -321,38 +382,13 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let heard_artists = load_heard_artists(connection)?;
-    let mut index_by_key: FastHashMap<RiverArtistKey, u32> =
-        FastHashMap::with_capacity_and_hasher(heard_artists.len(), Default::default());
-    let mut entries: Vec<RiverArtistEntry> = Vec::with_capacity(heard_artists.len());
-    let mut first_month: Vec<i64> = Vec::with_capacity(heard_artists.len());
-    let mut ha_pairs: Vec<(i64, u32)> = Vec::with_capacity(heard_artists.len());
-    let mut ordered_heard: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
-        .iter()
-        .map(|(&ha_id, info)| (ha_id, info))
-        .collect();
-    ordered_heard.sort_unstable_by_key(|&(ha_id, _)| ha_id);
-    for (ha_id, info) in ordered_heard {
-        let key = match info.canonical_artist {
-            Some(cid) => RiverArtistKey::Library(cid),
-            None => RiverArtistKey::Named(ha_id),
-        };
-        let idx = match index_by_key.get(&key) {
-            Some(&idx) => idx,
-            None => {
-                let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
-                entries.push(RiverArtistEntry {
-                    name: info.name.clone(),
-                    artist_id: info.artist_id,
-                    key: info.key.clone(),
-                });
-                first_month.push(i64::MAX);
-                index_by_key.insert(key, idx);
-                idx
-            }
-        };
-        ha_pairs.push((ha_id, idx));
-    }
-    let ha_to_idx = IdMap::from_pairs(ha_pairs, NO_ARTIST);
+    let RiverArtistRegistry {
+        mut index_by_key,
+        mut entries,
+        mut first_month,
+        ha_to_idx,
+        idx_to_hids: _,
+    } = register_river_artists(&heard_artists);
 
     let mut played: Vec<(i64, u32)> = Vec::new();
     let mut unlinked: Vec<(i64, i64)> = Vec::new();

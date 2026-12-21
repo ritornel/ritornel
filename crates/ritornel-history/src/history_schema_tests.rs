@@ -976,6 +976,21 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             crate::history_search::SEARCH_UNBOUND_PLAYS_BY_OBS,
             "play_event_observation_observation",
         ),
+        (
+            "SPAN_DATED_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_span::SPAN_DATED_PLAYS_WITH_ARTISTS_SQL,
+            "counted_date",
+        ),
+        (
+            "SPAN_ALL_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_WITH_ARTISTS_SQL,
+            "play_event_counted",
+        ),
+        (
+            "ARTIST_FIRST_DATED_PLAY_SQL",
+            crate::history_span::ARTIST_FIRST_DATED_PLAY_SQL,
+            "play_event_artist_listed",
+        ),
     ];
 
     // Deliberate full scans of the heard/recording candidate tables in
