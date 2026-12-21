@@ -77,7 +77,9 @@ max_workspace_deps = 381
 # 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
 # `rustls-platform-verifier`), which adds `android_system_properties` and
 # `windows-link` 0.100 and drops `combine`.
-max_headless_hub_deps = 275
+# 2026-12-20: +1 for `windows-link` 0.101.0 (Windows only, under `tokio` 1.55.0
+# in #957, alongside 0.2.1 and 0.100.0; already in root `Cargo.lock`).
+max_headless_hub_deps = 276
 # 2026-12-16: +2 for `zocket`, which `zbus` 6.6's `zruntime` 0.2.5 adds, and
 # `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 and
 # `polling` 3.12 (Windows only), less a second `roxmltree`.
