@@ -1273,10 +1273,17 @@ pub(crate) fn history(
         Some(HistoryCommand::Session(args)) => {
             let play_id = args
                 .play_id
-                .parse::<PlayId>()
-                .map_err(|_| Error::Nothing("play_id must be a valid PlayId"))?;
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("play_id must be a valid PlayId"))
+                })
+                .transpose()?;
             let before = args.before.as_deref().map(parse_cursor).transpose()?;
             let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            if play_id.is_none() && before.is_none() && after.is_none() {
+                return Err(Error::Nothing("give a play_id or --before / --after"));
+            }
             let found = server::ask(&args.server, env, async |client| {
                 if let Err(err) = require_method::<HistorySessionCall>(
                     client,

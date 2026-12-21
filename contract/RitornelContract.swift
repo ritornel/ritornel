@@ -1490,9 +1490,9 @@ public struct HistorySessionParams: Codable, Hashable, Sendable {
     public var after: PlayCursor?
     public var before: PlayCursor?
     public var limit: Int64?
-    public var playId: RitornelID<IDKinds.play>
+    public var playId: RitornelID<IDKinds.play>?
     public var subject: HistorySubject?
-    public init(after: PlayCursor? = nil, before: PlayCursor? = nil, limit: Int64? = nil, playId: RitornelID<IDKinds.play>, subject: HistorySubject? = nil) {
+    public init(after: PlayCursor? = nil, before: PlayCursor? = nil, limit: Int64? = nil, playId: RitornelID<IDKinds.play>? = nil, subject: HistorySubject? = nil) {
         self.after = after
         self.before = before
         self.limit = limit

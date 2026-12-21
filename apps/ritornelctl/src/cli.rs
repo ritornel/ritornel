@@ -807,9 +807,10 @@ pub(crate) struct SessionsArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SessionArgs {
-    /// Any PlayId belonging to the listening session to open.
-    #[arg(value_name = "play_id")]
-    pub(crate) play_id: String,
+    /// Any PlayId belonging to the listening session to open (omit when using
+    /// `--before` or `--after`).
+    #[arg(value_name = "play_id", conflicts_with_all = ["before", "after"])]
+    pub(crate) play_id: Option<String>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
     /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).

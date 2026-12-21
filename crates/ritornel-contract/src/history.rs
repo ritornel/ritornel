@@ -1491,8 +1491,10 @@ pub struct HistorySessionPlay {
 /// One listening session returned by `history.sessions`, carrying its header
 /// and nested plays (either each matching play with up to
 /// [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is
-/// set, or the session's leading plays up to [`MAX_SESSION_PLAYS`] when
-/// `scope.subject` is omitted).
+/// set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays
+/// starting at the session start when within [`MAX_SESSION_WALK`] plays, or
+/// from the earliest play reached by the backward walk—or `aroundPlayId`—when
+/// reached past [`MAX_SESSION_WALK`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1608,14 +1610,22 @@ pub struct HistorySessions {
 }
 
 /// The params of `history.session`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Exactly one of `playId`, `before`, or `after` is required: `playId` opens
+/// the session, and `before` or `after` pages it by an opaque server-issued
+/// cursor (which pages whichever session its play belongs to). Sending `playId`
+/// together with a cursor, sending neither, or sending both cursors is
+/// `invalid`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct HistorySessionParams {
     /// Any `playId` belonging to the listening session to open (for example
-    /// `session.sessionStartPlayId ?? session.plays[0].playId`).
-    pub play_id: PlayId,
+    /// `session.sessionStartPlayId ?? session.plays[0].playId`). Required when
+    /// neither `before` nor `after` is given; must be omitted on cursor pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_id: Option<PlayId>,
     /// Optional subject used to flag `matched` on each play in the session
     /// (same meaning as in `history.sessions`).
     #[serde(
@@ -1624,16 +1634,18 @@ pub struct HistorySessionParams {
         deserialize_with = "strict_history_subject_opt"
     )]
     pub subject: Option<HistorySubject>,
-    /// Load earlier plays in this session strictly before this cursor (cannot
-    /// be combined with `after`).
+    /// Opaque cursor from an earlier response's `older` field to load earlier
+    /// plays in that cursor's session (cannot be combined with `playId` or
+    /// `after`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_play_cursor_opt"
     )]
     pub before: Option<PlayCursor>,
-    /// Load later plays in this session strictly after this cursor (cannot be
-    /// combined with `before`).
+    /// Opaque cursor from an earlier response's `newer` field to load later
+    /// plays in that cursor's session (cannot be combined with `playId` or
+    /// `before`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

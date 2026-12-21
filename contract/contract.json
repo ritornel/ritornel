@@ -6568,7 +6568,7 @@
           "type": "object"
         },
         "HistorySession": {
-          "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (either each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is set, or the session's leading plays up to [`MAX_SESSION_PLAYS`] when `scope.subject` is omitted).",
+          "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (either each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays starting at the session start when within [`MAX_SESSION_WALK`] plays, or from the earliest play reached by the backward walk—or `aroundPlayId`—when reached past [`MAX_SESSION_WALK`]).",
           "properties": {
             "endedAtMs": {
               "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`; `None` for an undated play or when the session end lies beyond [`MAX_SESSION_WALK`] plays).",
@@ -18714,7 +18714,7 @@
         },
         "HistorySessionParams": {
           "additionalProperties": false,
-          "description": "The params of `history.session`.",
+          "description": "The params of `history.session`.\n\nExactly one of `playId`, `before`, or `after` is required: `playId` opens the session, and `before` or `after` pages it by an opaque server-issued cursor (which pages whichever session its play belongs to). Sending `playId` together with a cursor, sending neither, or sending both cursors is `invalid`.",
           "properties": {
             "after": {
               "anyOf": [
@@ -18725,7 +18725,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Load later plays in this session strictly after this cursor (cannot be combined with `before`)."
+              "description": "Opaque cursor from an earlier response's `newer` field to load later plays in that cursor's session (cannot be combined with `playId` or `before`)."
             },
             "before": {
               "anyOf": [
@@ -18736,7 +18736,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Load earlier plays in this session strictly before this cursor (cannot be combined with `after`)."
+              "description": "Opaque cursor from an earlier response's `older` field to load earlier plays in that cursor's session (cannot be combined with `playId` or `after`)."
             },
             "limit": {
               "description": "How many plays to return on this page (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).",
@@ -18748,9 +18748,12 @@
               ]
             },
             "playId": {
-              "description": "Any `playId` belonging to the listening session to open (for example `session.sessionStartPlayId ?? session.plays[0].playId`).",
+              "description": "Any `playId` belonging to the listening session to open (for example `session.sessionStartPlayId ?? session.plays[0].playId`). Required when neither `before` nor `after` is given; must be omitted on cursor pages.",
               "pattern": "^play_[0-9a-f]{32}$",
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "x-ritornel-id-prefix": "play"
             },
             "subject": {
@@ -18765,9 +18768,6 @@
               "description": "Optional subject used to flag `matched` on each play in the session (same meaning as in `history.sessions`)."
             }
           },
-          "required": [
-            "playId"
-          ],
           "type": "object"
         },
         "HistorySessionsParams": {

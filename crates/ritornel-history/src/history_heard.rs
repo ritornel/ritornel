@@ -2832,7 +2832,7 @@ fn validate_heard_list_params(
         if by == SpanGranularity::Day {
             let span_ok = match (from, to) {
                 (Some(f), Some(t)) => calendar_days_between(f, t)
-                    .is_some_and(|d| d >= 0 && d + 1 <= i64::from(MAX_SERIES_DAYS)),
+                    .is_some_and(|d| d >= 0 && d < i64::from(MAX_SERIES_DAYS)),
                 _ => false,
             };
             if !span_ok {
@@ -3280,7 +3280,7 @@ struct Listed<T> {
     tally: Tally,
 }
 
-/// Primary-order rank key shared by [`page`] and [`select_song_window`] so
+/// Primary-order rank key shared by [`page`] and [`select_ranked_window`] so
 /// top-K selection and final page ordering can never drift apart.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum TallyRank {
@@ -3684,7 +3684,7 @@ struct HeardScope {
     subject: Option<ResolvedSubject>,
 }
 
-/// Parses a shared [`HistoryScope`] and validates request-only `filter` /
+/// Parses a shared `HistoryScope` and validates request-only `filter` /
 /// `seriesBy` guards for ranked lists; returns `Ok(None)` when the valid
 /// subject matched no heard rows (empty list), and propagates
 /// `Error::NotFound` / `Error::Invalid` for missing library IDs or malformed
@@ -6586,6 +6586,11 @@ fn songs_lifetime(
     })
 }
 
+pub(crate) type SongLifetimeMaps = (
+    FastHashMap<i64, LifetimeStats>,
+    FastHashMap<(String, String), LifetimeStats>,
+);
+
 /// Loads all-time [`LifetimeStats`] for a set of bound recordings (following
 /// `entity_successor` predecessors) and unbound `(artist_key, title_key)` songs.
 pub(crate) fn load_song_lifetime_stats(
@@ -6596,13 +6601,7 @@ pub(crate) fn load_song_lifetime_stats(
     from: Option<i64>,
     to: Option<i64>,
     today: Today,
-) -> Result<
-    (
-        FastHashMap<i64, LifetimeStats>,
-        FastHashMap<(String, String), LifetimeStats>,
-    ),
-    Error,
-> {
+) -> Result<SongLifetimeMaps, Error> {
     let mut bound_out: FastHashMap<i64, LifetimeStats> = FastHashMap::default();
     let mut unbound_out: FastHashMap<(String, String), LifetimeStats> = FastHashMap::default();
 
@@ -6777,10 +6776,16 @@ pub(crate) fn load_song_lifetime_stats(
             // `SONGS_UNBOUND_ALL`, filtering to `target_artists` before title
             // resolution.
             let mut target_titles: FastHashSet<&str> = FastHashSet::default();
-            for (_, tk) in unbound_keys {
+            let mut target_by_artist: FastHashMap<&str, FastHashSet<&str>> = FastHashMap::default();
+            for (ak, tk) in unbound_keys {
                 target_titles.insert(tk.as_str());
+                target_by_artist
+                    .entry(ak.as_str())
+                    .or_default()
+                    .insert(tk.as_str());
             }
             let mut scrobble_keys: FastHashMap<i64, String> = FastHashMap::default();
+            let mut scrobble_skipped: FastHashSet<i64> = FastHashSet::default();
             {
                 let mut sources_stmt = connection.prepare_cached("SELECT id AS sid FROM source")?;
                 let c_sid = sources_stmt.column_index("sid")?;
@@ -6799,9 +6804,12 @@ pub(crate) fn load_song_lifetime_stats(
                             .as_str()
                             .ok()
                             .and_then(scrobble_subject_title_key)
-                            && target_titles.contains(tkey.as_str())
                         {
-                            scrobble_keys.insert(item_id, tkey);
+                            if target_titles.contains(tkey.as_str()) {
+                                scrobble_keys.insert(item_id, tkey);
+                            } else {
+                                scrobble_skipped.insert(item_id);
+                            }
                         }
                     }
                 }
@@ -6828,20 +6836,21 @@ pub(crate) fn load_song_lifetime_stats(
                     if !target_artists.contains(ak) {
                         return;
                     }
-                    if let Some(sid) = done.source_item_id
-                        && let Some(tkey) = scrobble_keys.get(&sid)
-                    {
-                        let key = (ak.to_owned(), tkey.clone());
-                        if unbound_keys.contains(&key) {
-                            unbound_out.entry(key).or_default().add_disposition(
-                                done.disposition,
-                                from,
-                                to,
-                            );
+                    if let Some(sid) = done.source_item_id {
+                        if let Some(tkey) = scrobble_keys.get(&sid) {
+                            if target_by_artist
+                                .get(ak)
+                                .is_some_and(|ts| ts.contains(tkey.as_str()))
+                            {
+                                unbound_out
+                                    .entry((ak.to_owned(), tkey.clone()))
+                                    .or_default()
+                                    .add_disposition(done.disposition, from, to);
+                            }
+                        } else if !scrobble_skipped.contains(&sid) {
+                            fallback.push((done.pe_id, ak.to_owned(), done.disposition));
                         }
-                    } else if done.source_item_id.is_none()
-                        || !scrobble_keys.contains_key(&done.source_item_id.unwrap_or(-1))
-                    {
+                    } else {
                         fallback.push((done.pe_id, ak.to_owned(), done.disposition));
                     }
                 };
@@ -7273,10 +7282,7 @@ fn songs(
         &mut sink,
     )?;
 
-    let mut preloaded_lifetime: Option<(
-        FastHashMap<i64, LifetimeStats>,
-        FastHashMap<(String, String), LifetimeStats>,
-    )> = None;
+    let mut preloaded_lifetime: Option<SongLifetimeMaps> = None;
     if let Some(list_filter) = params.filter {
         let bound_rids: FastHashSet<i64> = sink
             .bound

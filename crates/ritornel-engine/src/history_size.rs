@@ -867,7 +867,7 @@ fn imported_size() {
             .history_session(
                 listener,
                 ritornel_contract::HistorySessionParams {
-                    play_id: open_play_id.into(),
+                    play_id: Some(open_play_id.into()),
                     subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
                     before: None,
                     after: None,
@@ -1396,6 +1396,52 @@ fn imported_size() {
             )
             .unwrap();
     });
+    // Worst-case all-music empty landing where `when` matches zero of the
+    // 250,000 plays across the entire timeline (shift hour 4 -> 5 after all
+    // other read measures; `artist_plays_by_year` and the final rebuild are
+    // unaffected by `local_hour`).
+    store
+        .write(
+            WriteRequest {
+                method: "test.clear_hour_4",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE play_event SET local_hour = 5 WHERE local_hour = 4",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let empty_landing_unmatched_when = slowest(3, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2018-06-15".to_owned()),
+                        to_date: Some("2018-06-15".to_owned()),
+                        when: Some(ritornel_contract::HistoryWhen {
+                            weekdays: None,
+                            from_hour: Some(4),
+                            to_hour: Some(4),
+                        }),
+                        subject: None,
+                    }),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.sessions.is_empty());
+        assert!(res.older.is_none());
+        assert!(res.newer.is_none());
+    });
     let five_serial_sum =
         stream + all_time_span_month + all_time_artists_6 + all_time_albums_6 + all_time_songs_6;
     eprintln!(
@@ -1439,7 +1485,9 @@ fn imported_size() {
          per-row series (all-time artists/songs by year, limit 50): \
          {all_time_artists_series_year:?} / {all_time_songs_series_year:?}\n\
          neighbors (bound next / heavy unbound prev): \
-         {neighbors_bound_next:?} / {neighbors_unbound_prev:?}",
+         {neighbors_bound_next:?} / {neighbors_unbound_prev:?}\n\
+         empty landing (all-music, unmatched when over 250k plays): \
+         {empty_landing_unmatched_when:?}",
         distinct_artists,
         distinct_albums,
         distinct_songs,
@@ -1614,6 +1662,10 @@ fn imported_size() {
     assert!(
         neighbors_unbound_prev.as_millis() < 100,
         "neighbors (unbound prev) too slow: {neighbors_unbound_prev:?}"
+    );
+    assert!(
+        empty_landing_unmatched_when.as_millis() < 150,
+        "all-music empty landing with unmatched when too slow: {empty_landing_unmatched_when:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

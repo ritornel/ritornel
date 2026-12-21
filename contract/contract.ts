@@ -4988,8 +4988,10 @@ export type HistoryScope = {
  * One listening session returned by `history.sessions`, carrying its header
  * and nested plays (either each matching play with up to
  * [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is
- * set, or the session's leading plays up to [`MAX_SESSION_PLAYS`] when
- * `scope.subject` is omitted).
+ * set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays
+ * starting at the session start when within [`MAX_SESSION_WALK`] plays, or
+ * from the earliest play reached by the backward walk—or `aroundPlayId`—when
+ * reached past [`MAX_SESSION_WALK`]).
  */
 export type HistorySession = {
   /**
@@ -5097,26 +5099,35 @@ export type HistorySessionPage = {
 
 /**
  * The params of `history.session`.
+ *
+ * Exactly one of `playId`, `before`, or `after` is required: `playId` opens
+ * the session, and `before` or `after` pages it by an opaque server-issued
+ * cursor (which pages whichever session its play belongs to). Sending `playId`
+ * together with a cursor, sending neither, or sending both cursors is
+ * `invalid`.
  */
 export type HistorySessionParams = {
   /**
    * Any `playId` belonging to the listening session to open (for example
-   * `session.sessionStartPlayId ?? session.plays[0].playId`).
+   * `session.sessionStartPlayId ?? session.plays[0].playId`). Required when
+   * neither `before` nor `after` is given; must be omitted on cursor pages.
    */
-  playId: `play_${string}`,
+  playId?: `play_${string}`,
   /**
    * Optional subject used to flag `matched` on each play in the session
    * (same meaning as in `history.sessions`).
    */
   subject?: HistorySubject,
   /**
-   * Load earlier plays in this session strictly before this cursor (cannot
-   * be combined with `after`).
+   * Opaque cursor from an earlier response's `older` field to load earlier
+   * plays in that cursor's session (cannot be combined with `playId` or
+   * `after`).
    */
   before?: PlayCursor,
   /**
-   * Load later plays in this session strictly after this cursor (cannot be
-   * combined with `before`).
+   * Opaque cursor from an earlier response's `newer` field to load later
+   * plays in that cursor's session (cannot be combined with `playId` or
+   * `before`).
    */
   after?: PlayCursor,
   /**

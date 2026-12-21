@@ -852,6 +852,16 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_recent",
         ),
         (
+            "PLAYS_DATED_WHEN_DESC",
+            crate::history_plays::PLAYS_DATED_WHEN_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_WHEN_ASC",
+            crate::history_plays::PLAYS_DATED_WHEN_ASC,
+            "play_event_recent",
+        ),
+        (
             "NEIGHBOR_PREV_PLAY",
             crate::history_neighbors::NEIGHBOR_PREV_PLAY,
             "play_event_recent",

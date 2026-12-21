@@ -51,8 +51,10 @@
 # History v20 session reshape, optional-subject sessions, keyed lookups, and
 # fast unbound-song subject scans raise it to 205,003 (+3);
 # lifetime facts, HeardFilter, per-row seriesBy, and history.neighbors (net of
-# speed-pass review deletions) raise it to 207,338 (+2,335).
-max_shipped_loc = 207338
+# speed-pass review deletions) raise it to 207,338 (+2,335);
+# shared SessionSource walker, simplified history.session, and scrobble-skip
+# lifetime stats lower it to 207,280 (-58).
+max_shipped_loc = 207280
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -161,8 +163,9 @@ baseline_loc = 8152
 shipped = true
 # Dedicated `history sessions` and `history session` subcommands with gap counts raise it to 8,471;
 # empty-landing cursor printing and session-level omittedBefore/omittedAfter rendering raise it to 8,478;
-# `--filter`/`--series-by` flags and `history neighbors` subcommand raise it to 8,571.
-max_loc = 8571
+# `--filter`/`--series-by` flags and `history neighbors` subcommand raise it to 8,571;
+# optional `play_id` handling on `history session` raises it to 8,578.
+max_loc = 8578
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -243,8 +246,10 @@ shipped = true
 # cross-session cursor checks, keyed heard_artist lookups, merged-recording alignment, and
 # source_item-joined unbound-song subject scans raise it to 23,473;
 # lifetime facts, HeardFilter, per-row seriesBy, and history.neighbors (net of speed-pass
-# deletions) raise it to 25,631.
-max_loc = 25631
+# deletions) raise it to 25,631;
+# shared SessionSource walker, simplified history.session, and scrobble-skip lifetime
+# stats lower it to 25,565 (-66).
+max_loc = 25565
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
