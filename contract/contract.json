@@ -6340,6 +6340,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "matched": {
+              "description": "Whether this play matched `scope` when returning whole-session context (`context: \"sessions\"`, or `sessionStartPlayId` with `scope.subject`). Left out otherwise.",
+              "type": "boolean"
+            },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/PlayOutcome",
               "description": "What became of it."
@@ -6400,6 +6404,54 @@
           ],
           "type": "object"
         },
+        "HistoryPlaySession": {
+          "description": "Summary of one listening session returned by `history.plays` when `context` is `\"sessions\"` or `sessionStartPlayId` is set.",
+          "properties": {
+            "clippedAfter": {
+              "description": "Whether plays in this session after the last returned play were omitted to stay within the per-session cap or by pagination.",
+              "type": "boolean"
+            },
+            "clippedBefore": {
+              "description": "Whether plays in this session before the first returned play were omitted to stay within the per-session cap or by pagination.",
+              "type": "boolean"
+            },
+            "endedAtMs": {
+              "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`; `None` for an undated play).",
+              "format": "int64",
+              "type": "integer"
+            },
+            "matchedCount": {
+              "description": "Number of plays in this session that matched `scope`. Present whenever `scope.subject` was provided; left out otherwise.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "playCount": {
+              "description": "Total plays in the entire session (counted and uncounted, including any plays omitted by clipping).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sessionStartPlayId": {
+              "description": "The `playId` of the play that started this listening session.",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "play"
+            },
+            "startedAtMs": {
+              "description": "Start instant of the first play in the session (`None` for an undated single-play session).",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "sessionStartPlayId",
+            "playCount",
+            "clippedBefore",
+            "clippedAfter"
+          ],
+          "type": "object"
+        },
         "HistoryPlays": {
           "description": "The result of `history.plays`.",
           "properties": {
@@ -6411,16 +6463,23 @@
             },
             "newer": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `after` to load newer plays, when more exist."
+              "description": "Cursor to pass as `after` to load newer plays or sessions, when more exist."
             },
             "older": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `before` to load older plays, when more exist."
+              "description": "Cursor to pass as `before` to load older plays or sessions, when more exist."
             },
             "plays": {
               "description": "Plays in chronological order (oldest first).",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/HistoryPlay"
+              },
+              "type": "array"
+            },
+            "sessions": {
+              "description": "Per-session summaries in chronological order when `context` is `\"sessions\"` or `sessionStartPlayId` is set. Left out otherwise.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HistoryPlaySession"
               },
               "type": "array"
             }
@@ -18051,6 +18110,21 @@
           ],
           "type": "object"
         },
+        "HistoryPlaysContext": {
+          "description": "How `history.plays` returns plays matching `scope.subject`.",
+          "oneOf": [
+            {
+              "const": "plays",
+              "description": "Return only the matching plays themselves (the default).",
+              "type": "string"
+            },
+            {
+              "const": "sessions",
+              "description": "Return whole listening sessions that contain at least one matching play, paged on session boundaries (`limit` counts sessions, default [`DEFAULT_PLAY_SESSIONS`], at most [`MAX_PLAY_SESSIONS`]). Requires `scope.subject`.",
+              "type": "string"
+            }
+          ]
+        },
         "HistoryPlaysParams": {
           "additionalProperties": false,
           "description": "The params of `history.plays`.",
@@ -18064,10 +18138,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
+              "description": "Load plays (or sessions when `context` is `\"sessions\"`) strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
             },
             "aroundPlayId": {
-              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
+              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, `after`, or `sessionStartPlayId` (may be combined with `scope.subject` and `context`).",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18084,10 +18158,21 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
+              "description": "Load plays (or sessions when `context` is `\"sessions\"`) strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
+            },
+            "context": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryPlaysContext"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Return only matching plays (`\"plays\"`, the default) or whole sessions containing a match (`\"sessions\"`, requires `scope.subject`). In `\"sessions\"` mode each session expands up to [`MAX_SESSION_EXPAND`] plays before its first match and after its last match (at most [`MAX_SESSION_PLAYS`] per session), and the response stops on a session boundary at [`MAX_PLAYS`] total plays while always returning at least one session."
             },
             "limit": {
-              "description": "How many plays to return, at most 500. Defaults to 50.",
+              "description": "How many plays to return (default 50, max [`MAX_PLAYS`]), or how many sessions when `context` is `\"sessions\"` (default [`DEFAULT_PLAY_SESSIONS`], max [`MAX_PLAY_SESSIONS`]).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18105,6 +18190,15 @@
                 }
               ],
               "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
+            },
+            "sessionStartPlayId": {
+              "description": "Load the plays of one listening session by its `sessionStartPlayId` (to open a clipped session in one call). Cannot be combined with `aroundPlayId`, `context`, `scope.fromDate`, `scope.toDate`, or `scope.when`; may be combined with `scope.subject` (to flag `matched`), `before`/`after`, and `limit` (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).",
+              "pattern": "^play_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "play"
             }
           },
           "type": "object"

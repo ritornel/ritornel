@@ -1397,18 +1397,27 @@ public struct HistoryExportParams: Codable, Hashable, Sendable {
     }
 }
 
+public enum HistoryPlaysContext: String, Codable, Hashable, Sendable {
+    case plays = "plays"
+    case sessions = "sessions"
+}
+
 public struct HistoryPlaysParams: Codable, Hashable, Sendable {
     public var after: PlayCursor?
     public var aroundPlayId: RitornelID<IDKinds.play>?
     public var before: PlayCursor?
+    public var context: HistoryPlaysContext?
     public var limit: Int64?
     public var scope: HistoryScope?
-    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, limit: Int64? = nil, scope: HistoryScope? = nil) {
+    public var sessionStartPlayId: RitornelID<IDKinds.play>?
+    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, context: HistoryPlaysContext? = nil, limit: Int64? = nil, scope: HistoryScope? = nil, sessionStartPlayId: RitornelID<IDKinds.play>? = nil) {
         self.after = after
         self.aroundPlayId = aroundPlayId
         self.before = before
+        self.context = context
         self.limit = limit
         self.scope = scope
+        self.sessionStartPlayId = sessionStartPlayId
     }
 }
 
@@ -6296,6 +6305,7 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     public var firstSongPlay: Bool
     public var localDate: String?
     public var localHour: Int64?
+    public var matched: Bool?
     public var outcome: PlayOutcome
     public var playId: RitornelID<IDKinds.play>
     public var playedAtMs: Int64?
@@ -6305,7 +6315,7 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     public var track: PlayedTrack
     public var utcOffsetMinutes: Int64?
     public var zoneName: String?
-    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, firstArtistPlay: Bool, firstSongPlay: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, sessionStartPlayId: RitornelID<IDKinds.play>, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
+    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, firstArtistPlay: Bool, firstSongPlay: Bool, localDate: String? = nil, localHour: Int64? = nil, matched: Bool? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, sessionStartPlayId: RitornelID<IDKinds.play>, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
         self.captures = captures
         self.clockBasis = clockBasis
         self.counts = counts
@@ -6315,6 +6325,7 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
         self.firstSongPlay = firstSongPlay
         self.localDate = localDate
         self.localHour = localHour
+        self.matched = matched
         self.outcome = outcome
         self.playId = playId
         self.playedAtMs = playedAtMs
@@ -6327,16 +6338,37 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     }
 }
 
+public struct HistoryPlaySession: Codable, Hashable, Sendable {
+    public var clippedAfter: Bool
+    public var clippedBefore: Bool
+    public var endedAtMs: Int64?
+    public var matchedCount: Int64?
+    public var playCount: Int64
+    public var sessionStartPlayId: RitornelID<IDKinds.play>
+    public var startedAtMs: Int64?
+    public init(clippedAfter: Bool, clippedBefore: Bool, endedAtMs: Int64? = nil, matchedCount: Int64? = nil, playCount: Int64, sessionStartPlayId: RitornelID<IDKinds.play>, startedAtMs: Int64? = nil) {
+        self.clippedAfter = clippedAfter
+        self.clippedBefore = clippedBefore
+        self.endedAtMs = endedAtMs
+        self.matchedCount = matchedCount
+        self.playCount = playCount
+        self.sessionStartPlayId = sessionStartPlayId
+        self.startedAtMs = startedAtMs
+    }
+}
+
 public struct HistoryPlays: Codable, Hashable, Sendable {
     public var libraryRevision: Int64
     public var newer: PlayCursor?
     public var older: PlayCursor?
     public var plays: [HistoryPlay]
-    public init(libraryRevision: Int64, newer: PlayCursor? = nil, older: PlayCursor? = nil, plays: [HistoryPlay]) {
+    public var sessions: [HistoryPlaySession]?
+    public init(libraryRevision: Int64, newer: PlayCursor? = nil, older: PlayCursor? = nil, plays: [HistoryPlay], sessions: [HistoryPlaySession]? = nil) {
         self.libraryRevision = libraryRevision
         self.newer = newer
         self.older = older
         self.plays = plays
+        self.sessions = sessions
     }
 }
 

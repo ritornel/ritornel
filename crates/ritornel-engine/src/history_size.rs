@@ -634,6 +634,52 @@ fn imported_size() {
             500
         );
     });
+    let artist_sessions = slowest(5, || {
+        let res = store
+            .history()
+            .history_plays(
+                listener,
+                ritornel_contract::HistoryPlaysParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    context: Some(ritornel_contract::HistoryPlaysContext::Sessions),
+                    limit: Some(20),
+                    ..ritornel_contract::HistoryPlaysParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.unwrap_or_default().is_empty());
+    });
+    let rare_rec = counts
+        .iter()
+        .find(|(_, plays, _)| *plays <= 3)
+        .or_else(|| counts.last())
+        .unwrap()
+        .0;
+    let rare_song_sessions = slowest(5, || {
+        let res = store
+            .history()
+            .history_plays(
+                listener,
+                ritornel_contract::HistoryPlaysParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::song_recording(
+                            rare_rec.into(),
+                        )),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    context: Some(ritornel_contract::HistoryPlaysContext::Sessions),
+                    limit: Some(20),
+                    ..ritornel_contract::HistoryPlaysParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.unwrap_or_default().is_empty());
+    });
     let lifetime_hours_span = slowest(5, || {
         assert!(
             store
@@ -668,7 +714,8 @@ fn imported_size() {
          album songs / song albums: {album_songs:?} / {song_albums:?}\n\
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day / per-hour span: {lifetime_days_span:?} / {lifetime_hours_span:?}\n\
-         plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}",
+         plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
+         whole-session pages (heavy artist / rare song): {artist_sessions:?} / {rare_song_sessions:?}",
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
@@ -716,6 +763,14 @@ fn imported_size() {
     assert!(
         plays_page_500.as_millis() < 200,
         "500-play page with marks too slow: {plays_page_500:?}"
+    );
+    assert!(
+        artist_sessions.as_millis() < 150,
+        "heavy-artist whole-session page too slow: {artist_sessions:?}"
+    );
+    assert!(
+        rare_song_sessions.as_millis() < 50,
+        "rare-song whole-session page too slow: {rare_song_sessions:?}"
     );
     assert!(
         lifetime_hours_span.as_millis() < 500,

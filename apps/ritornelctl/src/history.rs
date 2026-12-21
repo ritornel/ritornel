@@ -20,10 +20,11 @@ use ritornel_client::contract::methods::{
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
     HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryPlays,
-    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope,
-    HistorySpan, HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind,
-    ListParams, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
-    RecordingId, SetTimeZonesParams, SpanGranularity, TimeZonePeriod, TimeZonePeriods, Weekday,
+    HistoryPlaysContext, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
+    HistoryRecentParams, HistoryScope, HistorySpan, HistorySpanParams, HistoryStream,
+    HistorySubject, HistoryWhen, ListKind, ListParams, NoParams, OnThisDay, OnThisDayParams, Play,
+    PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams, SpanGranularity,
+    TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -779,13 +780,41 @@ fn render_plays(result: &HistoryPlays) -> String {
     if result.plays.is_empty() {
         return "No plays matched.\n".to_owned();
     }
+    let session_map: std::collections::HashMap<
+        PlayId,
+        &ritornel_client::contract::HistoryPlaySession,
+    > = result
+        .sessions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| (s.session_start_play_id, s))
+        .collect();
     let mut text = String::new();
+    let mut last_session: Option<PlayId> = None;
     for (idx, entry) in result.plays.iter().enumerate() {
-        if entry.session_start {
+        let new_session = entry.session_start || last_session != Some(entry.session_start_play_id);
+        if new_session {
             if idx > 0 {
                 text.push('\n');
             }
-            text.push_str("--- session ---\n");
+            if let Some(meta) = session_map.get(&entry.session_start_play_id) {
+                let mut header = format!("--- session ({} plays", meta.play_count);
+                if let Some(m) = meta.matched_count {
+                    header.push_str(&format!(", {m} matched"));
+                }
+                if meta.clipped_before || meta.clipped_after {
+                    header.push_str(", clipped");
+                }
+                header.push_str(") ---\n");
+                text.push_str(&header);
+            } else {
+                text.push_str("--- session ---\n");
+            }
+            last_session = Some(entry.session_start_play_id);
+        }
+        if let Some(matched) = entry.matched {
+            text.push_str(if matched { "* " } else { "  " });
         }
         text.push_str(&render_play(&entry.play));
     }
@@ -1060,6 +1089,15 @@ pub(crate) fn history(
                         .map_err(|_| Error::Nothing("around must be a valid PlayId"))
                 })
                 .transpose()?;
+            let session_start_play_id = args
+                .session
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("session must be a valid PlayId"))
+                })
+                .transpose()?;
+            let context = args.sessions.then_some(HistoryPlaysContext::Sessions);
             let before = args.before.as_deref().map(parse_cursor).transpose()?;
             let after = args.after.as_deref().map(parse_cursor).transpose()?;
             let found = server::ask(&args.server, env, async |client| {
@@ -1075,7 +1113,9 @@ pub(crate) fn history(
                 };
                 let params = HistoryPlaysParams {
                     around_play_id,
+                    session_start_play_id,
                     scope,
+                    context,
                     before,
                     after,
                     limit: args.limit,

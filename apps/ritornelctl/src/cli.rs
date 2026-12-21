@@ -738,8 +738,15 @@ pub(crate) struct SpanArgs {
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PlaysArgs {
     /// Center on one play by its PlayId.
-    #[arg(long, value_name = "play_id")]
+    #[arg(long, conflicts_with = "session", value_name = "play_id")]
     pub(crate) around: Option<String>,
+    /// Open one listening session by its sessionStartPlayId.
+    #[arg(long, conflicts_with_all = ["around", "sessions"], value_name = "play_id")]
+    pub(crate) session: Option<String>,
+    /// Return whole sessions containing matching plays (requires a subject;
+    /// `--limit` counts sessions).
+    #[arg(long, conflicts_with = "session")]
+    pub(crate) sessions: bool,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
     /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
@@ -748,7 +755,7 @@ pub(crate) struct PlaysArgs {
     /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
     #[arg(long, conflicts_with = "before", value_name = "cursor")]
     pub(crate) after: Option<String>,
-    /// How many plays.
+    /// How many plays (or sessions with `--sessions`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]

@@ -637,8 +637,18 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_recent",
         ),
         (
+            "PLAY_SESSION_ROW",
+            crate::history_plays::PLAY_SESSION_ROW,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
             "PLAYS_PREV_SESSION_BATCH",
             crate::history_plays::PLAYS_PREV_SESSION_BATCH,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_NEXT_SESSION_BATCH",
+            crate::history_plays::PLAYS_NEXT_SESSION_BATCH,
             "play_event_recent",
         ),
         (

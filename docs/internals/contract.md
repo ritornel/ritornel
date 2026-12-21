@@ -168,7 +168,7 @@ Three other read paths serve narrower reads:
 
 - **`library.search`** — Stateless single-call dropdown search returning top matching `artists`, `albums`, and `tracks` (with album `imageId`) plus `top` kind (default 5 per kind, max `MAX_SEARCH_RESULTS` = 20), stamped with both `libraryRevision` and `catalogRevision`. (`artists.get` and `albums.get` are similarly stamped with both revisions.)
 - **`queue.window`** — Direct revision-stamped reads of the playback queue (`offset`, `limit` up to 500, `order: queue | play | up_next`) returning `queueRevision`, `total`, `currentIndex`, and `entries`.
-- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs` (paged), `history.recording`, `history.stream`, `history.span`, and `history.plays` answer listening-history reads directly.
+- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs` (paged), `history.recording`, `history.stream`, `history.span`, and `history.plays` (chronological play log, optional whole-session `context: "sessions"` with per-session/per-response guards, and single-session `sessionStartPlayId` open) answer listening-history reads directly.
 
 ## Events and subscriptions
 

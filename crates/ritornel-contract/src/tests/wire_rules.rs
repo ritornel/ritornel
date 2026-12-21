@@ -1124,6 +1124,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         HealthProblemKind,
         HealthStatus,
         HeardOrder,
+        HistoryPlaysContext,
         HistorySubject,
         ImportAction,
         ImportProblem,

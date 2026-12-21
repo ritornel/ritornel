@@ -361,8 +361,10 @@ impl Core {
                     session_start_play_id: entry.session_start_play_id.into(),
                     first_song_play: entry.first_song_play,
                     first_artist_play: entry.first_artist_play,
+                    matched: entry.matched,
                 })
                 .collect(),
+            sessions: page.sessions,
             older: page.older.map(|c| PlayCursor {
                 played_at_ms: c.at_ms,
                 play_id: c.play_id.into(),
