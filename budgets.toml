@@ -74,8 +74,10 @@
 # to 212,869 (+814);
 # play-id anchored history.session middle-gap paging (beforePlayId/afterPlayId/untilPlayId,
 # olderPlayId/newerPlayId, omittedBefore/omittedAfter) and session startedDate /
-# startedUtcOffsetMinutes raise it to 213,111 (+242).
-max_shipped_loc = 213111
+# startedUtcOffsetMinutes raise it to 213,111 (+242);
+# rebasing onto main (bc8ae3bf: playback listen-end fixes #982 and desktop header-clip /
+# Play-button fixes #990 and #992) raises it to 213,188 (+77).
+max_shipped_loc = 213188
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
