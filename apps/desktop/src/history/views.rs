@@ -9,16 +9,17 @@ use gpui::{
     ObjectFit, ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
     StyledImage, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, size,
 };
-use ritornel_contract::{HeardAlbum, HeardArtist, HeardSong, HistorySpan, Id};
+use ritornel_contract::{HeardAlbum, HeardArtist, HeardSong, HistorySessionPlay, HistorySpan, Id};
 use ritornel_ui::InteractiveExt as _;
 
-use super::feed::{DayFeed, FeedDir, FeedItem, MoreSide};
+use super::feed::{DayFeed, FeedDir, FeedItem, GapTarget};
 use super::flow::{
     CalendarDate, CalendarStream, DayRow, FULL_WEEKDAYS, Month, MonthRow, RiverPalette,
     SubjectLayer, format_date_span, format_day_time_range, format_local_time,
     group_month_days_layered, group_span_years, group_year_months_layered, weekday_of,
     year_daily_counts,
 };
+use super::latest::render_latest_plays;
 use super::{
     COLLAPSED_LIMIT, ChosenMusic, EXPANDED_LIMIT, HistoryPage, HistorySort, HistoryWhat,
     HistoryWhen, ListKind, ProblemSource, Slot, SpanError, SubjectCrumb, THUMB_PX, ViewSnapshot,
@@ -48,6 +49,10 @@ const THREE_COLS: f32 = 1273.;
 const TWO_COLS: f32 = 834.;
 /// Minimum content width for 2-column time rows.
 const TIME_TWO_COLS: f32 = 1300.;
+/// Minimum page width at which the All-time `Latest plays` rail sits beside the lists.
+const LATEST_RAIL_MIN_WIDTH: f32 = 1020.;
+/// Stacked `Latest plays` height budget below `LATEST_RAIL_MIN_WIDTH`.
+const LATEST_STACKED_BUDGET: f32 = 560.;
 /// Minimum page width at which the month waveform shows the year's 11 closed
 /// months beside the open month.
 const ROOMY_DAYS: f32 = 960.;
@@ -1173,6 +1178,22 @@ pub(super) fn render_body(
         .filter(|c| c.kind() == WhatKind::Album)
         .cloned();
 
+    let show_latest = page.when == HistoryWhen::AllTime && !page.hub_too_old;
+    let has_stream_notice = page.has_active_stream_problem();
+    let has_latest_rail = show_latest
+        && (page
+            .latest_for_current()
+            .is_some_and(|s| !s.sessions.is_empty())
+            || (page.latest_problem().is_some() && !has_stream_notice)
+            || page.latest_loading());
+    let wide_latest = has_latest_rail && page.last_width >= LATEST_RAIL_MIN_WIDTH;
+    let rail_w = (content * 0.27).clamp(300., 440.);
+    let left_w = if wide_latest {
+        (content - rail_w - COL_GAP).max(320.)
+    } else {
+        content
+    };
+
     let music_section = {
         let mut list = |list_kind: ListKind, two_cols: bool| {
             render_music_list(
@@ -1188,11 +1209,11 @@ pub(super) fn render_body(
         let grid = match kind {
             WhatKind::Song => None,
             WhatKind::All => {
-                let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
+                let two_row_songs = (TWO_COLS..THREE_COLS).contains(&left_w);
                 let artists = list(ListKind::Artists, false);
                 let albums = list(ListKind::Albums, false);
                 let songs = list(ListKind::Songs, two_row_songs);
-                Some(if content >= THREE_COLS {
+                Some(if left_w >= THREE_COLS {
                     div()
                         .flex()
                         .items_start()
@@ -1227,7 +1248,7 @@ pub(super) fn render_body(
             WhatKind::Artist => {
                 let albums = list(ListKind::Albums, false);
                 let songs = list(ListKind::Songs, false);
-                Some(if content >= TWO_COLS {
+                Some(if left_w >= TWO_COLS {
                     div()
                         .flex()
                         .items_start()
@@ -1255,12 +1276,11 @@ pub(super) fn render_body(
     };
 
     let river_layers: &[SubjectLayer] = calendar.map_or(&[], |c| c.layers.as_slice());
-    let has_stream_notice = page.has_active_stream_problem();
     let time_section = match (&view.span, span_matches) {
         (Slot::Ready(span), true) => match page.when {
-            HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
+            HistoryWhen::AllTime => render_years_section(span, calendar, palette, left_w, cx),
             HistoryWhen::Year(year) => {
-                render_months_section(year, span, river_layers, palette, content, cx)
+                render_months_section(year, span, river_layers, palette, left_w, cx)
             }
             HistoryWhen::Month(year, month) => render_days_section(
                 year,
@@ -1268,7 +1288,7 @@ pub(super) fn render_body(
                 span,
                 calendar,
                 palette,
-                (content, page.hour12),
+                (left_w, page.hour12),
                 cx,
             ),
             HistoryWhen::Day(_) => None,
@@ -1277,17 +1297,58 @@ pub(super) fn render_body(
             (!has_stream_notice).then(|| render_time_failed(page.when, problem, cx))
         }
         (Slot::Failed(SpanError::NotFound), true) => None,
-        _ => Some(render_time_placeholders(page.when, calendar, content)),
+        _ => Some(render_time_placeholders(page.when, calendar, left_w)),
     };
 
     let has_music = music_section.is_some();
+    let latest_budget = if wide_latest {
+        estimate_left_column_height(page, view, calendar, left_w)
+    } else {
+        LATEST_STACKED_BUDGET
+    };
+    let latest_section = if has_latest_rail {
+        render_latest_plays(page, latest_budget, cx)
+    } else {
+        None
+    };
+
+    if wide_latest && let Some(rail) = latest_section {
+        let left_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(music_section)
+            .children(time_section.map(|sec| if has_music { sec.mt(px(38.)) } else { sec }));
+        let right_col = div()
+            .flex_none()
+            .w(px(rail_w))
+            .when(has_music, |col| col.pt(px(46.)))
+            .child(rail);
+        return div()
+            .px(px(gutter))
+            .pt(px(22.))
+            .flex()
+            .items_start()
+            .gap(px(COL_GAP))
+            .child(left_col)
+            .child(right_col);
+    }
+
     div()
         .px(px(gutter))
         .pt(px(22.))
         .flex()
         .flex_col()
         .children(music_section)
-        .children(time_section.map(|sec| if has_music { sec.mt(px(38.)) } else { sec }))
+        .children(latest_section.map(|sec| if has_music { sec.mt(px(32.)) } else { sec }))
+        .children(time_section.map(|sec| {
+            if has_music || has_latest_rail {
+                sec.mt(px(38.))
+            } else {
+                sec
+            }
+        }))
 }
 
 fn empty_period_message(what: &HistoryWhat, when: HistoryWhen) -> String {
@@ -1512,7 +1573,12 @@ fn list_section(
         })
 }
 
-fn placeholder_row(thumb_round: Option<bool>, title_w: f32, sub_w: f32, count_w: f32) -> Div {
+pub(super) fn placeholder_row(
+    thumb_round: Option<bool>,
+    title_w: f32,
+    sub_w: f32,
+    count_w: f32,
+) -> Div {
     let shade = theme::fill();
     let mut row = div()
         .h(px(WallStyle::List.row_height()))
@@ -2370,12 +2436,7 @@ fn render_feed_item(
                 .border_color(theme::line())
                 .text_size(px(theme::text::BODY))
                 .text_color(theme::dim())
-                .child(format!(
-                    "Nothing was played on {} {}, {}.",
-                    date.month.full_name(),
-                    date.day(),
-                    date.year
-                ))
+                .child(empty_period_message(&feed.what, HistoryWhen::Day(*date)))
                 .into_any_element()
         }
         FeedItem::SessionHeader { label, count, .. } => div()
@@ -2405,6 +2466,22 @@ fn render_feed_item(
                 )
             })
             .into_any_element(),
+        FeedItem::SessionContinuation { date, label, .. } => {
+            let sel = format!("history-feed-continuation-{}-{idx}", date.format_ymd());
+            div()
+                .debug_selector(move || sel.clone())
+                .h(px(h))
+                .pt(px(10.))
+                .pb(px(6.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .font_features(crate::bar::tabular())
+                .text_color(theme::faint())
+                .child(label.clone())
+                .into_any_element()
+        }
         FeedItem::MidnightDivider { date } => {
             let left_pad = if compact { 106. } else { 128. };
             let sel = format!("history-feed-midnight-{}", date.format_ymd());
@@ -2422,7 +2499,7 @@ fn render_feed_item(
         }
         FeedItem::MoreRow {
             session_key,
-            side,
+            target,
             omitted,
             loading,
             error,
@@ -2430,12 +2507,13 @@ fn render_feed_item(
         } => {
             let left_pad = if compact { 106. } else { 128. };
             let key = *session_key;
-            let side = *side;
-            let side_tag = match side {
-                MoreSide::Before => "before",
-                MoreSide::After => "after",
+            let target = *target;
+            let target_tag = match target {
+                GapTarget::Before => "before",
+                GapTarget::Middle { .. } => "middle",
+                GapTarget::After => "after",
             };
-            let sel = format!("history-feed-more-{side_tag}-{idx}");
+            let sel = format!("history-feed-more-{target_tag}-{idx}");
             let label = if *loading {
                 "Loading more plays…".to_owned()
             } else if error.is_some() {
@@ -2470,7 +2548,7 @@ fn render_feed_item(
                     .hover(|s| s.text_color(theme::ink()))
                     .active(theme::pressed)
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.expand_session(key, side, cx);
+                        page.expand_session(key, target, cx);
                     }));
             }
             row.into_any_element()
@@ -2481,6 +2559,9 @@ fn render_feed_item(
             };
             let play = &entry.play.play;
             let track = &play.track;
+            let play_id = *play_id;
+            let is_context = feed.what != HistoryWhat::All && entry.matched == Some(false);
+            let is_marked = feed.marked_play == Some(play_id);
             let time_str = play
                 .played_at_ms
                 .and_then(|ms| format_local_time(ms, play.utc_offset_minutes, hour12))
@@ -2507,43 +2588,11 @@ fn render_feed_item(
                 PLAY_THUMB_SIZE,
                 THUMB_PX,
             );
-            let tag = if entry.play.first_artist_play {
-                "New artist"
-            } else if entry.play.first_song_play {
-                "First play"
-            } else {
-                ""
-            };
+            let tag = play_mark_label(entry);
             let time_w = if compact { 58. } else { 64. };
             let gap = if compact { 8. } else { 16. };
 
-            let title_el = if let Some(song_sub) = track.song_subject.clone() {
-                let mut music = ChosenMusic::new(
-                    song_sub,
-                    title.clone(),
-                    track.image_id,
-                    track.dominant_color,
-                );
-                let artist_crumb = track.artist_subject.clone().map(|sub| SubjectCrumb {
-                    subject: sub,
-                    name: artist.clone(),
-                    image_id: None,
-                    dominant_color: None,
-                    artist: None,
-                });
-                if let Some(album_sub) = track.album_subject.clone()
-                    && !album.is_empty()
-                {
-                    music.album = Some(SubjectCrumb {
-                        subject: album_sub,
-                        name: album.clone(),
-                        image_id: track.image_id,
-                        dominant_color: track.dominant_color,
-                        artist: None,
-                    });
-                }
-                music.artist = artist_crumb;
-                let music = Arc::new(music);
+            let title_el = if let Some(music) = play_song_music(track, &title, &artist, &album) {
                 div()
                     .id(("history-play-song", idx))
                     .keyboard_button(title.clone(), theme::focus_ring())
@@ -2555,7 +2604,11 @@ fn render_feed_item(
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.choose_what(HistoryWhat::Subject(Arc::clone(&music)), false, cx);
+                        page.choose_what_at_play(
+                            HistoryWhat::Subject(Arc::clone(&music)),
+                            play_id,
+                            cx,
+                        );
                     }))
                     .child(title)
                     .into_any_element()
@@ -2584,7 +2637,11 @@ fn render_feed_item(
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.choose_what(HistoryWhat::Subject(Arc::clone(&music)), false, cx);
+                        page.choose_what_at_play(
+                            HistoryWhat::Subject(Arc::clone(&music)),
+                            play_id,
+                            cx,
+                        );
                     }))
                     .child(artist)
                     .into_any_element()
@@ -2599,15 +2656,7 @@ fn render_feed_item(
             };
 
             let album_el = (!hide_album).then(|| {
-                if let Some(album_sub) = track.album_subject.clone()
-                    && !album.is_empty()
-                {
-                    let music = Arc::new(ChosenMusic::new(
-                        album_sub,
-                        album.clone(),
-                        track.image_id,
-                        track.dominant_color,
-                    ));
+                if let Some(music) = play_album_music(track, &album) {
                     div()
                         .id(("history-play-album", idx))
                         .keyboard_button(album.clone(), theme::focus_ring())
@@ -2618,7 +2667,11 @@ fn render_feed_item(
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(cx.listener(move |page, _, _, cx| {
-                            page.choose_what(HistoryWhat::Subject(Arc::clone(&music)), false, cx);
+                            page.choose_what_at_play(
+                                HistoryWhat::Subject(Arc::clone(&music)),
+                                play_id,
+                                cx,
+                            );
                         }))
                         .child(album)
                         .into_any_element()
@@ -2641,6 +2694,8 @@ fn render_feed_item(
                 .px(px(6.))
                 .border_b_1()
                 .border_color(theme::line())
+                .when(is_context, |r| r.opacity(0.5))
+                .when(is_marked, |r| r.bg(tint()).rounded(px(6.)))
                 .flex()
                 .items_center()
                 .gap(px(gap))
@@ -2682,21 +2737,150 @@ fn render_feed_item(
                 );
             }
             if !compact {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .w(px(76.))
-                        .flex()
-                        .justify_end()
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .text_color(theme::acc())
-                        .child(tag),
-                );
+                let mut tag_el = div()
+                    .flex_none()
+                    .w(px(76.))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .text_color(theme::acc())
+                    .child(tag);
+                if !tag.is_empty() {
+                    tag_el = tag_el.debug_selector(move || format!("history-play-tag-{play_id}"));
+                }
+                row = row.child(tag_el);
             }
             row.into_any_element()
         }
     }
+}
+
+fn play_mark_label(entry: &HistorySessionPlay) -> &'static str {
+    if entry.play.first_artist_play {
+        "New artist"
+    } else if entry.play.first_song_play {
+        "First play"
+    } else {
+        ""
+    }
+}
+
+pub(super) fn play_song_music(
+    track: &ritornel_contract::PlayedTrack,
+    title: &str,
+    artist: &str,
+    album: &str,
+) -> Option<Arc<ChosenMusic>> {
+    let song_sub = track.song_subject.clone()?;
+    let mut music = ChosenMusic::new(
+        song_sub,
+        title.to_owned(),
+        track.image_id,
+        track.dominant_color,
+    );
+    let artist_crumb = track.artist_subject.clone().map(|sub| SubjectCrumb {
+        subject: sub,
+        name: artist.to_owned(),
+        image_id: None,
+        dominant_color: None,
+        artist: None,
+    });
+    if let Some(album_sub) = track.album_subject.clone()
+        && !album.is_empty()
+    {
+        music.album = Some(SubjectCrumb {
+            subject: album_sub,
+            name: album.to_owned(),
+            image_id: track.image_id,
+            dominant_color: track.dominant_color,
+            artist: None,
+        });
+    }
+    music.artist = artist_crumb;
+    Some(Arc::new(music))
+}
+
+fn play_album_music(
+    track: &ritornel_contract::PlayedTrack,
+    album: &str,
+) -> Option<Arc<ChosenMusic>> {
+    if album.is_empty() {
+        return None;
+    }
+    let album_sub = track.album_subject.clone()?;
+    Some(Arc::new(ChosenMusic::new(
+        album_sub,
+        album.to_owned(),
+        track.image_id,
+        track.dominant_color,
+    )))
+}
+
+fn estimate_left_column_height(
+    page: &HistoryPage,
+    view: &ViewSnapshot,
+    calendar: Option<&Arc<CalendarStream>>,
+    left_w: f32,
+) -> f32 {
+    let row_h = WallStyle::List.row_height();
+    let list_rows = |kind: ListKind| -> usize {
+        let limit = row_limit(page.expanded.get(kind));
+        let ready_len = match kind {
+            ListKind::Artists => view.artists.ready().map(|s| s.items.len()),
+            ListKind::Albums => view.albums.ready().map(|s| s.items.len()),
+            ListKind::Songs => view.songs.ready().map(|s| s.items.len()),
+        };
+        ready_len
+            .map(|n| n.min(limit).max(1))
+            .unwrap_or_else(|| music_placeholder_rows(page.expanded.get(kind), None))
+    };
+    let list_h = |rows: usize| 34. + rows as f32 * row_h;
+    let music_h = match page.what.kind() {
+        WhatKind::Song => 0.,
+        WhatKind::All => {
+            let a = list_h(list_rows(ListKind::Artists));
+            let al = list_h(list_rows(ListKind::Albums));
+            let s_rows = list_rows(ListKind::Songs);
+            if left_w >= THREE_COLS {
+                a.max(al).max(list_h(s_rows))
+            } else if left_w >= TWO_COLS {
+                a.max(al) + ROW_GAP + list_h(s_rows.div_ceil(2))
+            } else {
+                a + al + list_h(s_rows) + 2. * ROW_GAP
+            }
+        }
+        WhatKind::Artist => {
+            let al = list_h(list_rows(ListKind::Albums));
+            let s = list_h(list_rows(ListKind::Songs));
+            if left_w >= TWO_COLS {
+                al.max(s)
+            } else {
+                al + ROW_GAP + s
+            }
+        }
+        WhatKind::Album => list_h(list_rows(ListKind::Songs)),
+    };
+    let year_rows = view
+        .span_ready()
+        .map(|s| group_span_years(s).len())
+        .unwrap_or_else(|| time_placeholder_rows(HistoryWhen::AllTime, calendar.map(Arc::as_ref)));
+    let year_lines = if left_w >= TIME_TWO_COLS {
+        year_rows.div_ceil(2)
+    } else {
+        year_rows
+    };
+    let years_h = if year_lines > 0 {
+        34. + year_lines as f32 * row_h
+    } else {
+        0.
+    };
+    let total = if music_h > 0. {
+        music_h + if years_h > 0. { 38. + years_h } else { 0. }
+    } else {
+        years_h
+    };
+    total.max(420.)
 }
 
 /// Splits `items` into two columns flowing top-to-bottom (matching CSS `columns: 2`).

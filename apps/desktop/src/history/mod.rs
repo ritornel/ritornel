@@ -9,6 +9,7 @@
 mod feed;
 mod finder;
 pub(crate) mod flow;
+mod latest;
 mod river;
 mod views;
 
@@ -28,15 +29,15 @@ use ritornel_contract::methods::{
 };
 use ritornel_contract::{
     DominantColor, Event, HeardAlbum, HeardArtist, HeardListParams, HeardOrder, HeardSong,
-    HistoryScope, HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams,
-    HistorySpan, HistorySpanParams, HistorySubject, ImageId, LibraryChange, PlayCursor, PlayId,
-    ServerRole, SpanGranularity, SpanLayers, SpanSeries, SubjectSummary,
+    HistoryScope, HistorySessionPage, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistorySubject, ImageId, LibraryChange, PlayCursor, PlayId, ServerRole,
+    SpanGranularity, SpanLayers, SpanSeries, SubjectSummary,
 };
 use ritornel_ui::{ScrollState, ScrollView};
 
 use self::feed::{
     ApplyOutcome, DayFeed, FEED_PAGE_SESSIONS, FeedDir, FeedItem, FeedSession, FeedTarget,
-    MoreSide, PREFETCH_MARGIN, RefreshQuery,
+    GapTarget, PREFETCH_MARGIN, RefreshQuery,
 };
 pub(crate) use self::feed::{FeedAnchor, FeedAnchorKey};
 use self::finder::MusicFinder;
@@ -71,6 +72,10 @@ const MAX_CACHED_VIEWS: usize = 16;
 /// Maximum `history.session` pages followed automatically when seeking a landing
 /// target (play past the 200-play unscoped cap, or overnight day in trailing gap).
 const MAX_SEEK_PAGES: usize = 6;
+/// Sessions requested for the All-time Latest plays rail.
+const LATEST_SESSIONS: u32 = 8;
+/// Maximum subjects cached for the All-time Latest plays rail.
+const MAX_LATEST_CACHE: usize = 24;
 
 /// Kind of music currently chosen on History.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,7 +404,7 @@ impl HistoryWhen {
             Self::AllTime => HistoryScope::default(),
             Self::Year(year) => flow::year_scope(year),
             Self::Month(year, month) => flow::month_scope(year, month),
-            Self::Day(date) => flow::day_scope(date),
+            Self::Day(date) => flow::day_scope(date, None),
         };
         scope.subject = subject.cloned();
         (!scope.is_empty()).then_some(scope)
@@ -1015,9 +1020,38 @@ fn target_from_anchor(anchor: Option<&FeedAnchor>, date: CalendarDate) -> FeedTa
             play_id: *play_id,
             fallback_date: date,
             session_key: a.session_key,
+            nearest_if_empty: false,
             anchor_ms: a.play_ms,
         },
-        _ => FeedTarget::Date(date),
+        _ => FeedTarget::simple_date(date),
+    }
+}
+
+/// Picks the nearer server cursor between `older` and `newer` relative to
+/// `anchor_ms` (returning `(cursor, is_older)`). Ties and missing timestamps
+/// prefer `older` (the most recent earlier listen).
+fn pick_nearest_cursor(
+    older: Option<PlayCursor>,
+    newer: Option<PlayCursor>,
+    anchor_ms: Option<i64>,
+) -> Option<(PlayCursor, bool)> {
+    match (older, newer) {
+        (Some(o), Some(n)) => {
+            let pick_older = match (anchor_ms, o.played_at_ms, n.played_at_ms) {
+                (Some(a), Some(om), Some(nm)) => {
+                    (i128::from(a) - i128::from(om)).abs() <= (i128::from(nm) - i128::from(a)).abs()
+                }
+                _ => true,
+            };
+            if pick_older {
+                Some((o, true))
+            } else {
+                Some((n, false))
+            }
+        }
+        (Some(o), None) => Some((o, true)),
+        (None, Some(n)) => Some((n, false)),
+        (None, None) => None,
     }
 }
 
@@ -1076,6 +1110,8 @@ pub(crate) struct HistoryPage {
     pending_scroll: Option<PendingScroll>,
     feed: DayFeed,
     pending_feed_anchor: Option<FeedAnchor>,
+    latest_cache: Vec<(HistoryWhat, Arc<HistorySessions>, u64)>,
+    latest_reads: RiverFeed<HistoryWhat>,
     pub(super) hour12: bool,
     last_viewport: f32,
     last_width: f32,
@@ -1120,7 +1156,7 @@ impl ReloadKind {
 struct SeekStep {
     target: FeedTarget,
     session_key: PlayId,
-    side: MoreSide,
+    gap: GapTarget,
     sent_anchor: Option<PlayId>,
     step: usize,
     /// Reader's scroll position before a post-refresh seek; kept on screen if
@@ -1156,6 +1192,7 @@ impl HistoryPage {
                     page.all_river.cancel();
                     page.subject_river.cancel();
                     page.year_river.cancel();
+                    page.latest_reads.cancel();
                     page.feed.cancel_reads();
                     page.span_epoch = page.span_epoch.wrapping_add(1);
                     page.view_epoch = page.view_epoch.wrapping_add(1);
@@ -1251,6 +1288,8 @@ impl HistoryPage {
             pending_scroll: None,
             feed: DayFeed::default(),
             pending_feed_anchor: None,
+            latest_cache: Vec::new(),
+            latest_reads: RiverFeed::default(),
             hour12: crate::away::clock().style.hour12,
             last_viewport: 900.,
             last_width: 1200.,
@@ -1300,10 +1339,12 @@ impl HistoryPage {
         } else {
             self.subject_spans.clear();
             self.year_spans.clear();
+            self.latest_cache.clear();
             self.thumbs.reset_session();
         }
         self.subject_river.cancel();
         self.year_river.cancel();
+        self.latest_reads.cancel();
         self.quiet = None;
         self.warm = None;
         self.invalidate_view_reads();
@@ -1349,6 +1390,7 @@ impl HistoryPage {
             self.stream = None;
             self.all_river.reset();
             self.year_river.reset();
+            self.latest_reads.reset();
             self.feed.reset();
             self.pending_feed_anchor = None;
             if self.when != HistoryWhen::AllTime || self.what != HistoryWhat::All {
@@ -1393,6 +1435,13 @@ impl HistoryPage {
                 {
                     self.load_year_span(key, cx);
                 }
+                if self.when == HistoryWhen::AllTime
+                    && !self.hub_too_old
+                    && self.latest_reads.problem_for(&self.what).is_some()
+                    && !self.latest_reads.is_reading_key(&self.what)
+                {
+                    self.load_latest(self.what.clone(), cx);
+                }
                 if let HistoryWhen::Day(date) = self.when
                     && !self.hub_too_old
                 {
@@ -1402,13 +1451,14 @@ impl HistoryPage {
                         && !self.feed.initial.is_reading()
                     {
                         let anchor = self.pending_feed_anchor.clone();
+                        let mark = self.feed.marked_play;
                         let target = self
                             .feed
                             .target
                             .clone()
                             .filter(|_| !self.feed.settled && self.feed.what == self.what)
                             .unwrap_or_else(|| target_from_anchor(anchor.as_ref(), date));
-                        self.start_feed(target, anchor, cx);
+                        self.start_feed(target, anchor, mark, cx);
                     }
                 }
             }
@@ -1516,6 +1566,12 @@ impl HistoryPage {
                 {
                     self.retry_year_span(cx);
                 }
+                if !self.hub_too_old
+                    && self.when == HistoryWhen::AllTime
+                    && self.latest_problem().is_some()
+                {
+                    self.retry_latest(cx);
+                }
             }
             ProblemSource::SubjectStream => {
                 if !self.hub_too_old {
@@ -1529,6 +1585,9 @@ impl HistoryPage {
                         && self.year_span_problem().is_some()
                     {
                         self.retry_year_span(cx);
+                    }
+                    if self.when == HistoryWhen::AllTime && self.latest_problem().is_some() {
+                        self.retry_latest(cx);
                     }
                 }
             }
@@ -1627,6 +1686,8 @@ impl HistoryPage {
         self.pending_scroll = None;
         self.feed.reset();
         self.pending_feed_anchor = None;
+        self.latest_cache.clear();
+        self.latest_reads.reset();
         self.thumbs.reset_session();
         self.scroll.update(cx, |s, _| s.shift(-s.top()));
         cx.notify();
@@ -1661,6 +1722,7 @@ impl HistoryPage {
             let restored_live = !self.freshness.is_stale()
                 && self.feed.settled
                 && !self.feed.is_empty()
+                && self.feed.what == self.what
                 && if let Some(anchor) = &visit.feed_anchor {
                     self.feed
                         .offset_of(&anchor.key)
@@ -1671,7 +1733,7 @@ impl HistoryPage {
                     None
                 }
                 .is_some_and(|target_top| {
-                    self.feed.what = self.what.clone();
+                    self.feed.marked_play = None;
                     self.pending_feed_anchor = None;
                     let content_h = self.day_content_height();
                     self.scroll
@@ -1681,7 +1743,7 @@ impl HistoryPage {
                 });
             if !restored_live {
                 let target = target_from_anchor(visit.feed_anchor.as_ref(), date);
-                self.start_feed(target, visit.feed_anchor.clone(), cx);
+                self.start_feed(target, visit.feed_anchor.clone(), None, cx);
             }
         } else {
             self.feed.reset();
@@ -1725,13 +1787,36 @@ impl HistoryPage {
     }
 
     /// Changes *what* music is shown while keeping *when* unchanged. When
-    /// `widen_if_empty` is true (choosing from inline search), an empty month
-    /// or year widens one step at a time (`Month` -> `Year` -> `AllTime`) once
-    /// each span confirms zero plays.
+    /// `widen_if_empty` is true (choosing from inline search at Year/Month), an
+    /// empty period widens one step at a time (`Month` -> `Year` -> `AllTime`)
+    /// once each span confirms zero plays. At a Day, stays in the scroll: keeps
+    /// the reading position when the anchored play is present for the new music,
+    /// and otherwise lands on the nearest session with a match.
     pub(super) fn choose_what(
         &mut self,
         next_what: HistoryWhat,
         widen_if_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_what_inner(next_what, widen_if_empty, None, cx);
+    }
+
+    /// Changes *what* from a clicked play row inside the Day scroll, keeping
+    /// that exact play anchored on screen and highlighted.
+    pub(super) fn choose_what_at_play(
+        &mut self,
+        next_what: HistoryWhat,
+        play_id: PlayId,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_what_inner(next_what, false, Some(play_id), cx);
+    }
+
+    fn choose_what_inner(
+        &mut self,
+        next_what: HistoryWhat,
+        widen_if_empty: bool,
+        clicked_play: Option<PlayId>,
         cx: &mut Context<Self>,
     ) {
         self.hover = None;
@@ -1744,6 +1829,46 @@ impl HistoryPage {
             return;
         }
         let prev = self.visit(cx);
+        let day_anchor = if let HistoryWhen::Day(date) = self.when {
+            let scroll_top = self.scroll.read(cx).top();
+            let (anchor, anchor_play, mark) = if let Some(pid) = clicked_play {
+                let offset = self
+                    .feed
+                    .offset_of(&FeedAnchorKey::Play(pid))
+                    .map_or(60., |y| y - scroll_top);
+                let (session_key, play_ms) = self
+                    .feed
+                    .pages
+                    .iter()
+                    .flat_map(|p| p.sessions.iter())
+                    .find_map(|s| {
+                        s.session
+                            .plays
+                            .iter()
+                            .find(|e| e.play.play.play_id == pid)
+                            .map(|e| (Some(s.key), e.play.play.played_at_ms))
+                    })
+                    .unwrap_or((None, None));
+                (
+                    Some(FeedAnchor {
+                        key: FeedAnchorKey::Play(pid),
+                        session_key,
+                        play_ms,
+                        offset,
+                    }),
+                    Some(pid),
+                    Some(pid),
+                )
+            } else if let Some((play_anchor, pid)) = self.feed.nearest_play_anchor(scroll_top) {
+                (Some(play_anchor), Some(pid), None)
+            } else {
+                (self.feed.capture_anchor(scroll_top), None, None)
+            };
+            Some((date, anchor, anchor_play, mark))
+        } else {
+            None
+        };
+
         self.what = next_what;
         self.apply_cached_about();
         self.widen_on_empty =
@@ -1753,22 +1878,75 @@ impl HistoryPage {
         self.pending_scroll = None;
         self.rebuild_subject_calendar();
         self.aim_river(self.when);
-        if let HistoryWhen::Day(date) = self.when {
+        if let Some((date, anchor, anchor_play, mark)) = day_anchor {
             self.invalidate_view_reads();
-            if self.feed.is_empty() {
-                self.start_feed(FeedTarget::Date(date), None, cx);
-            } else {
-                self.feed.what = self.what.clone();
-            }
+            let target = match anchor_play {
+                Some(play_id) => FeedTarget::AroundPlay {
+                    play_id,
+                    fallback_date: date,
+                    session_key: anchor.as_ref().and_then(|a| a.session_key),
+                    nearest_if_empty: true,
+                    anchor_ms: anchor.as_ref().and_then(|a| a.play_ms),
+                },
+                None => FeedTarget::Date {
+                    date,
+                    nearest_if_empty: true,
+                    anchor_ms: date.noon_utc_ms(),
+                },
+            };
+            self.start_feed(target, anchor, mark, cx);
         } else {
             self.feed.reset();
             self.pending_feed_anchor = None;
             self.scroll.update(cx, |s, _| s.shift(-s.top()));
         }
+        self.finish_visit(prev, cx);
+    }
+
+    fn finish_visit(&mut self, prev: HistoryVisit, cx: &mut Context<Self>) {
         let next = self.visit(cx);
         self.resync(cx);
         cx.emit(HistoryEvent::Visit { next, prev });
         cx.notify();
+    }
+
+    /// Opens `date` in the Day scroll anchored on and highlighting `play_id`
+    /// (used by Latest plays time/gap entries).
+    pub(super) fn open_day_at_play(
+        &mut self,
+        date: CalendarDate,
+        play_id: PlayId,
+        session_key: Option<PlayId>,
+        play_ms: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover = None;
+        self.widen_on_empty = false;
+        self.finder.close_quiet(cx);
+        if self.hub_too_old {
+            return;
+        }
+        let prev = self.visit(cx);
+        self.when = HistoryWhen::Day(date);
+        self.expanded = ExpandedLists::default();
+        self.aim_river(self.when);
+        self.pending_scroll = None;
+        self.invalidate_view_reads();
+        let anchor = FeedAnchor {
+            key: FeedAnchorKey::Play(play_id),
+            session_key,
+            play_ms,
+            offset: 60.,
+        };
+        let target = FeedTarget::AroundPlay {
+            play_id,
+            fallback_date: date,
+            session_key,
+            nearest_if_empty: false,
+            anchor_ms: play_ms,
+        };
+        self.start_feed(target, Some(anchor), Some(play_id), cx);
+        self.finish_visit(prev, cx);
     }
 
     /// Follows a clickable parent breadcrumb inside the music chip, keeping *when*.
@@ -1906,26 +2084,24 @@ impl HistoryPage {
                     self.rebuild_feed_layout();
                 }
                 if let Some(target_top) = self.feed.landing_offset_for_date(date) {
+                    self.feed.marked_play = None;
                     self.pending_feed_anchor = None;
                     let content_h = self.day_content_height();
                     self.scroll
                         .update(cx, |s, _| s.set_top_with_height(target_top, content_h));
                     self.maybe_prefetch_feed(target_top, self.last_viewport, false, cx);
                 } else {
-                    self.start_feed(FeedTarget::Date(date), None, cx);
+                    self.start_feed(FeedTarget::simple_date(date), None, None, cx);
                 }
             } else {
-                self.start_feed(FeedTarget::Date(date), None, cx);
+                self.start_feed(FeedTarget::simple_date(date), None, None, cx);
             }
         } else {
             self.feed.reset();
             self.pending_feed_anchor = None;
             self.scroll.update(cx, |s, _| s.shift(-s.top()));
         }
-        let next = self.visit(cx);
-        self.resync(cx);
-        cx.emit(HistoryEvent::Visit { next, prev });
-        cx.notify();
+        self.finish_visit(prev, cx);
     }
 
     fn day_bucket_in_year_span(
@@ -2163,11 +2339,13 @@ impl HistoryPage {
         started
     }
 
-    /// Reconciles all active reads (subject river, year span, view) with the current state.
+    /// Reconciles all active reads (subject river, year span, view, latest rail)
+    /// with the current state.
     fn resync(&mut self, cx: &mut Context<Self>) {
         self.sync_subject_stream(cx);
         self.sync_year_span(cx);
         self.sync_view(cx);
+        self.sync_latest(false, cx);
     }
 
     /// Reconciles the view with the current `(what, when, sort, expanded)`.
@@ -2638,18 +2816,20 @@ impl HistoryPage {
         }
         // Drop pre-reload cached snapshots and in-flight reads directly on
         // reload; keep `self.view`, `self.subject_spans`, `self.year_spans`,
-        // `self.subject_calendar`, and populated Day pages visible until
-        // refreshed parts arrive.
+        // `self.latest_cache`, `self.subject_calendar`, and populated Day pages
+        // visible until refreshed parts arrive.
         self.unheld = false;
         self.reload_gen = self.reload_gen.wrapping_add(1);
         self.cache.clear();
         self.subject_river.cancel();
         self.year_river.cancel();
+        self.latest_reads.cancel();
         self.invalidate_view_reads();
         self.load_stream(cx);
         self.sync_subject_stream(cx);
         self.sync_year_span(cx);
         self.sync_view_with(true, cx);
+        self.sync_latest(true, cx);
         if let HistoryWhen::Day(date) = self.when
             && !self.hub_too_old
         {
@@ -2660,13 +2840,14 @@ impl HistoryPage {
                     .pending_feed_anchor
                     .clone()
                     .or_else(|| self.feed.capture_anchor(self.scroll.read(cx).top()));
+                let mark = self.feed.marked_play;
                 let target = self
                     .feed
                     .target
                     .clone()
                     .filter(|_| !self.feed.settled && self.feed.what == self.what)
                     .unwrap_or_else(|| target_from_anchor(anchor.as_ref(), date));
-                self.start_feed(target, anchor, cx);
+                self.start_feed(target, anchor, mark, cx);
             }
         }
     }
@@ -2774,6 +2955,8 @@ impl HistoryPage {
         self.year_river.reset();
         self.feed.reset();
         self.pending_feed_anchor = None;
+        self.latest_cache.clear();
+        self.latest_reads.reset();
         self.view = None;
         self.cache.clear();
         self.unheld = true;
@@ -2792,6 +2975,8 @@ impl HistoryPage {
         self.invalidate_view_reads();
         self.subject_river.reset();
         self.year_river.reset();
+        self.latest_reads.reset();
+        self.latest_cache.retain(|(w, _, _)| w != what);
         if let Some(sub) = what.subject() {
             self.subject_spans.retain(|(s, _, _)| s != sub);
             self.year_spans
@@ -3154,10 +3339,11 @@ impl HistoryPage {
     fn rebuild_feed_layout(&mut self) {
         let narrow = self.last_width < NARROW_CHIPS;
         let hour12 = self.hour12;
+        let feed_subject = self.feed.what.subject();
         let day_counts: Vec<(CalendarDate, u64)> = self
             .year_spans
             .iter()
-            .filter(|(k, _, _)| k.subject.is_none())
+            .filter(|(k, _, _)| k.subject.as_ref() == feed_subject)
             .flat_map(|(_, span, _)| {
                 span.buckets
                     .iter()
@@ -3189,10 +3375,136 @@ impl HistoryPage {
         self.scroll.read(cx).top()
     }
 
+    pub(super) fn latest_for_current(&self) -> Option<Arc<HistorySessions>> {
+        find_cached_span(&self.latest_cache, &self.what)
+    }
+
+    fn has_fresh_latest(&self) -> bool {
+        find_fresh_cached_span(&self.latest_cache, &self.what, self.reload_gen).is_some()
+    }
+
+    pub(super) fn latest_problem(&self) -> Option<&Problem> {
+        self.latest_reads.problem_for(&self.what)
+    }
+
+    pub(super) fn latest_loading(&self) -> bool {
+        self.latest_reads.is_reading_key(&self.what)
+    }
+
+    fn store_latest(&mut self, what: HistoryWhat, sessions: Arc<HistorySessions>) {
+        store_cached_span(
+            &mut self.latest_cache,
+            what,
+            sessions,
+            self.reload_gen,
+            MAX_LATEST_CACHE,
+        );
+    }
+
+    fn sync_latest(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
+        if self.when != HistoryWhen::AllTime || self.hub_too_old {
+            self.latest_reads.cancel();
+            return;
+        }
+        if self.has_fresh_latest() {
+            self.latest_reads.cancel();
+            self.latest_reads.clear_problem(&self.what);
+            return;
+        }
+        if self.latest_reads.is_reading_key(&self.what)
+            || (!retry_failed && self.latest_reads.problem_for(&self.what).is_some())
+        {
+            return;
+        }
+        if !self.unheld && !self.freshness.is_stale() && self.net.is_some() {
+            self.load_latest(self.what.clone(), cx);
+        }
+    }
+
+    fn load_latest(&mut self, what: HistoryWhat, cx: &mut Context<Self>) {
+        if self.hub_too_old {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let (epoch, notified) = self.latest_reads.begin(&what);
+        if notified {
+            cx.notify();
+        }
+        let params = HistorySessionsParams {
+            scope: what.subject().cloned().map(|subject| HistoryScope {
+                subject: Some(subject),
+                ..HistoryScope::default()
+            }),
+            around_play_id: None,
+            before: None,
+            after: None,
+            limit: Some(LATEST_SESSIONS),
+        };
+        let client = Arc::clone(&net.client);
+        let read = net
+            .rt()
+            .spawn(async move { client.call::<HistorySessionsCall>(&params).await });
+        let req_what = what.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let answer = flatten_rpc(read.await);
+            let _ = this.update(cx, |page, cx| {
+                page.finish_latest(epoch, req_what, answer, cx);
+            });
+        });
+        self.latest_reads.start(what, task);
+    }
+
+    fn finish_latest(
+        &mut self,
+        epoch: u64,
+        what: HistoryWhat,
+        answer: Result<HistorySessions, RpcFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.latest_reads.finish(epoch) {
+            return;
+        }
+        match answer {
+            Ok(sessions) => {
+                self.revision = self.revision.max(sessions.library_revision);
+                self.unheld = false;
+                self.latest_reads.clear_problem(&what);
+                self.store_latest(what, Arc::new(sessions));
+            }
+            Err(RpcFailure::NoLibrary) => self.handle_no_library(),
+            Err(RpcFailure::NotFound) => {
+                self.latest_reads.clear_problem(&what);
+                self.store_latest(
+                    what,
+                    Arc::new(HistorySessions {
+                        sessions: Vec::new(),
+                        older: None,
+                        newer: None,
+                        library_revision: self.revision,
+                    }),
+                );
+            }
+            Err(RpcFailure::Other(detail)) => {
+                let now = crate::away::now_ms();
+                self.latest_reads.fail(what, detail, now);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn retry_latest(&mut self, cx: &mut Context<Self>) {
+        if self.hub_too_old || self.when != HistoryWhen::AllTime {
+            return;
+        }
+        self.load_latest(self.what.clone(), cx);
+        cx.notify();
+    }
+
     fn start_feed(
         &mut self,
         target: FeedTarget,
         anchor: Option<FeedAnchor>,
+        mark: Option<PlayId>,
         cx: &mut Context<Self>,
     ) {
         self.pending_scroll = None;
@@ -3201,6 +3513,7 @@ impl HistoryPage {
         self.scroll
             .update(cx, |s, _| s.set_top_with_height(0., self.last_viewport));
         self.feed.what = self.what.clone();
+        self.feed.marked_play = mark;
         self.feed.target = Some(target.clone());
         if !self.hub_too_old && !self.unheld && !self.freshness.is_stale() && self.net.is_some() {
             self.load_feed_initial(target, cx);
@@ -3217,19 +3530,31 @@ impl HistoryPage {
         if notified {
             cx.notify();
         }
+        let subject = self.what.subject().cloned();
+        let subject_scope = subject.clone().map(|s| HistoryScope {
+            subject: Some(s),
+            ..HistoryScope::default()
+        });
         let params = match &target {
-            FeedTarget::Date(date) => HistorySessionsParams {
-                scope: Some(flow::day_scope(*date)),
+            FeedTarget::Date { date, .. } => HistorySessionsParams {
+                scope: Some(flow::day_scope(*date, subject)),
                 around_play_id: None,
                 before: None,
                 after: None,
                 limit: Some(FEED_PAGE_SESSIONS),
             },
             FeedTarget::AroundPlay { play_id, .. } => HistorySessionsParams {
-                scope: None,
+                scope: subject_scope,
                 around_play_id: Some(*play_id),
                 before: None,
                 after: None,
+                limit: Some(FEED_PAGE_SESSIONS),
+            },
+            FeedTarget::Nearest { cursor, older, .. } => HistorySessionsParams {
+                scope: subject_scope,
+                around_play_id: None,
+                before: (*older).then_some(*cursor),
+                after: (!*older).then_some(*cursor),
                 limit: Some(FEED_PAGE_SESSIONS),
             },
         };
@@ -3270,6 +3595,37 @@ impl HistoryPage {
                     .into_iter()
                     .filter_map(FeedSession::from_wire)
                     .collect();
+                if sessions.is_empty()
+                    && let FeedTarget::Date {
+                        date,
+                        nearest_if_empty: true,
+                        anchor_ms,
+                    } = target
+                    && let Some((cursor, older)) =
+                        pick_nearest_cursor(resp.older, resp.newer, anchor_ms)
+                {
+                    self.pending_feed_anchor = None;
+                    self.feed.marked_play = None;
+                    let nearest = FeedTarget::Nearest {
+                        cursor,
+                        older,
+                        fallback_date: date,
+                    };
+                    self.feed.target = Some(nearest.clone());
+                    self.load_feed_initial(nearest, cx);
+                    return;
+                }
+                let scoped = self.feed.what != HistoryWhat::All;
+                let nearest_date = if let FeedTarget::Nearest { older, .. } = target {
+                    let picked = if older {
+                        sessions.last()
+                    } else {
+                        sessions.first()
+                    };
+                    picked.and_then(|s| s.filed_date_for(scoped))
+                } else {
+                    None
+                };
                 self.feed
                     .set_initial_page(target.clone(), sessions, resp.older, resp.newer);
                 self.rebuild_feed_layout();
@@ -3278,26 +3634,38 @@ impl HistoryPage {
                         .feed
                         .offset_of(&FeedAnchorKey::Play(*play_id))
                         .is_none(),
-                    FeedTarget::Date(date) => {
+                    FeedTarget::Date { date, .. } => {
                         !self.feed.pages.is_empty()
                             && self.feed.landing_offset_for_date(*date).is_none()
                     }
+                    FeedTarget::Nearest { .. } => false,
                 };
                 if needs_seek {
-                    if let Some((session_key, side)) = self.feed.seek_gap_for(&target) {
-                        self.seek_in_session_gap(target, session_key, side, 0, None, cx);
+                    if let Some((session_key, gap)) = self.feed.seek_gap_for(&target) {
+                        self.seek_in_session_gap(target, session_key, gap, 0, None, cx);
                         return;
                     }
                     if matches!(target, FeedTarget::AroundPlay { .. }) {
                         cx.emit(HistoryEvent::Notice(SEEK_FAILED_NOTICE));
                     }
                 }
-                self.settle_feed_initial(target, None, cx);
+                self.settle_feed_initial(target, nearest_date, None, cx);
             }
             Err(RpcFailure::NotFound) => {
-                if let FeedTarget::AroundPlay { fallback_date, .. } = target {
+                if let FeedTarget::AroundPlay {
+                    fallback_date,
+                    nearest_if_empty,
+                    anchor_ms,
+                    ..
+                } = target
+                {
                     self.pending_feed_anchor = None;
-                    let fallback = FeedTarget::Date(fallback_date);
+                    self.feed.marked_play = None;
+                    let fallback = FeedTarget::Date {
+                        date: fallback_date,
+                        nearest_if_empty,
+                        anchor_ms: anchor_ms.or_else(|| fallback_date.noon_utc_ms()),
+                    };
                     self.feed.target = Some(fallback.clone());
                     self.load_feed_initial(fallback, cx);
                     return;
@@ -3331,7 +3699,7 @@ impl HistoryPage {
         &mut self,
         target: FeedTarget,
         session_key: PlayId,
-        side: MoreSide,
+        gap: GapTarget,
         step: usize,
         stay_top: Option<f32>,
         cx: &mut Context<Self>,
@@ -3340,48 +3708,37 @@ impl HistoryPage {
             if matches!(target, FeedTarget::AroundPlay { .. }) {
                 cx.emit(HistoryEvent::Notice(SEEK_FAILED_NOTICE));
             }
-            self.settle_feed_initial(target, stay_top, cx);
+            self.settle_feed_initial(target, None, stay_top, cx);
             cx.notify();
             return;
         }
         let Some(net) = self.net.clone() else {
-            self.settle_feed_initial(target, stay_top, cx);
+            self.settle_feed_initial(target, None, stay_top, cx);
             cx.notify();
             return;
         };
-        let Some((params, sent_anchor)) = self.feed.session(session_key).and_then(|fs| {
-            let anchor_id = fs.expand_play_id(side)?;
-            Some((
-                HistorySessionParams {
-                    play_id: None,
-                    subject: None,
-                    before_play_id: (side == MoreSide::Before).then_some(anchor_id),
-                    after_play_id: (side == MoreSide::After).then_some(anchor_id),
-                    until_play_id: None,
-                    limit: Some(self.feed.expand_limit),
-                },
-                Some(anchor_id),
-            ))
-        }) else {
+        let subject = self.what.subject().cloned();
+        let Some((params, sent_anchor)) = self
+            .feed
+            .session(session_key)
+            .and_then(|fs| fs.expand_params(gap, subject, self.feed.expand_limit))
+        else {
             if matches!(target, FeedTarget::AroundPlay { .. }) {
                 cx.emit(HistoryEvent::Notice(SEEK_FAILED_NOTICE));
             }
-            self.settle_feed_initial(target, stay_top, cx);
+            self.settle_feed_initial(target, None, stay_top, cx);
             cx.notify();
             return;
         };
         if let Some(fs) = self.feed.session_mut(session_key) {
-            match side {
-                MoreSide::Before => fs.opened_before = true,
-                MoreSide::After => fs.opened_after = true,
-            }
+            fs.mark_opened(gap);
         }
         let feed_epoch = self.feed.epoch;
         let (read_epoch, _) = self.feed.initial.begin(&());
         let seek = SeekStep {
             target,
             session_key,
-            side,
+            gap,
             sent_anchor,
             step,
             stay_top,
@@ -3419,24 +3776,27 @@ impl HistoryPage {
                 let applied = self
                     .feed
                     .session_mut(seek.session_key)
-                    .map(|fs| fs.apply_page(seek.side, seek.sent_anchor, page));
+                    .map(|fs| fs.apply_page(seek.gap, seek.sent_anchor, page));
                 self.rebuild_feed_layout();
                 let found = match &seek.target {
                     FeedTarget::AroundPlay { play_id, .. } => self
                         .feed
                         .offset_of(&FeedAnchorKey::Play(*play_id))
                         .is_some(),
-                    FeedTarget::Date(date) => self.feed.landing_offset_for_date(*date).is_some(),
+                    FeedTarget::Date { date, .. } => {
+                        self.feed.landing_offset_for_date(*date).is_some()
+                    }
+                    FeedTarget::Nearest { .. } => true,
                 };
                 if !found
                     && applied == Some(ApplyOutcome::Applied)
                     && seek.step + 1 < MAX_SEEK_PAGES
-                    && let Some((next_key, next_side)) = self.feed.seek_gap_for(&seek.target)
+                    && let Some((next_key, next_gap)) = self.feed.seek_gap_for(&seek.target)
                 {
                     self.seek_in_session_gap(
                         seek.target,
                         next_key,
-                        next_side,
+                        next_gap,
                         seek.step + 1,
                         seek.stay_top,
                         cx,
@@ -3446,14 +3806,14 @@ impl HistoryPage {
                 if !found && matches!(seek.target, FeedTarget::AroundPlay { .. }) {
                     cx.emit(HistoryEvent::Notice(SEEK_FAILED_NOTICE));
                 }
-                self.settle_feed_initial(seek.target, seek.stay_top, cx);
+                self.settle_feed_initial(seek.target, None, seek.stay_top, cx);
             }
             Err(RpcFailure::NoLibrary) => self.handle_no_library(),
             Err(_) => {
                 if matches!(seek.target, FeedTarget::AroundPlay { .. }) {
                     cx.emit(HistoryEvent::Notice(SEEK_FAILED_NOTICE));
                 }
-                self.settle_feed_initial(seek.target, seek.stay_top, cx);
+                self.settle_feed_initial(seek.target, None, seek.stay_top, cx);
             }
         }
         cx.notify();
@@ -3462,15 +3822,17 @@ impl HistoryPage {
     fn settle_feed_initial(
         &mut self,
         target: FeedTarget,
+        nearest_date: Option<CalendarDate>,
         stay_top: Option<f32>,
         cx: &mut Context<Self>,
     ) {
         let anchor = self.pending_feed_anchor.take();
         let fallback_session = match &target {
             FeedTarget::AroundPlay { session_key, .. } => *session_key,
-            FeedTarget::Date(_) => None,
+            FeedTarget::Date { .. } | FeedTarget::Nearest { .. } => None,
         };
         let viewport = self.last_viewport;
+        let land_date = nearest_date.unwrap_or_else(|| target.date());
         let compute_top = |feed: &DayFeed| {
             anchor
                 .as_ref()
@@ -3484,7 +3846,17 @@ impl HistoryPage {
                 .or_else(|| {
                     fallback_session.and_then(|sk| feed.offset_of(&FeedAnchorKey::Session(sk)))
                 })
-                .or_else(|| feed.landing_offset_for_date(target.date()))
+                .or_else(|| {
+                    if let FeedTarget::Nearest { older: true, .. } = target {
+                        feed.pages
+                            .back()
+                            .and_then(|p| p.sessions.last())
+                            .and_then(|s| feed.offset_of(&FeedAnchorKey::Session(s.key)))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| feed.landing_offset_for_date(land_date))
                 .unwrap_or(0.)
         };
         let mut target_top = compute_top(&self.feed);
@@ -3496,8 +3868,12 @@ impl HistoryPage {
         self.scroll
             .update(cx, |s, _| s.set_top_with_height(target_top, content_h));
         self.feed.settled = true;
-        if matches!(target, FeedTarget::AroundPlay { .. })
-            && let (Some(date), _) = self.feed.reading_state(target_top)
+        let sync_date = nearest_date.or_else(|| {
+            matches!(target, FeedTarget::AroundPlay { .. })
+                .then(|| self.feed.reading_state(target_top).0)
+                .flatten()
+        });
+        if let Some(date) = sync_date
             && self.when != HistoryWhen::Day(date)
         {
             let prev_year = self.when.year();
@@ -3554,8 +3930,12 @@ impl HistoryPage {
         let Some(net) = self.net.clone() else { return };
         let feed_epoch = self.feed.epoch;
         let (read_epoch, _) = self.feed.refresh_read.begin(&());
+        let subject = self.what.subject().cloned();
         let mut params = HistorySessionsParams {
-            scope: None,
+            scope: subject.clone().map(|s| HistoryScope {
+                subject: Some(s),
+                ..HistoryScope::default()
+            }),
             around_play_id: None,
             before: None,
             after: None,
@@ -3564,7 +3944,7 @@ impl HistoryPage {
         match state.query {
             RefreshQuery::Newest => {}
             RefreshQuery::AroundPlay(pid) => params.around_play_id = Some(pid),
-            RefreshQuery::Date(date) => params.scope = Some(flow::day_scope(date)),
+            RefreshQuery::Date(date) => params.scope = Some(flow::day_scope(date, subject)),
             RefreshQuery::Before(c) => params.before = Some(c),
             RefreshQuery::After(c) => params.after = Some(c),
         }
@@ -3620,7 +4000,8 @@ impl HistoryPage {
                 );
                 if outcome.disjoint {
                     let target = target_from_anchor(anchor.as_ref(), state.date);
-                    self.start_feed(target, anchor, cx);
+                    let mark = self.feed.marked_play;
+                    self.start_feed(target, anchor, mark, cx);
                     cx.notify();
                     return;
                 }
@@ -3682,16 +4063,17 @@ impl HistoryPage {
                         play_id,
                         fallback_date: state.date,
                         session_key: a.session_key,
+                        nearest_if_empty: false,
                         anchor_ms: a.play_ms,
                     };
-                    if let Some((session_key, side)) = self.feed.seek_gap_for(&seek_target) {
+                    if let Some((session_key, gap)) = self.feed.seek_gap_for(&seek_target) {
                         self.pending_feed_anchor = Some(a.clone());
                         self.feed.target = Some(seek_target.clone());
                         self.feed.settled = false;
                         self.seek_in_session_gap(
                             seek_target,
                             session_key,
-                            side,
+                            gap,
                             0,
                             Some(final_top),
                             cx,
@@ -3766,7 +4148,10 @@ impl HistoryPage {
             FeedDir::Newer => self.feed.newer_read.begin(&cursor),
         };
         let params = HistorySessionsParams {
-            scope: None,
+            scope: self.what.subject().cloned().map(|subject| HistoryScope {
+                subject: Some(subject),
+                ..HistoryScope::default()
+            }),
             around_play_id: None,
             before: (dir == FeedDir::Older).then_some(cursor),
             after: (dir == FeedDir::Newer).then_some(cursor),
@@ -3909,7 +4294,7 @@ impl HistoryPage {
             let scroll_top = self.scroll.read(cx).top();
             let lo = (scroll_top - PREFETCH_MARGIN).max(0.);
             let hi = scroll_top + viewport + PREFETCH_MARGIN;
-            let to_expand: Vec<(PlayId, MoreSide)> = self
+            let to_expand: Vec<(PlayId, GapTarget)> = self
                 .feed
                 .items
                 .iter()
@@ -3917,7 +4302,7 @@ impl HistoryPage {
                 .filter_map(|(idx, item)| {
                     let FeedItem::MoreRow {
                         session_key,
-                        side,
+                        target,
                         loading: false,
                         error: None,
                         ..
@@ -3927,17 +4312,30 @@ impl HistoryPage {
                     };
                     let top = self.feed.offsets.get(idx).copied().unwrap_or(0.);
                     let bottom = self.feed.offsets.get(idx + 1).copied().unwrap_or(top);
+                    let target = match target {
+                        GapTarget::Middle { left, right, .. } => {
+                            let row_mid = 0.5 * (top + bottom);
+                            let view_mid = scroll_top + 0.5 * viewport;
+                            let side = if row_mid < view_mid {
+                                feed::MiddleSide::BeforeRight
+                            } else {
+                                feed::MiddleSide::AfterLeft
+                            };
+                            GapTarget::Middle { left, right, side }
+                        }
+                        other => other,
+                    };
                     (bottom >= lo
                         && top <= hi
                         && self
                             .feed
                             .session(session_key)
-                            .is_some_and(|fs| fs.is_opened(side)))
-                    .then_some((session_key, side))
+                            .is_some_and(|fs| fs.is_opened(target)))
+                    .then_some((session_key, target))
                 })
                 .collect();
-            for (key, side) in to_expand {
-                self.expand_session(key, side, cx);
+            for (key, target) in to_expand {
+                self.expand_session(key, target, cx);
             }
         }
     }
@@ -3954,6 +4352,7 @@ impl HistoryPage {
         if let Some(date) = reading_date
             && date != current_date
         {
+            self.feed.marked_play = None;
             self.when = HistoryWhen::Day(date);
             if date.year != current_date.year {
                 self.aim_river(self.when);
@@ -3964,57 +4363,28 @@ impl HistoryPage {
         self.maybe_prefetch_feed(scroll_top, self.last_viewport, true, cx);
     }
 
-    fn expand_session(&mut self, session_key: PlayId, side: MoreSide, cx: &mut Context<Self>) {
+    fn expand_session(&mut self, session_key: PlayId, target: GapTarget, cx: &mut Context<Self>) {
         if self.hub_too_old || self.unheld || self.freshness.is_stale() {
             return;
         }
         let Some(net) = self.net.clone() else { return };
-        if self.feed.is_expanding(session_key, side) {
+        if self.feed.is_expanding(session_key, target) {
             return;
         }
+        let subject = self.what.subject().cloned();
         let Some((params, sent_anchor)) = self.feed.session(session_key).and_then(|fs| {
-            if !fs.has_more(side) {
+            if !fs.has_more(target) {
                 return None;
             }
-            let limit = Some(self.feed.expand_limit);
-            if let Some(anchor_id) = fs.expand_play_id(side) {
-                Some((
-                    HistorySessionParams {
-                        play_id: None,
-                        subject: None,
-                        before_play_id: (side == MoreSide::Before).then_some(anchor_id),
-                        after_play_id: (side == MoreSide::After).then_some(anchor_id),
-                        until_play_id: None,
-                        limit,
-                    },
-                    Some(anchor_id),
-                ))
-            } else {
-                Some((
-                    HistorySessionParams {
-                        play_id: Some(fs.expand_anchor_play_id()?),
-                        subject: None,
-                        before_play_id: None,
-                        after_play_id: None,
-                        until_play_id: None,
-                        limit,
-                    },
-                    None,
-                ))
-            }
+            fs.expand_params(target, subject, self.feed.expand_limit)
         }) else {
             return;
         };
         let old_top = self.scroll.read(cx).top();
         let anchor = self.feed.capture_anchor(old_top);
         if let Some(fs) = self.feed.session_mut(session_key) {
-            match side {
-                MoreSide::Before => fs.opened_before = true,
-                MoreSide::After => fs.opened_after = true,
-            }
-            if let Some(problem) = fs.expand_error_mut(side) {
-                problem.retrying = true;
-            }
+            fs.mark_opened(target);
+            fs.set_expand_retrying(target, true);
         }
         let feed_epoch = self.feed.epoch;
         let client = Arc::clone(&net.client);
@@ -4024,13 +4394,20 @@ impl HistoryPage {
         let task = cx.spawn(async move |this, cx| {
             let answer = flatten_rpc(read.await);
             let _ = this.update(cx, |page, cx| {
-                page.finish_expand_session(feed_epoch, session_key, side, sent_anchor, answer, cx);
+                page.finish_expand_session(
+                    feed_epoch,
+                    session_key,
+                    target,
+                    sent_anchor,
+                    answer,
+                    cx,
+                );
             });
         });
         self.feed
             .expand_tasks
-            .retain(|(k, _)| *k != (session_key, side));
-        self.feed.expand_tasks.push(((session_key, side), task));
+            .retain(|(k, _)| *k != (session_key, target));
+        self.feed.expand_tasks.push(((session_key, target), task));
         self.rebuild_feed_layout();
         self.preserve_feed_anchor(anchor, old_top, cx);
         cx.notify();
@@ -4040,14 +4417,14 @@ impl HistoryPage {
         &mut self,
         feed_epoch: u64,
         session_key: PlayId,
-        side: MoreSide,
+        target: GapTarget,
         sent_anchor: Option<PlayId>,
         answer: Result<HistorySessionPage, RpcFailure>,
         cx: &mut Context<Self>,
     ) {
         self.feed
             .expand_tasks
-            .retain(|(k, _)| *k != (session_key, side));
+            .retain(|(k, _)| *k != (session_key, target));
         if self.feed.epoch != feed_epoch || !matches!(self.when, HistoryWhen::Day(_)) {
             return;
         }
@@ -4057,7 +4434,7 @@ impl HistoryPage {
             Ok(page) => {
                 self.revision = self.revision.max(page.library_revision);
                 if let Some(fs) = self.feed.session_mut(session_key) {
-                    match fs.apply_page(side, sent_anchor, page) {
+                    match fs.apply_page(target, sent_anchor, page) {
                         ApplyOutcome::Applied => {}
                         ApplyOutcome::Stale => {
                             self.rebuild_feed_layout();
@@ -4067,12 +4444,11 @@ impl HistoryPage {
                         }
                         ApplyOutcome::NoProgress => {
                             let now = crate::away::now_ms();
-                            let slot = fs.expand_error_mut(side);
-                            *slot = Some(Problem::after(
-                                slot.as_ref(),
+                            fs.record_expand_error(
+                                target,
                                 "Could not load more plays.".to_owned(),
                                 now,
-                            ));
+                            );
                         }
                     }
                 }
@@ -4094,8 +4470,7 @@ impl HistoryPage {
                 };
                 let now = crate::away::now_ms();
                 if let Some(fs) = self.feed.session_mut(session_key) {
-                    let slot = fs.expand_error_mut(side);
-                    *slot = Some(Problem::after(slot.as_ref(), detail, now));
+                    fs.record_expand_error(target, detail, now);
                 }
                 self.rebuild_feed_layout();
                 self.preserve_feed_anchor(anchor, old_top, cx);
@@ -4216,33 +4591,60 @@ impl HistoryPage {
                 let target = self.feed.items.iter().find_map(|item| match *item {
                     feed::FeedItem::MoreRow {
                         session_key,
-                        side,
+                        target,
                         loading: false,
                         ..
-                    } => Some((session_key, side)),
+                    } => Some((session_key, target)),
                     _ => None,
                 });
-                if let Some((key, side)) = target {
-                    self.expand_session(key, side, cx);
+                if let Some((key, target)) = target {
+                    self.expand_session(key, target, cx);
                 }
             }
-            ["open-more", dir @ ("before" | "after")] => {
-                let want = if *dir == "before" {
-                    MoreSide::Before
-                } else {
-                    MoreSide::After
-                };
-                let key = self.feed.items.iter().find_map(|item| match *item {
+            ["open-more", dir @ ("before" | "middle" | "after")] => {
+                let found = self.feed.items.iter().find_map(|item| match *item {
                     feed::FeedItem::MoreRow {
                         session_key,
-                        side,
+                        target,
                         loading: false,
                         ..
-                    } if side == want => Some(session_key),
+                    } => {
+                        let ok = matches!(
+                            (*dir, target),
+                            ("before", GapTarget::Before)
+                                | ("middle", GapTarget::Middle { .. })
+                                | ("after", GapTarget::After)
+                        );
+                        ok.then_some((session_key, target))
+                    }
                     _ => None,
                 });
-                if let Some(key) = key {
-                    self.expand_session(key, want, cx);
+                if let Some((key, target)) = found {
+                    self.expand_session(key, target, cx);
+                }
+            }
+            ["latest-open"] => {
+                if let Some(latest) = self.latest_for_current()
+                    && let Some((date, pid, session_key, play_ms)) =
+                        latest.sessions.iter().rev().find_map(|ses| {
+                            let sk = ses
+                                .session_start_play_id
+                                .or_else(|| ses.plays.first().map(|p| p.play.play.play_id));
+                            ses.plays.iter().rev().find_map(|entry| {
+                                if self.what != HistoryWhat::All && entry.matched == Some(false) {
+                                    return None;
+                                }
+                                let d = entry
+                                    .play
+                                    .play
+                                    .local_date
+                                    .as_deref()
+                                    .and_then(CalendarDate::parse_ymd)?;
+                                Some((d, entry.play.play.play_id, sk, entry.play.play.played_at_ms))
+                            })
+                        })
+                {
+                    self.open_day_at_play(date, pid, session_key, play_ms, cx);
                 }
             }
             ["crumb", "artist"] => {
@@ -4835,6 +5237,7 @@ mod tests {
             !p.all_river.is_reading()
                 && !p.subject_river.is_reading()
                 && !p.year_river.is_reading()
+                && !p.latest_reads.is_reading()
                 && !p.feed.is_reading()
                 && !p.reading_any_view()
         })
@@ -4991,8 +5394,18 @@ mod tests {
                 "after"
             } else if params.get("aroundPlayId").is_some() {
                 "around"
-            } else {
+            } else if params
+                .get("scope")
+                .and_then(|s| s.get("fromDate"))
+                .is_some()
+            {
                 "date"
+            } else if params.get("limit").and_then(Value::as_u64)
+                == Some(u64::from(LATEST_SESSIONS))
+            {
+                "latest"
+            } else {
+                "refresh"
             };
             return tag == shape;
         }
@@ -5093,6 +5506,7 @@ mod tests {
                         .position(|r| reply_matches(r.method, &req.method, &params))
                         .and_then(|idx| q.remove(idx))
                 };
+                let is_latest = reply_matches("history.sessions:latest", &req.method, &params);
                 let answer_tx = answer.clone();
                 let id = req.id;
                 let method = req.method;
@@ -5104,6 +5518,12 @@ mod tests {
                             }
                             outcome
                         }
+                        None if is_latest => Ok(serde_json::json!({
+                            "sessions": [],
+                            "older": null,
+                            "newer": null,
+                            "libraryRevision": 0
+                        })),
                         None => Err(RpcError::new(
                             ErrorCode::Internal,
                             format!("unexpected {method}"),
@@ -6534,7 +6954,7 @@ mod tests {
             is_idle(&page, cx) && page.read_with(cx, |p, _| p.stream.is_some())
         });
         let warm_calls = asked.lock().unwrap().len();
-        assert_eq!(warm_calls, 4);
+        assert_eq!(warm_calls, 5);
 
         // Opening History after warm finished reuses the loaded data with zero extra RPCs:
         // page must stay idle immediately after seen(true), not start a second load.
@@ -7364,7 +7784,7 @@ mod tests {
         page.update(cx, |p, cx| p.seen(true, cx));
         wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
         let calls_after_open = asked.lock().unwrap().len();
-        assert_eq!(calls_after_open, 4);
+        assert_eq!(calls_after_open, 5);
         assert!(page.read_with(cx, |p, _| p.stream.is_none()));
 
         // Advance past WARM_DELAY while visible: dormant timer must NOT fire!
@@ -8940,7 +9360,8 @@ mod tests {
             is_idle(&page, cx)
         });
 
-        // Clear time to AllTime for the same Song -> reuses stored lifetime span with ZERO RPCs.
+        // Clear time to AllTime for the same Song -> reuses stored lifetime span with zero
+        // `history.span` RPCs (only All-time Latest plays reads `history.sessions`).
         let before_all_time = asked.lock().unwrap().len();
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
         page.read_with(cx, |p, _| {
@@ -8949,7 +9370,7 @@ mod tests {
         });
 
         // Synchronize through the mock hub with a real follow-up read so any
-        // unexpected RPC spawned by the AllTime transition would be recorded first.
+        // unexpected span RPC spawned by the AllTime transition would be recorded first.
         let other = song_what("Other", 0x44);
         page.update(cx, |p, cx| p.choose_what(other, false, cx));
         wait_for(cx, "barrier read processed by hub", |cx| {
@@ -8971,8 +9392,8 @@ mod tests {
         assert!(
             calls[before_all_time..]
                 .iter()
-                .all(|(_, p)| p["scope"]["subject"] != song_sub_json),
-            "AllTime for a song whose lifetime span is loaded must issue zero RPCs for it"
+                .all(|(m, p)| !(m == "history.span" && p["scope"]["subject"] == song_sub_json)),
+            "AllTime for a song whose lifetime span is loaded must issue zero span RPCs for it"
         );
     }
 
@@ -13393,9 +13814,14 @@ mod tests {
                 )),
                 gate: Some(gate_new_2),
             },
-            // 3) Change `what` to Artist at 2016-03-20 (only subject spans reload; feed stays put)
+            // 3) Change `what` to Artist at 2016-03-20 -> reloads feed scoped to Artist,
+            // cancelling and dropping stale all-music edge reads (`920`/`930`).
             reply("history.span:month", month_span_json(10, 3, "2016-03", 1)),
             reply("history.span:day:year", year_span),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![dense_session(30, "2016-03-20", 14, 2)], None, None, 1),
+            ),
             // 4) Leave to Month(2016, 3) and return to Day(2016-03-25)
             reply(
                 "history.span:day_hour:month",
@@ -13438,40 +13864,24 @@ mod tests {
             assert!(p.feed.session(play_id_of(20)).is_some());
         });
 
-        // 2) Change `what` to Artist while at 03-20: keeps feed & in-flight reads,
-        // issues zero `history.sessions` calls.
-        wait_for(cx, "all 6 prior history.sessions RPCs recorded", |_| {
-            asked
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, _)| m == "history.sessions")
-                .count()
-                == 6
-        });
+        // 2) Change `what` to Artist while at 03-20: cancels all-music edge reads and
+        // reloads the subject-filtered feed; releasing stale edges drops `920`/`930`.
         let epoch_before = page.read_with(cx, |p, _| p.feed.epoch);
-        page.update(cx, |p, cx| p.choose_what(artist, false, cx));
-        cx.run_until_parked();
-        let sessions_after = asked
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _)| m == "history.sessions")
-            .count();
-        assert_eq!(
-            sessions_after, 6,
-            "changing what at a day must keep the loaded feed without reloading"
-        );
-        page.read_with(cx, |p, _| {
-            assert_eq!(p.feed.epoch, epoch_before);
-            assert!(p.feed.session(play_id_of(20)).is_some());
-        });
-
-        // 3) Leave to Month and return to 2016-03-25 while both 03-20 edges are still in flight.
-        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
-        page.update(cx, |p, cx| p.choose_when(ymd(2016, 3, 25), cx));
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
         let _ = rel_old_2.send(());
         let _ = rel_new_2.send(());
+        wait_for(cx, "artist feed settled on 03-20", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_ne!(p.feed.epoch, epoch_before);
+            assert_eq!(p.feed.what, artist);
+            assert!(p.feed.session(play_id_of(920)).is_none());
+            assert!(p.feed.session(play_id_of(930)).is_none());
+            assert!(p.feed.session(play_id_of(30)).is_some());
+        });
+
+        // 3) Leave to Month and return to 2016-03-25.
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        page.update(cx, |p, cx| p.choose_when(ymd(2016, 3, 25), cx));
         wait_for(cx, "returned day 03-25 idle", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             assert!(p.feed.session(play_id_of(920)).is_none());
@@ -13479,6 +13889,7 @@ mod tests {
             assert!(p.feed.session(play_id_of(40)).is_some());
             assert_eq!(p.feed.pages.len(), 1);
         });
+        let _ = asked;
     }
 
     #[gpui::test]
@@ -13847,7 +14258,7 @@ mod tests {
         // Expand one page Before, then one page After via `history.session` (`before` / `after`).
         let session_key = page.read_with(cx, |p, _| p.feed.pages[0].sessions[0].key);
         page.update(cx, |p, cx| {
-            p.expand_session(session_key, MoreSide::Before, cx);
+            p.expand_session(session_key, GapTarget::Before, cx);
         });
         wait_for(cx, "before page expanded", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
@@ -13863,7 +14274,7 @@ mod tests {
         });
 
         page.update(cx, |p, cx| {
-            p.expand_session(session_key, MoreSide::After, cx);
+            p.expand_session(session_key, GapTarget::After, cx);
         });
         wait_for(cx, "after page expanded", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
@@ -14059,7 +14470,7 @@ mod tests {
                 ),
             ),
             reply(
-                "history.sessions",
+                "history.sessions:refresh",
                 sessions_page_json(vec![ses_rev2], None, None, 2),
             ),
         ];
@@ -14294,10 +14705,19 @@ mod tests {
                 "history.sessions:date",
                 sessions_page_json(vec![dense_session(20, "2016-11-08", 10, 30)], None, None, 1),
             ),
-            // Choosing artist from play row keeps Day(2016-11-08), loads subject river + span,
-            // and MUST NOT reload `history.sessions`!
+            // Choosing artist from play row keeps Day(2016-11-08) and reloads feed
+            // scoped to Alder anchored around the reading play!
             reply("history.span:month", month_span_json(6, 1, "2016-11", 1)),
             reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![dense_session(20, "2016-11-08", 10, 30)], None, None, 1),
+            ),
+            // Back to All music reloads All music around the saved anchor:
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![dense_session(20, "2016-11-08", 10, 30)], None, None, 1),
+            ),
         ];
 
         let (net, asked) = gated_hub(replies, None);
@@ -14324,46 +14744,41 @@ mod tests {
         let top_before = page.read_with(cx, |p, cx| p.scroll.read(cx).top());
         assert!(top_before > 100.);
         let visit_before = page.read_with(cx, |p, cx| p.visit(cx));
-        let sessions_before = asked
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _)| m == "history.sessions")
-            .count();
 
         let alder = artist_what("Alder", None);
         page.update(cx, |p, cx| p.choose_what(alder.clone(), false, cx));
         wait_for(cx, "play row artist chosen at day", |cx| is_idle(&page, cx));
-        let sessions_after = asked
+        let last_session_params = asked
             .lock()
             .unwrap()
             .iter()
-            .filter(|(m, _)| m == "history.sessions")
-            .count();
+            .rev()
+            .find(|(m, _)| m == "history.sessions")
+            .unwrap()
+            .1
+            .clone();
         assert_eq!(
-            sessions_after, sessions_before,
-            "choosing music at a Day must not reload the all-music feed"
+            last_session_params["scope"]["subject"],
+            serde_json::to_value(alder.subject().unwrap()).unwrap(),
+            "choosing music at a Day must reload the feed with scope.subject set"
         );
+        assert!(last_session_params.get("aroundPlayId").is_some());
         page.read_with(cx, |p, cx| {
             assert_eq!(p.when, ymd(2016, 11, 8));
             assert_eq!(p.what, alder);
+            assert_eq!(p.feed.what, alder);
             assert!(p.feed.settled);
             assert!((p.scroll.read(cx).top() - top_before).abs() < 0.5);
         });
 
-        // Restoring Back to All music at the same Day also stays live with zero reload.
+        // Restoring Back to All music reloads All music around the saved anchor.
         page.update(cx, |p, cx| p.restore(&visit_before, cx));
-        assert_eq!(
-            asked
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, _)| m == "history.sessions")
-                .count(),
-            sessions_before
-        );
+        wait_for(cx, "restored All music at 2016-11-08", |cx| {
+            is_idle(&page, cx)
+        });
         page.read_with(cx, |p, cx| {
             assert_eq!(p.what, HistoryWhat::All);
+            assert_eq!(p.feed.what, HistoryWhat::All);
             assert!((p.scroll.read(cx).top() - top_before).abs() < 0.5);
         });
     }
@@ -14776,7 +15191,7 @@ mod tests {
         // Open `After` once -> expands exactly ONE page (500 plays), leaving 975 remaining
         // (early stop never shows complete!).
         let key = page.read_with(cx, |p, _| p.feed.pages[0].sessions[0].key);
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(cx, "first after page loaded", |cx| is_idle(&page, cx));
         assert_invariants(&page, cx);
         page.read_with(cx, |p, _| {
@@ -14907,19 +15322,19 @@ mod tests {
         });
 
         // Failed After expansion must NOT mark omitted_after as Some(0).
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(cx, "failed expand settled", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             let fs = &p.feed.pages[0].sessions[0];
             assert_eq!(fs.session.omitted_after, Some(50));
-            assert!(fs.expand_after_error.is_some());
-            assert!(fs.expand_before_error.is_none());
+            assert!(fs.expand_error(GapTarget::After).is_some());
+            assert!(fs.expand_error(GapTarget::Before).is_none());
         });
 
         // Record painted Y of Mar 5 play #10, then expand Before reaching Mar 4 start:
         assert!(cx.refresh().is_ok());
         let y_before = f32::from(play_bounds(cx, play_id_of(10)).unwrap().origin.y);
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::Before, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::Before, cx));
         wait_for(cx, "before start discovered", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
         let y_after = f32::from(play_bounds(cx, play_id_of(10)).unwrap().origin.y);
@@ -15223,10 +15638,12 @@ mod tests {
         let key = page.read_with(cx, |p, _| p.feed.pages[0].sessions[0].key);
 
         // 1. Empty page with cursor -> error recorded, scroll prefetch does NOT re-call.
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(cx, "empty expand settled", |cx| is_idle(&page, cx));
         assert!(page.read_with(cx, |p, _| {
-            p.feed.pages[0].sessions[0].expand_after_error.is_some()
+            p.feed.pages[0].sessions[0]
+                .expand_error(GapTarget::After)
+                .is_some()
         }));
         let count_after_1 = asked
             .lock()
@@ -15248,10 +15665,12 @@ mod tests {
         );
 
         // 2. Same cursor returned -> error recorded, scroll prefetch does NOT re-call.
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(cx, "same-cursor expand settled", |cx| is_idle(&page, cx));
         assert!(page.read_with(cx, |p, _| {
-            p.feed.pages[0].sessions[0].expand_after_error.is_some()
+            p.feed.pages[0].sessions[0]
+                .expand_error(GapTarget::After)
+                .is_some()
         }));
         let count_after_2 = asked
             .lock()
@@ -15273,11 +15692,11 @@ mod tests {
         );
 
         // 3. Explicit click retry completes cleanly.
-        page.update(cx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(cx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(cx, "final expand settled", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             let fs = &p.feed.pages[0].sessions[0];
-            assert!(fs.expand_after_error.is_none());
+            assert!(fs.expand_error(GapTarget::After).is_none());
             assert_eq!(fs.session.omitted_after, Some(0));
         });
     }
@@ -15336,7 +15755,7 @@ mod tests {
             reply("history.span:day:year", span_2016.clone()),
             reply(
                 "history.sessions:date",
-                sessions_page_json(vec![ses], None, None, 1),
+                sessions_page_json(vec![ses.clone()], None, None, 1),
             ),
             // Clicking song -> gate spans so we inspect initial album crumb before about lands:
             GatedReply {
@@ -15345,6 +15764,10 @@ mod tests {
                 gate: Some(gate_song_span),
             },
             reply("history.span:day:year", span_2016.clone()),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![ses.clone()], None, None, 1),
+            ),
             // Clicking album -> gate spans so we inspect initial artist crumb before about lands:
             GatedReply {
                 method: "history.span:month",
@@ -15352,6 +15775,10 @@ mod tests {
                 gate: Some(gate_album_span),
             },
             reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![ses], None, None, 1),
+            ),
         ];
 
         let (net, _) = gated_hub(replies, None);
@@ -15663,6 +16090,797 @@ mod tests {
         });
     }
 
+    fn dyn_bounds(cx: &mut gpui::VisualTestContext, sel: String) -> Option<Bounds<Pixels>> {
+        let leaked: &'static str = Box::leak(sel.into_boxed_str());
+        cx.debug_bounds(leaked)
+    }
+
+    fn scoped_play_json(
+        id_byte: u16,
+        date: &str,
+        hm: (u32, u32),
+        session_start: bool,
+        matched: bool,
+        omitted_before: Option<u64>,
+        marks: (bool, bool),
+    ) -> Value {
+        let mut v = test_play_json(id_byte, date, hm.0, hm.1, session_start, 1);
+        v["matched"] = serde_json::json!(matched);
+        v["firstArtistPlay"] = serde_json::json!(marks.0);
+        v["firstSongPlay"] = serde_json::json!(marks.1);
+        if let Some(ob) = omitted_before {
+            v["omittedBefore"] = serde_json::json!(ob);
+        }
+        v
+    }
+
+    #[gpui::test]
+    fn subject_day_choose_clear_position_rule_and_nearest_fallback(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016 = span_json(
+            20,
+            4,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-02", "plays": 4, "days": 1, "layers": [] },
+                { "period": "2016-03-03", "plays": 4, "days": 1, "layers": [] },
+                { "period": "2016-03-04", "plays": 6, "days": 1, "layers": [] },
+                { "period": "2016-03-14", "plays": 6, "days": 1, "layers": [] },
+            ]),
+        );
+        let ses_mar4 = dense_session(1, "2016-03-04", 12, 16);
+        let ses_mar2 = dense_session(40, "2016-03-02", 14, 4);
+        let ses_mar3 = dense_session(50, "2016-03-03", 15, 4);
+
+        let alder = artist_what("Alder", Some(0x61));
+        let birch = artist_what("Birch", Some(0x62));
+        let cedar = artist_what("Cedar", Some(0x63));
+        let zero = artist_what("Zero", Some(0x64));
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 1. Open All music Day 2016-03-04
+            reply("history.span:day:year", span_2016.clone()),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![ses_mar4.clone()], None, None, 1),
+            ),
+            // 2. Click Alder on play #6 -> aroundPlayId succeeds, anchors & marks play #6
+            reply("history.span:month", month_span_json(6, 1, "2016-03", 1)),
+            reply("history.span:day:year", span_2016.clone()),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![ses_mar4.clone()], None, None, 1),
+            ),
+            // 3. Clear music back to All -> aroundPlayId keeps same Y
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![ses_mar4], None, None, 1),
+            ),
+            // 4. Pick unrelated Birch from finder -> around NotFound -> Date empty ->
+            // older (Mar 2, 2d) is closer than newer (Mar 14, 10d) -> loads older!
+            reply("history.span:month", month_span_json(4, 1, "2016-03", 1)),
+            reply("history.span:day:year", span_2016.clone()),
+            err_reply(
+                "history.sessions:around",
+                ErrorCode::NotFound,
+                "not in subject",
+            ),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(
+                    Vec::new(),
+                    Some(cursor_of(40, day_ms("2016-03-02", 14, 0))),
+                    Some(cursor_of(70, day_ms("2016-03-14", 12, 0))),
+                    1,
+                ),
+            ),
+            reply(
+                "history.sessions:before",
+                sessions_page_json(vec![ses_mar2], None, None, 1),
+            ),
+            // 5. From Mar 2, pick Cedar -> around NotFound -> Date empty ->
+            // newer (Mar 3, 1d) is closer than older (Feb 20, 11d) -> loads newer!
+            reply("history.span:month", month_span_json(4, 1, "2016-03", 1)),
+            reply("history.span:day:year", span_2016.clone()),
+            err_reply(
+                "history.sessions:around",
+                ErrorCode::NotFound,
+                "not in subject",
+            ),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(
+                    Vec::new(),
+                    Some(cursor_of(80, day_ms("2016-02-20", 12, 0))),
+                    Some(cursor_of(50, day_ms("2016-03-03", 15, 0))),
+                    1,
+                ),
+            ),
+            reply(
+                "history.sessions:after",
+                sessions_page_json(vec![ses_mar3], None, None, 1),
+            ),
+            // 6. Pick zero-play subject -> around NotFound -> Date empty (no cursors) -> stays put
+            reply("history.span:month", month_span_json(0, 0, "2016-03", 1)),
+            reply(
+                "history.span:day:year",
+                span_json(0, 0, 1, serde_json::json!([])),
+            ),
+            err_reply("history.sessions:around", ErrorCode::NotFound, "no plays"),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(Vec::new(), None, None, 1),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(600.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
+        wait_for(cx, "mar 4 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| p.scroll.clone())
+            .update(cx, |s, cx| s.jump(160., 600., cx));
+        assert!(cx.refresh().is_ok());
+        let p6 = play_id_of(6);
+        let y_before = f32::from(play_bounds(cx, p6).unwrap().origin.y);
+
+        // Choose Alder at play #6 -> keeps play #6 at exact same Y and marks it!
+        page.update(cx, |p, cx| p.choose_what_at_play(alder.clone(), p6, cx));
+        wait_for(cx, "alder anchored on play 6", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let y_alder = f32::from(play_bounds(cx, p6).unwrap().origin.y);
+        assert!((y_alder - y_before).abs() < 0.5);
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, alder);
+            assert_eq!(p.feed.what, alder);
+            assert_eq!(p.feed.marked_play, Some(p6));
+            assert_eq!(p.when, ymd(2016, 3, 4));
+        });
+
+        // Clear music -> keeps reading position at exact same Y and clears mark.
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        wait_for(cx, "cleared back to All music", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let y_all = f32::from(play_bounds(cx, p6).unwrap().origin.y);
+        assert!((y_all - y_alder).abs() < 0.5);
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, HistoryWhat::All);
+            assert_eq!(p.feed.marked_play, None);
+        });
+
+        // Pick unrelated Birch -> lands on nearer older session (2016-03-02).
+        page.update(cx, |p, cx| p.choose_what(birch.clone(), true, cx));
+        wait_for(cx, "birch landed on nearest older day", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.when == ymd(2016, 3, 2))
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, birch);
+            assert!(p.feed.session(play_id_of(40)).is_some());
+        });
+
+        // Pick unrelated Cedar -> lands on nearer newer session (2016-03-03).
+        page.update(cx, |p, cx| p.choose_what(cedar.clone(), true, cx));
+        wait_for(cx, "cedar landed on nearest newer day", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.when == ymd(2016, 3, 3))
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, cedar);
+            assert!(p.feed.session(play_id_of(50)).is_some());
+        });
+
+        // Pick zero-play subject -> lands cleanly on empty day notice without looping.
+        page.update(cx, |p, cx| p.choose_what(zero.clone(), true, cx));
+        wait_for(cx, "zero-play subject settled cleanly", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, zero);
+            assert_eq!(
+                p.feed.empty_day,
+                Some(CalendarDate::parse_ymd("2016-03-03").unwrap())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn subject_scroll_marks_unknown_counts_and_mid_expansion_failures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016 = span_json(
+            10,
+            1,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 4, "days": 1, "layers": [] }
+            ]),
+        );
+        let alder = artist_what("Alder", Some(0x65));
+        // Session with unknown leading omitted (None), middle gap of 3, trailing gap of 2,
+        // no playCount, and plays showing New artist > First play precedence + context play.
+        let p10 = scoped_play_json(
+            10,
+            "2016-03-04",
+            (12, 10),
+            false,
+            true,
+            Some(0),
+            (true, true),
+        );
+        let p11 = scoped_play_json(
+            11,
+            "2016-03-04",
+            (12, 11),
+            false,
+            false,
+            Some(0),
+            (false, false),
+        );
+        let p15 = scoped_play_json(
+            15,
+            "2016-03-04",
+            (12, 15),
+            false,
+            true,
+            Some(3),
+            (false, true),
+        );
+        let ses = serde_json::json!({
+            "omittedAfter": 2,
+            "plays": [p10, p11, p15],
+        });
+        let p9 = scoped_play_json(
+            9,
+            "2016-03-04",
+            (12, 9),
+            true,
+            false,
+            Some(0),
+            (false, false),
+        );
+        let mid_plays = vec![
+            scoped_play_json(
+                12,
+                "2016-03-04",
+                (12, 12),
+                false,
+                false,
+                None,
+                (false, false),
+            ),
+            scoped_play_json(
+                13,
+                "2016-03-04",
+                (12, 13),
+                false,
+                false,
+                None,
+                (false, false),
+            ),
+            scoped_play_json(
+                14,
+                "2016-03-04",
+                (12, 14),
+                false,
+                false,
+                None,
+                (false, false),
+            ),
+            scoped_play_json(15, "2016-03-04", (12, 15), false, true, None, (false, true)),
+        ];
+        let after_plays = vec![
+            scoped_play_json(
+                16,
+                "2016-03-04",
+                (12, 16),
+                false,
+                false,
+                Some(0),
+                (false, false),
+            ),
+            scoped_play_json(
+                17,
+                "2016-03-04",
+                (12, 17),
+                false,
+                false,
+                Some(0),
+                (false, false),
+            ),
+        ];
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Choose Alder at AllTime, then open Day 2016-03-04
+            reply("history.span:month", month_span_json(10, 1, "2016-03", 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![ses], None, None, 1),
+            ),
+            // Fail Before, Middle, After once each, then succeed on retry:
+            err_reply("history.session:before", ErrorCode::Internal, "boom before"),
+            err_reply("history.session:after", ErrorCode::Internal, "boom middle"),
+            err_reply("history.session:after", ErrorCode::Internal, "boom after"),
+            reply(
+                "history.session:before",
+                serde_json::json!({
+                    "sessionStartPlayId": play_id_of(9).to_string(),
+                    "startedAtMs": day_ms("2016-03-04", 12, 9),
+                    "plays": [p9],
+                    "omittedBefore": 0,
+                    "libraryRevision": 1
+                }),
+            ),
+            reply(
+                "history.session:after",
+                serde_json::json!({
+                    "plays": mid_plays,
+                    "omittedAfter": 0,
+                    "libraryRevision": 1
+                }),
+            ),
+            reply(
+                "history.session:after",
+                serde_json::json!({
+                    "plays": after_plays,
+                    "omittedAfter": 0,
+                    "libraryRevision": 1
+                }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(800.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_what(alder, false, cx));
+        wait_for(cx, "alder all time", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
+        wait_for(cx, "alder day loaded", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+
+        // Marks drawn on plays 10 ("New artist") and 15 ("First play"), absent on context play 11.
+        assert!(dyn_bounds(cx, format!("history-play-tag-{}", play_id_of(10))).is_some());
+        assert!(dyn_bounds(cx, format!("history-play-tag-{}", play_id_of(15))).is_some());
+        assert!(dyn_bounds(cx, format!("history-play-tag-{}", play_id_of(11))).is_none());
+
+        let mid_target = GapTarget::Middle {
+            left: play_id_of(11),
+            right: play_id_of(15),
+            side: feed::MiddleSide::AfterLeft,
+        };
+        let key = page.read_with(cx, |p, _| {
+            let fs = &p.feed.pages[0].sessions[0];
+            assert_eq!(fs.session.omitted_before, None);
+            assert_eq!(fs.session.omitted_after, Some(2));
+            assert_eq!(fs.session.play_count, None);
+            fs.key
+        });
+
+        // Fail all three gaps -> none clears or fabricates a count.
+        for target in [GapTarget::Before, mid_target, GapTarget::After] {
+            page.update(cx, |p, cx| p.expand_session(key, target, cx));
+            wait_for(cx, "failed expand settled", |cx| is_idle(&page, cx));
+        }
+        page.read_with(cx, |p, _| {
+            let fs = &p.feed.pages[0].sessions[0];
+            assert!(fs.expand_error(GapTarget::Before).is_some());
+            assert!(fs.expand_error(mid_target).is_some());
+            assert!(fs.expand_error(GapTarget::After).is_some());
+            assert_eq!(fs.session.omitted_before, None);
+            assert_eq!(fs.session.omitted_after, Some(2));
+            assert_eq!(fs.session.plays[2].omitted_before, Some(3));
+        });
+
+        // Retry all three -> every gap closes cleanly and full 9..=17 sequence is present.
+        let before_retry = asked.lock().unwrap().len();
+        for target in [GapTarget::Before, mid_target, GapTarget::After] {
+            page.update(cx, |p, cx| p.expand_session(key, target, cx));
+            wait_for(cx, "retried expand settled", |cx| is_idle(&page, cx));
+        }
+        let session_calls: Vec<Value> = asked.lock().unwrap()[before_retry..]
+            .iter()
+            .filter(|(m, _)| m == "history.session")
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(session_calls.len(), 3);
+        assert_eq!(
+            session_calls[1]["afterPlayId"].as_str(),
+            Some(play_id_of(11).to_string().as_str())
+        );
+        assert_eq!(
+            session_calls[1]["untilPlayId"].as_str(),
+            Some(play_id_of(15).to_string().as_str())
+        );
+        page.read_with(cx, |p, _| {
+            let fs = &p.feed.pages[0].sessions[0];
+            assert_eq!(fs.session.omitted_before, Some(0));
+            assert_eq!(fs.session.omitted_after, Some(0));
+            assert!(!fs.has_unexpanded_gaps());
+            let ids: Vec<PlayId> = fs
+                .session
+                .plays
+                .iter()
+                .map(|e| e.play.play.play_id)
+                .collect();
+            let expected: Vec<PlayId> = (9..=17).map(play_id_of).collect();
+            assert_eq!(ids, expected);
+        });
+    }
+
+    #[gpui::test]
+    fn latest_plays_rail_navigation_context_inertia_and_independent_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016 = span_json(
+            10,
+            2,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-02", "plays": 4, "days": 1, "layers": [] },
+                { "period": "2016-03-04", "plays": 6, "days": 1, "layers": [] },
+            ]),
+        );
+        let alder = artist_what("Alder", Some(0x66));
+
+        let p_ctx = scoped_play_json(
+            20,
+            "2016-03-04",
+            (18, 10),
+            true,
+            false,
+            Some(0),
+            (false, false),
+        );
+        let p_match = scoped_play_json(
+            21,
+            "2016-03-04",
+            (18, 15),
+            false,
+            true,
+            Some(0),
+            (false, true),
+        );
+        let latest_ses = serde_json::json!({
+            "sessionStartPlayId": play_id_of(20).to_string(),
+            "startedAtMs": day_ms("2016-03-04", 18, 10),
+            "endedAtMs": day_ms("2016-03-04", 18, 25),
+            "playCount": 6,
+            "omittedBefore": 0,
+            "omittedAfter": 4,
+            "plays": [p_ctx, p_match],
+        });
+        let older_ses = serde_json::json!({
+            "sessionStartPlayId": play_id_of(10).to_string(),
+            "startedAtMs": day_ms("2016-03-02", 14, 0),
+            "endedAtMs": day_ms("2016-03-02", 14, 5),
+            "playCount": 2,
+            "omittedBefore": 0,
+            "omittedAfter": 0,
+            "plays": [
+                scoped_play_json(10, "2016-03-02", (14, 0), true, true, Some(0), (true, true))
+            ],
+        });
+
+        let replies = vec![
+            // Initial AllTime All music: latest fails independently while lists/span succeed!
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(2, 2, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            err_reply(
+                "history.sessions:latest",
+                ErrorCode::Internal,
+                "latest busy",
+            ),
+            // Retry latest -> succeeds without re-reading lists or span!
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![older_ses.clone(), latest_ses.clone()], None, None, 1),
+            ),
+            // Switch to Artist Alder at AllTime -> shows Latest plays for Alder
+            reply("history.span:month", month_span_json(10, 2, "2016-03", 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![older_ses, latest_ses.clone()], None, None, 1),
+            ),
+            // Clicking matching play #21 time -> opens Day(2016-03-04) anchored & marked on #21
+            reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![latest_ses], None, None, 1),
+            ),
+            // Clicking Latest plays Month link opens Month(2016, 3) keeping Alder:
+            reply(
+                "history.span:day_hour:month",
+                span_json(10, 2, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1280.), px(900.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled with latest error", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(cx.refresh().is_ok());
+
+        // Latest error renders independently; healthy lists stay intact.
+        assert!(cx.debug_bounds("history-latest-error").is_some());
+        assert!(cx.debug_bounds("hist-artist-0").is_some());
+
+        // Retrying latest issues ONLY history.sessions (no list or span reads).
+        let before_retry = asked.lock().unwrap().len();
+        let retry_btn = cx.debug_bounds("try-again").unwrap();
+        cx.simulate_click(retry_btn.center(), gpui::Modifiers::none());
+        wait_for(cx, "latest retry succeeded", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let retry_methods: Vec<String> = asked.lock().unwrap()[before_retry..]
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert_eq!(retry_methods, vec!["history.sessions".to_owned()]);
+        assert!(cx.debug_bounds("history-latest-plays").is_some());
+
+        // Switch to Artist Alder at AllTime -> latest rail shows newest session first,
+        // newest play (#21) above older context play (#20).
+        page.update(cx, |p, cx| p.choose_what(alder.clone(), false, cx));
+        wait_for(cx, "alder all time settled", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let y_match = f32::from(
+            dyn_bounds(cx, format!("history-latest-play-{}", play_id_of(21)))
+                .unwrap()
+                .origin
+                .y,
+        );
+        let y_ctx = f32::from(
+            dyn_bounds(cx, format!("history-latest-play-{}", play_id_of(20)))
+                .unwrap()
+                .origin
+                .y,
+        );
+        assert!(
+            y_match < y_ctx,
+            "Latest plays must draw newest play first ({y_match} < {y_ctx})"
+        );
+
+        // Clicking context play #20's time does NOT navigate (inert)!
+        let ctx_time = dyn_bounds(cx, format!("history-latest-time-{}", play_id_of(20))).unwrap();
+        cx.simulate_click(ctx_time.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
+
+        // Clicking matching play #21's time opens Day(2016-03-04) anchored & marked on #21!
+        let match_time = dyn_bounds(cx, format!("history-latest-time-{}", play_id_of(21))).unwrap();
+        cx.simulate_click(match_time.center(), gpui::Modifiers::none());
+        wait_for(cx, "opened day from latest plays", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ymd(2016, 3, 4));
+            assert_eq!(p.what, alder);
+            assert_eq!(p.feed.marked_play, Some(play_id_of(21)));
+        });
+        assert!(
+            cx.debug_bounds("history-latest-plays").is_none(),
+            "Latest plays rail must not render at Day"
+        );
+
+        // Return to AllTime -> click Month YYYY link -> opens Month(2016, 3) keeping Alder,
+        // and Latest plays rail is absent at Month!
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
+        wait_for(cx, "back to all time", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let month_link = cx.debug_bounds("history-latest-month").unwrap();
+        cx.simulate_click(month_link.center(), gpui::Modifiers::none());
+        wait_for(cx, "opened month from latest plays", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(cx.refresh().is_ok());
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2016, 3));
+            assert_eq!(p.what, alder);
+        });
+        assert!(
+            cx.debug_bounds("history-latest-plays").is_none(),
+            "Latest plays rail must not render at Month"
+        );
+    }
+
+    #[gpui::test]
+    fn latest_plays_overnight_session_header_links_to_feed_filing_date(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let overnight = serde_json::json!({
+            "sessionStartPlayId": play_id_of(1).to_string(),
+            "startedAtMs": day_ms("2016-12-31", 23, 50),
+            "endedAtMs": day_ms("2017-01-01", 0, 10),
+            "playCount": 2,
+            "omittedBefore": 0,
+            "omittedAfter": 0,
+            "plays": [
+                test_play_json(1, "2016-12-31", 23, 50, true, 1),
+                test_play_json(2, "2017-01-01", 0, 10, false, 1),
+            ],
+        });
+        let span_2016 = span_json(
+            2,
+            1,
+            1,
+            serde_json::json!([{"period": "2016-12-31", "plays": 2, "days": 1, "layers": []}]),
+        );
+        let replies = vec![
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![overnight.clone()], None, None, 1),
+            ),
+            reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![overnight], None, None, 1),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(900.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time + latest plays settled", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(cx.refresh().is_ok());
+
+        // Clicking the overnight session header in Latest plays must open Dec 31
+        // (the feed's filing date), not Jan 1 (the newest play's date).
+        let hdr = cx.debug_bounds("history-latest-session-0").unwrap();
+        cx.simulate_click(hdr.center(), gpui::Modifiers::none());
+        wait_for(cx, "opened overnight day from latest plays", |cx| {
+            is_idle(&page, cx)
+        });
+        assert_eq!(page.read_with(cx, |p, _| p.when), ymd(2016, 12, 31));
+    }
+
+    #[gpui::test]
+    fn choosing_music_while_reading_line_is_on_session_header_anchors_to_its_play(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let alder_sub = HistorySubject::Artist {
+            artist_id: None,
+            key: Some("alder".into()),
+        };
+        let alder = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            alder_sub.clone(),
+            "Alder".into(),
+            None,
+            None,
+        )));
+        let ses1 = single_play_session_json(10, "2016-03-04", 9, 0, 0, 1);
+        let ses2 = single_play_session_json(20, "2016-03-04", 15, 0, 0, 1);
+        let ses2_play =
+            scoped_play_json(20, "2016-03-04", (15, 0), true, true, None, (false, false));
+        let ses2_scoped = serde_json::json!({
+            "sessionStartPlayId": play_id_of(20).to_string(),
+            "startedAtMs": day_ms("2016-03-04", 15, 0),
+            "endedAtMs": day_ms("2016-03-04", 15, 3),
+            "playCount": 1,
+            "matchedCount": 1,
+            "omittedBefore": 0,
+            "omittedAfter": 0,
+            "plays": [ses2_play],
+        });
+        let span_2016 = span_json(
+            2,
+            1,
+            1,
+            serde_json::json!([{"period": "2016-03-04", "plays": 2, "days": 1, "layers": []}]),
+        );
+        let replies = vec![
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply("history.span:day:year", span_2016.clone()),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![ses1, ses2], None, None, 1),
+            ),
+            reply("history.span:month", month_span_json(1, 1, "2016-03", 1)),
+            reply("history.span:day:year", span_2016),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![ses2_scoped], None, None, 1),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(700.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
+        wait_for(cx, "day loaded", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+
+        // Position the reading line directly on session 2's SessionHeader (non-PlayRow).
+        let ses2_key = play_id_of(20);
+        let hdr_y = page
+            .read_with(cx, |p, _| {
+                p.feed.offset_of(&FeedAnchorKey::Session(ses2_key))
+            })
+            .unwrap();
+        let target_top = (hdr_y - feed::READING_LINE_OFFSET + 4.).max(0.);
+        page.update(cx, |p, cx| {
+            let content_h = p.day_content_height().max(target_top + 1200.);
+            p.scroll
+                .update(cx, |s, _| s.set_top_with_height(target_top, content_h));
+            // Confirm capture_anchor at scroll_top does NOT point to ses2's play.
+            assert_ne!(
+                p.feed
+                    .capture_anchor(p.scroll.read(cx).top())
+                    .map(|a| a.key),
+                Some(FeedAnchorKey::Play(ses2_key))
+            );
+        });
+
+        let before = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_what(alder.clone(), false, cx));
+        wait_for(cx, "subject scroll settled around session 2 play", |cx| {
+            is_idle(&page, cx)
+        });
+
+        let calls = asked.lock().unwrap();
+        let around = calls[before..]
+            .iter()
+            .find(|(m, _)| m == "history.sessions")
+            .unwrap();
+        assert_eq!(
+            around.1["aroundPlayId"].as_str(),
+            Some(ses2_key.to_string().as_str()),
+            "choosing music on a session header must anchor via aroundPlayId on that session's play"
+        );
+    }
+
     #[gpui::test]
     fn year_steppers_use_span_adjacent_dates_even_without_stream(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
@@ -15670,11 +16888,13 @@ mod tests {
         y2018["previousDate"] = serde_json::json!("2016-03-04");
         let mut y2016 = span_json(10, 4, 1, serde_json::json!([]));
         y2016["nextDate"] = serde_json::json!("2018-03-10");
-        let mut replies = vec![err_reply(
-            "history.span:all-month",
-            ErrorCode::Internal,
-            "stream down",
-        )];
+        let mut replies = vec![
+            err_reply("history.span:all-month", ErrorCode::Internal, "stream down"),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![], None, None, 1),
+            ),
+        ];
         replies.extend(empty_list_replies());
         replies.push(reply("history.span:day:year", y2018));
         replies.extend(empty_list_replies());
@@ -15738,11 +16958,13 @@ mod tests {
             { "name": "2016", "cohortYear": 2016, "plays": 4 },
             { "name": "2018", "cohortYear": 2018, "plays": 5 }
         ]);
-        let mut replies = vec![err_reply(
-            "history.span:all-month",
-            ErrorCode::Internal,
-            "stream down",
-        )];
+        let mut replies = vec![
+            err_reply("history.span:all-month", ErrorCode::Internal, "stream down"),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![], None, None, 1),
+            ),
+        ];
         replies.extend(empty_list_replies());
         replies.push(reply("history.span:day_hour:month", mar));
         replies.push(reply(
@@ -15822,6 +17044,10 @@ mod tests {
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![], None, None, 1),
             ),
         ];
         let (net, _) = gated_hub(replies, None);
@@ -16387,7 +17613,7 @@ mod tests {
         page.update(vcx, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
         wait_for(vcx, "day loaded", |cx| is_idle(&page, cx));
         let key = page.read_with(vcx, |p, _| p.feed.pages[0].sessions[0].key);
-        page.update(vcx, |p, cx| p.expand_session(key, MoreSide::After, cx));
+        page.update(vcx, |p, cx| p.expand_session(key, GapTarget::After, cx));
         wait_for(vcx, "expanded to 260", |cx| is_idle(&page, cx));
         assert_eq!(page.read_with(vcx, |p, _| p.feed.total_plays()), 260);
 
@@ -16396,7 +17622,10 @@ mod tests {
             p.feed.offset_of(&FeedAnchorKey::Play(p230)).unwrap() - 12.
         });
         let scroll = page.read_with(vcx, |p, _| p.scroll.clone());
-        scroll.update(vcx, |s, cx| s.jump(top230 - s.top(), 700., cx));
+        let content_h = page.read_with(vcx, |p, _| p.day_content_height());
+        scroll.update(vcx, |s, _| s.set_top_with_height(top230, content_h));
+        wait_for(vcx, "pre-stats scroll settled", |cx| is_idle(&page, cx));
+        assert!(page.read_with(vcx, |p, _| p.feed.newer_cursor().is_some()));
         let before_stats = asked.lock().unwrap().len();
         link.update(vcx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(
@@ -16410,12 +17639,12 @@ mod tests {
         vcx.background_executor
             .advance_clock(SETTLE + Duration::from_millis(50));
         wait_for(vcx, "past stats reload settled", |cx| is_idle(&page, cx));
+        let stats_around = asked.lock().unwrap()[before_stats..]
+            .iter()
+            .filter(|(m, p)| m == "history.sessions" && p.get("aroundPlayId").is_some())
+            .count();
         assert_eq!(
-            asked.lock().unwrap()[before_stats..]
-                .iter()
-                .filter(|(m, _)| m == "history.sessions")
-                .count(),
-            1,
+            stats_around, 1,
             "Stats reload in a past window must refresh the loaded window (catching late plays)"
         );
         assert_eq!(
@@ -16446,7 +17675,7 @@ mod tests {
             reply("history.span:all-month", two_year_gap_span_json(2)),
             reply("history.span:day:year", year_span_v(260, 2)),
             GatedReply {
-                method: "history.sessions",
+                method: "history.sessions:refresh",
                 outcome: Ok(sessions_page_json(vec![first_200], None, None, 2)),
                 gate: Some(gate_refresh),
             },
@@ -16461,7 +17690,7 @@ mod tests {
         page2.update(vcx2, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
         wait_for(vcx2, "day2 loaded", |cx| is_idle(&page2, cx));
         let key2 = page2.read_with(vcx2, |p, _| p.feed.pages[0].sessions[0].key);
-        page2.update(vcx2, |p, cx| p.expand_session(key2, MoreSide::After, cx));
+        page2.update(vcx2, |p, cx| p.expand_session(key2, GapTarget::After, cx));
         wait_for(vcx2, "expanded2 to 260", |cx| is_idle(&page2, cx));
 
         let scroll2 = page2.read_with(vcx2, |p, _| p.scroll.clone());
@@ -16854,7 +18083,7 @@ mod tests {
                 gate: Some(gate_year),
             },
             reply(
-                "history.sessions",
+                "history.sessions:refresh",
                 sessions_page_json(vec![ses], None, None, 2),
             ),
         ];
@@ -17168,7 +18397,7 @@ mod tests {
                 ),
             ),
             reply(
-                "history.sessions",
+                "history.sessions:refresh",
                 sessions_page_json(vec![ses_older, ses_today_v2], None, None, 2),
             ),
         ];
@@ -17584,16 +18813,16 @@ mod tests {
             // Reload 1: first refresh fails, automatic single retry succeeds -> updates to 2 plays!
             reply("history.span:all-month", two_year_gap_span_json(2)),
             reply("history.span:day:year", year_v(2, 2)),
-            err_reply("history.sessions", ErrorCode::Internal, "transient"),
+            err_reply("history.sessions:refresh", ErrorCode::Internal, "transient"),
             reply(
-                "history.sessions",
+                "history.sessions:refresh",
                 sessions_page_json(vec![ses_v2], None, None, 2),
             ),
             // Reload 2: both attempts fail -> stops after 2 calls, keeps 2 plays, no error notice!
             reply("history.span:all-month", two_year_gap_span_json(3)),
             reply("history.span:day:year", year_v(2, 3)),
-            err_reply("history.sessions", ErrorCode::Internal, "down 1"),
-            err_reply("history.sessions", ErrorCode::Internal, "down 2"),
+            err_reply("history.sessions:refresh", ErrorCode::Internal, "down 1"),
+            err_reply("history.sessions:refresh", ErrorCode::Internal, "down 2"),
         ];
 
         let (net, asked) = gated_hub(replies, None);
@@ -17692,7 +18921,7 @@ mod tests {
             reply("history.span:all-month", two_year_gap_span_json(2)),
             reply("history.span:day:year", year_v(26, 2)),
             reply(
-                "history.sessions",
+                "history.sessions:refresh",
                 sessions_page_json(vec![first_15_v2], None, None, 2),
             ),
             err_reply("history.session", ErrorCode::Internal, "gap down"),
@@ -17717,7 +18946,7 @@ mod tests {
         page.update(vcx, |p, cx| p.choose_when(ymd(2016, 3, 4), cx));
         wait_for(vcx, "day loaded", |cx| is_idle(&page, cx));
         let sk = page.read_with(vcx, |p, _| p.feed.pages[0].sessions[0].key);
-        page.update(vcx, |p, cx| p.expand_session(sk, MoreSide::After, cx));
+        page.update(vcx, |p, cx| p.expand_session(sk, GapTarget::After, cx));
         wait_for(vcx, "expanded to 25", |cx| is_idle(&page, cx));
 
         // Scroll down to play 20 (well below top of day).
@@ -17746,5 +18975,632 @@ mod tests {
             scroll.read_with(vcx, |s, _| s.top()) > 100.,
             "failed post-refresh seek must stay near where the reader was instead of jumping to 0"
         );
+    }
+
+    #[gpui::test]
+    fn subject_day_stats_reload_keeps_opened_gap_and_clearing_music_at_play_230_restores_play_230(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let sub = HistorySubject::Artist {
+            artist_id: Some(ritornel_contract::EntityId::from_bytes([7; 16])),
+            key: None,
+        };
+        let artist = ChosenMusic::new(sub, "Alder".to_owned(), None, None);
+
+        // 260-play session on 2016-03-04: plays 1..=260; matches at 10 and 230.
+        let all_plays: Vec<Value> = (1..=260_u16)
+            .map(|i| {
+                test_play_json(
+                    i,
+                    "2016-03-04",
+                    10 + u32::from(i / 60),
+                    u32::from(i % 60),
+                    i == 1,
+                    1,
+                )
+            })
+            .collect();
+        let mut p10 = all_plays[9].clone();
+        p10["matched"] = Value::Bool(true);
+        let mut p230 = all_plays[229].clone();
+        p230["matched"] = Value::Bool(true);
+        p230["omittedBefore"] = Value::from(219);
+        let mut scoped_ses = test_session_json(vec![p10, p230], Some(9), Some(30));
+        scoped_ses["sessionStartPlayId"] = Value::String(play_id_of(1).to_string());
+        scoped_ses["playCount"] = Value::from(260);
+        scoped_ses["matchedCount"] = Value::from(2);
+
+        let mid_page = serde_json::json!({
+            "sessionStartPlayId": play_id_of(1).to_string(),
+            "playCount": 260,
+            "matchedCount": 2,
+            "omittedAfter": 0,
+            "plays": all_plays[10..229],
+            "libraryRevision": 1,
+        });
+        let unscoped_first_200 = test_session_json(all_plays[..200].to_vec(), Some(0), Some(60));
+        let unscoped_next_60 = serde_json::json!({
+            "sessionStartPlayId": play_id_of(1).to_string(),
+            "playCount": 260,
+            "omittedAfter": 0,
+            "plays": all_plays[200..260],
+            "libraryRevision": 2,
+        });
+        let year_span_v = |plays: u64, rev: u64| {
+            span_json(
+                plays,
+                1,
+                rev,
+                serde_json::json!([{
+                    "period": "2016-03-04",
+                    "plays": plays,
+                    "days": 1,
+                    "layers": []
+                }]),
+            )
+        };
+
+        let replies = vec![
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Restore chosen artist at Day 2016-03-04 (newest end):
+            reply("history.span:month", month_span_json(2, 1, "2016-03", 1)),
+            reply("history.span:day:year", year_span_v(2, 1)),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![scoped_ses.clone()], None, None, 1),
+            ),
+            // Expand middle gap between play 10 and play 230:
+            reply("history.session", mid_page),
+            // Stats reload while at newest end -> refreshes in place, MUST keep middle gap open!
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            reply(
+                "history.span:sub-month",
+                month_span_json(2, 1, "2016-03", 2),
+            ),
+            reply("history.span:day:year", year_span_v(2, 2)),
+            reply(
+                "history.sessions:refresh",
+                sessions_page_json(vec![scoped_ses], None, None, 2),
+            ),
+            // Clear music while anchored at play 230 -> unscoped aroundPlayId returns capped
+            // [0..200] + omittedAfter: 60 -> client automatically seeks trailing gap to play 230!
+            reply("history.span:day:year", year_span_v(260, 2)),
+            reply(
+                "history.sessions:around",
+                sessions_page_json(vec![unscoped_first_200], None, None, 2),
+            ),
+            reply("history.session", unscoped_next_60),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, vcx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        vcx.simulate_window_resize(vcx.window_handle(), size(px(1200.), px(700.)));
+        link.update(vcx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(vcx, "initial", |cx| is_idle(&page, cx));
+
+        let visit = HistoryVisit {
+            what: HistoryWhat::Subject(Arc::new(artist)),
+            when: ymd(2016, 3, 4),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 0.,
+            feed_anchor: None,
+        };
+        page.update(vcx, |p, cx| p.restore(&visit, cx));
+        wait_for(vcx, "scoped day loaded", |cx| is_idle(&page, cx));
+
+        let key = page.read_with(vcx, |p, _| p.feed.pages[0].sessions[0].key);
+        let mid_gap = GapTarget::Middle {
+            left: play_id_of(10),
+            right: play_id_of(230),
+            side: feed::MiddleSide::AfterLeft,
+        };
+        page.update(vcx, |p, cx| p.expand_session(key, mid_gap, cx));
+        wait_for(vcx, "middle gap expanded", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(vcx, |p, _| p.feed.total_plays()), 221);
+
+        // Scroll to play 230 inside the expanded session, then trigger a Stats reload:
+        assert!(vcx.refresh().is_ok());
+        let id230 = play_id_of(230);
+        let top230 = page.read_with(vcx, |p, _| {
+            p.feed.offset_of(&FeedAnchorKey::Play(id230)).unwrap() - 60.
+        });
+        let scroll = page.read_with(vcx, |p, _| p.scroll.clone());
+        let content_h = page.read_with(vcx, |p, _| p.day_content_height());
+        scroll.update(vcx, |s, _| s.set_top_with_height(top230, content_h));
+
+        link.update(vcx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(
+                ritornel_contract::LibraryEvent {
+                    catalog_revision: 0,
+                    library_revision: 2,
+                    changed: vec![LibraryChange::Stats],
+                },
+            )));
+        });
+        vcx.background_executor
+            .advance_clock(SETTLE + Duration::from_millis(50));
+        wait_for(vcx, "stats reload settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(vcx, |p, _| p.feed.total_plays()),
+            221,
+            "Stats reload must never re-close an opened middle gap"
+        );
+        assert!(
+            (scroll.read_with(vcx, |s, _| s.top()) - top230).abs() < 0.5,
+            "Stats reload must keep play 230 anchored"
+        );
+
+        // Now clear music (All) while standing on play 230:
+        page.update(vcx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        wait_for(vcx, "cleared music settled via gap seek", |cx| {
+            is_idle(&page, cx)
+        });
+        assert_eq!(page.read_with(vcx, |p, _| p.feed.total_plays()), 260);
+        let expected_top = page.read_with(vcx, |p, _| {
+            p.feed.offset_of(&FeedAnchorKey::Play(id230)).unwrap() - 60.
+        });
+        let actual_top = scroll.read_with(vcx, |s, _| s.top());
+        assert!(
+            (actual_top - expected_top).abs() < 40.,
+            "clearing music at play 230 must seek into trailing gap and anchor on play 230"
+        );
+    }
+
+    #[gpui::test]
+    fn latest_plays_recovers_on_reload_and_stays_visible_while_refreshing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (rel_refresh, gate_refresh) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let ses_v1 = dense_session(10, "2016-03-04", 10, 3);
+        let ses_v2 = dense_session(20, "2016-03-05", 11, 4);
+        let replies = vec![
+            // Initial AllTime load: Latest plays FAILS!
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            err_reply("history.sessions:latest", ErrorCode::Internal, "rail down"),
+            // Reload 1 -> MUST retry the failed rail and succeed with 3 plays!
+            reply("history.span:all-month", tall_span_json(2)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            reply(
+                "history.sessions:latest",
+                sessions_page_json(vec![ses_v1], None, None, 2),
+            ),
+            // Reload 2 (gated) -> old rail stays visible while fresh rail is in flight!
+            reply("history.span:all-month", tall_span_json(3)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            GatedReply {
+                method: "history.sessions:latest",
+                outcome: Ok(sessions_page_json(vec![ses_v2], None, None, 3)),
+                gate: Some(gate_refresh),
+            },
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial with failed rail", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.latest_problem().is_some()));
+
+        // Reload 1 recovers the failed rail without manual click:
+        page.update(cx, |p, cx| p.load_all(cx));
+        wait_for(cx, "reload 1 recovered rail", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.latest_problem().is_none()));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .latest_for_current()
+                .map(|s| s.sessions[0].plays.len())),
+            Some(3)
+        );
+
+        // Reload 2 keeps existing rail visible until refreshed data arrives:
+        page.update(cx, |p, cx| p.load_all(cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .latest_for_current()
+                .map(|s| s.sessions[0].plays.len())),
+            Some(3),
+            "reload must keep Latest plays rail visible while refreshing"
+        );
+        let _ = rel_refresh.send(());
+        wait_for(cx, "reload 2 replaced rail", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .latest_for_current()
+                .map(|s| s.sessions[0].plays.len())),
+            Some(4)
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_all_time_cancels_inflight_latest_plays_read(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_latest, gate_latest) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            GatedReply {
+                method: "history.sessions:latest",
+                outcome: Ok(sessions_page_json(
+                    vec![dense_session(1, "2016-03-04", 10, 2)],
+                    None,
+                    None,
+                    1,
+                )),
+                gate: Some(gate_latest),
+            },
+            // Year(2018) view:
+            reply(
+                "history.span:day:year",
+                span_json(5, 1, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "latest read in flight", |cx| {
+            page.read_with(cx, |p, _| p.latest_reads.is_reading())
+        });
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        assert!(
+            page.read_with(cx, |p, _| !p.latest_reads.is_reading()),
+            "leaving All time must cancel in-flight Latest plays read immediately"
+        );
+        let _ = rel_latest.send(());
+        wait_for(cx, "year settled", |cx| is_idle(&page, cx));
+        assert!(
+            page.read_with(cx, |p, _| p.latest_for_current().is_none()),
+            "late answer from cancelled Latest plays read must be dropped"
+        );
+    }
+
+    #[gpui::test]
+    fn scoped_day_stats_reload_adds_trailing_and_middle_gap_as_other_music_and_artist_play(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let sub = HistorySubject::Artist {
+            artist_id: Some(ritornel_contract::EntityId::from_bytes([7; 16])),
+            key: None,
+        };
+        let artist = ChosenMusic::new(sub, "Alder".to_owned(), None, None);
+
+        // 5 artist plays -> +6 other plays -> +3 artist plays (14 total plays in one session).
+        let mk_artist = |i: u16, min: u32, start: bool| {
+            let mut p = test_play_json(i, "2016-03-04", 10, min, start, 1);
+            p["matched"] = Value::Bool(true);
+            p
+        };
+        let p1_5: Vec<Value> = (1..=5_u16)
+            .map(|i| mk_artist(i, u32::from(i), i == 1))
+            .collect();
+        let mut ses_v1 = test_session_json(p1_5.clone(), Some(0), Some(0));
+        ses_v1["playCount"] = Value::from(5);
+        ses_v1["matchedCount"] = Value::from(5);
+
+        // Step 2: 6 plays of other music follow -> header 11 plays, 5 rows, "6 more plays" at end.
+        let mut ses_v2 = test_session_json(p1_5.clone(), Some(0), Some(6));
+        ses_v2["playCount"] = Value::from(11);
+        ses_v2["matchedCount"] = Value::from(5);
+        ses_v2["endedAtMs"] = Value::from(1_457_086_260_000_i64);
+
+        // Step 3: artist returns (+3 plays) -> header 14 plays, 8 rows, "6 more plays" middle gap.
+        let mut p12_14: Vec<Value> = (12..=14_u16)
+            .map(|i| mk_artist(i, u32::from(i), false))
+            .collect();
+        p12_14[0]["omittedBefore"] = Value::from(6);
+        let mut plays_v3 = p1_5;
+        plays_v3.extend(p12_14);
+        let mut ses_v3 = test_session_json(plays_v3, Some(0), Some(0));
+        ses_v3["playCount"] = Value::from(14);
+        ses_v3["matchedCount"] = Value::from(8);
+        ses_v3["endedAtMs"] = Value::from(1_457_086_440_000_i64);
+
+        let year_v = |plays: u64, rev: u64| {
+            span_json(
+                plays,
+                1,
+                rev,
+                serde_json::json!([{
+                    "period": "2016-03-04",
+                    "plays": plays,
+                    "days": 1,
+                    "layers": []
+                }]),
+            )
+        };
+        let replies = vec![
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Initial restore of chosen artist at Day 2016-03-04:
+            reply("history.span:month", month_span_json(5, 1, "2016-03", 1)),
+            reply("history.span:day:year", year_v(5, 1)),
+            reply(
+                "history.sessions:date",
+                sessions_page_json(vec![ses_v1], None, None, 1),
+            ),
+            // Real Stats event #1 (6 plays of other music follow):
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            reply(
+                "history.span:sub-month",
+                month_span_json(5, 1, "2016-03", 2),
+            ),
+            reply("history.span:day:year", year_v(5, 2)),
+            reply(
+                "history.sessions:refresh",
+                sessions_page_json(vec![ses_v2], None, None, 2),
+            ),
+            // Real Stats event #2 (artist comes back with 3 plays):
+            reply("history.span:all-month", two_year_gap_span_json(3)),
+            reply(
+                "history.span:sub-month",
+                month_span_json(8, 1, "2016-03", 3),
+            ),
+            reply("history.span:day:year", year_v(8, 3)),
+            reply(
+                "history.sessions:refresh",
+                sessions_page_json(vec![ses_v3], None, None, 3),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        let visit = HistoryVisit {
+            what: HistoryWhat::Subject(Arc::new(artist)),
+            when: ymd(2016, 3, 4),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 0.,
+            feed_anchor: None,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        wait_for(cx, "scoped day loaded", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.feed.total_plays()), 5);
+
+        // Event 1: 6 plays of other music follow -> header 11 plays, 5 rows, "6 more plays" tail.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(
+                ritornel_contract::LibraryEvent {
+                    catalog_revision: 0,
+                    library_revision: 2,
+                    changed: vec![LibraryChange::Stats],
+                },
+            )));
+        });
+        cx.background_executor
+            .advance_clock(SETTLE + Duration::from_millis(50));
+        wait_for(cx, "stats reload 1 settled", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            let fs = &p.feed.pages[0].sessions[0];
+            assert_eq!(fs.session.play_count, Some(11));
+            assert_eq!(fs.session.plays.len(), 5);
+            assert_eq!(fs.session.omitted_after, Some(6));
+            assert!(p.feed.items.iter().any(|it| matches!(
+                it,
+                FeedItem::SessionHeader {
+                    count: Some(c),
+                    ..
+                } if c == "11 plays"
+            )));
+            assert!(p.feed.items.iter().any(|it| matches!(
+                it,
+                FeedItem::MoreRow {
+                    target: GapTarget::After,
+                    omitted: Some(6),
+                    ..
+                }
+            )));
+        });
+
+        // Event 2: artist returns (+3 plays) -> header 14 plays, 8 rows, "6 more plays" middle gap.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(
+                ritornel_contract::LibraryEvent {
+                    catalog_revision: 0,
+                    library_revision: 3,
+                    changed: vec![LibraryChange::Stats],
+                },
+            )));
+        });
+        cx.background_executor
+            .advance_clock(SETTLE + Duration::from_millis(50));
+        wait_for(cx, "stats reload 2 settled", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            let fs = &p.feed.pages[0].sessions[0];
+            assert_eq!(fs.session.play_count, Some(14));
+            assert_eq!(fs.session.plays.len(), 8);
+            assert_eq!(fs.session.omitted_after, Some(0));
+            assert_eq!(fs.middle_gaps, vec![(play_id_of(12), Some(6))]);
+            assert!(p.feed.items.iter().any(|it| matches!(
+                it,
+                FeedItem::SessionHeader {
+                    count: Some(c),
+                    ..
+                } if c == "14 plays"
+            )));
+            assert!(p.feed.items.iter().any(|it| matches!(
+                it,
+                FeedItem::MoreRow {
+                    target: GapTarget::Middle {
+                        left,
+                        right,
+                        ..
+                    },
+                    omitted: Some(6),
+                    ..
+                } if *left == play_id_of(5) && *right == play_id_of(12)
+            )));
+        });
+    }
+
+    #[gpui::test]
+    fn back_to_context_play_with_music_chosen_seeks_only_target_session_middle_gap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let sub = HistorySubject::Artist {
+            artist_id: Some(ritornel_contract::EntityId::from_bytes([7; 16])),
+            key: None,
+        };
+        let artist = ChosenMusic::new(sub, "Alder".to_owned(), None, None);
+
+        for session_count in [2_usize, 7_usize] {
+            let mut sessions = Vec::with_capacity(session_count);
+            for s in 0..session_count {
+                let base_id = (s as u16 + 1) * 50;
+                let hour = 8 + s as u32;
+                let mut left_p = test_play_json(base_id + 5, "2016-03-04", hour, 5, false, 1);
+                left_p["matched"] = Value::Bool(true);
+                let mut right_p = test_play_json(base_id + 20, "2016-03-04", hour, 20, false, 1);
+                right_p["matched"] = Value::Bool(true);
+                right_p["omittedBefore"] = Value::from(14);
+                let mut ses = test_session_json(vec![left_p, right_p], Some(4), Some(5));
+                ses["sessionStartPlayId"] = Value::String(play_id_of(base_id + 1).to_string());
+                ses["playCount"] = Value::from(25);
+                ses["matchedCount"] = Value::from(2);
+                sessions.push(ses);
+            }
+            let last_base = (session_count as u16) * 50;
+            let last_hour = 8 + (session_count - 1) as u32;
+            let last_sk = play_id_of(last_base + 1);
+            let p_left = play_id_of(last_base + 5);
+            let p_right = play_id_of(last_base + 20);
+            let target_id = play_id_of(last_base + 16);
+            // Context plays 6..=19 inside the last session's middle gap; #16 is nearer right.
+            let mid_plays: Vec<Value> = (6..=19_u16)
+                .map(|k| {
+                    let mut p = test_play_json(
+                        last_base + k,
+                        "2016-03-04",
+                        last_hour,
+                        u32::from(k),
+                        false,
+                        1,
+                    );
+                    p["matched"] = Value::Bool(false);
+                    p
+                })
+                .collect();
+            let target_ms = day_ms("2016-03-04", last_hour as i8, 16);
+            let mid_page = serde_json::json!({
+                "sessionStartPlayId": last_sk.to_string(),
+                "playCount": 25,
+                "matchedCount": 2,
+                "omittedBefore": 0,
+                "plays": mid_plays,
+                "libraryRevision": 1,
+            });
+            let replies = vec![
+                reply("history.span:all-month", tall_span_json(1)),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                reply("history.span:month", month_span_json(14, 1, "2016-03", 1)),
+                reply(
+                    "history.span:day:year",
+                    span_json(
+                        14,
+                        1,
+                        1,
+                        serde_json::json!([{
+                            "period": "2016-03-04",
+                            "plays": 14,
+                            "days": 1,
+                            "layers": []
+                        }]),
+                    ),
+                ),
+                reply(
+                    "history.sessions:around",
+                    sessions_page_json(sessions, None, None, 1),
+                ),
+                reply("history.session", mid_page),
+            ];
+
+            let (net, asked) = gated_hub(replies, None);
+            let link = cx.update(crate::link::unlinked);
+            let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+            wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+            let visit = HistoryVisit {
+                what: HistoryWhat::Subject(Arc::new(artist.clone())),
+                when: ymd(2016, 3, 4),
+                sort: HistorySort::MostPlayed,
+                expanded: ExpandedLists::default(),
+                top: 0.,
+                feed_anchor: Some(FeedAnchor {
+                    key: FeedAnchorKey::Play(target_id),
+                    session_key: Some(last_sk),
+                    play_ms: Some(target_ms),
+                    offset: 16.,
+                }),
+            };
+            page.update(cx, |p, cx| p.restore(&visit, cx));
+            wait_for(cx, "restored context play via middle gap seek", |cx| {
+                is_idle(&page, cx)
+            });
+
+            let session_calls: Vec<Value> = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "history.session")
+                .map(|(_, p)| p.clone())
+                .collect();
+            assert_eq!(
+                session_calls.len(),
+                1,
+                "Back to context play across {session_count} scoped sessions must make exactly 1 \
+                 history.session call, got {session_calls:?}"
+            );
+            assert_eq!(
+                session_calls[0].get("beforePlayId").and_then(Value::as_str),
+                Some(p_right.to_string().as_str()),
+                "must seek from nearer side (BeforeRight) of the target session's middle gap"
+            );
+            assert_eq!(
+                session_calls[0].get("untilPlayId").and_then(Value::as_str),
+                Some(p_left.to_string().as_str()),
+                "must bound middle-gap seek with untilPlayId"
+            );
+            let expected_top = page.read_with(cx, |p, _| {
+                p.feed.offset_of(&FeedAnchorKey::Play(target_id)).unwrap() - 16.
+            });
+            let actual_top = page.read_with(cx, |p, cx| p.scroll.read(cx).top());
+            assert!((actual_top - expected_top).abs() < 0.5);
+        }
     }
 }

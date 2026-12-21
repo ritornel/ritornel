@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Rgba, SpringConfig, SpringState, point, px};
-use ritornel_contract::{DominantColor, HistoryScope, HistorySpan, SpanSeries};
+use ritornel_contract::{DominantColor, HistoryScope, HistorySpan, HistorySubject, SpanSeries};
 
 use crate::theme;
 
@@ -177,6 +177,32 @@ impl CalendarDate {
     /// Short month+day prefix for overnight session headers: `"Nov 7"`.
     pub(crate) fn short_month_day(self) -> String {
         format!("{} {}", self.month.short_name(), self.day)
+    }
+
+    /// Short weekday+date label for Latest plays session headers: `"Thu, Nov 7, 2013"`.
+    pub(crate) fn short_day_date(self) -> String {
+        let wd = self.weekday_name();
+        let short_wd = wd.get(..3).unwrap_or(wd);
+        format!(
+            "{short_wd}, {} {}, {}",
+            self.month.short_name(),
+            self.day,
+            self.year
+        )
+    }
+
+    /// Approximate UTC noon instant for `self`, used only to pick the nearer
+    /// server cursor (`older` vs. `newer`) when jumping to the nearest matching session.
+    pub(crate) fn noon_utc_ms(self) -> Option<i64> {
+        let d = jiff::civil::date(
+            i16::try_from(self.year).ok()?,
+            self.month.number() as i8,
+            self.day as i8,
+        );
+        jiff::tz::Offset::UTC
+            .to_timestamp(d.at(12, 0, 0, 0))
+            .ok()
+            .map(jiff::Timestamp::as_millisecond)
     }
 }
 
@@ -1405,13 +1431,13 @@ pub(crate) fn month_scope(year: i32, month: Month) -> HistoryScope {
 }
 
 /// Builds inclusive `YYYY-MM-DD ..= YYYY-MM-DD` scope for a single calendar day.
-pub(crate) fn day_scope(date: CalendarDate) -> HistoryScope {
+pub(crate) fn day_scope(date: CalendarDate, subject: Option<HistorySubject>) -> HistoryScope {
     let ymd = date.format_ymd();
     HistoryScope {
         from_date: Some(ymd.clone()),
         to_date: Some(ymd),
         time_of_week: None,
-        subject: None,
+        subject,
     }
 }
 
