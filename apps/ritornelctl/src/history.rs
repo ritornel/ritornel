@@ -837,7 +837,14 @@ fn render_plays(result: &HistoryPlays) -> String {
 
 fn render_sessions(result: &HistorySessions) -> String {
     if result.sessions.is_empty() {
-        return "No sessions matched.\n".to_owned();
+        let mut text = "No sessions matched.\n".to_owned();
+        if let Some(older) = &result.older {
+            text.push_str(&format!("Older: {}\n", format_cursor(older)));
+        }
+        if let Some(newer) = &result.newer {
+            text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+        }
+        return text;
     }
     let mut text = String::new();
     for (idx, session) in result.sessions.iter().enumerate() {
@@ -851,26 +858,26 @@ fn render_sessions(result: &HistorySessions) -> String {
         if let Some(m) = session.matched_count {
             header.push_str(&format!(", {m} matched"));
         }
-        if let Some(omitted) = session.omitted_matches {
-            header.push_str(&format!(", {omitted} omitted matches"));
-        }
         header.push_str(") ---\n");
         text.push_str(&header);
-        for (pidx, entry) in session.plays.iter().enumerate() {
+        match session.omitted_before {
+            Some(0) => {}
+            Some(gap) => text.push_str(&format!("  ... {gap} more ...\n")),
+            None => text.push_str("  ... more earlier ...\n"),
+        }
+        for entry in &session.plays {
             if let Some(gap) = entry.omitted_before {
                 text.push_str(&format!("  ... {gap} more ...\n"));
-            } else if pidx == 0 && session.clipped_before {
-                text.push_str("  ... more earlier ...\n");
             }
             if let Some(matched) = entry.matched {
                 text.push_str(if matched { "* " } else { "  " });
             }
-            text.push_str(&render_play(&entry.play));
+            text.push_str(&render_play(&entry.play.play));
         }
-        if let Some(gap) = session.omitted_after {
-            text.push_str(&format!("  ... {gap} more ...\n"));
-        } else if session.clipped_after {
-            text.push_str("  ... more later ...\n");
+        match session.omitted_after {
+            Some(0) => {}
+            Some(gap) => text.push_str(&format!("  ... {gap} more ...\n")),
+            None => text.push_str("  ... more later ...\n"),
         }
     }
     if let Some(older) = &result.older {
@@ -900,7 +907,7 @@ fn render_session_page(result: &HistorySessionPage) -> String {
         if let Some(matched) = entry.matched {
             text.push_str(if matched { "* " } else { "  " });
         }
-        text.push_str(&render_play(&entry.play));
+        text.push_str(&render_play(&entry.play.play));
     }
     if let Some(older) = &result.older {
         text.push_str(&format!("Older: {}\n", format_cursor(older)));
@@ -1229,7 +1236,7 @@ pub(crate) fn history(
                     return Ok(Err(err));
                 }
                 let scope = match build_scope(client, &args.when, when, &args.subject).await {
-                    Ok(s) => s.unwrap_or_default(),
+                    Ok(s) => s,
                     Err(err) => return Ok(Err(err)),
                 };
                 let params = HistorySessionsParams {

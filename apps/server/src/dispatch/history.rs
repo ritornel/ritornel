@@ -396,21 +396,24 @@ impl Core {
                     session_start_play_id: s.session_start_play_id.map(Into::into),
                     play_count: s.play_count,
                     matched_count: s.matched_count,
-                    omitted_matches: s.omitted_matches,
                     started_at_ms: s.started_at_ms,
                     ended_at_ms: s.ended_at_ms,
+                    omitted_before: s.omitted_before,
                     omitted_after: s.omitted_after,
-                    clipped_before: s.clipped_before,
-                    clipped_after: s.clipped_after,
                     plays: s
                         .plays
                         .into_iter()
                         .map(|entry| HistorySessionPlay {
-                            play: play(entry.play),
-                            session_start: entry.session_start,
-                            session_start_play_id: entry.session_start_play_id.map(Into::into),
-                            first_song_play: entry.first_song_play,
-                            first_artist_play: entry.first_artist_play,
+                            play: HistoryPlay {
+                                play: play(entry.play.play),
+                                session_start: entry.play.session_start,
+                                session_start_play_id: entry
+                                    .play
+                                    .session_start_play_id
+                                    .map(Into::into),
+                                first_song_play: entry.play.first_song_play,
+                                first_artist_play: entry.play.first_artist_play,
+                            },
                             position: entry.position,
                             omitted_before: entry.omitted_before,
                             matched: entry.matched,
@@ -452,11 +455,13 @@ impl Core {
                 .plays
                 .into_iter()
                 .map(|entry| HistorySessionPlay {
-                    play: play(entry.play),
-                    session_start: entry.session_start,
-                    session_start_play_id: entry.session_start_play_id.map(Into::into),
-                    first_song_play: entry.first_song_play,
-                    first_artist_play: entry.first_artist_play,
+                    play: HistoryPlay {
+                        play: play(entry.play.play),
+                        session_start: entry.play.session_start,
+                        session_start_play_id: entry.play.session_start_play_id.map(Into::into),
+                        first_song_play: entry.play.first_song_play,
+                        first_artist_play: entry.play.first_artist_play,
+                    },
                     position: entry.position,
                     omitted_before: entry.omitted_before,
                     matched: entry.matched,

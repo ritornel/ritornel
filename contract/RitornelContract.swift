@@ -1478,8 +1478,8 @@ public struct HistorySessionsParams: Codable, Hashable, Sendable {
     public var aroundPlayId: RitornelID<IDKinds.play>?
     public var before: PlayCursor?
     public var limit: Int64?
-    public var scope: HistoryScope
-    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, limit: Int64? = nil, scope: HistoryScope) {
+    public var scope: HistoryScope?
+    public init(after: PlayCursor? = nil, aroundPlayId: RitornelID<IDKinds.play>? = nil, before: PlayCursor? = nil, limit: Int64? = nil, scope: HistoryScope? = nil) {
         self.after = after
         self.aroundPlayId = aroundPlayId
         self.before = before
@@ -6408,23 +6408,19 @@ public struct HistoryRebuilt: Codable, Hashable, Sendable {
 }
 
 public struct HistorySession: Codable, Hashable, Sendable {
-    public var clippedAfter: Bool
-    public var clippedBefore: Bool
     public var endedAtMs: Int64?
     public var matchedCount: Int64?
     public var omittedAfter: Int64?
-    public var omittedMatches: Int64?
+    public var omittedBefore: Int64?
     public var playCount: Int64?
     public var plays: [HistorySessionPlay]
     public var sessionStartPlayId: RitornelID<IDKinds.play>?
     public var startedAtMs: Int64?
-    public init(clippedAfter: Bool, clippedBefore: Bool, endedAtMs: Int64? = nil, matchedCount: Int64? = nil, omittedAfter: Int64? = nil, omittedMatches: Int64? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil) {
-        self.clippedAfter = clippedAfter
-        self.clippedBefore = clippedBefore
+    public init(endedAtMs: Int64? = nil, matchedCount: Int64? = nil, omittedAfter: Int64? = nil, omittedBefore: Int64? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil) {
         self.endedAtMs = endedAtMs
         self.matchedCount = matchedCount
         self.omittedAfter = omittedAfter
-        self.omittedMatches = omittedMatches
+        self.omittedBefore = omittedBefore
         self.playCount = playCount
         self.plays = plays
         self.sessionStartPlayId = sessionStartPlayId

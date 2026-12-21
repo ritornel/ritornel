@@ -836,10 +836,10 @@ fn imported_size() {
             .history_sessions(
                 listener,
                 ritornel_contract::HistorySessionsParams {
-                    scope: ritornel_contract::HistoryScope {
+                    scope: Some(ritornel_contract::HistoryScope {
                         subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
                         ..ritornel_contract::HistoryScope::default()
-                    },
+                    }),
                     limit: Some(20),
                     ..ritornel_contract::HistorySessionsParams::default()
                 },
@@ -857,7 +857,7 @@ fn imported_size() {
                 .iter()
                 .max_by_key(|s| s.play_count.unwrap_or(0))
                 .and_then(|s| s.plays.first())
-                .map(|p| p.play.play_id);
+                .map(|p| p.play.play.play_id);
         }
     });
     let open_play_id = open_play_id.unwrap();
@@ -890,12 +890,12 @@ fn imported_size() {
             .history_sessions(
                 listener,
                 ritornel_contract::HistorySessionsParams {
-                    scope: ritornel_contract::HistoryScope {
+                    scope: Some(ritornel_contract::HistoryScope {
                         subject: Some(ritornel_contract::HistorySubject::song_recording(
                             rare_rec.into(),
                         )),
                         ..ritornel_contract::HistoryScope::default()
-                    },
+                    }),
                     limit: Some(20),
                     ..ritornel_contract::HistorySessionsParams::default()
                 },

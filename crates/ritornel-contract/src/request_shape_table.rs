@@ -134,7 +134,7 @@ static HISTORY_SCOPE: Shape = Object(&[
 static HISTORY_SESSIONS_PARAMS: Shape = Object(&[
     ("after", &Nullable(&OBJECT)),
     ("before", &Nullable(&OBJECT)),
-    ("scope", &HISTORY_SCOPE),
+    ("scope", &Nullable(&HISTORY_SCOPE)),
 ]);
 
 static HISTORY_SESSION_PARAMS: Shape = Object(&[

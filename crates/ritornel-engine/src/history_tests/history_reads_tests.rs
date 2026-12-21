@@ -119,10 +119,10 @@ fn new_history_reads_fail_closed_while_history_rebuild_pending() {
         history.history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(HistorySubject::artist_key("amber window".into())),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -2171,7 +2171,7 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
             .history_sessions(
                 listener,
                 HistorySessionsParams {
-                    scope: scope.clone(),
+                    scope: Some(scope.clone()),
                     ..HistorySessionsParams::default()
                 },
                 TODAY,
@@ -2184,9 +2184,9 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
         for s in &sessions.sessions {
             for p in &s.plays {
                 for sub in [
-                    p.play.song_subject.as_ref(),
-                    p.play.artist_subject.as_ref(),
-                    p.play.album_subject.as_ref(),
+                    p.play.play.song_subject.as_ref(),
+                    p.play.play.artist_subject.as_ref(),
+                    p.play.play.album_subject.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -2199,6 +2199,7 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
             .plays
             .last()
             .expect("session play")
+            .play
             .play
             .play_id
             .into();
@@ -2218,9 +2219,9 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
         assert!(!opened.plays.is_empty());
         for p in &opened.plays {
             for sub in [
-                p.play.song_subject.as_ref(),
-                p.play.artist_subject.as_ref(),
-                p.play.album_subject.as_ref(),
+                p.play.play.song_subject.as_ref(),
+                p.play.play.artist_subject.as_ref(),
+                p.play.play.album_subject.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -3123,21 +3124,28 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
 
     let target = HistorySubject::artist_key("target".to_owned());
 
-    // 1. Validation: `history.sessions` requires `scope.subject`.
-    assert!(matches!(
-        history.history_sessions(listener, HistorySessionsParams::default(), TODAY),
-        Err(Error::Invalid(_))
-    ));
+    // 1. Optional subject: `history.sessions` with `scope: None` returns whole
+    //    sessions across all music with `matched`/`matchedCount` omitted.
+    let all_music = history
+        .history_sessions(listener, HistorySessionsParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(all_music.sessions.len(), 3);
+    assert!(
+        all_music
+            .sessions
+            .iter()
+            .all(|s| s.matched_count.is_none() && s.plays.iter().all(|p| p.matched.is_none()))
+    );
 
     // 2. Page 1 (newest first, limit 2 sessions) -> returns Session 2 + Session 3.
     let p1 = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 limit: Some(2),
                 ..HistorySessionsParams::default()
             },
@@ -3152,8 +3160,8 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     let s2 = &p1.sessions[0];
     assert_eq!(s2.play_count, Some(4));
     assert_eq!(s2.matched_count, Some(1));
-    assert!(!s2.clipped_before && !s2.clipped_after);
-    assert_eq!(s2.omitted_after, None);
+    assert_eq!(s2.omitted_before, Some(0));
+    assert_eq!(s2.omitted_after, Some(0));
     assert_eq!(s2.started_at_ms, Some(day1 + 23 * HOUR + 50 * MINUTE));
     assert_eq!(s2.ended_at_ms, Some(day2 + 15 * MINUTE));
     assert_eq!(s2.plays.len(), 4);
@@ -3164,16 +3172,18 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     let s3 = &p1.sessions[1];
     assert_eq!(s3.play_count, Some(120));
     assert_eq!(s3.matched_count, Some(1));
-    assert_eq!(s3.omitted_matches, None);
-    assert!(s3.clipped_before && s3.clipped_after);
+    assert_eq!(s3.omitted_before, Some(58));
     assert_eq!(s3.omitted_after, Some(57));
     assert_eq!(s3.started_at_ms, Some(s3_base));
     assert_eq!(s3.ended_at_ms, Some(s3_base + 119 * 5 * MINUTE));
     assert_eq!(s3.plays.len(), 5);
-    assert!(!s3.plays[0].session_start);
+    assert!(!s3.plays[0].play.session_start);
     assert_eq!(s3.plays[0].position, Some(58));
-    assert_eq!(s3.plays[0].omitted_before, Some(58));
-    assert_eq!(s3.plays[0].session_start_play_id, s3.session_start_play_id);
+    assert_eq!(s3.plays[0].omitted_before, None);
+    assert_eq!(
+        s3.plays[0].play.session_start_play_id,
+        s3.session_start_play_id
+    );
     assert_eq!(s3.plays[2].position, Some(60));
     assert_eq!(s3.plays[2].matched, Some(true));
     assert_eq!(
@@ -3186,10 +3196,10 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 before: p1.older.map(|c| PlayCursor {
                     played_at_ms: c.at_ms,
                     play_id: c.play_id.into(),
@@ -3204,23 +3214,24 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     let s1 = &p_older.sessions[0];
     assert_eq!(s1.play_count, Some(5));
     assert_eq!(s1.matched_count, Some(1));
-    assert!(!s1.clipped_before && !s1.clipped_after);
+    assert_eq!(s1.omitted_before, Some(0));
+    assert_eq!(s1.omitted_after, Some(0));
     assert!(p_older.older.is_none());
     assert!(p_older.newer.is_some());
     assert_eq!(s1.plays.len(), 5);
     assert_eq!(s1.plays[2].matched, Some(true));
-    assert!(s1.plays[2].first_artist_play);
-    assert!(s1.plays[2].first_song_play);
+    assert!(s1.plays[2].play.first_artist_play);
+    assert!(s1.plays[2].play.first_song_play);
 
     // 4. Page newer from Session 1 -> returns Session 2 + Session 3 identically!
     let p_newer = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 after: p_older.newer.map(|c| PlayCursor {
                     played_at_ms: c.at_ms,
                     play_id: c.play_id.into(),
@@ -3240,7 +3251,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     }
 
     // 5. Open clipped Session 3 in ONE call via `history.session` from a mid-session play!
-    let mid_play_id = s3.plays[2].play.play_id;
+    let mid_play_id = s3.plays[2].play.play.play_id;
     let opened = history
         .history_session(
             listener,
@@ -3258,7 +3269,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert_eq!(opened.matched_count, Some(1));
     assert!(opened.older.is_none() && opened.newer.is_none());
     assert_eq!(opened.plays.len(), 120);
-    assert!(opened.plays[0].session_start);
+    assert!(opened.plays[0].play.session_start);
     assert_eq!(opened.plays[0].position, Some(0));
     assert_eq!(opened.plays[60].position, Some(60));
     assert_eq!(opened.plays[60].matched, Some(true));
@@ -3277,12 +3288,12 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     from_date: Some("2026-06-11".to_owned()),
                     to_date: Some("2026-06-11".to_owned()),
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -3293,8 +3304,8 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert!(day2_page.newer.is_some());
     let d2_s = &day2_page.sessions[0];
     assert_eq!(d2_s.plays.len(), 4);
-    assert_eq!(d2_s.plays[0].play.local_date, Some(20260610));
-    assert_eq!(d2_s.plays[2].play.local_date, Some(20260611));
+    assert_eq!(d2_s.plays[0].play.play.local_date, Some(20260610));
+    assert_eq!(d2_s.plays[2].play.play.local_date, Some(20260611));
     assert_eq!(d2_s.plays[2].matched, Some(true));
 
     // Scrolling older from day2 reaches Session 1; scrolling newer reaches Session 3.
@@ -3302,10 +3313,10 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 before: day2_page.older.map(|c| PlayCursor {
                     played_at_ms: c.at_ms,
                     play_id: c.play_id.into(),
@@ -3321,10 +3332,10 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 after: day2_page.newer.map(|c| PlayCursor {
                     played_at_ms: c.at_ms,
                     play_id: c.play_id.into(),
@@ -3338,16 +3349,16 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert_eq!(fwd_from_day2.sessions[0].play_count, Some(120));
 
     // 7. Landing via `aroundPlayId` on Session 2's match returns all 3 sessions around it.
-    let s2_match_id = d2_s.plays[2].play.play_id;
+    let s2_match_id = d2_s.plays[2].play.play.play_id;
     let around = history
         .history_sessions(
             listener,
             HistorySessionsParams {
                 around_play_id: Some(s2_match_id.into()),
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(target),
                     ..HistoryScope::default()
-                },
+                }),
                 limit: Some(3),
                 ..HistorySessionsParams::default()
             },
@@ -4173,7 +4184,7 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
             .history_sessions(
                 listener,
                 HistorySessionsParams {
-                    scope: scope.clone(),
+                    scope: Some(scope.clone()),
                     ..HistorySessionsParams::default()
                 },
                 TODAY,
@@ -4268,7 +4279,7 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
             history.history_sessions(
                 listener,
                 HistorySessionsParams {
-                    scope: scope.clone(),
+                    scope: Some(scope.clone()),
                     ..HistorySessionsParams::default()
                 },
                 TODAY,
@@ -4340,7 +4351,7 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
             history.history_sessions(
                 listener,
                 HistorySessionsParams {
-                    scope: scope.clone(),
+                    scope: Some(scope.clone()),
                     ..HistorySessionsParams::default()
                 },
                 TODAY,
@@ -4548,15 +4559,15 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
     }
 
     // `history.sessions` on play 595 carries `Some(true_start)`, `playCount: Some(600)`,
-    // window [593..=597] (5 plays), `omittedBefore: Some(593)` on 593, `omittedAfter: Some(2)`.
+    // window [593..=597] (5 plays), session `omittedBefore: Some(593)` and `omittedAfter: Some(2)`.
     let sess = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(HistorySubject::artist_key("late guest".into())),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -4566,16 +4577,15 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
     assert_eq!(sm.session_start_play_id, Some(true_start));
     assert_eq!(sm.play_count, Some(600));
     assert_eq!(sm.matched_count, Some(1));
-    assert!(sm.clipped_before);
-    assert!(sm.clipped_after);
+    assert_eq!(sm.omitted_before, Some(593));
     assert_eq!(sm.omitted_after, Some(2));
     assert_eq!(sm.plays.len(), 5);
     assert_eq!(sm.plays[0].position, Some(593));
-    assert_eq!(sm.plays[0].omitted_before, Some(593));
+    assert_eq!(sm.plays[0].omitted_before, None);
     assert!(
         sm.plays
             .iter()
-            .all(|p| p.session_start_play_id == Some(true_start))
+            .all(|p| p.play.session_start_play_id == Some(true_start))
     );
 
     // `history.session` accepts ANY play in the session (`forward_ids[50]`) and pages
@@ -4741,15 +4751,16 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
     }
 
     // `history.sessions` matching play 4109 (past 4,096 from start):
-    // omits `sessionStartPlayId`, `playCount`, `startedAtMs`, sets `clippedBefore: true`.
+    // omits `sessionStartPlayId`, `playCount`, `startedAtMs`, `omittedBefore` (unknown),
+    // and reports `omittedAfter: Some(0)`.
     let over_sess = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(HistorySubject::artist_key("marathon marker".into())),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -4760,14 +4771,15 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
     assert_eq!(osm.play_count, None);
     assert_eq!(osm.started_at_ms, None);
     assert!(osm.ended_at_ms.is_some());
-    assert!(osm.clipped_before);
-    assert!(!osm.clipped_after);
+    assert_eq!(osm.omitted_before, None);
+    assert_eq!(osm.omitted_after, Some(0));
     assert_eq!(osm.plays.len(), 3); // [4107, 4108, 4109]
     assert!(
         osm.plays
             .iter()
-            .find(|p| p.play.play_id == play_4109_id)
+            .find(|p| p.play.play.play_id == play_4109_id)
             .unwrap()
+            .play
             .session_start_play_id
             .is_none()
     );
@@ -4796,10 +4808,14 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
             assert_eq!(page.started_at_ms, Some(base_long));
             assert_eq!(page.ended_at_ms, None);
             assert!(page.older.is_none());
-            assert!(page.plays[0].session_start);
+            assert!(page.plays[0].play.session_start);
         }
         for p in &page.plays {
-            visited_long.push((p.play.play_id, p.session_start_play_id, p.position));
+            visited_long.push((
+                p.play.play.play_id,
+                p.play.session_start_play_id,
+                p.position,
+            ));
         }
         after = page.newer.map(|c| PlayCursor {
             played_at_ms: c.at_ms,
@@ -4821,7 +4837,8 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
     assert_eq!(visited_long[4097], (play_4097_id, None, None));
     assert_eq!(visited_long[4109], (play_4109_id, None, None));
 
-    // Opening from `play_4109_id` returns `older` so paging backward reaches play 0.
+    // Opening from `play_4109_id` (>4,096 plays from start) returns a first page containing
+    // `play_4109_id` with `older: Some(...)` and `newer: None`, and paging backward reaches play 0.
     let from_tail = history
         .history_session(
             listener,
@@ -4835,26 +4852,49 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
             TODAY,
         )
         .unwrap();
+    assert_eq!(from_tail.plays.len(), 500);
+    assert_eq!(
+        from_tail.plays.last().unwrap().play.play.play_id,
+        play_4109_id
+    );
     assert!(from_tail.older.is_some());
-    let back_to_zero = history
-        .history_session(
-            listener,
-            HistorySessionParams {
-                play_id: play_4109_id.into(),
-                subject: None,
-                before: from_tail.older.map(|c| PlayCursor {
-                    played_at_ms: c.at_ms,
-                    play_id: c.play_id.into(),
-                }),
-                after: None,
-                limit: Some(500),
-            },
-            TODAY,
-        )
-        .unwrap();
-    assert_eq!(back_to_zero.plays[0].play.play_id, long_start_id);
-    assert!(back_to_zero.plays[0].session_start);
-    assert!(back_to_zero.older.is_none());
+    assert!(from_tail.newer.is_none());
+    let mut back_visited: Vec<Id> = from_tail
+        .plays
+        .iter()
+        .map(|p| p.play.play.play_id)
+        .collect();
+    back_visited.reverse();
+    let mut before = from_tail.older.map(|c| PlayCursor {
+        played_at_ms: c.at_ms,
+        play_id: c.play_id.into(),
+    });
+    while let Some(cur) = before {
+        let p = history
+            .history_session(
+                listener,
+                HistorySessionParams {
+                    play_id: play_4109_id.into(),
+                    subject: None,
+                    before: Some(cur),
+                    after: None,
+                    limit: Some(500),
+                },
+                TODAY,
+            )
+            .unwrap();
+        for row in p.plays.iter().rev() {
+            back_visited.push(row.play.play.play_id);
+        }
+        before = p.older.map(|c| PlayCursor {
+            played_at_ms: c.at_ms,
+            play_id: c.play_id.into(),
+        });
+    }
+    back_visited.reverse();
+    assert_eq!(back_visited.len(), 4110);
+    assert_eq!(back_visited[0], long_start_id);
+    assert_eq!(back_visited[4109], play_4109_id);
 }
 
 #[test]
@@ -5310,10 +5350,10 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(HistorySubject::artist_key("farmatch".into())),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -5325,8 +5365,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
     let sa = &far.sessions[0];
     assert_eq!(sa.play_count, Some(400));
     assert_eq!(sa.matched_count, Some(2));
-    assert_eq!(sa.omitted_matches, None);
-    assert!(sa.clipped_before && sa.clipped_after);
+    assert_eq!(sa.omitted_before, Some(48));
     assert_eq!(sa.omitted_after, Some(47));
     let positions: Vec<Option<u64>> = sa.plays.iter().map(|p| p.position).collect();
     assert_eq!(
@@ -5344,7 +5383,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
             Some(352),
         ]
     );
-    assert_eq!(sa.plays[0].omitted_before, Some(48));
+    assert_eq!(sa.plays[0].omitted_before, None);
     assert_eq!(sa.plays[1].omitted_before, None);
     assert_eq!(sa.plays[5].omitted_before, Some(295)); // 348 - 52 - 1 = 295!
     assert_eq!(sa.plays[6].omitted_before, None);
@@ -5359,23 +5398,23 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
     let sb = &far.sessions[1];
     assert_eq!(sb.play_count, Some(20));
     assert_eq!(sb.matched_count, Some(2));
+    assert_eq!(sb.omitted_before, Some(2));
     assert_eq!(sb.omitted_after, Some(11));
     assert_eq!(sb.plays.len(), 7);
     assert_eq!(sb.plays[0].position, Some(2));
-    assert_eq!(sb.plays[0].omitted_before, Some(2));
-    assert!(sb.plays[1..].iter().all(|p| p.omitted_before.is_none()));
+    assert!(sb.plays.iter().all(|p| p.omitted_before.is_none()));
 
-    // 2. Per-session cap (MAX_SESSION_PLAYS = 200) actually triggers and reports exact
-    //    `omittedMatches`; `history.session` retrieves all 600 plays and all 60 matches!
+    // 2. Per-session cap (MAX_SESSION_PLAYS = 200) actually triggers;
+    //    `history.session` retrieves all 600 plays and all 60 matches!
     let many_subj = HistorySubject::artist_key("manycap".into());
     let many = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(many_subj.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -5390,8 +5429,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
         sc.plays.iter().filter(|p| p.matched == Some(true)).count(),
         40
     );
-    assert_eq!(sc.omitted_matches, Some(20));
-    assert!(sc.clipped_after);
+    assert_eq!(sc.omitted_before, Some(3));
     assert_eq!(sc.omitted_after, Some(202)); // last returned play is index 397 -> 600 - 398 = 202.
 
     // Open Session C via `history.session` and page to the end -> all 600 plays, all 60 matches!
@@ -5402,7 +5440,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
             .history_session(
                 listener,
                 HistorySessionParams {
-                    play_id: sc.plays[0].play.play_id.into(),
+                    play_id: sc.plays[0].play.play.play_id.into(),
                     subject: Some(many_subj.clone()),
                     before: None,
                     after,
@@ -5432,10 +5470,10 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(rc_subj.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 limit: Some(10),
                 ..HistorySessionsParams::default()
             },
@@ -5452,10 +5490,10 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(rc_subj.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 before: rc_p1.older.map(|c| PlayCursor {
                     played_at_ms: c.at_ms,
                     play_id: c.play_id.into(),
@@ -5470,15 +5508,15 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
     assert!(rc_p2.older.is_none());
 
     // `aroundPlayId` also respects the 500-play response cap without over-returning.
-    let mid_rc_play = rc_p1.sessions[2].plays[0].play.play_id;
+    let mid_rc_play = rc_p1.sessions[2].plays[0].play.play.play_id;
     let rc_around = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(rc_subj),
                     ..HistoryScope::default()
-                },
+                }),
                 around_play_id: Some(mid_rc_play.into()),
                 limit: Some(10),
                 ..HistorySessionsParams::default()
@@ -5523,7 +5561,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
             .history_sessions(
                 listener,
                 HistorySessionsParams {
-                    scope,
+                    scope: Some(scope),
                     ..HistorySessionsParams::default()
                 },
                 TODAY,
@@ -5542,7 +5580,7 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
             .history_session(
                 listener,
                 HistorySessionParams {
-                    play_id: sd.plays[2].play.play_id.into(),
+                    play_id: sd.plays[2].play.play.play_id.into(),
                     subject: Some(np_subj.clone()),
                     before: None,
                     after: None,
@@ -5771,6 +5809,7 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
         Option<u64>,
         Option<i64>,
         Option<i64>,
+        Option<u64>,
         Vec<(Id, Option<u64>, Option<u64>, Option<bool>)>,
         Option<u64>,
     );
@@ -5781,9 +5820,10 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
             s.matched_count,
             s.started_at_ms,
             s.ended_at_ms,
+            s.omitted_before,
             s.plays
                 .iter()
-                .map(|p| (p.play.play_id, p.position, p.omitted_before, p.matched))
+                .map(|p| (p.play.play.play_id, p.position, p.omitted_before, p.matched))
                 .collect(),
             s.omitted_after,
         )
@@ -5793,10 +5833,10 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(beacon.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 limit: Some(50),
                 ..HistorySessionsParams::default()
             },
@@ -5810,10 +5850,11 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
     assert_eq!(canonical[0].0, Some(s0_start));
     assert_eq!(canonical[0].1, Some(1200));
     assert_eq!(canonical[0].2, Some(2));
-    assert_eq!(canonical[0].5.len(), 10);
-    assert_eq!(canonical[0].5[0].2, Some(48));
-    assert_eq!(canonical[0].5[5].2, Some(1095));
-    assert_eq!(canonical[0].6, Some(47));
+    assert_eq!(canonical[0].5, Some(48));
+    assert_eq!(canonical[0].6.len(), 10);
+    assert_eq!(canonical[0].6[0].2, None);
+    assert_eq!(canonical[0].6[5].2, Some(1095));
+    assert_eq!(canonical[0].7, Some(47));
 
     for lim in [1u32, 2, 3, 7, 50] {
         // Backward walk (`before`) from newest to oldest.
@@ -5827,10 +5868,10 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
                 .history_sessions(
                     listener,
                     HistorySessionsParams {
-                        scope: HistoryScope {
+                        scope: Some(HistoryScope {
                             subject: Some(beacon.clone()),
                             ..HistoryScope::default()
-                        },
+                        }),
                         before,
                         limit: Some(lim),
                         ..HistorySessionsParams::default()
@@ -5863,7 +5904,7 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
                 .history_sessions(
                     listener,
                     HistorySessionsParams {
-                        scope: HistoryScope {
+                        scope: Some(HistoryScope {
                             from_date: if after.is_none() {
                                 Some("2020-01-01".into())
                             } else {
@@ -5871,7 +5912,7 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
                             },
                             subject: Some(beacon.clone()),
                             ..HistoryScope::default()
-                        },
+                        }),
                         after,
                         limit: Some(lim),
                         ..HistorySessionsParams::default()
@@ -5898,17 +5939,17 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
     assert_eq!(s6.play_count, Some(120));
     let mid_play = &s6.plays[2]; // match at index 10 (strictly inside session 6!)
     let mid_cursor = PlayCursor {
-        played_at_ms: mid_play.play.at_ms,
-        play_id: mid_play.play.play_id.into(),
+        played_at_ms: mid_play.play.play.at_ms,
+        play_id: mid_play.play.play.play_id.into(),
     };
     let after_mid = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(beacon.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 after: Some(mid_cursor),
                 limit: Some(2),
                 ..HistorySessionsParams::default()
@@ -5923,10 +5964,10 @@ fn history_sessions_1200_play_single_session_and_bidirectional_paging_walk() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(beacon),
                     ..HistoryScope::default()
-                },
+                }),
                 before: Some(mid_cursor),
                 limit: Some(2),
                 ..HistorySessionsParams::default()
@@ -6068,10 +6109,10 @@ fn history_sessions_edge_cases_uncounted_excluded_future_and_undated() {
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(edge_subj.clone()),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -6085,9 +6126,11 @@ fn history_sessions_edge_cases_uncounted_excluded_future_and_undated() {
     assert_eq!(s_und.matched_count, Some(1));
     assert_eq!(s_und.started_at_ms, None);
     assert_eq!(s_und.ended_at_ms, None);
-    assert_eq!(s_und.plays[0].play.play_id, undated_uuid);
+    assert_eq!(s_und.omitted_before, Some(0));
+    assert_eq!(s_und.omitted_after, Some(0));
+    assert_eq!(s_und.plays[0].play.play.play_id, undated_uuid);
     assert_eq!(s_und.plays[0].matched, Some(true));
-    assert!(!s_und.plays[0].first_song_play && !s_und.plays[0].first_artist_play);
+    assert!(!s_und.plays[0].play.first_song_play && !s_und.plays[0].play.first_artist_play);
 
     // Opening the undated play via `history.session` works cleanly.
     let open_und = history
@@ -6105,7 +6148,7 @@ fn history_sessions_edge_cases_uncounted_excluded_future_and_undated() {
         .unwrap();
     assert_eq!(open_und.play_count, Some(1));
     assert_eq!(open_und.matched_count, Some(1));
-    assert_eq!(open_und.plays[0].play.play_id, undated_uuid);
+    assert_eq!(open_und.plays[0].play.play.play_id, undated_uuid);
     assert_eq!(open_und.plays[0].matched, Some(true));
 
     // 2. Session 1 (4 plays): uncounted play & excluded play appear inside the session and keep
@@ -6115,29 +6158,29 @@ fn history_sessions_edge_cases_uncounted_excluded_future_and_undated() {
     assert_eq!(s1.matched_count, Some(3)); // One, Skip (uncounted), Two
     assert_eq!(s1.plays.len(), 4);
     assert_eq!(s1.plays[1].matched, Some(true));
-    assert!(!s1.plays[1].play.counts);
-    assert!(!s1.plays[1].first_song_play && !s1.plays[1].first_artist_play);
-    assert!(s1.plays[2].play.excluded);
+    assert!(!s1.plays[1].play.play.counts);
+    assert!(!s1.plays[1].play.first_song_play && !s1.plays[1].play.first_artist_play);
+    assert!(s1.plays[2].play.play.excluded);
     assert_eq!(s1.plays[2].matched, Some(false));
-    assert!(!s1.plays[2].first_song_play && !s1.plays[2].first_artist_play);
+    assert!(!s1.plays[2].play.first_song_play && !s1.plays[2].play.first_artist_play);
 
     // 3. Future-dated Session 2 (2 plays): included when unbounded, first marks=false,
     //    and excluded when date bounds are supplied.
     let s_fut = &unbounded.sessions[2];
     assert_eq!(s_fut.play_count, Some(2));
     assert_eq!(s_fut.matched_count, Some(1));
-    assert!(!s_fut.plays[0].first_song_play && !s_fut.plays[0].first_artist_play);
+    assert!(!s_fut.plays[0].play.first_song_play && !s_fut.plays[0].play.first_artist_play);
 
     let bounded = history
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     from_date: Some("2026-01-01".into()),
                     to_date: Some("2027-12-31".into()),
                     subject: Some(edge_subj),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
@@ -6305,10 +6348,10 @@ fn history_span_top_songs_bound_artist_roundtrip_and_deterministic_unbound_ties(
         .history_sessions(
             listener,
             HistorySessionsParams {
-                scope: HistoryScope {
+                scope: Some(HistoryScope {
                     subject: Some(rec_artist),
                     ..HistoryScope::default()
-                },
+                }),
                 ..HistorySessionsParams::default()
             },
             TODAY,
