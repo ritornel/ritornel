@@ -50,40 +50,49 @@ impl Actor {
             .map(|d| d.control.clone())
     }
     pub(super) async fn control(&mut self, command: Command) {
-        if matches!(command.action, Action::Volume) {
-            let Some(device) = self.connection() else {
-                lock(&self.shared).forget_volume();
-                return;
-            };
-            let requested = lock(&self.shared).pending_volume.take();
-            if let Some((volume, muted)) = requested {
-                if let Some(volume) = volume
-                    && let Err(error) = device.set_volume(volume).await
-                {
-                    tracing::debug!(%error, "renderer declined volume");
+        let (epoch, serial, direct) = match command {
+            Command::Volume => {
+                let Some(device) = self.connection() else {
+                    lock(&self.shared).forget_volume();
+                    return;
+                };
+                let requested = lock(&self.shared).pending_volume.take();
+                if let Some((volume, muted)) = requested {
+                    if let Some(volume) = volume
+                        && let Err(error) = device.set_volume(volume).await
+                    {
+                        tracing::debug!(%error, "renderer declined volume");
+                    }
+                    if let Some(muted) = muted
+                        && let Err(error) = device.set_mute(muted).await
+                    {
+                        tracing::debug!(%error, "renderer declined mute");
+                    }
                 }
-                if let Some(muted) = muted
-                    && let Err(error) = device.set_mute(muted).await
-                {
-                    tracing::debug!(%error, "renderer declined mute");
-                }
-            }
-            return;
-        }
-        self.serial = command.serial;
-        let device = self.connection();
-        let direct = match command.action {
-            Action::Volume => unreachable!("Volume handled before command dispatch"),
-            Action::Guarded { kind, guard } => {
-                self.guarded(command.epoch, command.serial, device, kind, guard)
-                    .await;
                 return;
             }
-            Action::Direct(direct) => direct,
+            Command::Guarded {
+                epoch,
+                serial,
+                kind,
+            } => {
+                self.serial = serial;
+                self.guarded(epoch, serial, kind).await;
+                return;
+            }
+            Command::Direct {
+                epoch,
+                serial,
+                action,
+            } => {
+                self.serial = serial;
+                (epoch, serial, action)
+            }
         };
+        let device = self.connection();
         {
             let mut s = lock(&self.shared);
-            if !matches!(direct, DirectAction::StopExternal) && s.epoch != command.epoch {
+            if !matches!(direct, DirectAction::StopExternal) && s.epoch != epoch {
                 return;
             }
             if let DirectAction::Uri { next, uri, .. } = &direct
@@ -112,16 +121,16 @@ impl Actor {
             None => Err(upnp::Error::Unreachable),
         };
         let mut s = lock(&self.shared);
-        if s.epoch != command.epoch {
+        if s.epoch != epoch {
             return;
         }
         match &direct {
             DirectAction::Play | DirectAction::Pause => {
                 let want = matches!(direct, DirectAction::Play);
-                finish_transport(&mut s, command.serial, want, result.is_ok());
+                finish_transport(&mut s, serial, want, result.is_ok());
             }
             DirectAction::Seek { .. } => {
-                s.finish_seek(Some(command.serial), result.is_ok(), Instant::now());
+                s.finish_seek(Some(serial), result.is_ok(), Instant::now());
             }
             DirectAction::Uri {
                 next: true, uri, ..
@@ -144,91 +153,101 @@ impl Actor {
         }
     }
 
-    async fn guarded(
-        &self,
-        epoch: u64,
-        serial: u64,
-        device: Option<Upnp>,
-        kind: Guarded,
-        guard: TransportGuard,
-    ) {
-        let is_close = kind == Guarded::Close;
-        let is_current = |s: &mut State| -> bool {
-            if s.epoch != epoch {
-                return false;
-            }
-            if s.serial != serial {
-                if is_close
-                    && let Some(session) = s.loaded_mut()
-                    && session.close == CloseState::Checking
-                {
-                    session.close = CloseState::None;
-                    s.notify();
+    async fn guarded(&self, epoch: u64, serial: u64, kind: Guarded) {
+        let is_close = matches!(kind, Guarded::Close);
+        let is_pause = matches!(kind, Guarded::Pause);
+        if !matches!(kind, Guarded::Stop(_)) {
+            let mut s = lock(&self.shared);
+            if s.epoch != epoch || s.serial != serial {
+                if is_close && s.epoch == epoch {
+                    s.finish_close_check(CloseState::Idle);
                 }
-                return false;
+                return;
             }
-            true
-        };
-        if kind != Guarded::Stop && !is_current(&mut lock(&self.shared)) {
-            return;
         }
+        let device = self.connection();
         let observed = match &device {
             Some(upnp) => upnp.transport_info().await,
             None => Err(upnp::Error::Unreachable),
         };
-        let (Ok(info), Some(upnp)) = (observed, device) else {
-            if is_close {
-                let mut s = lock(&self.shared);
-                if is_current(&mut s)
-                    && let Some(session) = s.loaded_mut()
-                {
-                    session.close = CloseState::Ready;
-                    s.notify();
+        let (info, upnp) = match (observed, device) {
+            (Ok(info), Some(upnp)) => (Some(info), upnp),
+            // On handoff, an unanswered check still sends Pause rather than
+            // leaving both source and destination playing.
+            (Err(_), Some(upnp)) if is_pause => (None, upnp),
+            _ => {
+                if is_close {
+                    let mut s = lock(&self.shared);
+                    if s.epoch == epoch {
+                        let next = if s.serial == serial {
+                            CloseState::Ready
+                        } else {
+                            CloseState::Idle
+                        };
+                        s.finish_close_check(next);
+                    }
                 }
-            }
-            return;
-        };
-        if !guard.still_ours(&info) {
-            let mut s = lock(&self.shared);
-            if !is_current(&mut s) {
                 return;
             }
-            match kind {
-                Guarded::Stop => {
-                    if let Some(error) = guard.takeover(&info) {
-                        s.fail(error);
-                    }
-                }
+        };
+        {
+            let mut s = lock(&self.shared);
+            let now = Instant::now();
+            let verdict = match &kind {
+                Guarded::Stop(guard) => info
+                    .as_ref()
+                    .map(|info| guard.classify(info, s.timing, now)),
                 Guarded::Close | Guarded::Pause => {
-                    let _ = s.observe(&info, Instant::now());
-                    if is_close && let Some(session) = s.loaded_mut() {
-                        session.close = CloseState::Ready;
-                        s.notify();
+                    if s.epoch != epoch || s.serial != serial {
+                        if is_close && s.epoch == epoch {
+                            s.finish_close_check(CloseState::Idle);
+                        }
+                        return;
+                    }
+                    let Some(session) = s.loaded() else {
+                        return;
+                    };
+                    info.as_ref()
+                        .map(|info| session.ownership().classify(info, s.timing, now))
+                }
+            };
+            if let Some(verdict) = verdict
+                && !verdict.allows_command()
+            {
+                match kind {
+                    Guarded::Stop(_) => {
+                        // Remember takeover so a quick subsequent load sends StopExternal
+                        // before discovery's next probe catches up.
+                        if matches!(verdict, SampleVerdict::TakenOver(_)) && s.epoch == epoch {
+                            s.was_taken_over = true;
+                        }
+                    }
+                    Guarded::Close | Guarded::Pause => {
+                        if let Some(info) = &info {
+                            let _ = s.observe(info, now);
+                        }
+                        if is_close {
+                            s.finish_close_check(CloseState::Ready);
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
-        if kind != Guarded::Stop && !is_current(&mut lock(&self.shared)) {
-            return;
-        }
-        let result = match kind {
-            Guarded::Stop | Guarded::Close => upnp.stop().await,
-            Guarded::Pause => upnp.pause().await,
+        let result = if is_pause {
+            upnp.pause().await
+        } else {
+            upnp.stop().await
         };
         if let Err(error) = &result {
             tracing::debug!(%error, "renderer control request failed");
         }
         match kind {
-            Guarded::Stop => {}
+            Guarded::Stop(_) => {}
             Guarded::Close => {
                 let mut s = lock(&self.shared);
-                if s.epoch == epoch
-                    && let Some(session) = s.loaded_mut()
-                    && session.close == CloseState::Checking
-                {
-                    session.close = CloseState::Ready;
-                    s.notify();
+                if s.epoch == epoch {
+                    s.finish_close_check(CloseState::Ready);
                 }
             }
             Guarded::Pause => {
@@ -275,7 +294,7 @@ impl Actor {
             };
             if let Some((epoch, actions)) = relocation {
                 for action in actions {
-                    self.control(Command {
+                    self.control(Command::Direct {
                         epoch,
                         serial: self.serial,
                         action,
@@ -349,7 +368,7 @@ impl Actor {
             _ => {}
         }
         if let Some(action) = next {
-            self.control(Command {
+            self.control(Command::Direct {
                 epoch,
                 serial: self.serial,
                 action,

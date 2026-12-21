@@ -364,7 +364,6 @@ async fn a_mute_after_a_poll_keeps_the_reported_volume_and_supersedes_the_mute()
 async fn fixed_output_keeps_its_volume_and_drop_revokes_before_stop_runs() {
     let mut r = Rig::new(true).await;
     r.load(0).await;
-    r.mock.set("CurrentTransportState", "PLAYING");
     r.output.set_output_volume(0.2, true, VolumeAsked::BOTH);
     r.flush().await;
     assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
@@ -403,7 +402,6 @@ async fn a_blocked_soap_call_does_not_delay_skip_or_republish_a_cancelled_track(
     tokio::time::timeout(Duration::from_secs(60), gate.entered.notified())
         .await
         .unwrap();
-    r.mock.set("CurrentTransportState", "PLAYING");
     let uri = r.uri();
     assert!(r.live(&uri));
     actor_output
@@ -1573,8 +1571,9 @@ async fn startup_pause_detects_confirmed_takeover_without_sending_stop() {
             }]
         ));
 
-        // Idle close after takeover must not send Stop to the new source.
-        assert!(r.output.close());
+        // Idle close after takeover preserves the fault for Player::tick and sends no Stop.
+        assert!(!r.output.close());
+        assert!(r.output.lost().is_some());
         r.flush().await;
         assert!(
             r.calls("Stop", "InstanceID").is_empty(),
@@ -1661,7 +1660,8 @@ async fn paused_previous_seek_and_relocate_tolerate_own_uri_and_catch_takeover()
         OutputProblemReason::TakenOver
     );
     assert!(!r.live(&reloaded_uri));
-    assert!(r.output.close());
+    assert!(!r.output.close());
+    assert!(r.output.lost().is_some());
     r.flush().await;
     assert!(r.calls("Stop", "InstanceID").is_empty());
 
@@ -1700,7 +1700,8 @@ async fn paused_previous_seek_and_relocate_tolerate_own_uri_and_catch_takeover()
         r.output.lost().unwrap().fault.unwrap().reason,
         OutputProblemReason::TakenOver
     );
-    assert!(r.output.close());
+    assert!(!r.output.close());
+    assert!(r.output.lost().is_some());
     r.flush().await;
     assert!(r.calls("Stop", "InstanceID").is_empty());
 }
@@ -1728,7 +1729,8 @@ async fn startup_pause_after_play_and_remote_pause_detect_takeover_without_stop(
         assert_eq!(fault.reason, OutputProblemReason::TakenOver);
         assert!(!r.live(&ours));
 
-        assert!(r.output.close());
+        assert!(!r.output.close());
+        assert!(r.output.lost().is_some());
         r.flush().await;
         assert!(r.calls("Stop", "InstanceID").is_empty());
 
@@ -1955,7 +1957,8 @@ async fn takeover_during_unmet_startup_pause_faults_without_pause_or_stop() {
     assert_eq!(fault.reason, OutputProblemReason::TakenOver);
     assert_eq!(fault.source.as_deref(), Some("Spotify"));
     assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
-    assert!(r.output.close());
+    assert!(!r.output.close());
+    assert!(r.output.lost().is_some());
     r.flush().await;
     assert!(r.calls("Stop", "InstanceID").is_empty());
 }
@@ -2176,6 +2179,10 @@ async fn idle_close_after_startup_pause_takeover_sends_no_stop_and_reports_taken
         assert_eq!(fault.reason, OutputProblemReason::TakenOver);
         assert_eq!(fault.source.as_deref(), expected_source);
         assert!(!r.live(&ours));
+        // Faulted phase refuses close() so Player::tick cannot erase the fault unreported.
+        assert!(!r.output.close());
+        assert!(r.output.lost().is_some());
+        r.output.unload();
         assert!(r.output.close());
         r.flush().await;
         assert!(r.calls("Stop", "InstanceID").is_empty());
@@ -2183,7 +2190,7 @@ async fn idle_close_after_startup_pause_takeover_sends_no_stop_and_reports_taken
 }
 
 #[tokio::test]
-async fn quit_after_takeover_between_polls_sends_no_stop_and_reports_taken_over() {
+async fn quit_after_takeover_between_polls_sends_no_stop_and_marks_taken_over() {
     use crate::external::mock::StartupPauseMode;
 
     for paused in [true, false] {
@@ -2216,9 +2223,22 @@ async fn quit_after_takeover_between_polls_sends_no_stop_and_reports_taken_over(
 
         assert!(r.calls("Pause", "InstanceID").is_empty());
         assert!(r.calls("Stop", "InstanceID").is_empty());
-        let fault = r.output.lost().unwrap().fault.unwrap();
-        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
-        assert_eq!(fault.source.as_deref(), Some("Spotify"));
+        // After unload nothing reads lost(); was_taken_over ensures a quick next
+        // load stops the competing source before discovery's next probe.
+        assert!(r.output.lost().is_none());
+        assert!(lock(&r.output.shared).was_taken_over);
+        r.mock.firmware.lock().unwrap().calls.clear();
+        r.load(0).await;
+        let calls: Vec<_> = r
+            .mock
+            .firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
     }
 }
 
@@ -2359,14 +2379,8 @@ async fn already_stopped_renderer_is_not_sent_stop() {
             r.output.pause_for_shutdown();
             r.output.unload();
             r.flush().await;
-            if confirmed {
-                assert_eq!(
-                    r.output.lost().unwrap().fault.unwrap().reason,
-                    OutputProblemReason::TakenOver
-                );
-            } else {
-                assert!(r.output.lost().is_none());
-            }
+            assert!(r.output.lost().is_none());
+            assert_eq!(lock(&r.output.shared).was_taken_over, confirmed);
         } else {
             assert!(!r.output.close());
             r.flush().await;
@@ -2375,15 +2389,20 @@ async fn already_stopped_renderer_is_not_sent_stop() {
                     r.output.lost().unwrap().fault.unwrap().reason,
                     OutputProblemReason::TakenOver
                 );
+                assert!(!r.output.close());
             } else {
                 assert!(r.output.lost().is_none());
+                assert!(r.output.close());
             }
-            assert!(r.output.close());
             r.flush().await;
         }
-        assert!(
-            r.calls("Stop", "InstanceID").is_empty(),
-            "Stop sent for already-stopped renderer (confirmed={confirmed}, at_quit={at_quit})"
+        // Unconfirmed startup on our URI tolerates STOPPED, so Stop goes out;
+        // once confirmed, STOPPED is no longer ours and Stop is withheld.
+        let expected_stops = usize::from(!confirmed);
+        assert_eq!(
+            r.calls("Stop", "InstanceID").len(),
+            expected_stops,
+            "unexpected Stop count (confirmed={confirmed}, at_quit={at_quit})"
         );
     }
 }
@@ -2523,7 +2542,7 @@ async fn idle_close_superseded_by_cancel_next_still_closes() {
     r.poll(5000).await;
     r.mock.firmware.lock().unwrap().calls.clear();
 
-    // First idle-close tick queues CloseCheck, then cancel_next bumps the serial.
+    // First idle-close tick queues Guarded::Close, then cancel_next bumps the serial.
     assert!(!r.output.close());
     assert!(r.output.cancel_next());
     r.flush().await;
@@ -2909,4 +2928,261 @@ async fn player_handoff_take_verifies_renderer_state_before_pausing() {
     let failing = rig.player.state().output_failing.unwrap();
     assert_eq!(failing.reason, Some(OutputProblemReason::TakenOver));
     assert_eq!(failing.source.as_deref(), Some("Spotify"));
+}
+
+#[tokio::test]
+async fn player_handoff_take_during_connecting_window_retries_refused_pause() {
+    use crate::external::mock::StartupPauseMode;
+    use ritornel_contract::{CommandId, Id, LinkHandoffParams, PlaybackMoveParams, PlayerId};
+    use ritornel_playback::Status;
+
+    let mut rig = PlayerRig::new().await;
+    rig.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+
+    // Play starts; speaker is still STOPPED on our URI while connecting (in deadline).
+    rig.play_track(40);
+    rig.flush().await;
+    let entry_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    // Handoff Take pauses during the connecting window; Pause #1 is refused (701),
+    // which must arm startup pause retry via finish_transport.
+    let mut events = Vec::new();
+    rig.player
+        .handoff(
+            LinkHandoffParams::Take {
+                movement: PlaybackMoveParams {
+                    command_id: CommandId::from(Id::from_bytes([41; 16])),
+                    from_player_id: PlayerId::from(rig.player_id),
+                    to_player_id: PlayerId::from(Id::from_bytes([9; 16])),
+                    entry_id: entry_id.into(),
+                },
+            },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    rig.flush().await;
+    assert_eq!(rig.calls("Pause"), 1);
+
+    // Speaker finishes connecting and starts playing; poll retries Pause and settles paused.
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1000).await;
+    assert_eq!(rig.calls("Pause"), 2);
+    assert_eq!(
+        rig.mock
+            .firmware
+            .lock()
+            .unwrap()
+            .info
+            .get("CurrentTransportState")
+            .map(String::as_str),
+        Some("PAUSED_PLAYBACK")
+    );
+    rig.poll(5000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+    assert!(rig.player.state().output_failing.is_none());
+}
+
+#[tokio::test]
+async fn stop_immediately_after_play_while_connecting_sends_stop() {
+    let mut r = Rig::new(false).await;
+    // Default mock state is STOPPED on our URI, unconfirmed, inside startup deadline.
+    r.load(0).await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.output.unload();
+    r.flush().await;
+
+    assert_eq!(r.calls("Stop", "InstanceID").len(), 1);
+    assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn resume_after_confirmed_startup_pause_tolerates_transient_stopped() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+
+    // Resuming re-arms the startup deadline; a transient STOPPED on our URI is not TakenOver.
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.poll(1000).await;
+
+    assert!(r.output.lost().is_none());
+    assert!(!lock(&r.output.shared).was_taken_over);
+}
+
+#[tokio::test]
+async fn resume_after_confirmed_startup_pause_times_out_if_stuck_transitioning() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+
+    // Resuming re-arms the startup deadline; 40 s stuck TRANSITIONING must time out.
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.poll(40_000).await;
+
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::Unreachable);
+}
+
+#[tokio::test]
+async fn handoff_pause_with_unanswered_check_still_sends_pause() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.faults.insert("GetInfoEx".into());
+        f.faults.insert("GetTransportInfo".into());
+        f.calls.clear();
+    }
+
+    r.output.pause_for_handoff();
+    r.flush().await;
+
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn no_media_present_is_not_treated_as_ours() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("CurrentTransportState", "NO_MEDIA_PRESENT");
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    assert!(!r.output.close());
+    r.flush().await;
+
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+}
+
+#[tokio::test]
+async fn guarded_stop_on_standard_upnp_falls_back_to_get_media_info() {
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().standard = true;
+    r.load(0).await;
+    r.playing().await;
+    let ours = r.uri();
+    r.mock.set("CurrentURI", &ours);
+    r.mock.set("TrackURI", "NOT_IMPLEMENTED");
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.output.unload();
+    r.flush().await;
+
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "GetTransportInfo",
+            "GetPositionInfo",
+            "GetMediaInfo",
+            "Stop"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn close_returns_false_while_still_checking() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+    let ours = r.uri();
+
+    assert!(!r.output.close());
+    assert!(!r.output.close());
+    assert!(r.live(&ours));
+}
+
+#[tokio::test]
+async fn idle_close_marks_ready_even_if_serial_changed_during_stop() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    let _next = r.queue().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+
+    let gate = Arc::new(crate::external::mock::PlayGate::default());
+    r.mock.firmware.lock().unwrap().stop_gate = Some(Arc::clone(&gate));
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    assert!(!r.output.close());
+    let close_cmd = r.actor.commands.try_recv().unwrap();
+    let mut actor = r.actor;
+    let task = tokio::spawn(async move {
+        actor.control(close_cmd).await;
+        actor
+    });
+
+    // Wait until Stop is actually on the wire, then bump the serial with cancel_next.
+    tokio::time::timeout(Duration::from_secs(60), gate.entered.notified())
+        .await
+        .unwrap();
+    assert!(r.output.cancel_next());
+    gate.release.notify_one();
+    r.actor = task.await.unwrap();
+    r.flush().await;
+
+    // Even though serial changed mid-Stop, CloseState must be Ready so a poll seeing
+    // STOPPED does not report a false TakenOver and close() finishes immediately.
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+    assert!(r.output.close());
+}
+
+#[tokio::test]
+async fn unload_after_ready_close_sends_nothing() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    assert!(!r.output.close());
+    r.flush().await;
+    assert_eq!(r.calls("Stop", "InstanceID").len(), 1);
+
+    // Unload while already CloseState::Ready must not send a second check or Stop.
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.output.unload();
+    r.flush().await;
+    assert!(r.mock.firmware.lock().unwrap().calls.is_empty());
 }

@@ -27,8 +27,8 @@ use tokio::{
 mod actor;
 mod state;
 use state::{
-    CloseState, LoadedSession, LoadedStage, ObserveAction, PendingPause, PlaybackClock, QueuedNext,
-    State, Track, TrackPhase, TransportGuard,
+    CloseState, LoadedSession, LoadedStage, ObserveAction, Ownership, PendingPause, PlaybackClock,
+    QueuedNext, SampleVerdict, State, Track, TrackPhase,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -72,28 +72,28 @@ enum DirectAction {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Guarded {
-    /// `unload` / `Drop`: verify the renderer is still ours before sending `Stop`.
-    Stop,
-    /// Idle close (`close`): verify while still loaded; send `Stop` or observe takeover.
+    /// `unload` / `Drop`: verify against the unloaded snapshot before sending `Stop`.
+    Stop(Ownership),
+    /// Idle close (`close`): verify against the live session before sending `Stop`.
     Close,
-    /// Handoff `Take` (`pause_for_handoff`): verify still ours before sending `Pause`.
+    /// Handoff `Take` (`pause_for_handoff`): verify against the live session
+    /// before sending `Pause`.
     Pause,
 }
 
-enum Action {
-    Direct(DirectAction),
-    Guarded {
-        kind: Guarded,
-        guard: TransportGuard,
-    },
+enum Command {
     Volume,
-}
-struct Command {
-    epoch: u64,
-    serial: u64,
-    action: Action,
+    Direct {
+        epoch: u64,
+        serial: u64,
+        action: DirectAction,
+    },
+    Guarded {
+        epoch: u64,
+        serial: u64,
+        kind: Guarded,
+    },
 }
 type Shared = Arc<Mutex<State>>;
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -230,14 +230,28 @@ impl UpnpBackend {
             .cloned()
             .ok_or_else(|| unreachable("the external player is offline"))
     }
-    fn send(&self, s: &mut State, action: Action) {
+    fn send(&self, s: &mut State, action: DirectAction) {
         s.serial = s.serial.wrapping_add(1);
         if self
             .commands
-            .send(Command {
+            .send(Command::Direct {
                 epoch: s.epoch,
                 serial: s.serial,
                 action,
+            })
+            .is_err()
+        {
+            s.fail(unreachable("the renderer control task has stopped"));
+        }
+    }
+    fn send_guarded(&self, s: &mut State, kind: Guarded) {
+        s.serial = s.serial.wrapping_add(1);
+        if self
+            .commands
+            .send(Command::Guarded {
+                epoch: s.epoch,
+                serial: s.serial,
+                kind,
             })
             .is_err()
         {
@@ -253,7 +267,7 @@ impl UpnpBackend {
         span: u64,
         start: u64,
         next: bool,
-    ) -> Result<(Track, Format, Action), RenderError> {
+    ) -> Result<(Track, Format, DirectAction), RenderError> {
         let device = self.device()?;
         let ip = device.control.device.renderer_ip;
         let endpoint = stream_endpoint(self.listener, ip)?;
@@ -300,7 +314,7 @@ impl UpnpBackend {
             began: false,
             sampled: None,
         };
-        let action = Action::Direct(track.set_uri(next));
+        let action = track.set_uri(next);
         Ok((track, format, action))
     }
 }
@@ -391,7 +405,7 @@ impl Renderer for UpnpBackend {
         s.reset();
         s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
-            self.send(&mut s, Action::Direct(DirectAction::StopExternal));
+            self.send(&mut s, DirectAction::StopExternal);
         }
         self.send(&mut s, action);
         Ok(format)
@@ -426,19 +440,19 @@ impl Renderer for UpnpBackend {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::None;
+            session.close = CloseState::Idle;
             session.transport.command(true, Instant::now() + settle);
             if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
                 *pause_retry = None;
             }
-            self.send(&mut s, Action::Direct(DirectAction::Play));
+            self.send(&mut s, DirectAction::Play);
         }
     }
     fn pause(&mut self) {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::None;
+            session.close = CloseState::Idle;
             session.transport.command(false, Instant::now() + settle);
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
@@ -451,17 +465,15 @@ impl Renderer for UpnpBackend {
                 *deadline = None;
                 *pause_retry = None;
             }
-            self.send(&mut s, Action::Direct(DirectAction::Pause));
+            self.send(&mut s, DirectAction::Pause);
         }
     }
     fn pause_for_handoff(&mut self) {
         let mut s = lock(&self.shared);
-        let now = Instant::now();
         let settle = s.timing.control_settle;
-        let guard = s.loaded().map(LoadedSession::transport_guard);
         if let Some(session) = s.loaded_mut() {
-            session.close = CloseState::None;
-            session.transport.command(false, now + settle);
+            session.close = CloseState::Idle;
+            session.transport.command(false, Instant::now() + settle);
             if let LoadedStage::Starting {
                 deadline,
                 pause_retry,
@@ -471,15 +483,7 @@ impl Renderer for UpnpBackend {
                 *deadline = None;
                 *pause_retry = None;
             }
-        }
-        if let Some(guard) = guard {
-            self.send(
-                &mut s,
-                Action::Guarded {
-                    kind: Guarded::Pause,
-                    guard,
-                },
-            );
+            self.send_guarded(&mut s, Guarded::Pause);
         }
     }
     fn pause_for_shutdown(&mut self) {}
@@ -527,7 +531,7 @@ impl Renderer for UpnpBackend {
             s.phase = TrackPhase::Loaded(Box::new(session));
             self.send(&mut s, load);
             if play {
-                self.send(&mut s, Action::Direct(DirectAction::Play));
+                self.send(&mut s, DirectAction::Play);
             }
             return Ok(());
         }
@@ -542,7 +546,7 @@ impl Renderer for UpnpBackend {
                 ));
             };
             let ended = session.current.end(at, End::Replaced);
-            session.close = CloseState::None;
+            session.close = CloseState::Idle;
             session.current.span = span;
             session.current.start = ms;
             session.current.position = ms;
@@ -569,10 +573,7 @@ impl Renderer for UpnpBackend {
         s.events.push(ended);
         let clear_next = s.discard_next();
         if seek_now {
-            self.send(
-                &mut s,
-                Action::Direct(DirectAction::Seek { ms, clear_next }),
-            );
+            self.send(&mut s, DirectAction::Seek { ms, clear_next });
         } else if clear_next {
             self.send(&mut s, clear_uri());
         }
@@ -602,42 +603,29 @@ impl Renderer for UpnpBackend {
         let guard = s
             .loaded()
             .filter(|session| session.close != CloseState::Ready)
-            .map(LoadedSession::transport_guard);
+            .map(LoadedSession::ownership);
         s.reset();
         if let Some(guard) = guard {
-            self.send(
-                &mut s,
-                Action::Guarded {
-                    kind: Guarded::Stop,
-                    guard,
-                },
-            );
+            self.send_guarded(&mut s, Guarded::Stop(guard));
         }
     }
     fn close(&mut self) -> bool {
         let mut s = lock(&self.shared);
-        let Some(session) = s.loaded_mut() else {
-            s.reset();
-            return true;
-        };
-        match session.close {
-            CloseState::Ready => {
-                s.reset();
-                true
-            }
-            CloseState::Checking => false,
-            CloseState::None => {
-                let guard = session.transport_guard();
-                session.close = CloseState::Checking;
-                self.send(
-                    &mut s,
-                    Action::Guarded {
-                        kind: Guarded::Close,
-                        guard,
-                    },
-                );
-                false
-            }
+        match &mut s.phase {
+            TrackPhase::Idle => true,
+            TrackPhase::Faulted { .. } => false,
+            TrackPhase::Loaded(session) => match session.close {
+                CloseState::Ready => {
+                    s.reset();
+                    true
+                }
+                CloseState::Checking => false,
+                CloseState::Idle => {
+                    session.close = CloseState::Checking;
+                    self.send_guarded(&mut s, Guarded::Close);
+                    false
+                }
+            },
         }
     }
     fn drain(&mut self) -> Vec<Event> {
@@ -692,11 +680,7 @@ impl Renderer for UpnpBackend {
         let (v, m) = waiting.unwrap_or_default();
         s.pending_volume = Some((volume.or(v), muted.or(m)));
         if waiting.is_none() {
-            let _ = self.commands.send(Command {
-                epoch: s.epoch,
-                serial: s.serial,
-                action: Action::Volume,
-            });
+            let _ = self.commands.send(Command::Volume);
         }
     }
     fn set_open_cancel(&mut self, cancel: Arc<OpenCancel>) {
@@ -718,12 +702,12 @@ impl Drop for UpnpBackend {
     }
 }
 
-fn clear_uri() -> Action {
-    Action::Direct(DirectAction::Uri {
+fn clear_uri() -> DirectAction {
+    DirectAction::Uri {
         next: true,
         uri: String::new(),
         metadata: String::new(),
-    })
+    }
 }
 
 struct Actor {

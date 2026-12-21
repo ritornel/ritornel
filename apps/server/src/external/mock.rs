@@ -51,6 +51,7 @@ pub(crate) struct Firmware {
     pub(crate) bad_info: bool,
     pub(crate) generic: bool,
     pub(crate) play_gate: Option<Arc<PlayGate>>,
+    pub(crate) stop_gate: Option<Arc<PlayGate>>,
 }
 #[derive(Default)]
 pub(crate) struct PlayGate {
@@ -145,9 +146,19 @@ async fn soap(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    let gate = f.lock().unwrap().play_gate.clone();
-    if let Some(gate) = &gate
-        && headers["soapaction"].to_str().unwrap().ends_with("#Play\"")
+    let (play_gate, stop_gate) = {
+        let f = f.lock().unwrap();
+        (f.play_gate.clone(), f.stop_gate.clone())
+    };
+    let soap_action = headers["soapaction"].to_str().unwrap();
+    if let Some(gate) = &play_gate
+        && soap_action.ends_with("#Play\"")
+    {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+    if let Some(gate) = &stop_gate
+        && soap_action.ends_with("#Stop\"")
     {
         gate.entered.notify_one();
         gate.release.notified().await;
@@ -246,7 +257,7 @@ async fn soap(
         "Play" => assert_eq!(args["Speed"], "1"),
         "SetVolume" | "SetMute" => assert_eq!(args["Channel"], "Master"),
         "Stop" => {
-            if let Some(gate) = gate {
+            if let Some(gate) = play_gate {
                 gate.stopped.notify_one();
             }
         }

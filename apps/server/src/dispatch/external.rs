@@ -1575,7 +1575,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         lock(&hub.mock.firmware).calls.clear();
-        hub.mock.set("CurrentTransportState", "PLAYING");
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ext_slot.lock_player().unwrap();
@@ -1638,7 +1637,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         lock(&hub.mock.firmware).calls.clear();
-        hub.mock.set("CurrentTransportState", "PLAYING");
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ext_slot.lock_player().unwrap();
@@ -1727,7 +1725,6 @@ mod tests {
             actor.await.unwrap();
         }
         lock(&hub.mock.firmware).calls.clear();
-        hub.mock.set("CurrentTransportState", "PLAYING");
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ext_slot.lock_player().unwrap();
