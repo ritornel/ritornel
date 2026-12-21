@@ -364,6 +364,7 @@ async fn a_mute_after_a_poll_keeps_the_reported_volume_and_supersedes_the_mute()
 async fn fixed_output_keeps_its_volume_and_drop_revokes_before_stop_runs() {
     let mut r = Rig::new(true).await;
     r.load(0).await;
+    r.mock.set("CurrentTransportState", "PLAYING");
     r.output.set_output_volume(0.2, true, VolumeAsked::BOTH);
     r.flush().await;
     assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
@@ -402,6 +403,7 @@ async fn a_blocked_soap_call_does_not_delay_skip_or_republish_a_cancelled_track(
     tokio::time::timeout(Duration::from_secs(60), gate.entered.notified())
         .await
         .unwrap();
+    r.mock.set("CurrentTransportState", "PLAYING");
     let uri = r.uri();
     assert!(r.live(&uri));
     actor_output
@@ -2112,4 +2114,303 @@ async fn accepted_early_pause_with_slow_paused_ack_does_not_resend_pause() {
     );
     assert!(events.contains(&Event::RemoteResumed));
     assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn idle_close_after_startup_pause_takeover_sends_no_stop_and_reports_taken_over() {
+    use crate::external::mock::StartupPauseMode;
+
+    for (state, medium, uri, expected_source) in [
+        ("STOPPED", "THIRD-DLNA", "", None),
+        (
+            "TRANSITIONING",
+            "SPOTIFY",
+            "spotify:track:999",
+            Some("Spotify"),
+        ),
+        ("PLAYING", "Airplay", "airplay://session", Some("AirPlay")),
+        (
+            "PLAYING",
+            "THIRD-DLNA",
+            "http://127.0.0.1/foreign.flac",
+            None,
+        ),
+    ] {
+        let mut r = Rig::new(false).await;
+        r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+        r.load(0).await;
+        r.mock.set("CurrentTransportState", "TRANSITIONING");
+        r.output.pause();
+        r.flush().await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+        // Retry Pause succeeds once playback starts, then speaker settles into PAUSED_PLAYBACK.
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+        r.poll(5000).await;
+        assert!(r.output.lost().is_none());
+        let ours = r.uri();
+
+        // Takeover lands between the last 5 s poll and the 30 s idle close.
+        r.mock.set("CurrentTransportState", state);
+        r.mock.set("PlayMedium", medium);
+        if !uri.is_empty() {
+            r.mock.set("TrackURI", uri);
+        }
+
+        // Idle close checks renderer state before deciding whether to send Stop.
+        assert!(!r.output.close());
+        r.flush().await;
+
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent after takeover ({state}, {medium}, {uri})"
+        );
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| panic!("expected TakenOver for ({state}, {medium}, {uri})"))
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), expected_source);
+        assert!(!r.live(&ours));
+        assert!(r.output.close());
+        r.flush().await;
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn quit_after_takeover_between_polls_sends_no_stop_and_reports_taken_over() {
+    use crate::external::mock::StartupPauseMode;
+
+    for paused in [true, false] {
+        let mut r = Rig::new(false).await;
+        if paused {
+            r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+            r.load(0).await;
+            r.mock.set("CurrentTransportState", "TRANSITIONING");
+            r.output.pause();
+            r.flush().await;
+            r.mock.set("CurrentTransportState", "PLAYING");
+            r.poll(1000).await;
+            r.poll(5000).await;
+        } else {
+            r.load(0).await;
+            r.playing().await;
+            r.mock.set("RelTime", "00:00:05");
+            r.poll(5000).await;
+        }
+        r.mock.firmware.lock().unwrap().calls.clear();
+
+        // Takeover lands between the last poll and quit (Player::shutdown).
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("PlayMedium", "SPOTIFY");
+        r.mock.set("TrackURI", "spotify:track:456");
+
+        r.output.pause_for_shutdown();
+        r.output.unload();
+        r.flush().await;
+
+        assert!(r.calls("Pause", "InstanceID").is_empty());
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+        let fault = r.output.lost().unwrap().fault.unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), Some("Spotify"));
+    }
+}
+
+#[tokio::test]
+async fn idle_close_stops_renderer_still_holding_paused_media() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5000).await;
+    r.output.drain();
+    let ours = r.uri();
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    assert!(!r.output.close());
+    assert!(r.live(&ours));
+    r.flush().await;
+
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["GetInfoEx", "Stop"]);
+    assert!(r.output.lost().is_none());
+    assert!(r.output.close());
+    assert!(!r.live(&ours));
+    assert!(matches!(
+        r.output.drain().as_slice(),
+        [Event::Ended {
+            span: 1,
+            end: End::Replaced,
+            ..
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn unanswered_pre_stop_check_sends_nothing_at_idle_close_or_quit() {
+    for at_quit in [false, true] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.playing().await;
+        r.output.pause();
+        r.flush().await;
+        r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+        r.poll(5000).await;
+        r.mock.firmware.lock().unwrap().calls.clear();
+
+        // Make the fresh transport/media check fail immediately.
+        {
+            let mut f = r.mock.firmware.lock().unwrap();
+            f.faults.insert("GetInfoEx".into());
+            f.faults.insert("GetTransportInfo".into());
+        }
+
+        if at_quit {
+            r.output.pause_for_shutdown();
+            r.output.unload();
+            r.flush().await;
+        } else {
+            assert!(!r.output.close());
+            r.flush().await;
+            assert!(r.output.close());
+            r.flush().await;
+        }
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+        assert!(r.output.lost().is_none());
+    }
+
+    // Also verify when the renderer is completely unreachable (endpoint closed).
+    let r = Rig::new(false).await;
+    let Rig {
+        mock,
+        devices: _devices,
+        mut output,
+        mut actor,
+        audio,
+        facts,
+        meta,
+        mut clock,
+    } = r;
+    output.load(&audio, facts, &meta, 0, 1).unwrap();
+    output.play();
+    while let Ok(cmd) = actor.commands.try_recv() {
+        actor.control(cmd).await;
+    }
+    mock.set("RelTime", "00:00:00");
+    mock.set("CurrentTransportState", "PLAYING");
+    actor.poll(|| clock).await;
+    output.pause();
+    while let Ok(cmd) = actor.commands.try_recv() {
+        actor.control(cmd).await;
+    }
+    mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    clock += Duration::from_secs(5);
+    actor.poll(|| clock).await;
+    let firmware = Arc::clone(&mock.firmware);
+    firmware.lock().unwrap().calls.clear();
+    drop(mock);
+    assert!(!output.close());
+    while let Ok(cmd) = actor.commands.try_recv() {
+        actor.control(cmd).await;
+    }
+    assert!(output.close());
+    assert!(
+        !firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(n, _)| n == "Stop")
+    );
+    assert!(output.lost().is_none());
+}
+
+#[tokio::test]
+async fn already_stopped_renderer_is_not_sent_stop() {
+    for (confirmed, at_quit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.output.pause();
+        r.flush().await;
+        if confirmed {
+            r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+            r.poll(5000).await;
+        }
+        r.mock.set("CurrentTransportState", "STOPPED");
+        r.mock.firmware.lock().unwrap().calls.clear();
+
+        if at_quit {
+            r.output.pause_for_shutdown();
+            r.output.unload();
+            r.flush().await;
+            if confirmed {
+                assert_eq!(
+                    r.output.lost().unwrap().fault.unwrap().reason,
+                    OutputProblemReason::TakenOver
+                );
+            } else {
+                assert!(r.output.lost().is_none());
+            }
+        } else {
+            assert!(!r.output.close());
+            r.flush().await;
+            if confirmed {
+                assert_eq!(
+                    r.output.lost().unwrap().fault.unwrap().reason,
+                    OutputProblemReason::TakenOver
+                );
+            } else {
+                assert!(r.output.lost().is_none());
+            }
+            assert!(r.output.close());
+            r.flush().await;
+        }
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent for already-stopped renderer (confirmed={confirmed}, at_quit={at_quit})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handoff_pause_verifies_renderer_state_before_pausing() {
+    // 1. Renderer still playing our media receives Pause.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.output.pause_for_handoff();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert!(r.output.lost().is_none());
+
+    // 2. Renderer taken over between last poll and handoff receives no Pause and faults.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.mock.set("PlayMedium", "Airplay");
+    r.mock.set("TrackURI", "airplay://other");
+    r.output.pause_for_handoff();
+    r.flush().await;
+    assert!(r.calls("Pause", "InstanceID").is_empty());
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(fault.source.as_deref(), Some("AirPlay"));
 }

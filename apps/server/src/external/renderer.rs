@@ -27,8 +27,8 @@ use tokio::{
 mod actor;
 mod state;
 use state::{
-    LoadedSession, LoadedStage, ObserveAction, PendingPause, PlaybackClock, QueuedNext, State,
-    Track, TrackPhase,
+    CloseState, ExpectedState, LoadedSession, LoadedStage, ObserveAction, PendingPause,
+    PlaybackClock, QueuedNext, State, StopGuard, Track, TrackPhase,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -63,7 +63,16 @@ enum Action {
     },
     Play,
     Pause,
-    Stop,
+    GuardedPause(StopGuard),
+    /// Unconditional `Stop` sent only when taking control from an active
+    /// competing source immediately before `SetAVTransportURI`.
+    StopExternal,
+    /// Server-initiated `Stop` (`unload` / `Drop`): verify fresh renderer state
+    /// first and send `Stop` only if it still holds our media as expected.
+    GuardedStop(StopGuard),
+    /// Idle-close check (`close`): verify fresh renderer state while still loaded;
+    /// send `Stop` only if still holding our paused media, or report takeover.
+    CloseCheck(StopGuard),
     Seek {
         ms: u64,
         clear_next: bool,
@@ -123,7 +132,7 @@ impl UpnpBackend {
         Arc::clone(&self.wake)
     }
 
-    fn prepare_actor(
+    pub(crate) fn prepare_actor(
         id: ritornel_contract::Id,
         devices: watch::Receiver<Devices>,
         listener: SocketAddr,
@@ -371,7 +380,7 @@ impl Renderer for UpnpBackend {
         s.reset();
         s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
-            self.send(&mut s, Action::Stop);
+            self.send(&mut s, Action::StopExternal);
         }
         self.send(&mut s, action);
         Ok(format)
@@ -406,6 +415,7 @@ impl Renderer for UpnpBackend {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
+            session.close = CloseState::None;
             session.transport.command(true, Instant::now() + settle);
             if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
                 *pause_retry = None;
@@ -417,6 +427,7 @@ impl Renderer for UpnpBackend {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
+            session.close = CloseState::None;
             session.transport.command(false, Instant::now() + settle);
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
@@ -432,6 +443,31 @@ impl Renderer for UpnpBackend {
             self.send(&mut s, Action::Pause);
         }
     }
+    fn pause_for_handoff(&mut self) {
+        let mut s = lock(&self.shared);
+        let now = Instant::now();
+        let settle = s.timing.control_settle;
+        let guard = s
+            .loaded()
+            .map(|session| session.stop_guard(now, Some(ExpectedState::Playing)));
+        if let Some(session) = s.loaded_mut() {
+            session.close = CloseState::None;
+            session.transport.command(false, now + settle);
+            if let LoadedStage::Starting {
+                deadline,
+                pause_retry,
+                ..
+            } = &mut session.stage
+            {
+                *deadline = None;
+                *pause_retry = None;
+            }
+        }
+        if let Some(guard) = guard {
+            self.send(&mut s, Action::GuardedPause(guard));
+        }
+    }
+    fn pause_for_shutdown(&mut self) {}
     fn seek(&mut self, of: u64, ms: u64, span: u64) -> Result<(), RenderError> {
         // A poll may promote next while metadata is read. Resolve the named span
         // again under the lock before committing the verified seek.
@@ -491,6 +527,7 @@ impl Renderer for UpnpBackend {
                 ));
             };
             let ended = session.current.end(at, End::Replaced);
+            session.close = CloseState::None;
             session.current.span = span;
             session.current.start = ms;
             session.current.position = ms;
@@ -544,15 +581,34 @@ impl Renderer for UpnpBackend {
     }
     fn unload(&mut self) {
         let mut s = lock(&self.shared);
-        let stop = s.loaded().is_some();
+        let guard = s
+            .loaded()
+            .filter(|session| session.close != CloseState::Ready)
+            .map(|session| session.stop_guard(Instant::now(), None));
         s.reset();
-        if stop {
-            self.send(&mut s, Action::Stop);
+        if let Some(guard) = guard {
+            self.send(&mut s, Action::GuardedStop(guard));
         }
     }
     fn close(&mut self) -> bool {
-        self.unload();
-        true
+        let mut s = lock(&self.shared);
+        let Some(session) = s.loaded_mut() else {
+            s.reset();
+            return true;
+        };
+        match session.close {
+            CloseState::Ready => {
+                s.reset();
+                true
+            }
+            CloseState::Checking => false,
+            CloseState::None => {
+                let guard = session.stop_guard(Instant::now(), Some(ExpectedState::Paused));
+                session.close = CloseState::Checking;
+                self.send(&mut s, Action::CloseCheck(guard));
+                false
+            }
+        }
     }
     fn drain(&mut self) -> Vec<Event> {
         std::mem::take(&mut lock(&self.shared).events)
@@ -640,7 +696,7 @@ fn clear_uri() -> Action {
     }
 }
 
-struct Actor {
+pub(crate) struct Actor {
     id: ritornel_contract::Id,
     devices: watch::Receiver<Devices>,
     listener: SocketAddr,

@@ -20,6 +20,104 @@ pub(super) enum ObserveAction {
     RetryPause,
 }
 
+/// Progress of an idle-close check before releasing a loaded UPnP session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CloseState {
+    #[default]
+    None,
+    Checking,
+    Ready,
+}
+
+/// Transport state the server expects the renderer to still hold before sending
+/// a server-initiated playback-ending command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedState {
+    Playing,
+    Paused,
+    /// A local pause was just commanded and has not yet been observed as `PAUSED_PLAYBACK`.
+    Pausing,
+}
+
+/// Snapshot of owned media and expected transport state verified against a fresh
+/// renderer poll immediately before sending a server-initiated `Stop` or `Pause`.
+#[derive(Clone, Debug)]
+pub(super) struct StopGuard {
+    pub(super) current_uri: String,
+    pub(super) next_uri: Option<String>,
+    pub(super) endpoint: SocketAddr,
+    pub(super) relocated_from: Option<String>,
+    pub(super) expected: ExpectedState,
+    pub(super) confirmed: bool,
+    pub(super) startup_paused: bool,
+    pub(super) position_ms: u64,
+    pub(super) duration_ms: Option<u64>,
+}
+
+impl StopGuard {
+    pub(super) fn matches(&self, info: &upnp::Info) -> bool {
+        let owned =
+            info.uri == self.current_uri || self.next_uri.as_deref() == Some(info.uri.as_str());
+        if !owned || info.external_source().is_some() {
+            return false;
+        }
+        match self.expected {
+            ExpectedState::Playing => info.state == "PLAYING",
+            ExpectedState::Paused => info.state == "PAUSED_PLAYBACK",
+            ExpectedState::Pausing => matches!(info.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK"),
+        }
+    }
+
+    pub(super) fn takeover_error(&self, info: &upnp::Info) -> Option<RenderError> {
+        let owned = info.uri == self.current_uri;
+        let joining = self.next_uri.as_deref() == Some(info.uri.as_str());
+        let source = info.external_source();
+        let taken_over = source.is_some() || (!joining && !owned);
+        let playing = info.state == "PLAYING";
+        let paused = info.state == "PAUSED_PLAYBACK";
+        if !self.confirmed {
+            let stale_own_uri = !owned
+                && (info
+                    .uri
+                    .starts_with(&format!("http://{}/v1/stream/", self.endpoint))
+                    || self.relocated_from.as_deref() == Some(info.uri.as_str()));
+            let confirmed_takeover = self.startup_paused
+                && (playing || paused)
+                && (source.is_some() || (taken_over && !info.uri.is_empty() && !stale_own_uri));
+            if !confirmed_takeover {
+                return None;
+            }
+        }
+        if taken_over {
+            return Some(RenderError::output(
+                OutputProblemReason::TakenOver,
+                source.or_else(|| upnp::source_label(&info.track_source).map(str::to_owned)),
+                "playback changed at the renderer",
+            ));
+        }
+        let at_eof = info.state == "STOPPED"
+            && self.expected == ExpectedState::Playing
+            && info
+                .duration_ms
+                .filter(|d| *d > 0)
+                .or(self.duration_ms)
+                .is_some_and(|d| {
+                    [info.position_ms, Some(self.position_ms)]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| d.abs_diff(p) <= 2000)
+                });
+        if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") && !at_eof {
+            return Some(RenderError::output(
+                OutputProblemReason::TakenOver,
+                None,
+                "playback stopped at the renderer",
+            ));
+        }
+        None
+    }
+}
+
 pub(super) struct Track {
     pub(super) lease: Lease,
     pub(super) endpoint: SocketAddr,
@@ -169,6 +267,10 @@ pub(super) enum LoadedStage {
         restart_at: Option<u64>,
         /// Bounded retry state when a startup `Pause` was refused or unanswered.
         pause_retry: Option<PendingPause>,
+        /// Whether the renderer already confirmed holding this track's URI
+        /// (`PLAYING` or `PAUSED_PLAYBACK`), so a later `STOPPED` or foreign
+        /// sample is no longer a stale startup artefact.
+        confirmed: bool,
     },
     /// Active playback or pause after startup.
     Active { playing: bool, clock: PlaybackClock },
@@ -216,6 +318,8 @@ pub(super) struct LoadedSession {
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
     pub(super) relocated_from: Option<String>,
+    /// State of an in-flight or completed idle-close verification.
+    pub(super) close: CloseState,
 }
 
 impl LoadedSession {
@@ -229,11 +333,46 @@ impl LoadedSession {
                 deadline: None,
                 restart_at: None,
                 pause_retry: None,
+                confirmed: false,
             },
             transport: Setting::default(),
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
+            close: CloseState::None,
+        }
+    }
+
+    pub(super) fn stop_guard(
+        &self,
+        now: Instant,
+        expected_override: Option<ExpectedState>,
+    ) -> StopGuard {
+        let expected = expected_override.unwrap_or_else(|| match self.transport.value {
+            Some(true) => ExpectedState::Playing,
+            Some(false) if self.transport.is_settling(now) => ExpectedState::Pausing,
+            Some(false) => ExpectedState::Paused,
+            None if self.stage.is_playing() => ExpectedState::Playing,
+            None => ExpectedState::Paused,
+        });
+        let (confirmed, startup_paused) = match self.stage {
+            LoadedStage::Active { .. } => (true, false),
+            LoadedStage::Starting {
+                deadline,
+                confirmed,
+                ..
+            } => (confirmed, deadline.is_none()),
+        };
+        StopGuard {
+            current_uri: self.current.uri.clone(),
+            next_uri: self.next.as_ref().map(|n| n.track.uri.clone()),
+            endpoint: self.current.endpoint,
+            relocated_from: self.relocated_from.clone(),
+            expected,
+            confirmed,
+            startup_paused,
+            position_ms: self.current.position,
+            duration_ms: self.current.meta.duration_ms,
         }
     }
 }
@@ -263,6 +402,9 @@ impl<T: Copy + Eq> Setting<T> {
         self.value = Some(value);
         self.until = Some(until);
     }
+    pub(super) fn is_settling(&self, now: Instant) -> bool {
+        self.until.is_some_and(|end| now < end)
+    }
     fn observe(&mut self, value: Option<T>, now: Instant) -> bool {
         let Some(value) = value else { return false };
         if self.value == Some(value) {
@@ -281,7 +423,7 @@ impl<T: Copy + Eq> Setting<T> {
 pub(super) struct State {
     pub(super) timing: Timing,
     origin: Instant,
-    wake: Arc<Notify>,
+    pub(super) wake: Arc<Notify>,
     pub(super) phase: TrackPhase,
     pub(super) events: Vec<Event>,
     pub(super) epoch: u64,
@@ -494,7 +636,9 @@ impl State {
             deadline: None,
             restart_at: Some(s.current.position),
             pause_retry: None,
+            confirmed: false,
         };
+        s.close = CloseState::None;
         s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
         if play {
@@ -561,8 +705,10 @@ impl State {
             activated,
             deadline,
             restart_at,
+            confirmed,
             ..
         } = s.stage
+            && !confirmed
         {
             let ready = activated && owned && (playing || (restart_at.is_none() && paused));
             // While startup has no running deadline (paused or URI-only reload),
@@ -593,10 +739,15 @@ impl State {
         let TrackPhase::Loaded(s) = &mut self.phase else {
             return None;
         };
-        if let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
+        if let LoadedStage::Starting {
+            pause_retry,
+            confirmed,
+            ..
+        } = &mut s.stage
             && playing
             && let Some(retry) = pause_retry
         {
+            *confirmed = true;
             if retry.remaining > 0 {
                 retry.remaining -= 1;
                 return Some(ObserveAction::RetryPause);
@@ -641,6 +792,7 @@ impl State {
         if let LoadedStage::Starting {
             deadline,
             restart_at,
+            confirmed,
             ..
         } = &mut s.stage
         {
@@ -661,6 +813,7 @@ impl State {
                 s.relocated_from = None;
             } else if paused {
                 *deadline = None;
+                *confirmed = true;
             }
         }
         if owned

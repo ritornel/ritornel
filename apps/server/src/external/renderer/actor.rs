@@ -12,7 +12,8 @@ impl Action {
             } => upnp.set_uri(*next, uri, metadata).await,
             Self::Play => upnp.play().await,
             Self::Pause => upnp.pause().await,
-            Self::Stop => upnp.stop().await,
+            Self::StopExternal => upnp.stop().await,
+            Self::GuardedPause(_) | Self::GuardedStop(_) | Self::CloseCheck(_) => Ok(()),
             Self::Seek { ms, clear_next } => {
                 if *clear_next && let Err(error) = upnp.set_uri(true, "", "").await {
                     tracing::debug!(%error, "renderer did not clear the queued URI");
@@ -73,9 +74,27 @@ impl Actor {
         }
         self.serial = command.serial;
         let device = self.connection();
+        match command.action {
+            Action::GuardedStop(guard) => {
+                self.guarded_stop(command.epoch, command.serial, device, guard)
+                    .await;
+                return;
+            }
+            Action::CloseCheck(guard) => {
+                self.close_check(command.epoch, command.serial, device, guard)
+                    .await;
+                return;
+            }
+            Action::GuardedPause(guard) => {
+                self.guarded_pause(command.epoch, command.serial, device, guard)
+                    .await;
+                return;
+            }
+            _ => {}
+        }
         {
             let mut s = lock(&self.shared);
-            if !matches!(command.action, Action::Stop) && s.epoch != command.epoch {
+            if !matches!(command.action, Action::StopExternal) && s.epoch != command.epoch {
                 return;
             }
             if let Action::Uri { next, uri, .. } = &command.action
@@ -109,39 +128,8 @@ impl Actor {
         }
         match &command.action {
             Action::Play | Action::Pause => {
-                let settle = s.timing.control_settle;
-                let buffering = s.timing.buffering;
                 let want = matches!(command.action, Action::Play);
-                let now = Instant::now();
-                let current_command = s.serial == command.serial;
-                if let Some(session) = s.loaded_mut() {
-                    if result.is_ok() && session.transport.value == Some(want) {
-                        session.transport.command(want, now + settle);
-                    }
-                    if let LoadedStage::Starting {
-                        activated,
-                        deadline,
-                        pause_retry,
-                        ..
-                    } = &mut session.stage
-                    {
-                        if want {
-                            *activated = true;
-                            if session.transport.value != Some(false) {
-                                deadline.get_or_insert(now);
-                            }
-                        } else if result.is_err()
-                            && *activated
-                            && current_command
-                            && session.transport.value == Some(false)
-                        {
-                            *pause_retry = Some(PendingPause {
-                                remaining: state::MAX_PAUSE_RETRIES,
-                                until: now + buffering,
-                            });
-                        }
-                    }
-                }
+                finish_transport(&mut s, command.serial, want, result.is_ok());
             }
             Action::Seek { .. } => {
                 s.finish_seek(Some(command.serial), result.is_ok(), Instant::now());
@@ -167,7 +155,135 @@ impl Actor {
         }
     }
 
-    pub(super) async fn poll(&mut self, now: impl Fn() -> Instant) {
+    async fn guarded_stop(&self, epoch: u64, serial: u64, device: Option<Upnp>, guard: StopGuard) {
+        let Some(upnp) = device else {
+            return;
+        };
+        let Ok(info) = upnp.info().await else {
+            return;
+        };
+        if guard.matches(&info) {
+            if let Err(error) = upnp.stop().await {
+                tracing::debug!(%error, "renderer control request failed");
+            }
+            return;
+        }
+        if let Some(error) = guard.takeover_error(&info) {
+            let mut s = lock(&self.shared);
+            if s.epoch == epoch && s.serial == serial {
+                s.fail(error);
+            }
+        }
+    }
+
+    async fn close_check(&self, epoch: u64, serial: u64, device: Option<Upnp>, guard: StopGuard) {
+        {
+            let s = lock(&self.shared);
+            if s.epoch != epoch || s.serial != serial {
+                return;
+            }
+        }
+        let observed = match &device {
+            Some(upnp) => upnp.info().await,
+            None => Err(upnp::Error::Unreachable),
+        };
+        match (observed, device) {
+            (Ok(info), Some(upnp)) if guard.matches(&info) => {
+                {
+                    let s = lock(&self.shared);
+                    if s.epoch != epoch || s.serial != serial {
+                        return;
+                    }
+                }
+                if let Err(error) = upnp.stop().await {
+                    tracing::debug!(%error, "renderer control request failed");
+                }
+                let mut s = lock(&self.shared);
+                if s.epoch == epoch
+                    && s.serial == serial
+                    && let Some(session) = s.loaded_mut()
+                {
+                    session.close = CloseState::Ready;
+                    s.wake.notify_one();
+                }
+            }
+            (Ok(info), _) => {
+                let mut s = lock(&self.shared);
+                if s.epoch != epoch || s.serial != serial {
+                    return;
+                }
+                let before = s.events.len();
+                let _ = s.observe(&info, Instant::now());
+                let resumed = s
+                    .events
+                    .get(before..)
+                    .is_some_and(|events| events.iter().any(|e| matches!(e, Event::RemoteResumed)));
+                if let Some(session) = s.loaded_mut() {
+                    session.close = if resumed {
+                        CloseState::None
+                    } else {
+                        CloseState::Ready
+                    };
+                    s.wake.notify_one();
+                }
+            }
+            (Err(_), _) => {
+                let mut s = lock(&self.shared);
+                if s.epoch == epoch
+                    && s.serial == serial
+                    && let Some(session) = s.loaded_mut()
+                {
+                    session.close = CloseState::Ready;
+                    s.wake.notify_one();
+                }
+            }
+        }
+    }
+
+    async fn guarded_pause(&self, epoch: u64, serial: u64, device: Option<Upnp>, guard: StopGuard) {
+        {
+            let s = lock(&self.shared);
+            if s.epoch != epoch || s.serial != serial {
+                return;
+            }
+        }
+        let Some(upnp) = device else {
+            return;
+        };
+        let Ok(info) = upnp.info().await else {
+            return;
+        };
+        if !guard.matches(&info) {
+            let mut s = lock(&self.shared);
+            if s.epoch == epoch && s.serial == serial {
+                let _ = s.observe(&info, Instant::now());
+            }
+            return;
+        }
+        {
+            let s = lock(&self.shared);
+            if s.epoch != epoch || s.serial != serial {
+                return;
+            }
+        }
+        let result = upnp.pause().await;
+        let mut s = lock(&self.shared);
+        if s.epoch == epoch {
+            finish_transport(&mut s, serial, false, result.is_ok());
+        }
+        if let Err(error) = result {
+            tracing::debug!(%error, "renderer control request failed");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&mut self) {
+        while let Ok(cmd) = self.commands.try_recv() {
+            self.control(cmd).await;
+        }
+    }
+
+    pub(crate) async fn poll(&mut self, now: impl Fn() -> Instant) {
         if lock(&self.shared).serial != self.serial {
             return;
         }
@@ -280,6 +396,38 @@ impl Actor {
                 action,
             })
             .await;
+        }
+    }
+}
+
+fn finish_transport(s: &mut State, serial: u64, want: bool, ok: bool) {
+    let settle = s.timing.control_settle;
+    let buffering = s.timing.buffering;
+    let now = Instant::now();
+    let current_command = s.serial == serial;
+    if let Some(session) = s.loaded_mut() {
+        if ok && session.transport.value == Some(want) {
+            session.transport.command(want, now + settle);
+        }
+        if let LoadedStage::Starting {
+            activated,
+            deadline,
+            pause_retry,
+            ..
+        } = &mut session.stage
+        {
+            if want {
+                *activated = true;
+                if session.transport.value != Some(false) {
+                    deadline.get_or_insert(now);
+                }
+            } else if !ok && *activated && current_command && session.transport.value == Some(false)
+            {
+                *pause_retry = Some(PendingPause {
+                    remaining: state::MAX_PAUSE_RETRIES,
+                    until: now + buffering,
+                });
+            }
         }
     }
 }
