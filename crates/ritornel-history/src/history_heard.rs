@@ -2095,7 +2095,7 @@ pub(crate) fn resolve_subject(
 /// Resolves a display title from an observation's `(kind, record)` JSON,
 /// borrowing directly when no escape decoding is needed and caching queued
 /// capture track lookups in `queued_cache`.
-fn obs_title<'a>(
+pub(crate) fn obs_title<'a>(
     connection: &Connection,
     kind: &str,
     raw: &'a str,

@@ -2733,12 +2733,16 @@ fn first_ever_marks_handle_duets_uncounted_undated_bounds_zoneless_and_ties() {
         // Unbound artist "BlockedByUndated": played at day2, then we insert an
         // undated counted play with `not_before_ms = NULL` -> suppresses marks!
         scrobble(day2 + 10 * MINUTE, "BlockedByUndated", None, "Mystery", 9),
-        // Duet: primary "Lead" + secondary "Guest" at day1 + 20m, then "Guest"
-        // solo at day2 + 20m. "Lead" gets firstArtistPlay on duet; "Guest" was
-        // already heard on the duet so "Guest" solo gets firstSongPlay=true,
-        // firstArtistPlay=false!
+        // Duet: primary "Lead" + secondary "Guest" at day1 + 20m, then a second
+        // duet "Lead" + brand-new secondary "NewGuest" at day2 + 15m (Lead was
+        // already heard, so firstArtistPlay=false even though NewGuest is new),
+        // then "Guest" solo at day2 + 20m (Guest's FIRST lead credit ->
+        // firstArtistPlay=true), then "Guest" solo again at day3 + 20m
+        // (firstArtistPlay=false).
         scrobble(day1 + 20 * MINUTE, "Lead", None, "Collab", 10),
+        scrobble(day2 + 15 * MINUTE, "Lead", None, "Collab Two", 16),
         scrobble(day2 + 20 * MINUTE, "Guest", None, "Guest Solo", 11),
+        scrobble(day3 + 20 * MINUTE, "Guest", None, "Guest Solo 2", 17),
         // Uncounted skip before counted play: skip at day1 + 30m (we flip counts=0),
         // counted play at day2 + 30m -> counted play MUST still get both marks!
         scrobble(day1 + 30 * MINUTE, "SkipFirst", None, "Retry", 12),
@@ -2769,6 +2773,7 @@ fn first_ever_marks_handle_duets_uncounted_undated_bounds_zoneless_and_ties() {
     let day1_skip_at = day1 + 30 * MINUTE;
     let day1_zoneless_at = day1 + 40 * MINUTE;
     let day1_collab_at = day1 + 20 * MINUTE;
+    let day2_collab2_at = day2 + 15 * MINUTE;
     let day2_bound2_at = day2 + HOUR;
     let day2_blocked_at = day2 + 10 * MINUTE;
     library
@@ -2805,6 +2810,26 @@ fn first_ever_marks_handle_duets_uncounted_undated_bounds_zoneless_and_ties() {
                         local_date_ymd, event_at_ms, rev)
                      VALUES (?1, ?2, ?3, 1, 20250501, ?4, ?5)",
                     (guest_ha, collab_pe, lid, day1_collab_at, rev),
+                )?;
+                // 1b) Attach brand-new "NewGuest" as secondary artist on "Collab Two"
+                //     (where primary "Lead" was already heard on day1).
+                let collab2_pe: i64 = c.query_row(
+                    "SELECT id FROM play_event WHERE event_at_ms = ?1",
+                    [day2_collab2_at],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO heard_artist (name_key, name, rev)
+                     VALUES ('newguest', 'NewGuest', ?1)",
+                    [rev],
+                )?;
+                let new_guest_ha = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted,
+                        local_date_ymd, event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20250502, ?4, ?5)",
+                    (new_guest_ha, collab2_pe, lid, day2_collab2_at, rev),
                 )?;
 
                 // 2) Mark "SkipFirst" day1 play uncounted (`counts = 0`).
@@ -2954,12 +2979,19 @@ fn first_ever_marks_handle_duets_uncounted_undated_bounds_zoneless_and_ties() {
     let blocked = find("Mystery", day2_blocked_at);
     assert!((blocked.first_song_play, blocked.first_artist_play) == (false, false));
 
-    // Duet ("Lead" primary, "Guest" secondary): Lead gets (true, true); Guest
-    // solo next day gets (true, false) because Guest was already heard on Collab.
+    // Duets & primary-artist-only rule on both sides:
+    // - "Collab" (Lead + Guest): Lead's first lead play -> (true, true).
+    // - "Collab Two" (Lead + brand-new NewGuest): Lead already led -> (true, false).
+    // - "Guest Solo" (Guest lead): Guest's first lead play -> (true, true).
+    // - "Guest Solo 2" (Guest lead again): Guest already led -> (true, false).
     let collab = find("Collab", day1_collab_at);
     assert!((collab.first_song_play, collab.first_artist_play) == (true, true));
+    let collab2 = find("Collab Two", day2_collab2_at);
+    assert!((collab2.first_song_play, collab2.first_artist_play) == (true, false));
     let guest_solo = find("Guest Solo", day2 + 20 * MINUTE);
-    assert!((guest_solo.first_song_play, guest_solo.first_artist_play) == (true, false));
+    assert!((guest_solo.first_song_play, guest_solo.first_artist_play) == (true, true));
+    let guest_solo2 = find("Guest Solo 2", day3 + 20 * MINUTE);
+    assert!((guest_solo2.first_song_play, guest_solo2.first_artist_play) == (true, false));
 
     // Uncounted skip does not get marks and does not block subsequent counted play.
     let skip = find("Retry", day1_skip_at);
@@ -4332,7 +4364,8 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
         assert_eq!(entry.session_start_play_id, Some(true_start));
     }
 
-    // Whole-session context on play 595 must also carry `Some(true_start)` and `playCount: Some(600)`.
+    // Whole-session context on play 595 must also carry `Some(true_start)` and
+    // `playCount: Some(600)`.
     let sess = history
         .history_plays(
             listener,
@@ -4549,4 +4582,356 @@ fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
         open_long.plays[0].session_start_play_id,
         Some(long_start_id)
     );
+}
+
+#[test]
+fn unbound_capture_merged_queued_track_and_unbound_device_log_song_subject() {
+    use crate::invent::testing::library_drawing;
+
+    let drawn = library_drawing(2);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+
+    // Pick two library tracks with distinct titles on the same artist's album.
+    let (t1_id, t1_uuid, t2_id, t2_title, artist_name, source_id): (
+        i64,
+        [u8; 16],
+        i64,
+        String,
+        String,
+        i64,
+    ) = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ta.id, ta.public_uuid, ta.display_title, ac.display_text
+                 FROM track ta
+                 JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+                 WHERE ta.release_id = (SELECT min(id) FROM release)
+                 ORDER BY ta.id
+                 LIMIT 2",
+            )?;
+            let tracks: Vec<(i64, [u8; 16], String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(tracks.len(), 2);
+            let sid: i64 = c.query_row("SELECT min(id) FROM source", [], |r| r.get(0))?;
+            Ok((
+                tracks[0].0,
+                tracks[0].1,
+                tracks[1].0,
+                tracks[1].2.clone(),
+                tracks[1].3.clone(),
+                sid,
+            ))
+        })
+        .unwrap();
+
+    let t1_str = ritornel_contract::TrackId::from(Id::from_bytes(t1_uuid)).to_string();
+    let cap_at = NOW - 5 * DAY;
+    let dev_at = NOW - 4 * DAY;
+
+    library
+        .write(
+            WriteRequest {
+                method: "test.unbound_song_subject_cases",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |w| {
+                let c = w.connection();
+                let rev = w.rev();
+                let lid: i64 = c.query_row(
+                    "SELECT id FROM listener WHERE public_uuid = ?1",
+                    [listener.as_bytes()],
+                    |r| r.get(0),
+                )?;
+                let server_id: i64 = c.query_row("SELECT min(id) FROM server", [], |r| r.get(0))?;
+
+                // Merge track 1 -> track 2 (different title).
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'track', ?2, ?3)",
+                    (t1_id, t2_id, rev),
+                )?;
+
+                // Unbound source item (current_recording_id = NULL) + revision for device_object.
+                c.execute(
+                    "INSERT INTO source_item
+                       (public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+                     VALUES (randomblob(16), ?1, 'file', 'unbound-queued.flac', ?2, ?3)",
+                    (source_id, cap_at, rev),
+                )?;
+                let unbound_si = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO source_item_revision
+                       (source_item_id, revision_number, payload_hash, payload_zstd,
+                        observed_at_ms, rev)
+                     VALUES (?1, 1, randomblob(32), zeroblob(4), ?2, ?3)",
+                    (unbound_si, cap_at, rev),
+                )?;
+                let unbound_sr = c.last_insert_rowid();
+
+                // Case 1: Unbound capture whose queued track is the merged `t1_uuid`.
+                c.execute(
+                    "INSERT INTO history_endpoint
+                       (public_uuid, kind, server_id, player_uuid, name, rev)
+                     VALUES (randomblob(16), 'player', ?1, randomblob(16), 'desk', ?2)",
+                    (server_id, rev),
+                )?;
+                let cap_ep = c.last_insert_rowid();
+                let obs_uuid = Id::from_bytes([0xA1; 16]);
+                let cap_rec = serde_json::json!({
+                    "recordVersion": 1,
+                    "observationId": ritornel_contract::ObservationId::from(obs_uuid),
+                    "listenerId": ritornel_contract::ListenerId::from(listener),
+                    "playedOnServerId":
+                        ritornel_contract::ServerId::from(Id::from_bytes([0xC1; 16])),
+                    "trackId": t1_str,
+                    "audioAssetId":
+                        ritornel_contract::AudioAssetId::from(Id::from_bytes([0xC2; 16])),
+                    "copyKind": "local_master",
+                    "sourceItemId":
+                        ritornel_contract::SourceItemId::from(Id::from_bytes([0xC3; 16])),
+                    "sourceRevisionNumber": 1,
+                    "startedAtMs": cap_at,
+                    "startedMonoMs": 1_000,
+                    "bootId": ritornel_contract::BootId::from(Id::from_bytes([0xC4; 16])),
+                    "startReason": "user_pick",
+                    "startPositionMs": 0,
+                    "trackDurationMs": 180_000,
+                    "playedMs": 180_000,
+                    "heardRanges": [[0, 180_000]],
+                    "maxPositionMs": 180_000,
+                    "seekCount": 0,
+                    "pauseCount": 0,
+                    "endPositionMs": 180_000,
+                    "endReason": "finished",
+                    "endedAtMs": cap_at + 180_000,
+                    "contextKind": "manual",
+                    "shuffle": false,
+                })
+                .to_string();
+                c.execute(
+                    "INSERT INTO history_observation
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_ms, received_at_ms, zone_name, zone_basis, utc_offset_minutes,
+                        local_date_ymd, local_hour, played_at_ms, ingested_at_revision,
+                        record_version, record, rev)
+                     VALUES (?1, ?2, ?1, 'capture', ?3, ?4, ?5, ?5, 'UTC', 'captured', 0,
+                             20261110, 10, ?5, ?6, 1, ?7, ?6)",
+                    (
+                        obs_uuid.as_bytes(),
+                        cap_ep,
+                        unbound_si,
+                        lid,
+                        cap_at,
+                        rev,
+                        cap_rec,
+                    ),
+                )?;
+                let cap_obs_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, source_item_id, event_at_ms, local_date_ymd,
+                        local_hour, local_dow, zone_name, utc_offset_minutes, time_anchor,
+                        clock_basis, zone_basis, calendar_basis, evidence_class, outcome, counts,
+                        count_basis, play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, ?3, ?4, 20261110, 10, 2, 'UTC', 0, 'start', 'hub_age',
+                             'captured', 'zone', 'observed', 'listened', 1, 'play_rule', 2, 7, 0,
+                             1, ?5)",
+                    (&[0xB1_u8; 16][..], lid, unbound_si, cap_at, rev),
+                )?;
+                let cap_pe_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+                     VALUES (?1, ?2, 'primary', ?3)",
+                    (cap_pe_id, cap_obs_id, rev),
+                )?;
+
+                // Link primary artist via `heard_artist`.
+                let t2_artist_id: i64 = c.query_row(
+                    "SELECT acn.artist_id FROM track ta
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = ta.display_artist_credit_id
+                     WHERE ta.id = ?1 ORDER BY acn.position LIMIT 1",
+                    [t2_id],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (t2_artist_id, rev),
+                )?;
+                let ha_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
+                        event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20261110, ?4, ?5)",
+                    (ha_id, cap_pe_id, lid, cap_at, rev),
+                )?;
+
+                // Case 2: Unbound `device_log` play shown through `device_object.track_id = t2_id`.
+                c.execute(
+                    "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
+                     VALUES (randomblob(16), 'device_log', 'dap', ?1)",
+                    [rev],
+                )?;
+                let dev_ep = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO device
+                       (public_uuid, kind, family, removable, name, setup, listener_id,
+                        endpoint_id, format_json, id3v1, layout, music_root, when_full,
+                        on_connect, read_plays, scrobble_plays, log_clock, created_at_ms, rev)
+                     VALUES (randomblob(16), 'portable', 'rockbox', 1, 'DAP', 'ready', ?1,
+                             ?2, '{\"type\":\"lossless\",\"hiRes\":false}', 0, 'artist', 'Music',
+                             'ask', 'nothing', 1, 0, 'utc', ?3, ?4)",
+                    (lid, dev_ep, dev_at, rev),
+                )?;
+                let dev_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO device_epoch (device_id, number, root_uuid, started_at_ms, rev)
+                     VALUES (?1, 1, randomblob(16), ?2, ?3)",
+                    (dev_id, dev_at, rev),
+                )?;
+                let epoch_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO device_object
+                       (device_id, epoch_id, track_id, source_item_id, source_revision_id,
+                        object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                        written_at_ms, rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'Music/track.flac', randomblob(32), 1000,
+                             randomblob(32), randomblob(32), ?6, ?7)",
+                    (dev_id, epoch_id, t2_id, unbound_si, unbound_sr, dev_at, rev),
+                )?;
+                let dev_obj_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO device_read
+                       (kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                        file_hash, file_bytes, read_at_ms, host_server_id, rev)
+                     VALUES ('device_log', ?1, randomblob(16), 0, 'playback.log', 1,
+                             randomblob(32), 100, ?2, ?3, ?4)",
+                    (dev_ep, dev_at, server_id, rev),
+                )?;
+                let dev_read_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO history_observation
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_ms, received_at_ms, zone_basis, played_at_ms, device_read_id,
+                        device_object_id, device_ended_at_ms, ingested_at_revision,
+                        record_version, record, rev)
+                     VALUES (randomblob(16), ?1, X'01', 'device_log', ?2, ?3, ?4, ?4, 'none', ?4,
+                             ?5, ?6, ?4, ?7, 1, '{\"path\":\"Music/track.flac\"}', ?7)",
+                    (
+                        dev_ep,
+                        unbound_si,
+                        lid,
+                        dev_at,
+                        dev_read_id,
+                        dev_obj_id,
+                        rev,
+                    ),
+                )?;
+                let dev_obs_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event
+                       (public_uuid, listener_id, source_item_id, event_at_ms, local_date_ymd,
+                        local_hour, local_dow, zone_name, utc_offset_minutes, time_anchor,
+                        clock_basis, zone_basis, calendar_basis, evidence_class, outcome, counts,
+                        count_basis, play_rule_version, grouper_version, excluded, is_ours, rev)
+                     VALUES (?1, ?2, ?3, ?4, 20261111, 10, 3, 'UTC', 0, 'end', 'device_wall',
+                             'assumed', 'zone', 'observed', 'listened', 1, 'play_rule', 2, 7, 0,
+                             1, ?5)",
+                    (&[0xB2_u8; 16][..], lid, unbound_si, dev_at, rev),
+                )?;
+                let dev_pe_id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+                     VALUES (?1, ?2, 'primary', ?3)",
+                    (dev_pe_id, dev_obs_id, rev),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist
+                       (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
+                        event_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1, 20261111, ?4, ?5)",
+                    (ha_id, dev_pe_id, lid, dev_at, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let page = history
+        .history_plays(listener, HistoryPlaysParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(page.plays.len(), 2);
+
+    // Case 1: Merged queued capture shows successor title & emits findable songSubject matching
+    // `history.songs`.
+    let cap_play = &page.plays[0];
+    assert_eq!(cap_play.play.title.as_deref(), Some(t2_title.as_str()));
+    let cap_subj = cap_play
+        .play
+        .song_subject
+        .clone()
+        .expect("merged queued capture must emit songSubject");
+    assert_eq!(
+        cap_subj,
+        HistorySubject::song_keys(
+            ritornel_domain::normalize::artist_key(&artist_name),
+            ritornel_domain::normalize::title_key(&t2_title),
+        )
+    );
+    assert!(cap_play.first_song_play);
+
+    let songs = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(songs.total, 1);
+    assert_eq!(songs.songs[0].subject, cap_subj);
+    let scoped_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: Some(cap_subj.clone()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(scoped_span.plays, 1);
+    let scoped_plays = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                scope: Some(HistoryScope {
+                    subject: Some(cap_subj),
+                    ..HistoryScope::default()
+                }),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(scoped_plays.plays.len(), 1);
+    assert_eq!(scoped_plays.plays[0].play.play_id, cap_play.play.play_id);
+
+    // Case 2: Unbound `device_log` play shown via `device_object.track_id` keeps its display
+    // title, omits `songSubject` (not findable via observation title), and sets
+    // `firstSongPlay=false`.
+    let dev_play = &page.plays[1];
+    assert_eq!(dev_play.play.title.as_deref(), Some(t2_title.as_str()));
+    assert_eq!(
+        dev_play.play.song_subject, None,
+        "unbound device_log play must not emit an unfindable songSubject"
+    );
+    assert!(!dev_play.first_song_play);
 }

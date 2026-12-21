@@ -2356,12 +2356,18 @@ fn play_rows_with_ids(
          {filter}"
     ))?;
     let mut queued = connection.prepare_cached(
-        "SELECT ta.display_title AS title, ac.display_text AS artist,
-                rel.display_title AS album, ta.display_duration_ms AS duration_ms,
+        "SELECT coalesce(cta.display_title, cr.display_title) AS title,
+                ac.display_text AS artist, rel.display_title AS album,
+                cta.display_duration_ms AS duration_ms,
                 qimg.public_uuid AS img_uuid, qimg.dominant_color AS img_color
          FROM track ta
-         LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
-         LEFT JOIN release rel ON rel.id = ta.release_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+         JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
+         LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
+         LEFT JOIN recording cr ON cr.id = coalesce(sr.successor_id, cta.recording_id)
+         LEFT JOIN artist_credit ac
+           ON ac.id = coalesce(cta.display_artist_credit_id, cr.display_artist_credit_id)
+         LEFT JOIN release rel ON rel.id = cta.release_id
          LEFT JOIN image qimg ON qimg.id = rel.display_image_id
          WHERE ta.public_uuid = ?1",
     )?;
@@ -2371,7 +2377,9 @@ fn play_rows_with_ids(
         session_duration: Option<i64>,
         heard_album_id: Option<i64>,
         canonical_recording: Option<RecordingId>,
+        unbound_title_key: Option<String>,
     }
+    let mut queued_titles: HashMap<ritornel_contract::TrackId, Option<String>> = HashMap::new();
     let mut found: Vec<PendingPlay> = Vec::new();
     let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
@@ -2417,6 +2425,16 @@ fn play_rows_with_ids(
             .get::<_, Option<[u8; 16]>>("canonical_recording_uuid")?
             .map(|b| Id::from_bytes(b).into());
         let kind: Option<String> = row.get(18)?;
+        let raw_record: Option<String> = row.get(19)?;
+        let unbound_title_key = if canonical_recording.is_none()
+            && let (Some(k), Some(raw)) = (kind.as_deref(), raw_record.as_deref())
+        {
+            crate::history_heard::obs_title(connection, k, raw, &mut queued_titles)?
+                .map(|t| title_key(&t))
+                .filter(|k| !k.is_empty())
+        } else {
+            None
+        };
         let shown = match kind.as_deref() {
             Some("capture") if play.recording.is_none() && play.title.is_none() => {
                 let record: ListenRecord = record_of(row, 19)?;
@@ -2465,6 +2483,7 @@ fn play_rows_with_ids(
             session_duration,
             heard_album_id,
             canonical_recording,
+            unbound_title_key,
         });
     }
     if found.is_empty() {
@@ -2556,11 +2575,9 @@ fn play_rows_with_ids(
         });
         pending.play.song_subject = if let Some(rec_id) = pending.canonical_recording {
             Some(HistorySubject::song_recording(rec_id))
-        } else if let Some(title) = pending.play.title.as_deref() {
-            let tkey = title_key(title);
+        } else if let Some(tkey) = pending.unbound_title_key {
             let akey = primary.map(|(_, _, k)| k.as_str()).unwrap_or_default();
-            (!tkey.is_empty() && !akey.is_empty())
-                .then(|| HistorySubject::song_keys(akey.to_owned(), tkey))
+            (!akey.is_empty()).then(|| HistorySubject::song_keys(akey.to_owned(), tkey))
         } else {
             None
         };

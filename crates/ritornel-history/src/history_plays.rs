@@ -17,8 +17,9 @@ use ritornel_store::HistorySnapshotToken;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::history_heard::{
-    ResolvedSubject, UnboundSongResolver, load_heard_artists, parse_date_range, parse_when,
-    primary_artist_row, resolve_subject, revision, scrobble_subject_title_key, unbound_play_title,
+    HEARD_ARTISTS_BY_KEYS_BATCH, ResolvedSubject, UnboundSongResolver,
+    load_heard_artist_ids_for_canonical, parse_date_range, parse_when, primary_artist_row,
+    resolve_subject, revision, scrobble_subject_title_key, unbound_play_title,
 };
 use crate::history_store::{ListenRecord, PlayCursor, PlayRow, hydrate_plays};
 use crate::{Error, Id, Today};
@@ -150,8 +151,9 @@ pub(crate) const PLAY_CANONICAL_RECORDINGS_BATCH: &str = concat!(
     "WHERE pe.id IN (SELECT value FROM json_each(?1)) AND pe.recording_id IS NOT NULL"
 );
 
-/// Earliest dated counted plays of one `heard_artist_id`, seeking
-/// `play_event_artist_listed` in ascending `(local_date_ymd, event_at_ms)` order.
+/// Earliest dated counted plays on which `heard_artist_id` is the primary
+/// (first-credited) artist, seeking `play_event_artist_listed` in ascending
+/// `(local_date_ymd, event_at_ms)` order.
 pub(crate) const FIRST_ARTIST_DATED_PLAY: &str = concat!(
     "SELECT pa.local_date_ymd AS local_date, pa.event_at_ms AS at_ms, ",
     "pe.public_uuid AS uuid ",
@@ -159,18 +161,23 @@ pub(crate) const FIRST_ARTIST_DATED_PLAY: &str = concat!(
     "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
     "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
     "AND pa.local_date_ymd IS NOT NULL ",
+    "AND NOT EXISTS (SELECT 1 FROM play_event_artist earlier ",
+    "  WHERE earlier.play_event_id = pa.play_event_id AND earlier.id < pa.id) ",
     "ORDER BY pa.local_date_ymd ASC, pa.event_at_ms ASC"
 );
 
-/// Undated or zoneless counted plays of one `heard_artist_id`, seeking the
-/// `local_date_ymd IS NULL` prefix of `play_event_artist_listed`.
+/// Undated or zoneless counted plays on which `heard_artist_id` is the primary
+/// (first-credited) artist, seeking the `local_date_ymd IS NULL` prefix of
+/// `play_event_artist_listed`.
 pub(crate) const FIRST_ARTIST_UNDATED_PLAY: &str = concat!(
     "SELECT pe.event_at_ms AS at_ms, pe.public_uuid AS uuid, ",
     "pe.not_before_ms AS not_before_ms ",
     "FROM play_event_artist pa ",
     "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
     "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
-    "AND pa.local_date_ymd IS NULL"
+    "AND pa.local_date_ymd IS NULL ",
+    "AND NOT EXISTS (SELECT 1 FROM play_event_artist earlier ",
+    "  WHERE earlier.play_event_id = pa.play_event_id AND earlier.id < pa.id)"
 );
 
 /// Earliest timed counted plays of one `recording_id`, walking
@@ -864,19 +871,58 @@ fn compute_first_marks(
         rec_by_play.insert(row.get("pe_id")?, row.get("cid")?);
     }
 
-    let need_heard_artists = primary_by_play.values().any(|(_, _, cid, _)| cid.is_some())
-        || eligible
-            .iter()
-            .any(|&(_, pe_id, ..)| !rec_by_play.contains_key(&pe_id));
-    let mut by_canonical_artist: HashMap<i64, Vec<i64>> = HashMap::new();
+    // Page-scoped `heard_artist` lookup: only query the canonical artists and
+    // unbound artist keys present on this page (never scanning `heard_artist`).
+    let mut page_canon_ids: BTreeSet<i64> = primary_by_play
+        .values()
+        .filter_map(|&(_, _, cid, _)| cid)
+        .collect();
+    let mut page_unbound_keys: BTreeSet<String> = BTreeSet::new();
+    for &(idx, pe_id, ..) in &eligible {
+        if rec_by_play.contains_key(&pe_id) {
+            continue;
+        }
+        if let Some(HistorySubject::Song {
+            recording_id: None,
+            artist_key: Some(akey),
+            title_key: Some(_),
+        }) = rows.get(idx).and_then(|r| r.song_subject.as_ref())
+        {
+            page_unbound_keys.insert(akey.clone());
+        }
+    }
     let mut by_artist_key: HashMap<String, Vec<i64>> = HashMap::new();
-    if need_heard_artists {
-        for (hid, info) in load_heard_artists(connection)? {
-            if let Some(cid) = info.canonical_artist {
-                by_canonical_artist.entry(cid).or_default().push(hid);
+    if !page_unbound_keys.is_empty() {
+        let keys_vec: Vec<String> = page_unbound_keys.into_iter().collect();
+        let keys_json = serde_json::to_string(&keys_vec)?;
+        let mut stmt = connection.prepare_cached(HEARD_ARTISTS_BY_KEYS_BATCH)?;
+        let mut krows = stmt.query([&keys_json])?;
+        while let Some(row) = krows.next()? {
+            let hid: i64 = row.get("hid")?;
+            let nkey: String = row.get("nkey")?;
+            if let Some(cid) = row.get::<_, Option<i64>>("cid")? {
+                page_canon_ids.insert(cid);
             }
-            if !info.key.is_empty() {
-                by_artist_key.entry(info.key).or_default().push(hid);
+            by_artist_key.entry(nkey).or_default().push(hid);
+        }
+    }
+    let canon_vec: Vec<i64> = page_canon_ids.into_iter().collect();
+    let by_canonical_artist = load_heard_artist_ids_for_canonical(connection, &canon_vec)?;
+    for &(_, ha_id, canonical_artist, ref akey) in primary_by_play.values() {
+        if akey.is_empty() {
+            continue;
+        }
+        let slot = by_artist_key.entry(akey.clone()).or_default();
+        if !slot.contains(&ha_id) {
+            slot.push(ha_id);
+        }
+        if let Some(cid) = canonical_artist
+            && let Some(ids) = by_canonical_artist.get(&cid)
+        {
+            for &id in ids {
+                if !slot.contains(&id) {
+                    slot.push(id);
+                }
             }
         }
     }
@@ -908,8 +954,9 @@ fn compute_first_marks(
     }
 
     // 2. `firstSongPlay`: bound plays test `play_event_counted`; unbound plays
-    //    inherit `true` when `firstArtistPlay` is already `true` and otherwise
-    //    batch-check per primary `artist_key`.
+    //    reuse the grouping resolver's `(artistKey, titleKey)` from
+    //    `song_subject`, inherit `true` when `firstArtistPlay` is already
+    //    `true`, and otherwise batch-check per primary `artist_key`.
     let mut seen_recordings: HashSet<i64> = HashSet::new();
     let mut seen_unbound_songs: HashSet<(String, String)> = HashSet::new();
     type UnboundPending = HashMap<String, (usize, i64, [u8; 16], i64)>;
@@ -924,17 +971,18 @@ fn compute_first_marks(
             }
             continue;
         }
-        let Some(title) = rows.get(idx).and_then(|r| r.title.as_deref()) else {
+        let Some(HistorySubject::Song {
+            recording_id: None,
+            artist_key: Some(akey),
+            title_key: Some(tkey),
+        }) = rows.get(idx).and_then(|r| r.song_subject.as_ref())
+        else {
             continue;
         };
-        let tkey = title_key(title);
-        if tkey.is_empty() {
-            continue;
-        }
-        let Some((_, _, _, akey)) = primary_by_play.get(&pe_id) else {
-            continue;
-        };
-        if akey.is_empty() || !seen_unbound_songs.insert((akey.clone(), tkey.clone())) {
+        if akey.is_empty()
+            || tkey.is_empty()
+            || !seen_unbound_songs.insert((akey.clone(), tkey.clone()))
+        {
             continue;
         }
         if first_artist.get(idx).copied().unwrap_or(false)
@@ -948,7 +996,7 @@ fn compute_first_marks(
         unbound_by_artist
             .entry(akey.clone())
             .or_default()
-            .insert(tkey, (idx, at_ms, uuid, local_date));
+            .insert(tkey.clone(), (idx, at_ms, uuid, local_date));
     }
 
     if !unbound_by_artist.is_empty() {
