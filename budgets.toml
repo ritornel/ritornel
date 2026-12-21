@@ -153,8 +153,9 @@ shipped = false
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
-# Dedicated `history sessions` and `history session` subcommands with gap counts raise it to 8,471.
-max_loc = 8471
+# Dedicated `history sessions` and `history session` subcommands with gap counts raise it to 8,471;
+# empty-landing cursor printing and session-level omittedBefore/omittedAfter rendering raise it to 8,478.
+max_loc = 8478
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -227,11 +228,13 @@ shipped = true
 # uniform subject resolution and page-scoped album artwork/artistSubject verification raise it to 20,160;
 # distance-aware 4,096-play sessionStartPlayId invariance and start verification raise it to 20,313;
 # primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,380;
-# dedicated history.sessions and history.session reads (per-match windows, gap counts, O(limit) session paging,
+# dedicated history.sessions and history.session reads (per-match windows, gap counts, session paging,
 # batched subject matching), request-only 64-bucket span guard, and lean lifetime song scan raise it to 21,143;
 # all-time History read optimizations (single-pass play_event_counted stream and span reads, index-ordered
-# artists/albums top-K streaming, and two-pass page-only songs hydration) raise it to 22,767.
-max_loc = 22767
+# artists/albums top-K streaming, and two-pass page-only songs hydration) raise it to 22,767;
+# optional-subject history.sessions, empty-landing cursors, anchor-centered long-session opens,
+# cross-session cursor checks, keyed heard_artist lookups, and merged-recording alignment raise it to 23,452.
+max_loc = 23452
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

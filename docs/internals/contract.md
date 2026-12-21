@@ -168,7 +168,7 @@ Three other read paths serve narrower reads:
 
 - **`library.search`** — Stateless single-call dropdown search returning top matching `artists`, `albums`, and `tracks` (with album `imageId`) plus `top` kind (default 5 per kind, max `MAX_SEARCH_RESULTS` = 20), stamped with both `libraryRevision` and `catalogRevision`. (`artists.get` and `albums.get` are similarly stamped with both revisions.)
 - **`queue.window`** — Direct revision-stamped reads of the playback queue (`offset`, `limit` up to 500, `order: queue | play | up_next`) returning `queueRevision`, `total`, `currentIndex`, and `entries`.
-- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs` (paged), `history.recording`, `history.stream`, `history.span` (with optional per-bucket `topKind`/`topLimit`, requiring date bounds spanning at most 64 calendar days or months when `by` is `day` or `month`, and up to 5 items per bucket), `history.plays` (chronological play log, `limit` counts plays), `history.sessions` (subject-scoped listening sessions with nested windowed plays, `limit` counts sessions), and `history.session` (single-session open from any `playId` in the session, `limit` counts plays, paged to arbitrary length) answer listening-history reads directly.
+- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs` (paged), `history.recording`, `history.stream`, `history.span` (with optional per-bucket `topKind`/`topLimit`, requiring date bounds spanning at most 64 calendar days or months when `by` is `day` or `month`, and up to 5 items per bucket), `history.plays` (chronological play log, `limit` counts plays), `history.sessions` (listening sessions with nested plays—collapsed around matches when `scope.subject` is set, or leading plays up to `MAX_SESSION_PLAYS` when `scope.subject` is omitted—`limit` counts sessions), and `history.session` (single-session open from any `playId` in the session, `limit` counts plays, paged to arbitrary length) answer listening-history reads directly.
 
 ### Subjects and scope
 
@@ -181,46 +181,74 @@ Contract 20 gives `history.artists`, `history.albums`, `history.songs`, `history
 - **Per-bucket top subjects (`history.span`):** Optional `topKind` (`artists`, `albums`, `songs`) and `topLimit` (1–5, default 3; requires `topKind`) attach each bucket's top items. The 64-bucket guard depends strictly on the request, never on data volume: `by: "day"` requires `fromDate` and `toDate` spanning at most 64 calendar days, `by: "month"` requires `fromDate` and `toDate` spanning at most 64 calendar months, and `by: "year"` and `by: "hour"` always pass. `topKind` of the same kind as `scope.subject` is defined (for example, `topKind: "artists"` under an artist subject returns the subject plus any co-credited artists on shared plays).
 - **First-ever marks:** `HistoryPlay.firstSongPlay` and `firstArtistPlay` (and the identical fields on `HistorySessionPlay`) are evaluated across the listener's entire history, independent of the request's `scope` and current page, under the unified `classify_play` rule (earliest counted, dated play ordered by `(event_at_ms, public_uuid)`). `firstArtistPlay` uses one definition on both sides: the earliest counted, dated play on which that artist is the primary (first-credited) artist—earlier guest appearances neither receive nor suppress the mark. Uncounted, excluded, undated, zoneless, and future-dated plays always report `false`, and any undated counted play whose `not_before_ms` is absent or strictly before the play's timestamp suppresses the mark. Unbound song subjects and marks use the same observation-title resolver as `history.songs` (so an unbound play with no observation title omits `songSubject` and reports `firstSongPlay: false`).
 - **Listening sessions (`history.plays`, `history.sessions`, `history.session`):** Sessions split on a 30-minute end-to-start gap and never at midnight (`ritornel_domain::history::starts_session`). `sessionStart` is always exact. `sessionStartPlayId` is invariant across every page, scope, and read for every play within `MAX_SESSION_WALK` (4,096) plays of its session start, and is omitted beyond that bound—the server never emits a `sessionStartPlayId` whose `sessionStart` is `false`.
-  - `history.plays` returns plays only (`limit` counts plays, default 50, max 500) for all-music day scrolling and flat subject play logs.
-  - `history.sessions` browses listening sessions containing `scope.subject` (required; `limit` counts sessions, default 20, max 50). Each returned `HistorySession` carries its header (`sessionStartPlayId?`, `playCount?`, `matchedCount?`, `startedAtMs?`, `endedAtMs?`, `clippedBefore`, `clippedAfter`, `omittedAfter?`, `omittedMatches?`) and nested `plays: HistorySessionPlay[]` built from ±`SESSION_MATCH_CONTEXT` (2) neighbour windows around every matching play, merged when overlapping or contiguous. Every returned play carries `matched?: bool` (always present on `history.sessions`, meaning *"this play is of `scope.subject`"*—date bounds and `when` choose which sessions come back, never which plays inside a session are marked), zero-based `position?` when within `MAX_SESSION_WALK` of the session start, and `omittedBefore?` giving the exact count of hidden plays immediately preceding that row (when known). Each session holds at most `MAX_SESSION_PLAYS` (200) plays (reporting exact `omittedMatches` if matches were cut), and each response holds at most `MAX_PLAYS` (500) plays across sessions while always returning at least one session. `older`/`newer` cursors align on session boundaries and are computed across all dates (respecting `when`), so landing on a date still lets the client scroll both older and newer without hand-built cursors.
-  - `history.session` opens one session in full from any `playId` inside it (`limit` counts plays, default/max 500) with optional `subject` to flag `matched` identically (`matched` omitted when `subject` is absent). Initial opens return session totals when both ends lie within `MAX_SESSION_WALK` (4,096) plays of `playId`; `before`/`after` cursors walk strictly inside the session in `O(limit)` so sessions of arbitrary length page cleanly to either end.
+  - **What `MAX_SESSION_WALK` (4,096) guarantees and what happens beyond it:** Any session of at most 4,097 plays (every play within 4,096 plays of both session ends) is guaranteed to be reported as one session across every page, direction, and read, with exact `sessionStartPlayId`, `position`, `playCount`, `matchedCount`, `startedAtMs`, `endedAtMs`, `omittedBefore`, and `omittedAfter`. Beyond that bound: (a) a session of 4,098–8,193 plays with matches near both ends can carry `sessionStartPlayId`/`startedAtMs`/`omittedBefore` when reached from an earlier match (within 4,096 of start, e.g. paging forward) and omit them when reached from a later match (more than 4,096 from start, e.g. paging backward), while `playCount` and `matchedCount` are absent whenever either end is unreached; (b) a session longer than 8,193 plays (`2 × MAX_SESSION_WALK + 1`) with matches separated by more than `MAX_SESSION_WALK` plays on opposite sides of the walk horizon can appear as multiple `HistorySession` entries in `history.sessions`, each capped to ±4,096 plays around its expansion anchor with the unreached `omittedBefore`/`omittedAfter` omitted and `playCount`/`matchedCount` absent.
+  - `history.plays` returns plays only (`limit` counts plays, default 50, max 500) for flat chronological play logs.
+  - `history.sessions` browses listening sessions (`limit` counts sessions, default `DEFAULT_SESSIONS` = 20, max `MAX_SESSIONS` = 50) with an optional `HistoryScope`. Each returned `HistorySession` carries its header (`sessionStartPlayId?`, `playCount?`, `matchedCount?`, `startedAtMs?`, `endedAtMs?`, `omittedBefore?`, `omittedAfter?`) and nested `plays: HistorySessionPlay[]` (each flattening `HistoryPlay`'s fields into one flat object on the wire plus `position?`, `omittedBefore?`, and `matched?`).
+    - **With `scope.subject`:** selects sessions containing the subject and builds `plays` from ±`SESSION_MATCH_CONTEXT` (2) neighbour windows around every matching play, merged when overlapping or contiguous. Every returned play carries `matched: bool` (uniformly meaning *"this play is of `scope.subject`"*—date bounds and `when` choose which sessions come back, never which plays inside a session are marked).
+    - **Without `scope.subject`:** returns whole sessions in scope for all-music day scrolling; each session's `plays` are its leading plays up to `MAX_SESSION_PLAYS` (200), with `matched` and `matchedCount` omitted.
+    - **Gaps are the drawing encoding; `position` is informational:** `HistorySession.omittedBefore` and `HistorySession.omittedAfter` are present whenever known—**including `0`**—and absent only when the walk bound (`MAX_SESSION_WALK`) was hit on that side. Row-level `HistorySessionPlay.omittedBefore` is set **only** for gaps between match windows (never on row 0). Clients draw collapsed "N more" rows strictly from these three gap fields (and draw an unknown gap when `session.omittedBefore` or `session.omittedAfter` is absent); `position` is informational where known.
+    - **Caps and cursors:** each session holds at most `MAX_SESSION_PLAYS` (200) plays (when `matchedCount` is present, omitted matches equal `matchedCount` minus the returned `matched: true` rows), and each response holds at most `MAX_PLAYS` (500) plays across sessions while always returning at least one session. `older`/`newer` cursors align on session boundaries and are computed across all dates (respecting `when`), including when a landing `fromDate`/`toDate` range contains no sessions—returning `older` and/or `newer` pointing at the nearest sessions on either side whenever any exist.
+  - `history.session` opens one session in full from any `playId` inside it (`limit` counts plays, default/max 500) with optional `subject` to flag `matched` identically (`matched` omitted when `subject` is absent). On the initial open (no cursor), the page starts at the session start when the start lies within `MAX_SESSION_WALK` plays of `playId`, and otherwise centers on `playId` (so `playId` is always on the first page) with both `older` and `newer` cursors; session totals (`playCount`, `matchedCount`) are included only on the initial open when both ends lie within `MAX_SESSION_WALK` plays. On cursor pages (`before`/`after`), totals are omitted, `playId` is checked against the cursor's session (rejecting cross-session cursors as `invalid` whenever both starts lie within `MAX_SESSION_WALK` or ordering/undatedness proves they differ), and each page walks `limit + 1` plays in the requested direction plus up to `MAX_SESSION_WALK` preceding plays on the first returned row to preserve invariant `sessionStartPlayId` and `position`, paging sessions of any length cleanly to both true ends.
 
-#### Client usage for subject sessions
+#### Client usage for sessions
 
-A client draws collapsed subject sessions, scrolls both directions from any landing date, and expands any session in full with no hand-built cursors:
+A client draws collapsed subject sessions (even when landing on an empty date), scrolls both directions, opens any session in full (even far from its start), and drives the all-music day scroll with no hand-built cursors:
 
 ```text
-// 1. Land on a subject (optionally at a date) and draw each session collapsed.
+// 1. Land on a subject (optionally at a date, even an empty one) and draw each session collapsed.
 page = call("history.sessions", {
   scope: { subject, fromDate: date, toDate: date },
   limit: 20,
 })
 for session in page.sessions:
   drawHeader(session.startedAtMs, session.endedAtMs, session.playCount)
+  if session.omittedBefore === undefined:
+    drawCollapsedGap(unknown)                      // session start lies past 4,096-play walk bound
+  else if session.omittedBefore > 0:
+    drawCollapsedGap(session.omittedBefore)        // exact leading "N more" row
   for row in session.plays:
     if row.omittedBefore:
-      drawCollapsedGap(row.omittedBefore)          // exact "N more" row
-    drawPlay(row.play, matched = row.matched)      // ±2 neighbours around every match
-  if session.omittedAfter:
+      drawCollapsedGap(row.omittedBefore)          // exact between-windows "N more" row
+    drawPlay(row, matched = row.matched)           // flat HistoryPlay fields + matched
+  if session.omittedAfter === undefined:
+    drawCollapsedGap(unknown)                      // session end lies past 4,096-play walk bound
+  else if session.omittedAfter > 0:
     drawCollapsedGap(session.omittedAfter)         // exact trailing "N more" row
-  else if session.clippedAfter:
-    drawCollapsedGap(unknown)                      // session ran past 4,096-play walk bound
-  if session.omittedMatches:
-    drawNote(`${session.omittedMatches} more matches in full session`)
+  if session.matchedCount !== undefined:
+    omittedMatches = session.matchedCount - count(session.plays, r => r.matched)
+    if omittedMatches > 0:
+      drawNote(`${omittedMatches} more matches in full session`)
 
-// 2. Scroll both ways from wherever we landed (including from a date).
+// 2. Scroll both ways from wherever we landed (including from an empty date range).
 olderPage = page.older && call("history.sessions", { scope: { subject }, before: page.older, limit: 20 })
 newerPage = page.newer && call("history.sessions", { scope: { subject }, after:  page.newer, limit: 20 })
 
-// 3. Open any session in full (from any play inside it) and page to its true end.
-function* openSession(session, subject):
-  anchor = session.plays[0].play.playId
-  p = call("history.session", { playId: anchor, subject, limit: 500 })
-  // If anchor was >4,096 plays from the session start, page `p.older` backwards first if needed.
-  yield* p.plays
-  while p.newer:
-    p = call("history.session", { playId: anchor, subject, after: p.newer, limit: 500 })
-    yield* p.plays
+// 3. Open any session in full (from any play inside it) and page both ways to both true ends.
+function openSession(session, subject):
+  anchor = session.sessionStartPlayId ?? session.plays[0].playId
+  first  = call("history.session", { playId: anchor, subject, limit: 500 })
+  earlier = []
+  cur = first.older
+  while cur:
+    p = call("history.session", { playId: anchor, subject, before: cur, limit: 500 })
+    earlier.unshift(...p.plays)
+    cur = p.older
+  later = []
+  cur = first.newer
+  while cur:
+    p = call("history.session", { playId: anchor, subject, after: cur, limit: 500 })
+    later.push(...p.plays)
+    cur = p.newer
+  return [...earlier, ...first.plays, ...later]
+
+// 4. All-music day scroll: omit `scope.subject` on `history.sessions`.
+dayPage = call("history.sessions", {
+  scope: { fromDate: day, toDate: day },
+  limit: 20,
+})
+// Each session has its header, leading plays up to 200, exact `omittedAfter` (0 when complete),
+// and `older`/`newer` cursors across all dates; call `openSession(session, undefined)` if
+// `session.omittedAfter === undefined || session.omittedAfter > 0`.
 ```
 
 ## Events and subscriptions

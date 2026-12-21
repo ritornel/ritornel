@@ -904,6 +904,135 @@ fn imported_size() {
             .unwrap();
         assert!(!res.sessions.is_empty());
     });
+    let all_music_sessions = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: None,
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        assert!(res.sessions.iter().all(|s| s.matched_count.is_none()));
+    });
+    // Heavy unbound (streamed-only) artist & song from the reshaped 250k fixture.
+    let heavy_unbound_artist = store
+        .history()
+        .heard_artists(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(100),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap()
+        .artists
+        .into_iter()
+        .find(|a| a.artist_id.is_none())
+        .expect("at least one heavy unbound artist in fixture");
+    let heavy_unbound_plays_count = heavy_unbound_artist.heard.plays;
+    let heavy_unbound_subj = heavy_unbound_artist
+        .subject
+        .expect("heavy unbound artist subject");
+    let heavy_unbound_song_subj = store
+        .history()
+        .heard_songs(
+            listener,
+            ritornel_contract::HeardListParams {
+                scope: Some(ritornel_contract::HistoryScope {
+                    subject: Some(heavy_unbound_subj.clone()),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
+                limit: Some(1),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap()
+        .songs
+        .into_iter()
+        .next()
+        .expect("top song for heavy unbound artist")
+        .subject;
+    let unbound_artist_plays = slowest(5, || {
+        let res = store
+            .history()
+            .history_plays(
+                listener,
+                ritornel_contract::HistoryPlaysParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: Some(50),
+                    ..ritornel_contract::HistoryPlaysParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.plays.is_empty());
+    });
+    let unbound_artist_sessions = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+    });
+    let unbound_artist_span_songs = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(res.plays, heavy_unbound_plays_count);
+    });
+    let unbound_song_plays = slowest(5, || {
+        let res = store
+            .history()
+            .history_plays(
+                listener,
+                ritornel_contract::HistoryPlaysParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: Some(50),
+                    ..ritornel_contract::HistoryPlaysParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.plays.is_empty());
+    });
     let lifetime_hours_span = slowest(5, || {
         assert!(
             store
@@ -1139,8 +1268,11 @@ fn imported_size() {
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day / per-hour span: {lifetime_days_span:?} / {lifetime_hours_span:?}\n\
          plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
-         whole-session (heavy artist / rare song / open): {artist_sessions:?} / \
-         {rare_song_sessions:?} / {open_session_with_subject:?}\n\
+         whole-session (heavy artist / rare song / all-music / open): {artist_sessions:?} / \
+         {rare_song_sessions:?} / {all_music_sessions:?} / {open_session_with_subject:?}\n\
+         heavy unbound artist ({heavy_unbound_plays_count} plays; plays / sessions / span / song): \
+         {unbound_artist_plays:?} / {unbound_artist_sessions:?} / {unbound_artist_span_songs:?} / \
+         {unbound_song_plays:?}\n\
          span top artists (years / 1y months / 1m days): {span_top_artists_years_all:?} / \
          {span_top_artists_months_year:?} / {span_top_artists_days_month:?}\n\
          span top heavy artist (albums years / songs 1m days): \
@@ -1210,6 +1342,26 @@ fn imported_size() {
     assert!(
         open_session_with_subject.as_millis() < 100,
         "open session with subject too slow: {open_session_with_subject:?}"
+    );
+    assert!(
+        all_music_sessions.as_millis() < 150,
+        "all-music sessions page too slow: {all_music_sessions:?}"
+    );
+    assert!(
+        unbound_artist_plays.as_millis() < 100,
+        "heavy unbound artist plays too slow: {unbound_artist_plays:?}"
+    );
+    assert!(
+        unbound_artist_sessions.as_millis() < 150,
+        "heavy unbound artist sessions too slow: {unbound_artist_sessions:?}"
+    );
+    assert!(
+        unbound_artist_span_songs.as_millis() < 150,
+        "heavy unbound artist span (top songs) too slow: {unbound_artist_span_songs:?}"
+    );
+    assert!(
+        unbound_song_plays.as_millis() < 100,
+        "unbound song plays too slow: {unbound_song_plays:?}"
     );
     assert!(
         lifetime_hours_span.as_millis() < 500,
