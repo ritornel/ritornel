@@ -877,6 +877,41 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "heard_album_name",
         ),
         (
+            "HEARD_ALBUM_BY_KEYS",
+            crate::history_heard::HEARD_ALBUM_BY_KEYS,
+            "heard_album_name",
+        ),
+        (
+            "LIVE_RECORDINGS_BY_IDS",
+            crate::history_heard::LIVE_RECORDINGS_BY_IDS,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SONGS_BOUND_ALL_WHEN",
+            crate::history_heard::SONGS_BOUND_ALL_WHEN,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL_WHEN",
+            crate::history_heard::SONGS_UNBOUND_ALL_WHEN,
+            "play_event_counted",
+        ),
+        (
+            "UNDATED_ARTIST_BOUNDS",
+            crate::history_heard::UNDATED_ARTIST_BOUNDS,
+            "play_event_recent",
+        ),
+        (
+            "UNDATED_ALBUM_BOUNDS",
+            crate::history_heard::UNDATED_ALBUM_BOUNDS,
+            "play_event_recent",
+        ),
+        (
+            "UNDATED_SONG_BOUNDS",
+            crate::history_heard::UNDATED_SONG_BOUNDS,
+            "play_event_recent",
+        ),
+        (
             "RECORDING_FALLBACK_ALBUM_BY_ID",
             crate::history_heard::RECORDING_FALLBACK_ALBUM_BY_ID,
             "track_recording",
@@ -956,6 +991,11 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "SEARCH_RECORDINGS_SQL",
             crate::history_search::SEARCH_RECORDINGS_SQL,
             "SCAN r",
+        ),
+        (
+            "LIVE_RECORDINGS_ALL",
+            crate::history_heard::LIVE_RECORDINGS_ALL,
+            "SCAN recording",
         ),
     ];
 

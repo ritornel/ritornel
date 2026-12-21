@@ -1302,6 +1302,25 @@ fn imported_size() {
             )
             .unwrap();
     });
+    let ten_year_only_then_songs = slowest(3, || {
+        let _ = store
+            .history()
+            .heard_songs(
+                listener,
+                ritornel_contract::HeardListParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2016-01-01".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: Some(50),
+                    filter: Some(ritornel_contract::HeardFilter::OnlyThen),
+                    ..ritornel_contract::HeardListParams::default()
+                },
+                today,
+            )
+            .unwrap();
+    });
     let all_time_artists_series_year = slowest(3, || {
         let res = store
             .history()
@@ -1583,9 +1602,9 @@ fn imported_size() {
          span top all-time hours (artists / songs): \
          {span_top_artists_hours_all:?} / {span_top_songs_hours_all:?}\n\
          session walk to 4,096 bound (50-play tail): {session_walk_bound:?}\n\
-         filters (all-time quiet artists/songs; 1y new songs / came-back artists): \
+         filters (quiet artists/songs; 1y new songs / came-back artists / 10y only-then songs): \
          {all_time_gone_quiet_artists:?} / {all_time_gone_quiet_songs:?}; \
-         {year_new_songs:?} / {year_came_back_artists:?}\n\
+         {year_new_songs:?} / {year_came_back_artists:?} / {ten_year_only_then_songs:?}\n\
          per-row series (all-time artists/songs by year, limit 50): \
          {all_time_artists_series_year:?} / {all_time_songs_series_year:?}\n\
          neighbors (bound next / heavy unbound prev): \
@@ -1755,6 +1774,10 @@ fn imported_size() {
     assert!(
         year_came_back_artists.as_millis() < 300,
         "1-year came_back artists too slow: {year_came_back_artists:?}"
+    );
+    assert!(
+        ten_year_only_then_songs.as_millis() < 300,
+        "10-year only_then songs too slow: {ten_year_only_then_songs:?}"
     );
     assert!(
         all_time_artists_series_year.as_millis() < 300,

@@ -3039,3 +3039,698 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
         assert_eq!(all, dated, "span top artists mismatch by={by:?}");
     }
 }
+
+#[test]
+fn single_row_same_day_plays_deduplicate_for_artists_and_albums() {
+    let rig = rig();
+    // Single heard_artist and single heard_album row (no merge) with 3 plays on
+    // the same day and 1 play on another day -> exercises `stream_sorted_tallies`'s
+    // single-row `local_date != prev_date` register directly.
+    let mut records = vec![
+        scrobble(5, "Single Row Band", "Single Row LP", "Track One"),
+        scrobble(5, "Single Row Band", "Single Row LP", "Track Two"),
+        scrobble(5, "Single Row Band", "Single Row LP", "Track Three"),
+        scrobble(2, "Single Row Band", "Single Row LP", "Track One"),
+    ];
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.played_at_ms += (idx as i64) * 60_000;
+        rec.source_key = format!("single-row-dedup-{idx}").into_bytes();
+    }
+    rig.ingest(records);
+
+    let artists = rig
+        .history()
+        .heard_artists(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(artists.artists.len(), 1);
+    assert_eq!(artists.artists[0].heard.plays, 4);
+    assert_eq!(artists.artists[0].heard.days, Some(2));
+
+    let albums = rig
+        .history()
+        .heard_albums(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(albums.albums.len(), 1);
+    assert_eq!(albums.albums[0].heard.plays, 4);
+    assert_eq!(albums.albums[0].heard.days, Some(2));
+}
+
+#[test]
+fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
+    use super::{LifetimeStats, add_calendar_years, matches_heard_filter};
+    use ritornel_contract::HeardFilter;
+
+    // Exact calendar-year addition across leap days in both directions.
+    assert_eq!(add_calendar_years(20240228, 1), Some(20250228));
+    assert_eq!(add_calendar_years(20240229, 1), Some(20250228));
+    assert_eq!(add_calendar_years(20230228, 1), Some(20240228));
+    assert_eq!(add_calendar_years(20200229, 5), Some(20250228));
+
+    let now = 2_000_000_000_000i64;
+    let stats_of = |dates: &[i64], from: Option<i64>, to: Option<i64>| {
+        let mut lt = LifetimeStats::default();
+        for &d in dates {
+            lt.add_play_raw(Some(now - 1_000), Some(d), from, to, now);
+        }
+        lt
+    };
+
+    // came_back leap-day boundaries:
+    // 2024-02-28 -> 2025-02-27 is NOT a calendar year; -> 2025-02-28 IS.
+    assert!(!matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20240228, 20250227], Some(20250101), Some(20251231)),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20240228, 20250228], Some(20250101), Some(20251231)),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+    // 2024-02-29 -> 2025-02-27 is NOT a calendar year; -> 2025-02-28 IS.
+    assert!(!matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20240229, 20250227], Some(20250101), Some(20251231)),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20240229, 20250228], Some(20250101), Some(20251231)),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+    // Non-leap -> leap: 2023-02-28 -> 2024-02-27 is NOT; -> 2024-02-28 IS.
+    assert!(!matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20230228, 20240227], Some(20240101), Some(20241231)),
+        Some(20240101),
+        Some(20241231),
+        20261115,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::CameBack,
+        &stats_of(&[20230228, 20240228], Some(20240101), Some(20241231)),
+        Some(20240101),
+        Some(20241231),
+        20261115,
+    ));
+
+    // gone_quiet exact 5-calendar-year boundary across 2020-02-29 and 2021-11-15.
+    assert!(!matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &stats_of(&[20200229], None, None),
+        None,
+        None,
+        20250227,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &stats_of(&[20200229], None, None),
+        None,
+        None,
+        20250228,
+    ));
+    assert!(!matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &stats_of(&[20211116], None, None),
+        None,
+        None,
+        20261115,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &stats_of(&[20211115], None, None),
+        None,
+        None,
+        20261115,
+    ));
+
+    // only_then exact minimum (2 fails, 3 passes).
+    assert!(!matches_heard_filter(
+        HeardFilter::OnlyThen,
+        &stats_of(&[20250501, 20250502], Some(20250101), Some(20251231)),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+    assert!(matches_heard_filter(
+        HeardFilter::OnlyThen,
+        &stats_of(
+            &[20250501, 20250502, 20250503],
+            Some(20250101),
+            Some(20251231),
+        ),
+        Some(20250101),
+        Some(20251231),
+        20261115,
+    ));
+}
+
+#[test]
+fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
+    use super::{LifetimeStats, matches_heard_filter};
+    use ritornel_contract::HeardFilter;
+    use ritornel_domain::history::start_of_day_ms;
+
+    let utc = |ymd: i64, hour: i64| start_of_day_ms(ymd, "UTC").unwrap() + hour * 3_600_000;
+    let now = utc(20261115, 12);
+    let from = Some(20250101);
+    let to = Some(20251231);
+
+    // 1. `new`: zoneless starting on/after fromDate passes; straddling fromDate fails.
+    let mut new_ok = LifetimeStats::default();
+    new_ok.add_play_raw(Some(utc(20250601, 12)), Some(20250601), from, to, now);
+    new_ok.add_play_raw(Some(utc(20250103, 0)), None, from, to, now); // lo = 2025-01-01
+    assert!(matches_heard_filter(
+        HeardFilter::New,
+        &new_ok,
+        from,
+        to,
+        20261115
+    ));
+
+    let mut new_straddle = LifetimeStats::default();
+    new_straddle.add_play_raw(Some(utc(20250601, 12)), Some(20250601), from, to, now);
+    new_straddle.add_play_raw(Some(utc(20250102, 1)), None, from, to, now); // lo = 2024-12-31
+    assert!(!matches_heard_filter(
+        HeardFilter::New,
+        &new_straddle,
+        from,
+        to,
+        20261115
+    ));
+
+    // 2. `only_then`: 2 dated + 1 zoneless strictly inside passes; straddling toDate fails.
+    let mut only_ok = LifetimeStats::default();
+    only_ok.add_play_raw(Some(utc(20250301, 12)), Some(20250301), from, to, now);
+    only_ok.add_play_raw(Some(utc(20250401, 12)), Some(20250401), from, to, now);
+    only_ok.add_play_raw(Some(utc(20250615, 12)), None, from, to, now);
+    assert!(matches_heard_filter(
+        HeardFilter::OnlyThen,
+        &only_ok,
+        from,
+        to,
+        20261115
+    ));
+
+    let mut only_straddle = only_ok;
+    only_straddle.add_play_raw(Some(utc(20251230, 23)), None, from, to, now); // hi = 2026-01-01
+    assert!(!matches_heard_filter(
+        HeardFilter::OnlyThen,
+        &only_straddle,
+        from,
+        to,
+        20261115
+    ));
+
+    // 3. `gone_quiet`: zoneless ending <= 2021-11-15 passes; straddling fails; open-hi fails.
+    let mut quiet_ok = LifetimeStats::default();
+    quiet_ok.add_play_raw(Some(utc(20211113, 12)), None, None, None, now); // hi = 2021-11-14
+    assert!(matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &quiet_ok,
+        None,
+        None,
+        20261115
+    ));
+
+    let mut quiet_straddle = LifetimeStats::default();
+    quiet_straddle.add_play_raw(Some(utc(20211115, 12)), None, None, None, now); // hi = 2021-11-16
+    assert!(!matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &quiet_straddle,
+        None,
+        None,
+        20261115
+    ));
+
+    let mut quiet_open = quiet_ok;
+    quiet_open.add_play_raw(None, None, None, None, now);
+    quiet_open.add_unknown_window(Some(utc(20200101, 0)), None, None, None);
+    assert!(!matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &quiet_open,
+        None,
+        None,
+        20261115
+    ));
+
+    // 4. `came_back`:
+    // (a) zoneless well before gap does not move B across 1-year line -> passes.
+    let mut cb_ok = LifetimeStats::default();
+    cb_ok.add_play_raw(Some(utc(20230601, 12)), Some(20230601), from, to, now);
+    cb_ok.add_play_raw(Some(utc(20250601, 12)), Some(20250601), from, to, now);
+    cb_ok.add_play_raw(Some(utc(20240501, 12)), None, from, to, now); // hi = 2024-05-02
+    assert!(matches_heard_filter(
+        HeardFilter::CameBack,
+        &cb_ok,
+        from,
+        to,
+        20261115
+    ));
+
+    // (b) zoneless moving B across 1-year line -> fails.
+    let mut cb_straddle = LifetimeStats::default();
+    cb_straddle.add_play_raw(Some(utc(20230601, 12)), Some(20230601), from, to, now);
+    cb_straddle.add_play_raw(Some(utc(20250601, 12)), Some(20250601), from, to, now);
+    cb_straddle.add_play_raw(Some(utc(20240601, 12)), None, from, to, now); // hi = 2024-06-02
+    assert!(!matches_heard_filter(
+        HeardFilter::CameBack,
+        &cb_straddle,
+        from,
+        to,
+        20261115
+    ));
+
+    // (c) single interval straddling fromDate where both branches >= 1 year -> passes.
+    let two_yr_to = Some(20261231);
+    let mut cb_one_straddle_ok = LifetimeStats::default();
+    cb_one_straddle_ok.add_play_raw(
+        Some(utc(20230101, 12)),
+        Some(20230101),
+        from,
+        two_yr_to,
+        now,
+    );
+    cb_one_straddle_ok.add_play_raw(
+        Some(utc(20260601, 12)),
+        Some(20260601),
+        from,
+        two_yr_to,
+        now,
+    );
+    cb_one_straddle_ok.add_play_raw(Some(utc(20250101, 0)), None, from, two_yr_to, now);
+    assert!(matches_heard_filter(
+        HeardFilter::CameBack,
+        &cb_one_straddle_ok,
+        from,
+        two_yr_to,
+        20261115
+    ));
+    // Two intervals straddling fromDate -> fails (one can land Dec 31, one Jan 1).
+    let mut cb_two_straddle = cb_one_straddle_ok;
+    cb_two_straddle.add_play_raw(Some(utc(20250101, 6)), None, from, two_yr_to, now);
+    assert!(!matches_heard_filter(
+        HeardFilter::CameBack,
+        &cb_two_straddle,
+        from,
+        two_yr_to,
+        20261115
+    ));
+
+    // 5. Future-stamped play always excludes from all four filters.
+    let mut with_future = only_ok;
+    with_future.add_play_raw(Some(now + 60_000), Some(20261116), from, to, now);
+    for f in [
+        HeardFilter::New,
+        HeardFilter::OnlyThen,
+        HeardFilter::CameBack,
+        HeardFilter::GoneQuiet,
+    ] {
+        assert!(!matches_heard_filter(f, &with_future, from, to, 20261115));
+    }
+}
+
+#[test]
+fn focused_lifetime_facts_own_plays_and_undated_intervals_end_to_end() {
+    use ritornel_contract::{HeardFilter, HistoryScope, HistorySubject, HistoryWhen, Weekday};
+    use ritornel_domain::history::start_of_day_ms;
+
+    let rig = rig();
+    let utc = |ymd: i64, hour: i64| start_of_day_ms(ymd, "UTC").unwrap() + hour * 3_600_000;
+    let today = Today {
+        now_ms: utc(20261115, 12),
+        year: 2026,
+        month: 11,
+        date: 20261115,
+    };
+    let make = |at: i64, artist: &str, album: &str, title: &str, key: &str| {
+        let mut r = scrobble(0, artist, album, title);
+        r.played_at_ms = at;
+        r.source_key = key.as_bytes().to_vec();
+        r
+    };
+    // - "Zoneless Safe": 2 dated in 2025 + 1 zoneless mid-2025 -> New & OnlyThen
+    // - "Zoneless Border": 2 dated in 2025 + 1 zoneless on 2025-01-01 -> neither New nor OnlyThen
+    // - "Counter Quiet": 1 dated 2020 + 1 counter [2020-01-05, 2020-02-01] -> GoneQuiet
+    // - "Counter Straddle": 1 dated 2020 + 1 counter [2020-01-05, 2022-01-01] -> NOT GoneQuiet
+    // - "When Artist": 1 Mon + 2 Sat plays in 2025 -> OnlyThen even under weekend `when`
+    rig.ingest(vec![
+        make(
+            utc(20250301, 10),
+            "Zoneless Safe",
+            "ZS LP",
+            "ZS Song",
+            "zs1",
+        ),
+        make(
+            utc(20250401, 10),
+            "Zoneless Safe",
+            "ZS LP",
+            "ZS Song",
+            "zs2",
+        ),
+        make(
+            utc(20250615, 12),
+            "Zoneless Safe",
+            "ZS LP",
+            "ZS Song",
+            "zs3",
+        ),
+        make(
+            utc(20250301, 10),
+            "Zoneless Border",
+            "ZB LP",
+            "ZB Song",
+            "zb1",
+        ),
+        make(
+            utc(20250401, 10),
+            "Zoneless Border",
+            "ZB LP",
+            "ZB Song",
+            "zb2",
+        ),
+        make(
+            utc(20250101, 12),
+            "Zoneless Border",
+            "ZB LP",
+            "ZB Song",
+            "zb3",
+        ),
+        make(
+            utc(20200601, 10),
+            "Counter Quiet",
+            "CQ LP",
+            "CQ Song",
+            "cq1",
+        ),
+        make(
+            utc(20200602, 10),
+            "Counter Quiet",
+            "CQ LP",
+            "CQ Song",
+            "cq2",
+        ),
+        make(
+            utc(20200601, 10),
+            "Counter Straddle",
+            "CS LP",
+            "CS Song",
+            "cs1",
+        ),
+        make(
+            utc(20200602, 10),
+            "Counter Straddle",
+            "CS LP",
+            "CS Song",
+            "cs2",
+        ),
+        make(utc(20250303, 10), "When Artist", "WA LP", "WA Song", "wa1"), // Mon
+        make(utc(20250308, 10), "When Artist", "WA LP", "WA Song", "wa2"), // Sat
+        make(
+            utc(20250315, 10),
+            "When Artist",
+            "WA LP 2",
+            "WA Song",
+            "wa3",
+        ), // Sat
+    ]);
+
+    // Convert zs3 and zb3 into zoneless plays (local_date_ymd = NULL); convert
+    // cq2 and cs2 into counter plays (event_at_ms = NULL, local_date_ymd = NULL,
+    // with [not_before_ms, not_after_ms]).
+    let zs3_ms = utc(20250615, 12);
+    let zb3_ms = utc(20250101, 12);
+    let cq2_ms = utc(20200602, 10);
+    let nb_2020 = utc(20200105, 0);
+    let na_2020 = utc(20200201, 0);
+    let na_2022 = utc(20220101, 0);
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.make_zoneless_and_counter",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |w| {
+                let c = w.connection();
+                for ms in [zs3_ms, zb3_ms] {
+                    c.execute(
+                        "UPDATE play_event SET local_date_ymd = NULL, local_dow = NULL,
+                         local_hour = NULL, zone_basis = 'none', calendar_basis = 'none'
+                         WHERE event_at_ms = ?1",
+                        [ms],
+                    )?;
+                    c.execute(
+                        "UPDATE play_event_artist SET local_date_ymd = NULL
+                         WHERE event_at_ms = ?1",
+                        [ms],
+                    )?;
+                }
+                for (name, na) in [("Counter Quiet", na_2020), ("Counter Straddle", na_2022)] {
+                    let pe_id: i64 = c.query_row(
+                        "SELECT pe.id FROM play_event pe
+                         JOIN play_event_artist pa ON pa.play_event_id = pe.id
+                         JOIN heard_artist ha ON ha.id = pa.heard_artist_id
+                         WHERE ha.name = ?1 AND pe.event_at_ms = ?2",
+                        (name, cq2_ms),
+                        |r| r.get(0),
+                    )?;
+                    c.execute(
+                        "UPDATE play_event SET event_at_ms = NULL, local_date_ymd = NULL,
+                         local_dow = NULL, local_hour = NULL, time_anchor = 'none',
+                         clock_basis = 'none', zone_basis = 'none', calendar_basis = 'none',
+                         not_before_ms = ?2, not_after_ms = ?3
+                         WHERE id = ?1",
+                        (pe_id, nb_2020, na),
+                    )?;
+                    c.execute(
+                        "UPDATE play_event_artist SET event_at_ms = NULL, local_date_ymd = NULL
+                         WHERE play_event_id = ?1",
+                        [pe_id],
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let y2025 = HistoryScope {
+        from_date: Some("2025-01-01".to_owned()),
+        to_date: Some("2025-12-31".to_owned()),
+        ..HistoryScope::default()
+    };
+
+    // Across artists, albums, AND songs: Zoneless Safe passes New & OnlyThen;
+    // Zoneless Border fails both.
+    for filter in [HeardFilter::New, HeardFilter::OnlyThen] {
+        let params = HeardListParams {
+            scope: Some(y2025.clone()),
+            filter: Some(filter),
+            ..HeardListParams::default()
+        };
+        let a = rig
+            .history()
+            .heard_artists(rig.listener, params.clone(), today)
+            .unwrap();
+        let al = rig
+            .history()
+            .heard_albums(rig.listener, params.clone(), today)
+            .unwrap();
+        let s = rig
+            .history()
+            .heard_songs(rig.listener, params, today)
+            .unwrap();
+        assert!(
+            a.artists.iter().any(|x| x.name == "Zoneless Safe"),
+            "{filter:?}"
+        );
+        assert!(
+            !a.artists.iter().any(|x| x.name == "Zoneless Border"),
+            "{filter:?}"
+        );
+        assert!(al.albums.iter().any(|x| x.name == "ZS LP"), "{filter:?}");
+        assert!(!al.albums.iter().any(|x| x.name == "ZB LP"), "{filter:?}");
+        assert!(s.songs.iter().any(|x| x.title == "ZS Song"), "{filter:?}");
+        assert!(!s.songs.iter().any(|x| x.title == "ZB Song"), "{filter:?}");
+    }
+
+    // All-time GoneQuiet: Counter Quiet passes; Counter Straddle fails (artists, albums, songs).
+    let q_params = HeardListParams {
+        filter: Some(HeardFilter::GoneQuiet),
+        ..HeardListParams::default()
+    };
+    let qa = rig
+        .history()
+        .heard_artists(rig.listener, q_params.clone(), today)
+        .unwrap();
+    let qal = rig
+        .history()
+        .heard_albums(rig.listener, q_params.clone(), today)
+        .unwrap();
+    let qs = rig
+        .history()
+        .heard_songs(rig.listener, q_params, today)
+        .unwrap();
+    assert_eq!(
+        qa.artists
+            .iter()
+            .map(|x| x.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Counter Quiet"]
+    );
+    assert_eq!(
+        qal.albums
+            .iter()
+            .map(|x| x.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CQ LP"]
+    );
+    assert_eq!(
+        qs.songs
+            .iter()
+            .map(|x| x.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CQ Song"]
+    );
+
+    // `when` narrows `plays` (2 Saturday plays) while `lifetimePlays` stays 3
+    // and `only_then` evaluates entity-wide plays (passes with 3 >= 3).
+    let we = HistoryScope {
+        when: Some(HistoryWhen {
+            weekdays: Some(vec![Weekday::Saturday]),
+            ..HistoryWhen::default()
+        }),
+        ..y2025.clone()
+    };
+    let we_only = rig
+        .history()
+        .heard_artists(
+            rig.listener,
+            HeardListParams {
+                scope: Some(we),
+                filter: Some(HeardFilter::OnlyThen),
+                ..HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let wa = we_only
+        .artists
+        .iter()
+        .find(|a| a.name == "When Artist")
+        .expect("When Artist should pass only_then under Saturday filter");
+    assert_eq!(wa.heard.plays, 2);
+    assert_eq!(wa.heard.lifetime_plays, Some(3));
+    // Zoneless Safe also played on Saturday 2025-03-01 with 3 in-year plays (1 zoneless).
+    assert!(we_only.artists.iter().any(|a| a.name == "Zoneless Safe"));
+
+    // `scope.subject` narrows `plays` (2 plays on WA LP) while `lifetimePlays` stays 3
+    // and `only_then` still evaluates entity-wide plays (passes with 3 >= 3).
+    let subj_only = rig
+        .history()
+        .heard_artists(
+            rig.listener,
+            HeardListParams {
+                scope: Some(HistoryScope {
+                    subject: Some(HistorySubject::album_keys(
+                        "when artist".to_owned(),
+                        "wa lp".to_owned(),
+                    )),
+                    ..y2025
+                }),
+                filter: Some(HeardFilter::OnlyThen),
+                ..HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    assert_eq!(subj_only.artists.len(), 1);
+    assert_eq!(subj_only.artists[0].name, "When Artist");
+    assert_eq!(subj_only.artists[0].heard.plays, 2);
+    assert_eq!(subj_only.artists[0].heard.lifetime_plays, Some(3));
+}
+
+#[test]
+fn focused_neighbors_self_transition_and_session_boundary() {
+    use ritornel_contract::{
+        HistoryNeighborsParams, HistoryScope, HistorySubject, NeighborDirection,
+    };
+    use ritornel_domain::history::start_of_day_ms;
+
+    let rig = rig();
+    let base = start_of_day_ms(20250601, "UTC").unwrap() + 12 * 3_600_000;
+    let make = |offset_min: i64, title: &str, key: &str| {
+        let mut r = scrobble(0, "Near Band", "Near LP", title);
+        r.played_at_ms = base + offset_min * 60_000;
+        r.source_key = key.as_bytes().to_vec();
+        r
+    };
+    // Session 1: Target -> Target (self, excluded) -> NextSame (4m later, counted)
+    // Gap 40m -> Session 2: Target (48m) -> Gap 40m -> Session 3: AfterBreak (88m)
+    rig.ingest(vec![
+        make(0, "Target", "n1"),
+        make(4, "Target", "n2"),
+        make(8, "NextSame", "n3"),
+        make(48, "Target", "n4"),
+        make(88, "AfterBreak", "n5"),
+    ]);
+
+    let next = rig
+        .history()
+        .history_neighbors(
+            rig.listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(HistorySubject::song_keys(
+                        "near band".to_owned(),
+                        "target".to_owned(),
+                    )),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    // Only Target(n2) -> NextSame(n3) counts; n1->n2 is self; n3->n4 is past session gap.
+    assert_eq!(next.total, 1);
+    assert_eq!(next.songs[0].title, "NextSame");
+    assert_eq!(next.songs[0].heard.plays, 1);
+    assert_eq!(next.songs[0].heard.last_played_before_scope, None);
+
+    // Target(n1) has no previous; Target(n2)'s previous is Target(n1) (self-transition -> 0).
+    let prev = rig
+        .history()
+        .history_neighbors(
+            rig.listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(HistorySubject::song_keys(
+                        "near band".to_owned(),
+                        "target".to_owned(),
+                    )),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Previous,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(prev.total, 0);
+}

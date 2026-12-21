@@ -55,8 +55,12 @@
 # shared SessionSource walker, simplified history.session, and scrobble-skip
 # lifetime stats lower it to 207,280 (-58);
 # SongAlbum.artistSubject, HistorySpan.about, and history.search raise it to
-# 209,870 (+2,590).
-max_shipped_loc = 209870
+# 209,870 (+2,590);
+# checkpoint-3 review fixes (calendar-year/interval filters, zoneless landings,
+# look-past history.neighbors, songs_two_pass dated+filtered fast path, net of
+# for_each_grouped_play / load_keyed_series / load_keyed_lifetime_stats /
+# walk_unbound_song_artists deletions) raise it to 210,114 (+244).
+max_shipped_loc = 210114
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -256,8 +260,12 @@ shipped = true
 # shared SessionSource walker, simplified history.session, and scrobble-skip lifetime
 # stats lower it to 25,565 (-66);
 # SongAlbum.artistSubject, HistorySpan.about (describe_subject), and
-# history.search raise it to 27,968 (+2,403).
-max_loc = 27968
+# history.search raise it to 27,968 (+2,403);
+# checkpoint-3 review fixes (calendar-year/interval filters, zoneless landings,
+# look-past history.neighbors, songs_two_pass dated+filtered fast path, net of
+# for_each_grouped_play / load_keyed_series / load_keyed_lifetime_stats /
+# walk_unbound_song_artists deletions) raise it to 28,212 (+244).
+max_loc = 28212
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
