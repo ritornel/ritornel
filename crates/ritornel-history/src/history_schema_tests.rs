@@ -782,6 +782,26 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "heard_artist_name",
         ),
         (
+            "HEARD_ARTIST_BY_NAME_KEY",
+            crate::history_heard::HEARD_ARTIST_BY_NAME_KEY,
+            "heard_artist_name",
+        ),
+        (
+            "HEARD_LIBRARY_ARTISTS",
+            crate::history_heard::HEARD_LIBRARY_ARTISTS,
+            "sqlite_autoindex_heard_artist_1",
+        ),
+        (
+            "HEARD_ARTIST_KEY_BY_ID",
+            crate::history_heard::HEARD_ARTIST_KEY_BY_ID,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "RECORDING_PREDECESSORS",
+            crate::history_heard::RECORDING_PREDECESSORS,
+            "entity_successor_successor",
+        ),
+        (
             "ALBUM_PAGE_ART_AND_ARTIST",
             crate::history_heard::ALBUM_PAGE_ART_AND_ARTIST,
             "INTEGER PRIMARY KEY",

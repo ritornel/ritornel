@@ -1434,6 +1434,43 @@ pub(crate) const HEARD_ARTISTS_BY_KEYS_BATCH: &str = concat!(
     "WHERE h.name_key IN (SELECT value FROM json_each(?1))"
 );
 
+/// Single-key `heard_artist` lookup by normalized `name_key`, seeking
+/// `heard_artist_name`.
+pub(crate) const HEARD_ARTIST_BY_NAME_KEY: &str = concat!(
+    "SELECT h.id AS hid, coalesce(sa.successor_id, h.library_artist_id) AS cid ",
+    "FROM heard_artist h ",
+    "LEFT JOIN entity_successor sa ON sa.entity_id = h.library_artist_id ",
+    "WHERE h.name_key = ?1"
+);
+
+/// Library-linked `heard_artist` rows (`artist_id > 0`), seeking
+/// `sqlite_autoindex_heard_artist_1` without scanning unbound artist rows.
+pub(crate) const HEARD_LIBRARY_ARTISTS: &str = concat!(
+    "SELECT h.id AS hid, ca.id AS cid, ca.display_name AS cname ",
+    "FROM heard_artist h ",
+    "LEFT JOIN entity_successor sa ON sa.entity_id = h.artist_id ",
+    "LEFT JOIN artist ca ON ca.id = coalesce(sa.successor_id, h.artist_id) ",
+    "WHERE h.artist_id > 0"
+);
+
+/// Point lookup of one `heard_artist` row's canonical artist key by primary
+/// key (`INTEGER PRIMARY KEY`).
+pub(crate) const HEARD_ARTIST_KEY_BY_ID: &str = concat!(
+    "SELECT h.name_key AS nkey, ca.display_name AS cname ",
+    "FROM heard_artist h ",
+    "LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id) ",
+    "LEFT JOIN artist ca ON ca.id = coalesce(sa.successor_id, h.artist_id, h.library_artist_id) ",
+    "WHERE h.id = ?1"
+);
+
+/// Merged predecessor recording IDs for a canonical recording, covering-index
+/// seek on `entity_successor_successor`.
+pub(crate) const RECORDING_PREDECESSORS: &str = concat!(
+    "SELECT entity_id AS eid ",
+    "FROM entity_successor ",
+    "WHERE successor_id = ?1 AND kind = 'recording'"
+);
+
 /// Page-scoped artwork and primary-artist lookup for library release groups
 /// returned by `history.albums` and `history.span(topKind: "albums")`.
 pub(crate) const ALBUM_PAGE_ART_AND_ARTIST: &str = concat!(
@@ -2021,7 +2058,8 @@ pub(crate) fn canonical_group_by_ref(
 }
 
 /// Resolves an artist reference (`artistId` or `key`, never both) into all
-/// matching `heard_artist.id` rows.
+/// matching `heard_artist.id` rows using indexed lookups rather than scanning
+/// `heard_artist`.
 pub(crate) fn resolve_artist_heard_ids(
     connection: &Connection,
     artist_id: Option<ArtistId>,
@@ -2029,16 +2067,28 @@ pub(crate) fn resolve_artist_heard_ids(
 ) -> Result<Option<Vec<i64>>, Error> {
     let cid = match (artist_id, key) {
         (Some(id), None) => canonical_artist_by_uuid(connection, id.into())?,
-        (None, Some(key)) => match only(library_artists(connection)?.get(key)) {
-            Some(cid) => Some(cid),
-            None => {
-                let row: Option<i64> = connection
-                    .prepare_cached("SELECT id AS hid FROM heard_artist WHERE name_key = ?1")?
-                    .query_row([key], |row| row.get("hid"))
-                    .optional()?;
-                return Ok(row.map(|id| vec![id]));
+        (None, Some(key)) => {
+            if let Some((hid, linked_cid)) = connection
+                .prepare_cached(HEARD_ARTIST_BY_NAME_KEY)?
+                .query_row([key], |row| {
+                    Ok((row.get::<_, i64>("hid")?, row.get::<_, Option<i64>>("cid")?))
+                })
+                .optional()?
+            {
+                let Some(cid) = linked_cid else {
+                    return Ok(Some(vec![hid]));
+                };
+                let mut ids = load_heard_artist_ids_for_canonical(connection, &[cid])?
+                    .remove(&cid)
+                    .unwrap_or_default();
+                if !ids.contains(&hid) {
+                    ids.push(hid);
+                }
+                ids.sort_unstable();
+                return Ok(Some(ids));
             }
-        },
+            only(library_artists(connection)?.get(key))
+        }
         _ => {
             return Err(Error::Invalid(
                 "name the artist by its ID or by its key, and not both",
@@ -2046,15 +2096,11 @@ pub(crate) fn resolve_artist_heard_ids(
         }
     };
     let Some(cid) = cid else { return Ok(None) };
-    let mut stmt = connection.prepare_cached(
-        "SELECT h.id AS hid FROM heard_artist h
-         LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id)
-         WHERE coalesce(sa.successor_id, h.artist_id, h.library_artist_id) = ?1",
-    )?;
-    Ok(Some(
-        stmt.query_map([cid], |row| row.get("hid"))?
-            .collect::<Result<_, _>>()?,
-    ))
+    let mut ids = load_heard_artist_ids_for_canonical(connection, &[cid])?
+        .remove(&cid)
+        .unwrap_or_default();
+    ids.sort_unstable();
+    Ok(Some(ids))
 }
 
 /// Resolves an album reference (`AlbumRef` or `(artist_key, key)`) into all
@@ -2102,6 +2148,17 @@ pub(crate) fn resolve_album_heard_ids(
         stmt.query_map([gid], |row| row.get("hid"))?
             .collect::<Result<_, _>>()?,
     ))
+}
+
+/// Returns canonical recording `cid` together with every merged predecessor
+/// recording ID whose `entity_successor.successor_id = cid`.
+pub(crate) fn recording_family(connection: &Connection, cid: i64) -> Result<Vec<i64>, Error> {
+    let mut ids = vec![cid];
+    let mut stmt = connection.prepare_cached(RECORDING_PREDECESSORS)?;
+    for eid in stmt.query_map([cid], |row| row.get::<_, i64>("eid"))? {
+        ids.push(eid?);
+    }
+    Ok(ids)
 }
 
 /// Resolves a `RecordingId` to its canonical `recording.id`.
@@ -2290,11 +2347,56 @@ pub(crate) fn resolve_subject(
             if akey.is_empty() || tkey.is_empty() {
                 return Err(Error::Invalid("song keys must not be empty"));
             }
-            let mut artists: Vec<i64> = load_heard_artists(connection)?
-                .into_iter()
-                .filter_map(|(hid, info)| (info.key == *akey).then_some(hid))
-                .collect();
-            artists.sort_unstable();
+            let mut artists: BTreeSet<i64> = BTreeSet::new();
+            let mut matching_cids: BTreeSet<i64> = BTreeSet::new();
+            if let Some((hid, cid_opt)) = connection
+                .prepare_cached(HEARD_ARTIST_BY_NAME_KEY)?
+                .query_row([akey.as_str()], |row| {
+                    Ok((row.get::<_, i64>("hid")?, row.get::<_, Option<i64>>("cid")?))
+                })
+                .optional()?
+            {
+                match cid_opt {
+                    Some(cid) => {
+                        if let Some(cname) = connection
+                            .prepare_cached(
+                                "SELECT display_name AS cname FROM artist WHERE id = ?1",
+                            )?
+                            .query_row([cid], |row| row.get::<_, Option<String>>("cname"))
+                            .optional()?
+                            .flatten()
+                            && artist_key(&cname) == *akey
+                        {
+                            matching_cids.insert(cid);
+                        }
+                    }
+                    None => {
+                        artists.insert(hid);
+                    }
+                }
+            }
+            {
+                let mut stmt = connection.prepare_cached(HEARD_LIBRARY_ARTISTS)?;
+                let c_cid = stmt.column_index("cid")?;
+                let c_cname = stmt.column_index("cname")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let (Some(cid), Some(cname)) = (
+                        row.get::<_, Option<i64>>(c_cid)?,
+                        row.get::<_, Option<String>>(c_cname)?,
+                    ) && artist_key(&cname) == *akey
+                    {
+                        matching_cids.insert(cid);
+                    }
+                }
+            }
+            if !matching_cids.is_empty() {
+                let cids: Vec<i64> = matching_cids.into_iter().collect();
+                for ids in load_heard_artist_ids_for_canonical(connection, &cids)?.into_values() {
+                    artists.extend(ids);
+                }
+            }
+            let artists: Vec<i64> = artists.into_iter().collect();
             if artists.is_empty() {
                 return Ok(ResolvedSubject::Empty);
             }
@@ -2817,9 +2919,12 @@ pub(crate) fn for_each_counted_play(
             }
         }
         PlayScope::Recording(cid) => {
+            let rec_ids = recording_family(connection, cid)?;
             let mut stmt = connection.prepare_cached(RECORDING_SCOPED_PLAYS)?;
             let cols = CountedCols::from_stmt(&stmt)?;
-            drain(&cols, stmt.query((listener, cid))?, None)?;
+            for rid in rec_ids {
+                drain(&cols, stmt.query((listener, rid))?, None)?;
+            }
         }
     }
     Ok(())
@@ -2855,7 +2960,7 @@ pub(crate) struct UnboundSongInfo {
 #[derive(Default)]
 pub(crate) struct UnboundSongResolver {
     queued_titles: HashMap<TrackId, Option<String>>,
-    heard_artists: Option<HashMap<i64, ResolvedHeardArtist>>,
+    artist_keys: HashMap<i64, String>,
 }
 
 impl UnboundSongResolver {
@@ -2892,7 +2997,8 @@ impl UnboundSongResolver {
         Ok(primary_artist_row(connection, play_id)?.is_some_and(|row| artists.contains(&row)))
     }
 
-    /// Resolves an unbound play's title and primary artist identity.
+    /// Resolves an unbound play's title and primary artist identity using
+    /// keyed primary-key lookups rather than scanning `heard_artist`.
     pub(crate) fn resolve(
         &mut self,
         connection: &Connection,
@@ -2901,12 +3007,31 @@ impl UnboundSongResolver {
         let Some((raw_title, title_key)) = self.title(connection, play_id)? else {
             return Ok(None);
         };
-        if self.heard_artists.is_none() {
-            self.heard_artists = Some(load_heard_artists(connection)?);
-        }
-        let info = primary_artist_row(connection, play_id)?
-            .and_then(|row| self.heard_artists.as_ref().and_then(|m| m.get(&row)));
-        let artist_key = info.map_or_else(String::new, |i| i.key.clone());
+        let artist_key = match primary_artist_row(connection, play_id)? {
+            Some(row) => {
+                if let Some(cached) = self.artist_keys.get(&row) {
+                    cached.clone()
+                } else {
+                    let resolved = connection
+                        .prepare_cached(HEARD_ARTIST_KEY_BY_ID)?
+                        .query_row([row], |r| {
+                            Ok((
+                                r.get::<_, Option<String>>("nkey")?,
+                                r.get::<_, Option<String>>("cname")?,
+                            ))
+                        })
+                        .optional()?
+                        .map(|(nkey, cname)| match cname {
+                            Some(name) => artist_key(&name),
+                            None => nkey.unwrap_or_default(),
+                        })
+                        .unwrap_or_default();
+                    self.artist_keys.insert(row, resolved.clone());
+                    resolved
+                }
+            }
+            None => String::new(),
+        };
         Ok(Some(UnboundSongInfo {
             title_key,
             raw_title,

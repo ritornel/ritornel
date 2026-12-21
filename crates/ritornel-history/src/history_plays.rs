@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::history_heard::{
     HEARD_ARTISTS_BY_KEYS_BATCH, ResolvedSubject, UnboundSongResolver,
     load_heard_artist_ids_for_canonical, parse_date_range, parse_when, primary_artist_row,
-    resolve_subject, revision, scrobble_subject_title_key, unbound_play_title,
+    recording_family, resolve_subject, revision, scrobble_subject_title_key, unbound_play_title,
 };
 use crate::history_store::{ListenRecord, PlayCursor, PlayRow, hydrate_plays};
 use crate::{Error, Id, Today};
@@ -860,12 +860,7 @@ fn is_first_recording_play(
     target_at: i64,
     target_uuid: [u8; 16],
 ) -> Result<bool, Error> {
-    let mut rec_ids = vec![cid];
-    let mut pred_stmt = connection
-        .prepare_cached("SELECT entity_id AS eid FROM entity_successor WHERE successor_id = ?1")?;
-    for eid in pred_stmt.query_map([cid], |row| row.get::<_, i64>("eid"))? {
-        rec_ids.push(eid?);
-    }
+    let rec_ids = recording_family(connection, cid)?;
     let mut timed_stmt = connection.prepare_cached(FIRST_RECORDING_TIMED_PLAY)?;
     for &rid in &rec_ids {
         let mut rows = timed_stmt.query((listener, rid))?;
@@ -1411,34 +1406,47 @@ fn load_subject_plays_with_meta(
             )?;
         }
         ResolvedSubject::Recording(cid) => {
-            for sql in [
-                SUBJECT_RECORDING_COUNTED,
-                SUBJECT_RECORDING_UNCOUNTED_PLACEMENT,
-            ] {
-                let mut stmt = connection.prepare_cached(sql)?;
-                let mut rows = stmt.query((listener, cid))?;
-                while let Some(row) = rows.next()? {
-                    push_subject_row(&mut seen, &mut out, bounds, row)?;
+            let rec_ids = recording_family(connection, cid)?;
+            for &rid in &rec_ids {
+                for sql in [
+                    SUBJECT_RECORDING_COUNTED,
+                    SUBJECT_RECORDING_UNCOUNTED_PLACEMENT,
+                ] {
+                    let mut stmt = connection.prepare_cached(sql)?;
+                    let mut rows = stmt.query((listener, rid))?;
+                    while let Some(row) = rows.next()? {
+                        push_subject_row(&mut seen, &mut out, bounds, row)?;
+                    }
                 }
             }
-            let artist_rows: BTreeSet<i64> = connection
-                .prepare_cached(
-                    "SELECT h.id AS hid
+            let mut canon_artists: BTreeSet<i64> = BTreeSet::new();
+            {
+                let mut ca_stmt = connection.prepare_cached(
+                    "SELECT coalesce(sa.successor_id, acn.artist_id) AS cid
                      FROM recording r
                      JOIN artist_credit_name acn
                        ON acn.artist_credit_id = r.display_artist_credit_id
                      LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-                     JOIN heard_artist h
-                       ON h.artist_id = coalesce(sa.successor_id, acn.artist_id)
                      WHERE r.id = ?1",
-                )?
-                .query_map([cid], |row| row.get("hid"))?
-                .collect::<Result<_, _>>()?;
+                )?;
+                for &rid in &rec_ids {
+                    for ca in ca_stmt.query_map([rid], |row| row.get::<_, i64>("cid"))? {
+                        canon_artists.insert(ca?);
+                    }
+                }
+            }
+            let ca_vec: Vec<i64> = canon_artists.into_iter().collect();
+            let mut artist_rows: BTreeSet<i64> = BTreeSet::new();
+            for ids in load_heard_artist_ids_for_canonical(connection, &ca_vec)?.into_values() {
+                artist_rows.extend(ids);
+            }
             let mut stmt = connection.prepare_cached(SUBJECT_RECORDING_UNCOUNTED_ARTIST)?;
-            for ha_id in artist_rows {
-                let mut rows = stmt.query((listener, cid, ha_id))?;
-                while let Some(row) = rows.next()? {
-                    push_subject_row(&mut seen, &mut out, bounds, row)?;
+            for &rid in &rec_ids {
+                for &ha_id in &artist_rows {
+                    let mut rows = stmt.query((listener, rid, ha_id))?;
+                    while let Some(row) = rows.next()? {
+                        push_subject_row(&mut seen, &mut out, bounds, row)?;
+                    }
                 }
             }
         }
