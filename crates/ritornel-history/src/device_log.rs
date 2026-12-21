@@ -19,7 +19,7 @@ use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DeviceP
 use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
-use ritornel_store::{InvalidationSet, WriteScope};
+use ritornel_store::{HistorySnapshotToken, InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::delivery_store::SEND_WITHIN_MS;
@@ -1204,6 +1204,7 @@ impl crate::History<'_> {
     ) -> Result<(u64, Vec<DevicePlay>), Error> {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             // Told from one whose log holds nothing.
             target_of(connection, target)?;
             let endpoint = account_endpoint(connection, sending)?;
@@ -1259,6 +1260,7 @@ impl crate::History<'_> {
     ) -> Result<DevicePlayCounts, Error> {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
+            let _whole = HistorySnapshotToken::take(connection)?;
             let endpoint = account_endpoint(connection, sending)?;
             let periods = crate::history_store::zone_periods(connection)?;
             let last_read_ms: Option<i64> = connection

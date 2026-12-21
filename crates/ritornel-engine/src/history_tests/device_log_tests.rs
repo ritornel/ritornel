@@ -2870,6 +2870,14 @@ fn delivery_store_fails_closed_while_history_rebuild_pending() {
         at.library.history().release_hold(at.account, FULL_READ),
         Err(Error::HistoryRebuilding)
     ));
+    assert!(matches!(
+        at.library.history().device_plays(at.target, None, 0, 10),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        at.library.history().device_play_counts(at.target, None),
+        Err(Error::HistoryRebuilding)
+    ));
 }
 
 #[test]
