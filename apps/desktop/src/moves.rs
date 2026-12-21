@@ -51,29 +51,30 @@ pub(crate) fn now() -> Instant {
 }
 
 #[cfg(test)]
-pub(crate) fn pin_now(at: Option<Instant>) {
-    PINNED_NOW.with(|pinned| pinned.set(at));
+pub(crate) struct PinGuard {
+    prev: Option<Instant>,
+    _local: std::marker::PhantomData<*const ()>,
 }
-
-#[cfg(test)]
-pub(crate) struct PinGuard(Option<Instant>);
 
 #[cfg(test)]
 impl PinGuard {
     pub(crate) fn at(at: Instant) -> Self {
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(at)));
-        Self(prev)
+        Self {
+            prev,
+            _local: std::marker::PhantomData,
+        }
     }
 
     pub(crate) fn set(&self, at: Instant) {
-        pin_now(Some(at));
+        PINNED_NOW.with(|pinned| pinned.set(Some(at)));
     }
 }
 
 #[cfg(test)]
 impl Drop for PinGuard {
     fn drop(&mut self) {
-        pin_now(self.0);
+        PINNED_NOW.with(|pinned| pinned.set(self.prev));
     }
 }
 
@@ -432,23 +433,48 @@ mod tests {
     }
 
     #[test]
-    fn pin_now_overrides_frame_clock_and_guard_restores_on_drop() {
+    fn pin_guard_overrides_frame_clock_and_restores_on_drop_and_unwind() {
         let base = Instant::now() + Duration::from_secs(60);
         let later = base + Duration::from_millis(120);
+        let inner_at = later + Duration::from_millis(40);
         {
-            let guard = PinGuard::at(base);
+            let outer = PinGuard::at(base);
             assert_eq!(now(), base);
             let arrival = Arrival::new(false, false, false);
             assert_eq!(arrival.started, base);
 
-            guard.set(later);
+            outer.set(later);
             assert_eq!(now(), later);
-        }
-        assert!(now() < base, "guard must clear pinned time on drop");
 
-        pin_now(Some(base));
-        assert_eq!(now(), base);
-        pin_now(None);
-        assert!(now() < base, "pin_now(None) must restore live clock");
+            {
+                let _inner = PinGuard::at(inner_at);
+                assert_eq!(now(), inner_at);
+            }
+            assert_eq!(now(), later, "inner drop must restore outer pin");
+
+            let unwound = std::panic::catch_unwind(|| {
+                let _inner = PinGuard::at(inner_at);
+                assert_eq!(now(), inner_at);
+                std::panic::resume_unwind(Box::new("simulated panic under guard"));
+            });
+            assert!(unwound.is_err());
+            assert_eq!(
+                now(),
+                later,
+                "panic inside inner guard must restore outer pin"
+            );
+        }
+        assert!(now() < base, "outer drop must restore live clock");
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = PinGuard::at(base);
+            assert_eq!(now(), base);
+            std::panic::resume_unwind(Box::new("simulated panic under top-level guard"));
+        });
+        assert!(unwound.is_err());
+        assert!(
+            now() < base,
+            "panic inside top-level guard must restore live clock"
+        );
     }
 }

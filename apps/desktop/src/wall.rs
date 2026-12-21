@@ -8171,7 +8171,8 @@ mod tests {
 
             // Filter drawer mid-slide with both terms chip row and drawer body sliding.
             // Step the pinned frame clock in 4 ms increments across the whole slide
-            // (175 ms close + 230 ms terms open) so every fractional height is checked.
+            // (overlapping 175 ms close and 230 ms terms open) so every fractional height
+            // is checked.
             {
                 let mut t = Instant::now();
                 let clock = crate::moves::PinGuard::at(t);
