@@ -3453,7 +3453,23 @@ impl Wall {
         if let Some(veil) = self.result_transition() {
             children.push(veil);
         }
-        children.push(self.header(width, rail, top, cx));
+        // Only the part below the header can paint or answer input. GPUI snaps
+        // the 1 pt hairline border via `round_half_toward_zero(scale).max(1.)`,
+        // which is `(scale - 0.5).ceil().max(1.)` device pixels.
+        let hairline = (scale - 0.5).ceil().max(1.);
+        let mask = (((header_height(top.max(self.scroll_start())) + self.panel_height()) * scale)
+            .ceil()
+            + hairline)
+            / scale;
+        let scrolled = div()
+            .debug_selector(|| "wall-scrolled".into())
+            .absolute()
+            .inset_0()
+            .top(px(mask))
+            .overflow_hidden()
+            .child(div().absolute().inset_0().top(px(-mask)).children(children))
+            .into_any_element();
+        let mut children = vec![scrolled, self.header(width, rail, top, cx)];
         if let Some(lozenge) = self.lozenge(viewport, rail) {
             children.push(lozenge);
         }
@@ -8030,5 +8046,202 @@ mod tests {
             1,
             "Wall::leave while composing must discard the OS IME session even without &Window"
         );
+    }
+
+    #[gpui::test]
+    fn scrolled_clip_matches_painted_header_across_states_and_scales(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        wall.update(cx, |w, _| {
+            w.letters = true;
+            w.sections = vec![("A".into(), 0), ("B".into(), 6)];
+            w.layout = None;
+        });
+        draw(&wall, &fake, 1, cx);
+
+        let assert_seam = |label: &str,
+                           scale: f32,
+                           exact: bool,
+                           expect_straddling: bool,
+                           cx: &mut gpui::VisualTestContext| {
+            let header = cx
+                .debug_bounds("library-header")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: library-header missing"));
+            let clip = cx
+                .debug_bounds("wall-scrolled")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: wall-scrolled missing"));
+            let gap_dp = (f32::from(clip.top()) - f32::from(header.bottom())) * scale;
+            let max_gap = if exact { 1e-3 } else { 1. + 1e-3 };
+            assert!(
+                gap_dp >= -1e-3 && gap_dp <= max_gap,
+                "{label} @{scale}x: clip top {:?} vs header bottom {:?} (diff {gap_dp:.3} dp)",
+                clip.top(),
+                header.bottom(),
+            );
+            if !expect_straddling {
+                return;
+            }
+            cx.update(|window, _| {
+                let scene = window.rendered_scene();
+                let header_scaled = header.scale(scale);
+                let header_bottom = header_scaled.bottom();
+                let header_idx = scene
+                    .quads
+                    .iter()
+                    .position(|q| {
+                        (q.bounds.origin.x - header_scaled.origin.x).0.abs() < 1.
+                            && (q.bounds.origin.y - header_scaled.origin.y).0.abs() < 1.
+                            && (q.bounds.size.width - header_scaled.size.width).0.abs() < 1.
+                            && (q.bounds.size.height - header_scaled.size.height).0.abs() < 1.
+                    })
+                    .unwrap_or_else(|| unreachable!("{label} @{scale}x: header quad missing"));
+
+                let mut min_straddling_mask_top: Option<f32> = None;
+                for q in scene.quads.iter().take(header_idx) {
+                    if q.bounds.size.width.0 >= header_scaled.size.width.0 - 1. {
+                        continue;
+                    }
+                    let visible = q.bounds.intersect(&q.content_mask.bounds);
+                    assert!(
+                        visible.is_empty() || visible.top().0 >= header_bottom.0 - 1e-3,
+                        "{label} @{scale}x: scrolled quad painted inside header: \
+                         bounds={:?}, mask={:?}, header_bottom={header_bottom:?}",
+                        q.bounds,
+                        q.content_mask.bounds,
+                    );
+                    if !visible.is_empty()
+                        && q.bounds.top() < header_bottom
+                        && q.bounds.bottom().0 > header_bottom.0 + 2. * scale
+                    {
+                        let top = q.content_mask.bounds.top().0;
+                        min_straddling_mask_top =
+                            Some(min_straddling_mask_top.map_or(top, |m| m.min(top)));
+                    }
+                }
+                assert!(
+                    min_straddling_mask_top.is_some(),
+                    "{label} @{scale}x: expected scrolled content straddling header bottom \
+                     {header_bottom:?}"
+                );
+                let mask_top = min_straddling_mask_top.unwrap_or_default();
+                let over_dp = mask_top - header_bottom.0;
+                assert!(
+                    over_dp >= -1e-3 && over_dp <= max_gap,
+                    "{label} @{scale}x: straddling quad clip mismatch ({over_dp:.2} dp): \
+                     mask_top={mask_top}, header_bottom={header_bottom:?}",
+                );
+            });
+        };
+
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            cx.simulate_scale_factor_change(scale);
+
+            // Artists: at rest, fractional mid-collapse heights, and collapsed.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(true);
+                w.collection(WallKind::Artists, cx);
+                w.panel.lists = ritornel_contract::ListSupport::all();
+            });
+            until(&wall, &fake, cx, |w| {
+                w.open && w.kind == WallKind::Artists && read(w) > 0
+            });
+            for top in [0., 0.3, 5.25, 12.3, 12.7, 19.6, 23.9, 90.] {
+                wall.update(cx, |w, _| w.top = top);
+                draw(&wall, &fake, 1, cx);
+                let exact = top == 0. || top >= 24.;
+                assert_seam(&format!("artists top={top}"), scale, exact, top >= 90., cx);
+            }
+
+            // Filter drawer settled open (reduce motion snaps to QUICK = 204).
+            wall.update(cx, |w, cx| {
+                if !w.filters_open {
+                    w.toggle_filters(cx);
+                }
+            });
+            draw(&wall, &fake, 1, cx);
+            let open_h = wall.read_with(cx, |w, _| w.panel_height());
+            assert!(
+                (open_h - 204.).abs() < 1e-3,
+                "@{scale}x: expected settled open panel height 204, got {open_h}"
+            );
+            assert_seam("artists filters open", scale, true, true, cx);
+
+            // Filter drawer mid-slide with both terms chip row and drawer body sliding.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(false);
+                if w.filters_open {
+                    w.toggle_filters(cx);
+                }
+                w.rules = w.rules.toggle(filters::Rule::Heard(true), 0);
+                w.top = 90.;
+            });
+            draw(&wall, &fake, 1, cx);
+            wall.update(cx, |w, _| {
+                w.advance_panel_clock(Duration::from_millis(40));
+            });
+            draw(&wall, &fake, 1, cx);
+            let mid_h = wall.read_with(cx, |w, _| w.panel_height());
+            assert!(
+                mid_h > 0. && mid_h < 204. + 38. && mid_h.fract().abs() > 1e-3,
+                "@{scale}x: expected fractional mid-slide panel height, got {mid_h}"
+            );
+            assert_seam("artists filters mid-slide", scale, false, true, cx);
+
+            // Close filters before testing Songs with its column header strip.
+            wall.update(cx, |w, cx| {
+                cx.set_reduce_motion(true);
+                w.rules = filters::Rules::default();
+                if w.filters_open {
+                    w.toggle_filters(cx);
+                }
+                w.collection(WallKind::Songs, cx);
+            });
+            until(&wall, &fake, cx, |w| {
+                w.open && w.kind == WallKind::Songs && read(w) > 0
+            });
+            for top in [0., 12.3, 200.] {
+                wall.update(cx, |w, _| w.top = top);
+                draw(&wall, &fake, 1, cx);
+                let exact = top == 0. || top >= 24.;
+                assert_seam(&format!("songs top={top}"), scale, exact, false, cx);
+            }
+            let header = cx
+                .debug_bounds("library-header")
+                .unwrap_or_else(|| unreachable!("songs library-header missing"));
+            let straddling = [
+                "song-0", "song-1", "song-2", "song-3", "song-4", "song-5", "song-6", "song-7",
+            ]
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, id)| {
+                cx.debug_bounds(id)
+                    .filter(|b| b.top() < header.bottom() && b.bottom() > header.bottom() + px(2.))
+                    .map(|_| i)
+            });
+            assert!(
+                straddling.is_some(),
+                "@{scale}x: expected a song row straddling behind the pinned header"
+            );
+            let straddling = straddling.unwrap_or_default();
+            // Select the straddling song row so it paints a quad across the seam.
+            wall.update(cx, |w, _| {
+                if let Some(Row::Song(song)) = w.entry(straddling) {
+                    let track = song.track_id;
+                    w.selected = Some(Selected {
+                        id: track.into(),
+                        subject: Subject::Song(track),
+                        index: straddling,
+                        epoch: w.epoch,
+                        revision: w.revision,
+                    });
+                }
+            });
+            draw(&wall, &fake, 1, cx);
+            assert_seam("songs straddling row", scale, true, true, cx);
+            wall.update(cx, |w, _| w.selected = None);
+        }
     }
 }

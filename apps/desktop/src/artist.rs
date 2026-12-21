@@ -1575,7 +1575,18 @@ impl Render for Artist {
         .top_inset(crate::banner::STRIP)
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
-        .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())
+        .wrap_content(move |area| {
+            // Only the part below the header can paint or answer input.
+            let mask = (banner::HEIGHT - top).max(banner::STRIP);
+            let content = div()
+                .debug_selector(|| "artist-scrolled".into())
+                .absolute()
+                .inset_0()
+                .top(px(mask))
+                .overflow_hidden()
+                .child(div().absolute().inset_0().top(px(-mask)).child(area));
+            crate::frost::faded(body_opacity, content).into_any_element()
+        })
         .overlay(
             div()
                 .absolute()

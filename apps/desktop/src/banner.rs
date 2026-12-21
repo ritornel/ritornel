@@ -198,6 +198,7 @@ impl Banner {
         let fill = theme::on_media::fill();
 
         let mut banner = div()
+            .debug_selector(|| "banner".into())
             .absolute()
             .left_0()
             .top(px(-top.min(SLIDE)))
