@@ -1272,6 +1272,11 @@ impl Player {
             .map(|loaded| loaded.span);
         let progress = self.renderer.progress();
         let said = self.renderer.drain();
+        let progress = if progress.lost.is_none() && self.renderer.lost().is_some() {
+            self.renderer.progress()
+        } else {
+            progress
+        };
         self.progress = progress;
         // One reading of each clock dates all that was said. A stamp can
         // be later than now: the output stamps a buffer as it will play.
@@ -1284,16 +1289,53 @@ impl Player {
         };
         for event in &said {
             let closed = self.recorder.last_closed();
-            let open = self.recorder.open().map(|listen| listen.started.listen_id);
+            let open = self
+                .recorder
+                .open()
+                .map(|listen| (listen.started.listen_id, listen.started.entry));
+            let held_join = match event {
+                Event::Ended {
+                    span,
+                    end: End::Joined { next } | End::Skipped { next },
+                    ..
+                } if self.recorder.is_holding(*span) => Some(*next),
+                _ => None,
+            };
+            if self.progress.lost.is_some()
+                && let Event::Ended {
+                    span,
+                    end: End::Replaced,
+                    ..
+                } = event
+            {
+                self.recorder
+                    .note_span_if_unnoted(*span, EndReason::OutputLost);
+            }
             self.recorder.fold(event, &time);
             let ended = self
                 .recorder
                 .last_closed()
                 .filter(|&end| Some(end) != closed);
-            if matches!(ended, Some((_, EndReason::Finished))) {
-                self.begin_run();
+            if let Some((listen, reason)) = ended {
+                if reason == EndReason::Finished {
+                    self.begin_run();
+                } else if resumable(reason)
+                    && open.is_some_and(|(id, entry)| {
+                        id == listen && entry.is_some() && entry == self.entry().map(|e| e.entry_id)
+                    })
+                {
+                    self.resume_listen = Some(listen);
+                }
             }
             self.follow(event, ended.is_some());
+            if let Some(next) = held_join
+                && self
+                    .phase
+                    .loaded()
+                    .is_some_and(|loaded| loaded.span == next)
+            {
+                self.recorder.hold(next);
+            }
             self.mirror(event);
             // A new listen, not a seek within the one open, or one a resume
             // carried on through an output opened again.
@@ -1302,7 +1344,8 @@ impl Player {
                     .phase
                     .active_mut()
                     .is_some_and(|a| std::mem::take(&mut a.began_unsaid))
-                    | (self.recorder.open().map(|listen| listen.started.listen_id) != open))
+                    | (self.recorder.open().map(|listen| listen.started.listen_id)
+                        != open.map(|(id, _)| id)))
                 && let Some(began) = self.began()
             {
                 self.events.push(began);

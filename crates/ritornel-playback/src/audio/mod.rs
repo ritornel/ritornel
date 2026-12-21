@@ -524,6 +524,25 @@ pub struct AudioRenderer {
     // abandoned ring, but `collect()` guarantees its late events are never read
     // once `None`.
     running: Option<Box<dyn Running>>,
+    #[cfg(test)]
+    meanwhile: Option<Meanwhile>,
+}
+
+/// Test-only seam run between the initial `collect()` and `send(Clear)` /
+/// `begin()` in healthy `unload()` and `seek()`. Existing hooks cannot reach
+/// that window deterministically: `Running::notify_control` fires only after
+/// `Clear`/`Install` is already in `ends.control` (where `take_messages` caps
+/// the outgoing fade at `before_join` so the callback never crosses into the
+/// queued span), and `Report` fires inside `collect_from_output` before
+/// `ends.events` is popped.
+#[cfg(test)]
+struct Meanwhile(Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Meanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Meanwhile(..)")
+    }
 }
 
 impl std::fmt::Debug for Message {
@@ -722,6 +741,8 @@ impl AudioRenderer {
             given: Vec::new(),
             failed: None,
             running: Some(running),
+            #[cfg(test)]
+            meanwhile: None,
         }
     }
 
@@ -928,6 +949,18 @@ impl AudioRenderer {
                 self.ended_here(marker.span, 0);
             }
         }
+        self.collect_events();
+        if self.shared.host.is_held() && self.playing {
+            self.playing = false;
+            self.send(Message::Pause);
+            self.said.push(Event::RemotePaused);
+        }
+    }
+
+    /// Reads callback events from `ends.events`, advancing gapless joins and
+    /// attributing decoder failures, without popping `ends.retired` feeds
+    /// whose decoders have not been stopped yet.
+    fn collect_events(&mut self) {
         while let Ok(event) = self.ends.events.pop() {
             let event = match event {
                 Event::Ended {
@@ -955,11 +988,6 @@ impl AudioRenderer {
                 other => other,
             };
             self.said.push(event);
-        }
-        if self.shared.host.is_held() && self.playing {
-            self.playing = false;
-            self.send(Message::Pause);
-            self.said.push(Event::RemotePaused);
         }
     }
 
@@ -1303,7 +1331,14 @@ impl Renderer for AudioRenderer {
         opened.unchanged()?;
         let source = Self::source(&opened, position_ms, gain)?;
         self.retiring = self.decoding.take();
+        #[cfg(test)]
+        if let Some(meanwhile) = self.meanwhile.take() {
+            (meanwhile.0)();
+        }
         let begun = self.begin(span, opened, gain, source, true);
+        if begun.is_ok() {
+            self.collect_events();
+        }
         if let Some(old) = self.retiring.take() {
             self.retire(old);
         }
@@ -1325,9 +1360,15 @@ impl Renderer for AudioRenderer {
             self.abandon();
             return;
         }
+        #[cfg(test)]
+        if let Some(meanwhile) = self.meanwhile.take() {
+            (meanwhile.0)();
+        }
         if self.send(Message::Clear) {
             // On a timeout the output is let go, and says no more.
-            let _ = self.wait_for(0);
+            if self.wait_for(0).is_ok() {
+                self.collect_events();
+            }
         }
         self.shared.set_ring_frames(0, 0);
         if let Some(old) = self.decoding.take() {

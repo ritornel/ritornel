@@ -259,6 +259,14 @@ impl Recorder {
         }
     }
 
+    /// Notes why `span`'s listen ends if it is replaced and no reason has
+    /// been noted for it yet.
+    pub(crate) fn note_span_if_unnoted(&mut self, span: u64, reason: EndReason) {
+        if let Some(spec) = self.spans.get_mut(&span) {
+            spec.end.get_or_insert(reason);
+        }
+    }
+
     /// The player leaves the library `library`: every listen not saved yet,
     /// and any a span handed down may still open, is marked as that
     /// library's as it is saved.
@@ -325,6 +333,11 @@ impl Recorder {
     /// stays open as the span ends.
     pub(crate) fn hold(&mut self, span: u64) {
         self.held = self.listen_of(span);
+    }
+
+    /// Whether `span`'s listen is currently held across an output close.
+    pub(crate) fn is_holding(&self, span: u64) -> bool {
+        self.held.is_some() && self.listen_of(span) == self.held
     }
 
     /// A span whose own listen is `own` is heard in `listen`: what named
