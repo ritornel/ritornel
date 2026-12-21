@@ -64,8 +64,10 @@
 # first_played_year cohort layers raise it to 210,718 (+604);
 # lazy in-memory HistorySearchIndex, exact-first ranking, HistorySearchTotals,
 # SongAlbum.artistName, FilterBoundsLoaded proof token, and describe_subject /
-# songs_two_pass deduplication raise it to 211,536 (+818).
-max_shipped_loc = 211536
+# songs_two_pass deduplication raise it to 211,536 (+818);
+# streaming session walks, deferred fallback duration, batched first-ever marks,
+# single-parse unbound play hydration, and indexing-free search index raise it to 211,759 (+223).
+max_shipped_loc = 211759
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -278,8 +280,10 @@ shipped = true
 # first_played_year cohort layers raise it to 28,789 (+577);
 # lazy in-memory HistorySearchIndex, exact-first ranking, HistorySearchTotals,
 # SongAlbum.artistName, FilterBoundsLoaded proof token, and describe_subject /
-# songs_two_pass deduplication raise it to 29,475 (+686).
-max_loc = 29475
+# songs_two_pass deduplication raise it to 29,475 (+686);
+# streaming session walks, deferred fallback duration, batched first-ever marks,
+# single-parse unbound play hydration, and indexing-free search index raise it to 29,698 (+223).
+max_loc = 29698
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

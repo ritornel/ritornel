@@ -3444,6 +3444,7 @@ impl LifetimeStats {
 /// - `gone_quiet`: allowed with any scope; every dated play and unknown-date
 ///   interval ends at least [`GONE_QUIET_YEARS`] (5) calendar years before
 ///   `today_date`.
+///
 /// Private proof-token module guaranteeing [`matches_heard_filter`] cannot be
 /// called before undated counter-play windows (`UNDATED_*_BOUNDS`) have been
 /// folded into the corresponding [`LifetimeStats`] maps.

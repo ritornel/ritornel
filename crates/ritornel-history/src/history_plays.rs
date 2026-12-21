@@ -25,8 +25,7 @@ use crate::history_store::{ListenRecord, PlayCursor, PlayRow, hydrate_plays};
 use crate::{Error, Id, Today};
 
 const DEFAULT_PLAYS: u32 = 50;
-/// Batch size and backstop for walking along a session to find its edges.
-const SESSION_WALK_BATCH: i64 = 256;
+/// Backstop for walking along a session to find its edges.
 const MAX_SESSION_WALK: usize = CONTRACT_MAX_SESSION_WALK as usize;
 /// Margin beyond UTC midnight covering every historical IANA offset (UTC±15h).
 const ZONE_MARGIN_MS: i64 = 15 * 3_600_000;
@@ -122,18 +121,25 @@ macro_rules! session_row_select_sql {
             "SELECT pe.id AS pe_id, pe.public_uuid AS uuid, pe.event_at_ms AS at_ms, ",
             "pe.played_ms AS played_ms, ",
             "coalesce(pe.track_duration_ms, shown.display_duration_ms) AS duration_ms, ",
-            "po.kind AS obs_kind, po.record AS obs_record ",
+            "pe.track_id AS track_id, pe.recording_id AS recording_id, pe.is_ours AS is_ours ",
             "FROM play_event pe ",
-            "LEFT JOIN history_observation po ON po.id = (",
-            "  SELECT peo.observation_id FROM play_event_observation peo ",
-            "  WHERE peo.play_event_id = pe.id AND peo.role = 'primary') ",
-            "LEFT JOIN device_object held ON held.id = po.device_object_id ",
-            "LEFT JOIN track shown ON shown.id = coalesce(",
-            "  pe.track_id, CASE WHEN pe.recording_id IS NULL THEN held.track_id END) ",
+            "LEFT JOIN track shown ON shown.id = pe.track_id ",
             $where
         )
     };
 }
+
+/// Fallback duration lookup for an unbound `is_ours = 1` play whose
+/// `played_ms` and `track_duration_ms` are both absent (`play_members`).
+pub(crate) const PLAY_SESSION_FALLBACK_DURATION: &str = concat!(
+    "SELECT po.kind AS obs_kind, po.record AS obs_record, ",
+    "held_track.display_duration_ms AS held_duration_ms ",
+    "FROM play_event_observation peo ",
+    "JOIN history_observation po ON po.id = peo.observation_id ",
+    "LEFT JOIN device_object held ON held.id = po.device_object_id ",
+    "LEFT JOIN track held_track ON held_track.id = held.track_id ",
+    "WHERE peo.play_event_id = ?1 AND peo.role = 'primary' LIMIT 1"
+);
 
 /// Single-row session metadata lookup by `play_event.id` (`INTEGER PRIMARY KEY`).
 pub(crate) const PLAY_SESSION_ROW: &str = session_row_select_sql!("WHERE pe.id = ?1");
@@ -225,33 +231,71 @@ pub(crate) const FIRST_RECORDING_UNDATED_PLAY: &str = concat!(
     "AND pe.counts = 1 AND pe.excluded = 0 AND pe.event_at_ms IS NULL"
 );
 
-/// Dated counted plays of one `heard_artist_id` up to `?3` (`YYYYMMDD`),
-/// joining `source_item` for fast `scrobble_subject` title matching when
-/// checking `firstSongPlay` on unbound plays.
-pub(crate) const FIRST_UNBOUND_SONG_DATED: &str = concat!(
-    "SELECT pe.id AS pe_id, pe.recording_id AS recording_id, ",
-    "pe.event_at_ms AS at_ms, pe.public_uuid AS uuid, ",
-    "si.item_kind AS item_kind, si.provider_key AS provider_key ",
-    "FROM play_event_artist pa ",
-    "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
-    "LEFT JOIN source_item si ON si.id = pe.source_item_id ",
-    "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
-    "AND pa.local_date_ymd IS NOT NULL AND pa.local_date_ymd <= ?3 ",
-    "ORDER BY pa.local_date_ymd ASC, pa.event_at_ms ASC"
+/// Batched earliest dated counted primary-artist instant per `heard_artist_id`
+/// (`play_event_artist_listed`, no `play_event` join). When `< target_at`,
+/// proves `firstArtistPlay` is `false` without per-artist queries.
+pub(crate) const FIRST_ARTIST_MIN_AT_BATCH: &str = concat!(
+    "SELECT json_each.value AS ha_id, (",
+    "  SELECT pa.event_at_ms FROM play_event_artist pa ",
+    "  WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = json_each.value ",
+    "  AND pa.local_date_ymd IS NOT NULL ",
+    "  AND pa.event_at_ms IS NOT NULL AND pa.event_at_ms <= ?3 ",
+    "  AND NOT EXISTS (SELECT 1 FROM play_event_artist earlier ",
+    "    WHERE earlier.play_event_id = pa.play_event_id AND earlier.id < pa.id) ",
+    "  ORDER BY pa.local_date_ymd ASC, pa.event_at_ms ASC LIMIT 1",
+    ") AS first_at ",
+    "FROM json_each(?2)"
 );
 
-/// Undated or zoneless counted plays of one `heard_artist_id` for checking
-/// whether an unbound song had an earlier undated/zoneless counted play.
-pub(crate) const FIRST_UNBOUND_SONG_UNDATED: &str = concat!(
-    "SELECT pe.id AS pe_id, pe.recording_id AS recording_id, ",
-    "pe.event_at_ms AS at_ms, pe.public_uuid AS uuid, ",
-    "pe.not_before_ms AS not_before_ms, ",
-    "si.item_kind AS item_kind, si.provider_key AS provider_key ",
+/// Batched predecessor lookup for canonical recording IDs on a page
+/// (`entity_successor_successor`).
+pub(crate) const RECORDING_PREDECESSORS_BATCH: &str = concat!(
+    "SELECT entity_id, successor_id FROM entity_successor ",
+    "WHERE successor_id IN (SELECT value FROM json_each(?1))"
+);
+
+/// Batched earliest timed counted instant per `recording_id` using covering
+/// index `play_event_counted`. When `< target_at`, proves `firstSongPlay` is
+/// `false` without per-recording queries.
+pub(crate) const FIRST_RECORDING_MIN_AT_BATCH: &str = concat!(
+    "SELECT json_each.value AS rid, (",
+    "  SELECT pe.event_at_ms FROM play_event pe ",
+    "  WHERE pe.listener_id = ?1 AND pe.recording_id = json_each.value ",
+    "  AND pe.counts = 1 AND pe.excluded = 0 AND pe.event_at_ms IS NOT NULL ",
+    "  ORDER BY pe.event_at_ms ASC LIMIT 1",
+    ") AS first_at ",
+    "FROM json_each(?2)"
+);
+
+/// Single-row `source_item` lookup by `INTEGER PRIMARY KEY` for caching
+/// `scrobble_subject` title keys across unbound first-song checks.
+pub(crate) const SOURCE_ITEM_KIND_KEY: &str =
+    "SELECT item_kind, provider_key FROM source_item WHERE id = ?1";
+
+/// Dated counted unbound plays of one `heard_artist_id` up to `?3` (`YYYYMMDD`)
+/// and `?4` (`max_target_at`), walking backward on `play_event_artist_listed`
+/// so recently-repeated songs short-circuit immediately.
+pub(crate) const FIRST_UNBOUND_SONG_DATED: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.event_at_ms AS at_ms, pe.public_uuid AS uuid, ",
+    "pe.source_item_id AS item_id ",
     "FROM play_event_artist pa ",
     "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
-    "LEFT JOIN source_item si ON si.id = pe.source_item_id ",
     "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
-    "AND pa.local_date_ymd IS NULL"
+    "AND pa.local_date_ymd IS NOT NULL AND pa.local_date_ymd <= ?3 ",
+    "AND pa.event_at_ms IS NOT NULL AND pa.event_at_ms <= ?4 ",
+    "AND pe.recording_id IS NULL ",
+    "ORDER BY pa.local_date_ymd DESC, pa.event_at_ms DESC"
+);
+
+/// Undated or zoneless counted unbound plays of one `heard_artist_id` for
+/// checking whether an unbound song had an earlier undated/zoneless play.
+pub(crate) const FIRST_UNBOUND_SONG_UNDATED: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.event_at_ms AS at_ms, pe.public_uuid AS uuid, ",
+    "pe.not_before_ms AS not_before_ms, pe.source_item_id AS item_id ",
+    "FROM play_event_artist pa ",
+    "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
+    "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
+    "AND pa.local_date_ymd IS NULL AND pe.recording_id IS NULL"
 );
 
 pub(crate) const SUBJECT_ARTIST_PLAYS: &str = subject_plays_sql!(
@@ -761,7 +805,7 @@ fn walk_session_start(
     cache: &mut HashMap<i64, SessionOrigin>,
     queued_dur_cache: &mut HashMap<TrackId, Option<i64>>,
 ) -> Result<(bool, SessionOrigin), Error> {
-    let Some(mut cursor_at) = cur_key.at_ms else {
+    let Some(cursor_at) = cur_key.at_ms else {
         let origin = SessionOrigin {
             start_id: Some(Id::from_bytes(cur_key.uuid)),
             start_at_ms: None,
@@ -770,91 +814,81 @@ fn walk_session_start(
         cache.insert(cur_key.id, origin);
         return Ok((true, origin));
     };
-    let mut cursor_uuid = cur_key.uuid;
     let mut later = cur_session;
     let mut later_uuid = cur_key.uuid;
     let mut visited: Vec<i64> = Vec::new();
     let mut walked = 0usize;
 
     let mut stmt = connection.prepare_cached(PLAYS_PREV_SESSION_BATCH)?;
-    // Walk up to `MAX_SESSION_WALK + 1` predecessors so a play at exact
-    // distance `MAX_SESSION_WALK` verifies the predecessor before play 0.
-    while walked <= MAX_SESSION_WALK {
-        let mut batch = Vec::with_capacity(SESSION_WALK_BATCH as usize);
-        let mut rows = stmt.query((listener, cursor_at, cursor_uuid, SESSION_WALK_BATCH))?;
-        while let Some(row) = rows.next()? {
-            batch.push(row_to_session_play(connection, row, queued_dur_cache)?);
-        }
-        drop(rows);
-        if batch.is_empty() {
-            break;
-        }
-        let full_batch = batch.len() == SESSION_WALK_BATCH as usize;
-        for (prev_key, prev_sp) in batch {
-            if starts_session(Some(prev_sp), later) {
-                let start_id = Id::from_bytes(later_uuid);
-                let start_at_ms = later.started_at_ms;
-                let origin = SessionOrigin {
-                    start_id: Some(start_id),
-                    start_at_ms,
-                    dist: walked,
-                };
-                cache.insert(cur_key.id, origin);
-                for (i, id) in visited.into_iter().enumerate() {
-                    cache.insert(
-                        id,
-                        SessionOrigin {
-                            start_id: Some(start_id),
-                            start_at_ms,
-                            dist: walked.saturating_sub(i + 1),
-                        },
-                    );
-                }
-                return Ok((walked == 0, origin));
+    // Stream up to `MAX_SESSION_WALK + 1` predecessors so a play at exact
+    // distance `MAX_SESSION_WALK` verifies the predecessor before play 0
+    // without draining unused rows.
+    let mut rows = stmt.query((
+        listener,
+        cursor_at,
+        cur_key.uuid,
+        (MAX_SESSION_WALK + 1) as i64,
+    ))?;
+    while let Some(row) = rows.next()? {
+        let (prev_key, prev_sp) = row_to_session_play(connection, row, queued_dur_cache)?;
+        if starts_session(Some(prev_sp), later) {
+            let start_id = Id::from_bytes(later_uuid);
+            let start_at_ms = later.started_at_ms;
+            let origin = SessionOrigin {
+                start_id: Some(start_id),
+                start_at_ms,
+                dist: walked,
+            };
+            cache.insert(cur_key.id, origin);
+            for (i, id) in visited.into_iter().enumerate() {
+                cache.insert(
+                    id,
+                    SessionOrigin {
+                        start_id: Some(start_id),
+                        start_at_ms,
+                        dist: walked.saturating_sub(i + 1),
+                    },
+                );
             }
-            let step = walked + 1;
-            if let Some(&cached) = cache.get(&prev_key.id) {
-                let cur_dist = cached.dist.saturating_add(step);
-                let within = cur_dist <= MAX_SESSION_WALK;
-                let origin = SessionOrigin {
-                    start_id: cached.start_id.filter(|_| within),
-                    start_at_ms: cached.start_at_ms.filter(|_| within),
-                    dist: cur_dist,
-                };
-                cache.insert(cur_key.id, origin);
-                for (i, id) in visited.into_iter().enumerate() {
-                    let d = cached.dist.saturating_add(step - (i + 1));
-                    let w = d <= MAX_SESSION_WALK;
-                    cache.insert(
-                        id,
-                        SessionOrigin {
-                            start_id: cached.start_id.filter(|_| w),
-                            start_at_ms: cached.start_at_ms.filter(|_| w),
-                            dist: d,
-                        },
-                    );
-                }
-                return Ok((false, origin));
-            }
-            walked = step;
-            if walked > MAX_SESSION_WALK {
-                let origin = SessionOrigin {
-                    start_id: None,
-                    start_at_ms: None,
-                    dist: MAX_SESSION_WALK + 1,
-                };
-                cache.insert(cur_key.id, origin);
-                return Ok((false, origin));
-            }
-            visited.push(prev_key.id);
-            later = prev_sp;
-            later_uuid = prev_key.uuid;
-            cursor_at = prev_key.at_ms.unwrap_or(0);
-            cursor_uuid = prev_key.uuid;
+            return Ok((walked == 0, origin));
         }
-        if !full_batch {
-            break;
+        let step = walked + 1;
+        if let Some(&cached) = cache.get(&prev_key.id) {
+            let cur_dist = cached.dist.saturating_add(step);
+            let within = cur_dist <= MAX_SESSION_WALK;
+            let origin = SessionOrigin {
+                start_id: cached.start_id.filter(|_| within),
+                start_at_ms: cached.start_at_ms.filter(|_| within),
+                dist: cur_dist,
+            };
+            cache.insert(cur_key.id, origin);
+            for (i, id) in visited.into_iter().enumerate() {
+                let d = cached.dist.saturating_add(step - (i + 1));
+                let w = d <= MAX_SESSION_WALK;
+                cache.insert(
+                    id,
+                    SessionOrigin {
+                        start_id: cached.start_id.filter(|_| w),
+                        start_at_ms: cached.start_at_ms.filter(|_| w),
+                        dist: d,
+                    },
+                );
+            }
+            return Ok((false, origin));
         }
+        walked = step;
+        if walked > MAX_SESSION_WALK {
+            let origin = SessionOrigin {
+                start_id: None,
+                start_at_ms: None,
+                dist: MAX_SESSION_WALK + 1,
+            };
+            cache.insert(cur_key.id, origin);
+            return Ok((false, origin));
+        }
+        visited.push(prev_key.id);
+        later = prev_sp;
+        later_uuid = prev_key.uuid;
     }
     // Reached the start of the listener's timeline within `MAX_SESSION_WALK`.
     let start_id = Id::from_bytes(later_uuid);
@@ -942,17 +976,16 @@ fn is_first_artist_play(
 }
 
 /// Checks whether `(target_at, target_uuid)` is the listener's earliest counted
-/// play of canonical recording `cid` (including merged predecessors).
+/// play across `rec_ids` (canonical recording plus merged predecessors).
 fn is_first_recording_play(
     connection: &Connection,
     listener: i64,
-    cid: i64,
+    rec_ids: &[i64],
     target_at: i64,
     target_uuid: [u8; 16],
 ) -> Result<bool, Error> {
-    let rec_ids = recording_family(connection, cid)?;
     let mut timed_stmt = connection.prepare_cached(FIRST_RECORDING_TIMED_PLAY)?;
-    for &rid in &rec_ids {
+    for &rid in rec_ids {
         let mut rows = timed_stmt.query((listener, rid))?;
         while let Some(row) = rows.next()? {
             let at_ms: i64 = row.get("at_ms")?;
@@ -966,7 +999,7 @@ fn is_first_recording_play(
         }
     }
     let mut undated_stmt = connection.prepare_cached(FIRST_RECORDING_UNDATED_PLAY)?;
-    for &rid in &rec_ids {
+    for &rid in rec_ids {
         let mut rows = undated_stmt.query((listener, rid))?;
         while let Some(row) = rows.next()? {
             let not_before: Option<i64> = row.get("not_before_ms")?;
@@ -976,6 +1009,71 @@ fn is_first_recording_play(
         }
     }
     Ok(true)
+}
+
+/// Batch-loads the full recording family (canonical + transitive merged
+/// predecessors) for every canonical recording ID in `cids`.
+fn load_recording_families_batch(
+    connection: &Connection,
+    cids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, Error> {
+    let mut families: HashMap<i64, Vec<i64>> = HashMap::with_capacity(cids.len());
+    let mut owner: HashMap<i64, i64> = HashMap::with_capacity(cids.len());
+    let mut frontier: Vec<i64> = Vec::with_capacity(cids.len());
+    for &cid in cids {
+        if owner.insert(cid, cid).is_none() {
+            families.insert(cid, vec![cid]);
+            frontier.push(cid);
+        }
+    }
+    let mut stmt = connection.prepare_cached(RECORDING_PREDECESSORS_BATCH)?;
+    while !frontier.is_empty() {
+        let json = serde_json::to_string(&frontier)?;
+        let mut next_frontier = Vec::new();
+        let mut rows = stmt.query([&json])?;
+        while let Some(row) = rows.next()? {
+            let pred: i64 = row.get("entity_id")?;
+            let succ: i64 = row.get("successor_id")?;
+            if let Some(&root) = owner.get(&succ)
+                && owner.insert(pred, root).is_none()
+            {
+                families.entry(root).or_default().push(pred);
+                next_frontier.push(pred);
+            }
+        }
+        frontier = next_frontier;
+    }
+    Ok(families)
+}
+
+/// Returns a `scrobble_subject` item's normalized title key if cached or
+/// resolvable from `source_item`, caching `None` for non-scrobble items.
+fn cached_scrobble_title_key<'a>(
+    connection: &Connection,
+    sid: i64,
+    item_cache: &'a mut HashMap<i64, Option<String>>,
+) -> Result<Option<&'a str>, Error> {
+    use std::collections::hash_map::Entry;
+    let slot = match item_cache.entry(sid) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let mut stmt = connection.prepare_cached(SOURCE_ITEM_KIND_KEY)?;
+            let resolved = stmt
+                .query_row([sid], |row| {
+                    let kind = row.get_ref("item_kind")?.as_str_or_null()?;
+                    if kind == Some("scrobble_subject") {
+                        let pkey = row.get_ref("provider_key")?.as_str_or_null()?;
+                        Ok(pkey.and_then(scrobble_subject_title_key))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .optional()?
+                .flatten();
+            entry.insert(resolved)
+        }
+    };
+    Ok(slot.as_deref())
 }
 
 /// Resolves an unbound play's normalized `title_key` from `source_item`
@@ -1116,9 +1214,14 @@ fn compute_first_marks(
         }
     }
 
-    // 1. `firstArtistPlay`: test only the earliest eligible play on the page per
-    //    distinct primary artist.
+    // 1. `firstArtistPlay`: collect the earliest eligible play on the page per
+    //    distinct primary artist, batch-check `play_event_artist_listed` for
+    //    an earlier dated play without joining `play_event`, and fall back to
+    //    `is_first_artist_play` only when no strictly earlier play was proven.
+    type ArtistFirstCheck = (usize, i64, [u8; 16], Option<i64>, i64);
     let mut seen_artists: HashSet<PrimaryArtistKey> = HashSet::new();
+    let mut artist_checks: Vec<ArtistFirstCheck> = Vec::new();
+    let mut check_ha_ids: BTreeSet<i64> = BTreeSet::new();
     for &(idx, pe_id, at_ms, _, uuid) in &eligible {
         let Some(&(_, ha_id, canonical_artist, _)) = primary_by_play.get(&pe_id) else {
             continue;
@@ -1134,7 +1237,35 @@ fn compute_first_marks(
             Some(cid) => by_canonical_artist.get(&cid).map_or(&[][..], Vec::as_slice),
             None => std::slice::from_ref(&ha_id),
         };
-        if !ha_ids.is_empty()
+        if ha_ids.is_empty() {
+            continue;
+        }
+        check_ha_ids.extend(ha_ids.iter().copied());
+        artist_checks.push((idx, at_ms, uuid, canonical_artist, ha_id));
+    }
+    let mut artist_min_at: HashMap<i64, Option<i64>> = HashMap::with_capacity(check_ha_ids.len());
+    if !check_ha_ids.is_empty() {
+        let ids_vec: Vec<i64> = check_ha_ids.into_iter().collect();
+        let ids_json = serde_json::to_string(&ids_vec)?;
+        let mut stmt = connection.prepare_cached(FIRST_ARTIST_MIN_AT_BATCH)?;
+        let mut arows = stmt.query((listener, &ids_json, today.now_ms))?;
+        while let Some(row) = arows.next()? {
+            artist_min_at.insert(row.get("ha_id")?, row.get("first_at")?);
+        }
+    }
+    for (idx, at_ms, uuid, canonical_artist, ha_id) in artist_checks {
+        let ha_ids: &[i64] = match canonical_artist {
+            Some(cid) => by_canonical_artist.get(&cid).map_or(&[][..], Vec::as_slice),
+            None => std::slice::from_ref(&ha_id),
+        };
+        let disqualified = ha_ids.iter().any(|id| {
+            artist_min_at
+                .get(id)
+                .copied()
+                .flatten()
+                .is_some_and(|m| m < at_ms)
+        });
+        if !disqualified
             && is_first_artist_play(connection, listener, ha_ids, at_ms, uuid, today.now_ms)?
             && let Some(slot) = first_artist.get_mut(idx)
         {
@@ -1142,21 +1273,19 @@ fn compute_first_marks(
         }
     }
 
-    // 2. `firstSongPlay`: bound plays test `play_event_counted`; unbound plays
-    //    reuse the grouping resolver's `(artistKey, titleKey)` from
-    //    `song_subject`, inherit `true` when `firstArtistPlay` is already
-    //    `true`, and otherwise batch-check per primary `artist_key`.
+    // 2. `firstSongPlay`: bound plays batch-check covering `play_event_counted`
+    //    across merged families; unbound plays reuse `song_subject`, inherit
+    //    `true` when `firstArtistPlay` is already `true`, and otherwise
+    //    batch-check per primary `artist_key` with cached `source_item` titles.
     let mut seen_recordings: HashSet<i64> = HashSet::new();
+    let mut bound_checks: Vec<(usize, i64, i64, [u8; 16])> = Vec::new();
     let mut seen_unbound_songs: HashSet<(String, String)> = HashSet::new();
     type UnboundPending = HashMap<String, (usize, i64, [u8; 16], i64)>;
     let mut unbound_by_artist: HashMap<String, UnboundPending> = HashMap::new();
     for &(idx, pe_id, at_ms, local_date, uuid) in &eligible {
         if let Some(&cid) = rec_by_play.get(&pe_id) {
-            if seen_recordings.insert(cid)
-                && is_first_recording_play(connection, listener, cid, at_ms, uuid)?
-                && let Some(slot) = first_song.get_mut(idx)
-            {
-                *slot = true;
+            if seen_recordings.insert(cid) {
+                bound_checks.push((idx, cid, at_ms, uuid));
             }
             continue;
         }
@@ -1188,7 +1317,40 @@ fn compute_first_marks(
             .insert(tkey.clone(), (idx, at_ms, uuid, local_date));
     }
 
+    if !bound_checks.is_empty() {
+        let cids: Vec<i64> = bound_checks.iter().map(|&(_, cid, ..)| cid).collect();
+        let families = load_recording_families_batch(connection, &cids)?;
+        let all_rids: BTreeSet<i64> = families.values().flatten().copied().collect();
+        let mut rec_min_at: HashMap<i64, Option<i64>> = HashMap::with_capacity(all_rids.len());
+        if !all_rids.is_empty() {
+            let rids_vec: Vec<i64> = all_rids.into_iter().collect();
+            let rids_json = serde_json::to_string(&rids_vec)?;
+            let mut stmt = connection.prepare_cached(FIRST_RECORDING_MIN_AT_BATCH)?;
+            let mut rrows = stmt.query((listener, &rids_json))?;
+            while let Some(row) = rrows.next()? {
+                rec_min_at.insert(row.get("rid")?, row.get("first_at")?);
+            }
+        }
+        for (idx, cid, at_ms, uuid) in bound_checks {
+            let rec_ids = families.get(&cid).map_or(&[][..], Vec::as_slice);
+            let disqualified = rec_ids.iter().any(|rid| {
+                rec_min_at
+                    .get(rid)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|m| m < at_ms)
+            });
+            if !disqualified
+                && is_first_recording_play(connection, listener, rec_ids, at_ms, uuid)?
+                && let Some(slot) = first_song.get_mut(idx)
+            {
+                *slot = true;
+            }
+        }
+    }
+
     if !unbound_by_artist.is_empty() {
+        let mut item_cache: HashMap<i64, Option<String>> = HashMap::new();
         let mut queued_cache: HashMap<TrackId, Option<String>> = HashMap::new();
         let mut dated_stmt = connection.prepare_cached(FIRST_UNBOUND_SONG_DATED)?;
         let mut undated_stmt = connection.prepare_cached(FIRST_UNBOUND_SONG_UNDATED)?;
@@ -1201,38 +1363,43 @@ fn compute_first_marks(
                 .map(|&(_, _, _, d)| d)
                 .max()
                 .map_or(99_999_999, |d| add_calendar_days(d, 2));
+            let max_target_at = pending
+                .values()
+                .map(|&(_, at, ..)| at)
+                .max()
+                .unwrap_or(today.now_ms)
+                .min(today.now_ms);
             for &ha_id in ha_ids {
                 if pending.is_empty() {
                     break;
                 }
-                let mut rows = dated_stmt.query((listener, ha_id, max_date))?;
+                let mut rows = dated_stmt.query((listener, ha_id, max_date, max_target_at))?;
                 while let Some(row) = rows.next()? {
                     if pending.is_empty() {
                         break;
                     }
-                    if row.get::<_, Option<i64>>("recording_id")?.is_some() {
-                        continue;
-                    }
                     let Some(at_ms): Option<i64> = row.get("at_ms")? else {
                         continue;
                     };
-                    if at_ms > today.now_ms {
-                        continue;
-                    }
                     let pe_id: i64 = row.get("pe_id")?;
-                    let item_kind: Option<String> = row.get("item_kind")?;
-                    let provider_key: Option<String> = row.get("provider_key")?;
-                    let Some(tkey) = unbound_row_title_key(
-                        connection,
-                        pe_id,
-                        item_kind.as_deref(),
-                        provider_key.as_deref(),
-                        &mut queued_cache,
-                    )?
-                    else {
+                    let item_id: Option<i64> = row.get("item_id")?;
+                    let fallback_key;
+                    let tkey: &str = if let Some(sid) = item_id
+                        && let Some(k) =
+                            cached_scrobble_title_key(connection, sid, &mut item_cache)?
+                    {
+                        k
+                    } else if let Some(k) =
+                        unbound_play_title(connection, pe_id, &mut queued_cache)?
+                            .map(|raw| title_key(&raw))
+                            .filter(|k| !k.is_empty())
+                    {
+                        fallback_key = k;
+                        &fallback_key
+                    } else {
                         continue;
                     };
-                    let Some(&(_, target_at, target_uuid, _)) = pending.get(&tkey) else {
+                    let Some(&(_, target_at, target_uuid, _)) = pending.get(tkey) else {
                         continue;
                     };
                     let uuid: [u8; 16] = row.get("uuid")?;
@@ -1240,7 +1407,7 @@ fn compute_first_marks(
                         && primary_artist_row(connection, pe_id)?
                             .is_some_and(|p| ha_ids.contains(&p))
                     {
-                        pending.remove(&tkey);
+                        pending.remove(tkey);
                     }
                 }
             }
@@ -1254,23 +1421,25 @@ fn compute_first_marks(
                         if pending.is_empty() {
                             break;
                         }
-                        if row.get::<_, Option<i64>>("recording_id")?.is_some() {
-                            continue;
-                        }
                         let pe_id: i64 = row.get("pe_id")?;
-                        let item_kind: Option<String> = row.get("item_kind")?;
-                        let provider_key: Option<String> = row.get("provider_key")?;
-                        let Some(tkey) = unbound_row_title_key(
-                            connection,
-                            pe_id,
-                            item_kind.as_deref(),
-                            provider_key.as_deref(),
-                            &mut queued_cache,
-                        )?
-                        else {
+                        let item_id: Option<i64> = row.get("item_id")?;
+                        let fallback_key;
+                        let tkey: &str = if let Some(sid) = item_id
+                            && let Some(k) =
+                                cached_scrobble_title_key(connection, sid, &mut item_cache)?
+                        {
+                            k
+                        } else if let Some(k) =
+                            unbound_play_title(connection, pe_id, &mut queued_cache)?
+                                .map(|raw| title_key(&raw))
+                                .filter(|k| !k.is_empty())
+                        {
+                            fallback_key = k;
+                            &fallback_key
+                        } else {
                             continue;
                         };
-                        let Some(&(_, target_at, target_uuid, _)) = pending.get(&tkey) else {
+                        let Some(&(_, target_at, target_uuid, _)) = pending.get(tkey) else {
                             continue;
                         };
                         let at_ms: Option<i64> = row.get("at_ms")?;
@@ -1289,7 +1458,7 @@ fn compute_first_marks(
                             && primary_artist_row(connection, pe_id)?
                                 .is_some_and(|p| ha_ids.contains(&p))
                         {
-                            pending.remove(&tkey);
+                            pending.remove(tkey);
                         }
                     }
                 }
@@ -1691,14 +1860,31 @@ fn row_to_session_play(
     };
     let played_ms: Option<i64> = row.get("played_ms")?;
     let mut duration_ms: Option<i64> = row.get("duration_ms")?;
-    let obs_kind: Option<String> = row.get("obs_kind")?;
-    let obs_record: Option<String> = row.get("obs_record")?;
-    if played_ms.is_none()
-        && duration_ms.is_none()
-        && obs_kind.as_deref() == Some("capture")
-        && let Some(raw) = obs_record.as_deref()
-    {
-        duration_ms = queued_capture_duration(connection, raw, queued_dur_cache)?;
+    let is_ours: i64 = row.get("is_ours")?;
+    if played_ms.is_none() && duration_ms.is_none() && is_ours != 0 {
+        let track_id: Option<i64> = row.get("track_id")?;
+        let recording_id: Option<i64> = row.get("recording_id")?;
+        let fallback: Option<(Option<String>, Option<String>, Option<i64>)> = connection
+            .prepare_cached(PLAY_SESSION_FALLBACK_DURATION)?
+            .query_row([key.id], |r| {
+                Ok((
+                    r.get("obs_kind")?,
+                    r.get("obs_record")?,
+                    r.get("held_duration_ms")?,
+                ))
+            })
+            .optional()?;
+        if let Some((obs_kind, obs_record, held_dur)) = fallback {
+            if track_id.is_none() && recording_id.is_none() {
+                duration_ms = held_dur;
+            }
+            if duration_ms.is_none()
+                && obs_kind.as_deref() == Some("capture")
+                && let Some(raw) = obs_record.as_deref()
+            {
+                duration_ms = queued_capture_duration(connection, raw, queued_dur_cache)?;
+            }
+        }
     }
     Ok((
         key,
@@ -1764,45 +1950,33 @@ fn expand_session(
         row_to_session_play(connection, row, queued_dur_cache)?
     };
 
+    let anchor_at = anchor.at_ms.unwrap_or(0);
     let mut before: Vec<(PlayKey, SessionPlay)> = Vec::new();
     let mut walk_hit_before = false;
     {
         let mut later = anchor_sp;
-        let mut cursor_at = anchor.at_ms.unwrap_or(0);
-        let mut cursor_uuid = anchor.uuid;
         let mut walked = 0usize;
         let mut stmt = connection.prepare_cached(PLAYS_PREV_SESSION_BATCH)?;
-        // Walk up to `MAX_SESSION_WALK` in-session plays backward plus 1
-        // lookahead step to verify whether the earliest kept play truly starts
-        // the session.
-        'back: while walked <= MAX_SESSION_WALK {
-            let mut batch = Vec::with_capacity(SESSION_WALK_BATCH as usize);
-            let mut rows = stmt.query((listener, cursor_at, cursor_uuid, SESSION_WALK_BATCH))?;
-            while let Some(row) = rows.next()? {
-                batch.push(row_to_session_play(connection, row, queued_dur_cache)?);
-            }
-            drop(rows);
-            if batch.is_empty() {
+        // Stream up to `MAX_SESSION_WALK` in-session plays backward plus 1
+        // lookahead step without draining unused rows.
+        let mut rows = stmt.query((
+            listener,
+            anchor_at,
+            anchor.uuid,
+            (MAX_SESSION_WALK + 1) as i64,
+        ))?;
+        while let Some(row) = rows.next()? {
+            let (prev_key, prev_sp) = row_to_session_play(connection, row, queued_dur_cache)?;
+            if starts_session(Some(prev_sp), later) {
                 break;
             }
-            let full_batch = batch.len() == SESSION_WALK_BATCH as usize;
-            for (prev_key, prev_sp) in batch {
-                if starts_session(Some(prev_sp), later) {
-                    break 'back;
-                }
-                if walked == MAX_SESSION_WALK {
-                    walk_hit_before = true;
-                    break 'back;
-                }
-                before.push((prev_key, prev_sp));
-                later = prev_sp;
-                cursor_at = prev_key.at_ms.unwrap_or(0);
-                cursor_uuid = prev_key.uuid;
-                walked += 1;
-            }
-            if !full_batch {
+            if walked == MAX_SESSION_WALK {
+                walk_hit_before = true;
                 break;
             }
+            before.push((prev_key, prev_sp));
+            later = prev_sp;
+            walked += 1;
         }
     }
     before.reverse();
@@ -1811,41 +1985,28 @@ fn expand_session(
     let mut walk_hit_after = false;
     {
         let mut earlier = anchor_sp;
-        let mut cursor_at = anchor.at_ms.unwrap_or(0);
-        let mut cursor_uuid = anchor.uuid;
         let mut walked = 0usize;
         let mut stmt = connection.prepare_cached(PLAYS_NEXT_SESSION_BATCH)?;
-        // Walk up to `MAX_SESSION_WALK` in-session plays forward plus 1
-        // lookahead step to verify whether the latest kept play truly ends the
-        // session.
-        'fwd: while walked <= MAX_SESSION_WALK {
-            let mut batch = Vec::with_capacity(SESSION_WALK_BATCH as usize);
-            let mut rows = stmt.query((listener, cursor_at, cursor_uuid, SESSION_WALK_BATCH))?;
-            while let Some(row) = rows.next()? {
-                batch.push(row_to_session_play(connection, row, queued_dur_cache)?);
-            }
-            drop(rows);
-            if batch.is_empty() {
+        // Stream up to `MAX_SESSION_WALK` in-session plays forward plus 1
+        // lookahead step without draining unused rows.
+        let mut rows = stmt.query((
+            listener,
+            anchor_at,
+            anchor.uuid,
+            (MAX_SESSION_WALK + 1) as i64,
+        ))?;
+        while let Some(row) = rows.next()? {
+            let (next_key, next_sp) = row_to_session_play(connection, row, queued_dur_cache)?;
+            if starts_session(Some(earlier), next_sp) {
                 break;
             }
-            let full_batch = batch.len() == SESSION_WALK_BATCH as usize;
-            for (next_key, next_sp) in batch {
-                if starts_session(Some(earlier), next_sp) {
-                    break 'fwd;
-                }
-                if walked == MAX_SESSION_WALK {
-                    walk_hit_after = true;
-                    break 'fwd;
-                }
-                after.push((next_key, next_sp));
-                earlier = next_sp;
-                cursor_at = next_key.at_ms.unwrap_or(0);
-                cursor_uuid = next_key.uuid;
-                walked += 1;
-            }
-            if !full_batch {
+            if walked == MAX_SESSION_WALK {
+                walk_hit_after = true;
                 break;
             }
+            after.push((next_key, next_sp));
+            earlier = next_sp;
+            walked += 1;
         }
     }
 
@@ -3160,8 +3321,6 @@ fn read_session(
         };
 
         let mut collected: Vec<(PlayKey, SessionPlay)> = Vec::with_capacity(limit + 1);
-        let mut step_at = cur_at;
-        let mut step_uuid = cur_key.uuid;
         let mut edge_sp = cur_sp;
         let sql = if is_after {
             PLAYS_NEXT_SESSION_BATCH
@@ -3169,38 +3328,20 @@ fn read_session(
             PLAYS_PREV_SESSION_BATCH
         };
         let mut stmt = connection.prepare_cached(sql)?;
-        'walk: while collected.len() <= limit {
-            let want =
-                i64::try_from((limit + 1 - collected.len()).min(SESSION_WALK_BATCH as usize))
-                    .unwrap_or(SESSION_WALK_BATCH);
-            let mut batch = Vec::with_capacity(want as usize);
-            let mut rows = stmt.query((listener, step_at, step_uuid, want))?;
-            while let Some(row) = rows.next()? {
-                batch.push(row_to_session_play(connection, row, &mut queued_dur_cache)?);
-            }
-            drop(rows);
-            if batch.is_empty() {
+        let mut rows = stmt.query((listener, cur_at, cur_key.uuid, (limit + 1) as i64))?;
+        while let Some(row) = rows.next()? {
+            let (next_key, next_sp) = row_to_session_play(connection, row, &mut queued_dur_cache)?;
+            let broke = if is_after {
+                starts_session(Some(edge_sp), next_sp)
+            } else {
+                starts_session(Some(next_sp), edge_sp)
+            };
+            if broke {
                 break;
             }
-            let full = batch.len() == want as usize;
-            for (next_key, next_sp) in batch {
-                let broke = if is_after {
-                    starts_session(Some(edge_sp), next_sp)
-                } else {
-                    starts_session(Some(next_sp), edge_sp)
-                };
-                if broke {
-                    break 'walk;
-                }
-                collected.push((next_key, next_sp));
-                edge_sp = next_sp;
-                step_at = next_key.at_ms.unwrap_or(0);
-                step_uuid = next_key.uuid;
-                if collected.len() > limit {
-                    break 'walk;
-                }
-            }
-            if !full {
+            collected.push((next_key, next_sp));
+            edge_sp = next_sp;
+            if collected.len() > limit {
                 break;
             }
         }

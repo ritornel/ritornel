@@ -2424,46 +2424,81 @@ fn play_rows_with_ids(
         let canonical_recording: Option<RecordingId> = row
             .get::<_, Option<[u8; 16]>>("canonical_recording_uuid")?
             .map(|b| Id::from_bytes(b).into());
-        let kind: Option<String> = row.get(18)?;
-        let raw_record: Option<String> = row.get(19)?;
-        let unbound_title_key = if canonical_recording.is_none()
-            && let (Some(k), Some(raw)) = (kind.as_deref(), raw_record.as_deref())
-        {
-            crate::history_heard::obs_title(connection, k, raw, &mut queued_titles)?
-                .map(|t| title_key(&t))
-                .filter(|k| !k.is_empty())
-        } else {
-            None
-        };
-        let shown = match kind.as_deref() {
-            Some("capture") if play.recording.is_none() && play.title.is_none() => {
-                let record: ListenRecord = record_of(row, 19)?;
-                queued
-                    .query_row([record.track_id.as_bytes()], |row| {
-                        let qimg: Option<ImageId> = row
-                            .get::<_, Option<[u8; 16]>>("img_uuid")?
-                            .map(|b| Id::from_bytes(b).into());
-                        let qcolor = if qimg.is_some() {
-                            crate::history_heard::decode_dominant_color(row.get("img_color")?)
-                        } else {
-                            None
-                        };
-                        Ok((
-                            row.get("title")?,
-                            row.get("artist")?,
-                            row.get("album")?,
-                            row.get("duration_ms")?,
-                            qimg,
-                            qcolor,
-                        ))
-                    })
-                    .optional()?
-            }
+        let kind = row
+            .get_ref(18)?
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)?;
+        let raw_record = row
+            .get_ref(19)?
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)?;
+        let (shown, unbound_title_key) = match kind {
             Some("scrobble_import" | "stream_import") => {
                 let named: Named = record_of(row, 19)?;
-                Some((named.title, named.artist, named.album, None, None, None))
+                let utkey = if canonical_recording.is_none() {
+                    named
+                        .title
+                        .as_deref()
+                        .map(title_key)
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                (
+                    Some((named.title, named.artist, named.album, None, None, None)),
+                    utkey,
+                )
             }
-            _ => None,
+            Some("capture") => {
+                let utkey = if canonical_recording.is_none()
+                    && let Some(raw) = raw_record
+                {
+                    crate::history_heard::obs_title(connection, "capture", raw, &mut queued_titles)?
+                        .map(|t| title_key(&t))
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                let shown = if play.recording.is_none() && play.title.is_none() {
+                    let record: ListenRecord = record_of(row, 19)?;
+                    queued
+                        .query_row([record.track_id.as_bytes()], |row| {
+                            let qimg: Option<ImageId> = row
+                                .get::<_, Option<[u8; 16]>>("img_uuid")?
+                                .map(|b| Id::from_bytes(b).into());
+                            let qcolor = if qimg.is_some() {
+                                crate::history_heard::decode_dominant_color(row.get("img_color")?)
+                            } else {
+                                None
+                            };
+                            Ok((
+                                row.get("title")?,
+                                row.get("artist")?,
+                                row.get("album")?,
+                                row.get("duration_ms")?,
+                                qimg,
+                                qcolor,
+                            ))
+                        })
+                        .optional()?
+                } else {
+                    None
+                };
+                (shown, utkey)
+            }
+            Some(k) => {
+                let utkey = if canonical_recording.is_none()
+                    && let Some(raw) = raw_record
+                {
+                    crate::history_heard::obs_title(connection, k, raw, &mut queued_titles)?
+                        .map(|t| title_key(&t))
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                (None, utkey)
+            }
+            None => (None, None),
         };
         if let Some((title, artist, album, queued_dur, qimg, qcolor)) = shown {
             play.title = play.title.or(title);

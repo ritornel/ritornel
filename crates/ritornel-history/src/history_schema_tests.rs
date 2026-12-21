@@ -677,6 +677,11 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "INTEGER PRIMARY KEY",
         ),
         (
+            "PLAY_SESSION_FALLBACK_DURATION",
+            crate::history_plays::PLAY_SESSION_FALLBACK_DURATION,
+            "play_members",
+        ),
+        (
             "PLAYS_PREV_SESSION_BATCH",
             crate::history_plays::PLAYS_PREV_SESSION_BATCH,
             "play_event_recent",
@@ -694,6 +699,26 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
         (
             "PLAY_CANONICAL_RECORDINGS_BATCH",
             crate::history_plays::PLAY_CANONICAL_RECORDINGS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "FIRST_ARTIST_MIN_AT_BATCH",
+            crate::history_plays::FIRST_ARTIST_MIN_AT_BATCH,
+            "play_event_artist_listed",
+        ),
+        (
+            "RECORDING_PREDECESSORS_BATCH",
+            crate::history_plays::RECORDING_PREDECESSORS_BATCH,
+            "entity_successor_successor",
+        ),
+        (
+            "FIRST_RECORDING_MIN_AT_BATCH",
+            crate::history_plays::FIRST_RECORDING_MIN_AT_BATCH,
+            "play_event_counted",
+        ),
+        (
+            "SOURCE_ITEM_KIND_KEY",
+            crate::history_plays::SOURCE_ITEM_KIND_KEY,
             "INTEGER PRIMARY KEY",
         ),
         (

@@ -575,7 +575,7 @@ fn unbound_album_name(album_id: usize) -> String {
 /// Deterministic realistic song title for `song`, repeating common titles
 /// across different artists while remaining unique within each artist.
 fn unbound_song_title(song: usize, within_artist: usize) -> String {
-    if within_artist < 2 && song % 3 == 0 {
+    if within_artist < 2 && song.is_multiple_of(3) {
         let base = SHARED_SONG_TITLES[(song / 3 + within_artist) % SHARED_SONG_TITLES.len()];
         return base.to_owned();
     }
@@ -1517,6 +1517,173 @@ fn imported_size() {
         assert!(!res.sessions.is_empty());
         assert!(res.sessions.iter().all(|s| s.matched_count.is_none()));
     });
+    // Day-view scrolling: busiest-day landing + `before` / `after` cursor pages
+    // (limit 20) for all music and for heavy bound / unbound artists.
+    let busiest_day_ymd: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT local_date_ymd FROM play_event
+                 WHERE listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+                   AND local_date_ymd IS NOT NULL
+                 GROUP BY local_date_ymd ORDER BY count(*) DESC, local_date_ymd DESC LIMIT 1",
+                [listener.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let busiest_day_str = format!(
+        "{:04}-{:02}-{:02}",
+        busiest_day_ymd / 10_000,
+        (busiest_day_ymd / 100) % 100,
+        busiest_day_ymd % 100
+    );
+    let mut day_older_cursor = None;
+    let mut day_shape = (0usize, 0usize);
+    let all_music_sessions_day = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some(busiest_day_str.clone()),
+                        to_date: Some(busiest_day_str.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        day_shape = (
+            res.sessions.len(),
+            res.sessions.iter().map(|s| s.plays.len()).sum(),
+        );
+        if day_older_cursor.is_none() {
+            day_older_cursor = res.older;
+        }
+    });
+    let to_wire_cursor = |c: ritornel_history::PlayCursor| ritornel_contract::PlayCursor {
+        played_at_ms: c.at_ms,
+        play_id: c.play_id.into(),
+    };
+    let day_older_cursor =
+        to_wire_cursor(day_older_cursor.expect("busiest day must emit an older cursor"));
+    let mut older_newer_cursor = None;
+    let mut before_shape = (0usize, 0usize);
+    let all_music_sessions_before = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: None,
+                    before: Some(day_older_cursor),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        before_shape = (
+            res.sessions.len(),
+            res.sessions.iter().map(|s| s.plays.len()).sum(),
+        );
+        if older_newer_cursor.is_none() {
+            older_newer_cursor = res.newer;
+        }
+    });
+    let older_newer_cursor =
+        to_wire_cursor(older_newer_cursor.expect("older cursor page must emit a newer cursor"));
+    let mut after_shape = (0usize, 0usize);
+    let all_music_sessions_after = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: None,
+                    after: Some(older_newer_cursor),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        after_shape = (
+            res.sessions.len(),
+            res.sessions.iter().map(|s| s.plays.len()).sum(),
+        );
+    });
+    let artist_first_page = store
+        .history()
+        .history_sessions(
+            listener,
+            ritornel_contract::HistorySessionsParams {
+                scope: Some(ritornel_contract::HistoryScope {
+                    subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
+                limit: Some(20),
+                ..ritornel_contract::HistorySessionsParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let artist_older_cursor = to_wire_cursor(
+        artist_first_page
+            .older
+            .expect("heavy artist first page must emit older cursor"),
+    );
+    let mut artist_newer_cursor = None;
+    let subject_sessions_before = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    before: Some(artist_older_cursor),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        if artist_newer_cursor.is_none() {
+            artist_newer_cursor = res.newer;
+        }
+    });
+    let artist_newer_cursor = to_wire_cursor(
+        artist_newer_cursor.expect("heavy artist older page must emit newer cursor"),
+    );
+    let subject_sessions_after = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    after: Some(artist_newer_cursor),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+    });
     // Heavy unbound (streamed-only) artist & song from the reshaped 250k fixture.
     let heavy_unbound_artist = store
         .history()
@@ -1585,6 +1752,71 @@ fn imported_size() {
                         subject: Some(heavy_unbound_subj.clone()),
                         ..ritornel_contract::HistoryScope::default()
                     }),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+    });
+    let unbound_first_page = store
+        .history()
+        .history_sessions(
+            listener,
+            ritornel_contract::HistorySessionsParams {
+                scope: Some(ritornel_contract::HistoryScope {
+                    subject: Some(heavy_unbound_subj.clone()),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
+                limit: Some(20),
+                ..ritornel_contract::HistorySessionsParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let unbound_older_cursor = to_wire_cursor(
+        unbound_first_page
+            .older
+            .expect("heavy unbound artist first page must emit older cursor"),
+    );
+    let mut unbound_newer_cursor = None;
+    let unbound_subject_sessions_before = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    before: Some(unbound_older_cursor),
+                    limit: Some(20),
+                    ..ritornel_contract::HistorySessionsParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.sessions.is_empty());
+        if unbound_newer_cursor.is_none() {
+            unbound_newer_cursor = res.newer;
+        }
+    });
+    let unbound_newer_cursor = to_wire_cursor(
+        unbound_newer_cursor.expect("heavy unbound artist older page must emit newer cursor"),
+    );
+    let unbound_subject_sessions_after = slowest(5, || {
+        let res = store
+            .history()
+            .history_sessions(
+                listener,
+                ritornel_contract::HistorySessionsParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    after: Some(unbound_newer_cursor),
                     limit: Some(20),
                     ..ritornel_contract::HistorySessionsParams::default()
                 },
@@ -2387,6 +2619,12 @@ fn imported_size() {
          plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
          whole-session (heavy artist / rare song / all-music / open): {artist_sessions:?} / \
          {rare_song_sessions:?} / {all_music_sessions:?} / {open_session_with_subject:?}\n\
+         sessions scroll (all-music day {busiest_day_str} {}s/{}p / \
+         before {}s/{}p / after {}s/{}p): {all_music_sessions_day:?} / \
+         {all_music_sessions_before:?} / {all_music_sessions_after:?}\n\
+         sessions scroll subject (bound before / after; unbound before / after): \
+         {subject_sessions_before:?} / {subject_sessions_after:?}; \
+         {unbound_subject_sessions_before:?} / {unbound_subject_sessions_after:?}\n\
          heavy unbound artist ({heavy_unbound_plays_count} plays; plays / sessions / span / song): \
          {unbound_artist_plays:?} / {unbound_artist_sessions:?} / {unbound_artist_span_songs:?} / \
          {unbound_song_plays:?}\n\
@@ -2427,6 +2665,12 @@ fn imported_size() {
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
+        day_shape.0,
+        day_shape.1,
+        before_shape.0,
+        before_shape.1,
+        after_shape.0,
+        after_shape.1,
     );
     assert!(
         stream.as_millis() < 300,
@@ -2511,6 +2755,30 @@ fn imported_size() {
     assert!(
         all_music_sessions.as_millis() < 150,
         "all-music sessions page too slow: {all_music_sessions:?}"
+    );
+    assert!(
+        all_music_sessions_before.as_millis() < 50,
+        "all-music sessions before cursor too slow: {all_music_sessions_before:?}"
+    );
+    assert!(
+        all_music_sessions_after.as_millis() < 50,
+        "all-music sessions after cursor too slow: {all_music_sessions_after:?}"
+    );
+    assert!(
+        subject_sessions_before.as_millis() < 80,
+        "bound subject sessions before cursor too slow: {subject_sessions_before:?}"
+    );
+    assert!(
+        subject_sessions_after.as_millis() < 80,
+        "bound subject sessions after cursor too slow: {subject_sessions_after:?}"
+    );
+    assert!(
+        unbound_subject_sessions_before.as_millis() < 80,
+        "unbound subject sessions before cursor too slow: {unbound_subject_sessions_before:?}"
+    );
+    assert!(
+        unbound_subject_sessions_after.as_millis() < 80,
+        "unbound subject sessions after cursor too slow: {unbound_subject_sessions_after:?}"
     );
     assert!(
         unbound_artist_plays.as_millis() < 100,

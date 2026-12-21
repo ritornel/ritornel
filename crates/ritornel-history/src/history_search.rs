@@ -201,22 +201,30 @@ impl KeyPostingsBuilder {
     fn finish(mut self) -> KeyPostings {
         let len = self.keys.len();
         let mut order: Vec<u32> = (0..len as u32).collect();
-        order.sort_unstable_by(|&a, &b| self.keys[a as usize].cmp(&self.keys[b as usize]));
+        order.sort_unstable_by(|&a, &b| self.keys.get(a as usize).cmp(&self.keys.get(b as usize)));
         let mut remap = vec![0u32; len];
         let mut total_bytes = 0usize;
         for (new_id, &old_id) in order.iter().enumerate() {
-            remap[old_id as usize] = new_id as u32;
-            total_bytes += self.keys[old_id as usize].len();
+            if let Some(slot) = remap.get_mut(old_id as usize) {
+                *slot = new_id as u32;
+            }
+            if let Some(key) = self.keys.get(old_id as usize) {
+                total_bytes += key.len();
+            }
         }
         let mut key_bytes = String::with_capacity(total_bytes);
         let mut key_offsets = Vec::with_capacity(len + 1);
         key_offsets.push(0);
         for &old_id in &order {
-            key_bytes.push_str(&self.keys[old_id as usize]);
+            if let Some(key) = self.keys.get(old_id as usize) {
+                key_bytes.push_str(key);
+            }
             key_offsets.push(key_bytes.len() as u32);
         }
         for (kid, _) in &mut self.pairs {
-            *kid = remap[*kid as usize];
+            if let Some(&mapped) = remap.get(*kid as usize) {
+                *kid = mapped;
+            }
         }
         self.pairs.sort_unstable();
         self.pairs.dedup();
@@ -226,8 +234,11 @@ impl KeyPostingsBuilder {
         let mut cursor = 0usize;
         posting_offsets.push(0);
         for kid in 0..len as u32 {
-            while cursor < self.pairs.len() && self.pairs[cursor].0 == kid {
-                postings.push(self.pairs[cursor].1);
+            while let Some(&(pair_kid, entity)) = self.pairs.get(cursor) {
+                if pair_kid != kid {
+                    break;
+                }
+                postings.push(entity);
                 cursor += 1;
             }
             posting_offsets.push(postings.len() as u32);
@@ -253,9 +264,9 @@ impl KeyPostings {
 
     #[inline]
     fn key(&self, idx: usize) -> &str {
-        let s = self.key_offsets[idx] as usize;
-        let e = self.key_offsets[idx + 1] as usize;
-        &self.key_bytes[s..e]
+        let s = self.key_offsets.get(idx).copied().unwrap_or(0) as usize;
+        let e = self.key_offsets.get(idx + 1).copied().unwrap_or(0) as usize;
+        self.key_bytes.get(s..e).unwrap_or("")
     }
 
     fn exact(&self, exact: &str) -> &[u32] {
@@ -265,9 +276,9 @@ impl KeyPostings {
         }
         let pos = partition_point_index(n, |i| self.key(i) < exact);
         if pos < n && self.key(pos) == exact {
-            let s = self.posting_offsets[pos] as usize;
-            let e = self.posting_offsets[pos + 1] as usize;
-            &self.postings[s..e]
+            let s = self.posting_offsets.get(pos).copied().unwrap_or(0) as usize;
+            let e = self.posting_offsets.get(pos + 1).copied().unwrap_or(0) as usize;
+            self.postings.get(s..e).unwrap_or(&[])
         } else {
             &[]
         }
@@ -284,8 +295,8 @@ impl KeyPostings {
         }
         let hi = lo + partition_point_index(n - lo, |off| self.key(lo + off).starts_with(prefix));
         (
-            self.posting_offsets[lo] as usize,
-            self.posting_offsets[hi] as usize,
+            self.posting_offsets.get(lo).copied().unwrap_or(0) as usize,
+            self.posting_offsets.get(hi).copied().unwrap_or(0) as usize,
         )
     }
 
@@ -304,17 +315,24 @@ impl KeyPostings {
         spans.sort_unstable_by_key(|&(s, e)| e - s);
         let bit_words = entity_count.div_ceil(64);
         let mut acc = vec![0u64; bit_words];
-        for &e in &self.postings[spans[0].0..spans[0].1] {
+        let &(first_s, first_e) = spans.first()?;
+        for &e in self.postings.get(first_s..first_e).unwrap_or(&[]) {
             let idx = e as usize;
-            acc[idx >> 6] |= 1u64 << (idx & 63);
+            if let Some(word) = acc.get_mut(idx >> 6) {
+                *word |= 1u64 << (idx & 63);
+            }
         }
-        if spans.len() > 1 {
+        if let Some(rest) = spans.get(1..)
+            && !rest.is_empty()
+        {
             let mut cur = vec![0u64; bit_words];
-            for &(s, e) in &spans[1..] {
+            for &(s, e) in rest {
                 cur.fill(0);
-                for &ent in &self.postings[s..e] {
+                for &ent in self.postings.get(s..e).unwrap_or(&[]) {
                     let idx = ent as usize;
-                    cur[idx >> 6] |= 1u64 << (idx & 63);
+                    if let Some(word) = cur.get_mut(idx >> 6) {
+                        *word |= 1u64 << (idx & 63);
+                    }
                 }
                 let mut any = 0u64;
                 for (a, &c) in acc.iter_mut().zip(&cur) {
@@ -380,7 +398,9 @@ impl IdGroups {
 
     #[inline]
     fn get(&self, idx: usize) -> &[i64] {
-        &self.ids[self.offsets[idx] as usize..self.offsets[idx + 1] as usize]
+        let s = self.offsets.get(idx).copied().unwrap_or(0) as usize;
+        let e = self.offsets.get(idx + 1).copied().unwrap_or(0) as usize;
+        self.ids.get(s..e).unwrap_or(&[])
     }
 
     #[cfg(feature = "test-helpers")]
@@ -411,7 +431,9 @@ impl PackedStrings {
     #[inline]
     fn get(&self, idx: u32) -> &str {
         let i = idx as usize;
-        &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+        let s = self.offsets.get(i).copied().unwrap_or(0) as usize;
+        let e = self.offsets.get(i + 1).copied().unwrap_or(0) as usize;
+        self.bytes.get(s..e).unwrap_or("")
     }
 
     #[cfg(feature = "test-helpers")]
@@ -526,7 +548,9 @@ impl HistorySearchIndex {
         let mut canon_artists: FastHashMap<i64, (Vec<i64>, u64)> = FastHashMap::default();
         let mut raw_artists: Vec<(Vec<i64>, String, String, i64, u64)> = Vec::new();
         for &hid in &ordered_hids {
-            let info = &heard_artists[&hid];
+            let Some(info) = heard_artists.get(&hid) else {
+                continue;
+            };
             let plays = artist_plays.get(&hid).copied().unwrap_or(0);
             match info.canonical_artist {
                 Some(cid) => {
@@ -559,10 +583,9 @@ impl HistorySearchIndex {
                 .then(a.3.cmp(&b.3))
         });
         let artist_tie_ranks = compute_tie_ranks(raw_artists.len(), |i, j| {
-            raw_artists[i]
-                .2
-                .cmp(&raw_artists[j].2)
-                .then(raw_artists[i].3.cmp(&raw_artists[j].3))
+            let a = raw_artists.get(i);
+            let b = raw_artists.get(j);
+            a.map(|x| (&x.2, x.3)).cmp(&b.map(|x| (&x.2, x.3)))
         });
         let (mut artist_wb, mut artist_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
         let mut artist_hid_pairs: Vec<(i64, u32)> = Vec::new();
@@ -589,7 +612,10 @@ impl HistorySearchIndex {
         target_hids.sort_unstable();
         for hid in target_hids {
             let plays = album_plays.get(&hid).copied().unwrap_or(0);
-            match album_targets[&hid] {
+            let Some(&target) = album_targets.get(&hid) else {
+                continue;
+            };
+            match target {
                 HeardAlbumTarget::Group(gid) => {
                     let e = group_albums.entry(gid).or_default();
                     e.0.push(hid);
@@ -675,11 +701,10 @@ impl HistorySearchIndex {
                 .then(a.tie.cmp(&b.tie))
         });
         let album_tie_ranks = compute_tie_ranks(raw_albums.len(), |i, j| {
-            raw_albums[i]
-                .key
-                .cmp(&raw_albums[j].key)
-                .then_with(|| raw_albums[i].artist_key.cmp(&raw_albums[j].artist_key))
-                .then(raw_albums[i].tie.cmp(&raw_albums[j].tie))
+            let a = raw_albums.get(i);
+            let b = raw_albums.get(j);
+            a.map(|x| (&x.key, &x.artist_key, x.tie))
+                .cmp(&b.map(|x| (&x.key, &x.artist_key, x.tie)))
         });
         let (mut album_wb, mut album_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
         let mut album_hid_pairs: Vec<(i64, u32)> = Vec::new();
@@ -696,7 +721,7 @@ impl HistorySearchIndex {
             album_hid_pairs.extend(raw.hids.iter().map(|&h| (h, e)));
             albums.push(AlbumEntry {
                 canon_key: raw.canon_key,
-                tie_rank: album_tie_ranks[idx],
+                tie_rank: album_tie_ranks.get(idx).copied().unwrap_or(0),
             });
             album_hid_vecs.push(raw.hids);
         }
@@ -865,11 +890,10 @@ impl HistorySearchIndex {
                 .then(a.tie.cmp(&b.tie))
         });
         let song_tie_ranks = compute_tie_ranks(raw_songs.len(), |i, j| {
-            raw_songs[i]
-                .title_key
-                .cmp(&raw_songs[j].title_key)
-                .then_with(|| raw_songs[i].artist_key.cmp(&raw_songs[j].artist_key))
-                .then(raw_songs[i].tie.cmp(&raw_songs[j].tie))
+            let a = raw_songs.get(i);
+            let b = raw_songs.get(j);
+            a.map(|x| (&x.title_key, &x.artist_key, x.tie))
+                .cmp(&b.map(|x| (&x.title_key, &x.artist_key, x.tie)))
         });
 
         let (mut song_wb, mut song_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
@@ -906,7 +930,7 @@ impl HistorySearchIndex {
             }
             songs.push(SongEntry {
                 kind: raw.kind,
-                tie_rank: song_tie_ranks[idx],
+                tie_rank: song_tie_ranks.get(idx).copied().unwrap_or(0),
             });
         }
         let song_words = song_wb.finish();
@@ -1027,7 +1051,9 @@ fn build_artist_slots(
     let mut unbound_pairs = Vec::with_capacity(heard_artists.len());
     let mut slot_hid_vecs: Vec<Vec<i64>> = vec![Vec::new()];
     for &hid in ordered_hids {
-        let info = &heard_artists[&hid];
+        let Some(info) = heard_artists.get(&hid) else {
+            continue;
+        };
         let slot = match key_to_slot.get(info.key.as_str()) {
             Some(&slot) => slot,
             None => {
@@ -1038,7 +1064,9 @@ fn build_artist_slots(
                 slot
             }
         };
-        slot_hid_vecs[slot as usize].push(hid);
+        if let Some(bucket) = slot_hid_vecs.get_mut(slot as usize) {
+            bucket.push(hid);
+        }
         let is_unbound = info.artist_id.is_none();
         slot_pairs.push((hid, (slot, is_unbound)));
         unbound_pairs.push((hid, is_unbound));
@@ -1170,7 +1198,9 @@ fn compute_tie_ranks(len: usize, cmp: impl Fn(usize, usize) -> std::cmp::Orderin
     order.sort_by(|&a, &b| cmp(a, b));
     let mut ranks = vec![0u32; len];
     for (rank, idx) in order.into_iter().enumerate() {
-        ranks[idx] = rank as u32;
+        if let Some(slot) = ranks.get_mut(idx) {
+            *slot = rank as u32;
+        }
     }
     ranks
 }
@@ -1334,7 +1364,8 @@ fn pick_scoped_winners(
         .iter()
         .map(|&e| {
             let is_exact = exact_ids.binary_search(&e).is_ok();
-            (!is_exact, Reverse(counts[e as usize]), tie_rank_of(e), e)
+            let count = counts.get(e as usize).copied().unwrap_or(0);
+            (!is_exact, Reverse(count), tie_rank_of(e), e)
         })
         .collect();
     if scored.len() > limit {
@@ -1347,11 +1378,12 @@ fn pick_scoped_winners(
 
 #[inline]
 fn bump_scoped_count(counts: &mut [u32], active: &mut Vec<u32>, idx: u32) {
-    let slot = &mut counts[idx as usize];
-    if *slot == 0 {
-        active.push(idx);
+    if let Some(slot) = counts.get_mut(idx as usize) {
+        if *slot == 0 {
+            active.push(idx);
+        }
+        *slot += 1;
     }
-    *slot += 1;
 }
 
 fn load_heard_artist_by_id(
@@ -1459,15 +1491,19 @@ fn hydrate_keyed_tallies(
         let local_date: Option<i64> = row.get(c_date)?;
         let dow = c_dow.map(|c| row.get(c)).transpose()?.flatten();
         let hour = c_hour.map(|c| row.get(c)).transpose()?.flatten();
-        lifetimes[slot].add_play_raw(
-            at_ms,
-            local_date,
-            filter.from,
-            filter.to,
-            filter.today.now_ms,
-        );
-        if let Some(disp) = classify_for_hydration(filter, at_ms, local_date, dow, hour) {
-            tallies[slot].add_disposition(disp);
+        if let Some(lt) = lifetimes.get_mut(slot) {
+            lt.add_play_raw(
+                at_ms,
+                local_date,
+                filter.from,
+                filter.to,
+                filter.today.now_ms,
+            );
+        }
+        if let Some(disp) = classify_for_hydration(filter, at_ms, local_date, dow, hour)
+            && let Some(tally) = tallies.get_mut(slot)
+        {
+            tally.add_disposition(disp);
         }
     }
     Ok((tallies, lifetimes))
@@ -1561,7 +1597,7 @@ fn hydrate_album_winners(
             hid_to_slot.insert(hid, slot);
             all_hids.push(hid);
         }
-        if let AlbumCanonKey::Group(gid) = index.albums[e as usize].canon_key {
+        if let Some(AlbumCanonKey::Group(gid)) = index.albums.get(e as usize).map(|a| a.canon_key) {
             page_groups.insert(gid, hids.to_vec());
         }
     }
@@ -1664,27 +1700,37 @@ impl SongHydrationState {
         play: UnboundHydrationPlay,
     ) {
         let slot = play.slot;
-        self.lifetimes[slot].add_play_raw(
-            play.at_ms,
-            play.local_date,
-            filter.from,
-            filter.to,
-            filter.today.now_ms,
-        );
+        if let Some(lt) = self.lifetimes.get_mut(slot) {
+            lt.add_play_raw(
+                play.at_ms,
+                play.local_date,
+                filter.from,
+                filter.to,
+                filter.today.now_ms,
+            );
+        }
         if let Some(disp) = play.disp {
-            self.tallies[slot].add_disposition(disp);
-            if let Some(aid) = play.album_id {
-                self.albums[slot].add(aid);
+            if let Some(tally) = self.tallies.get_mut(slot) {
+                tally.add_disposition(disp);
+            }
+            if let Some(aid) = play.album_id
+                && let Some(albums) = self.albums.get_mut(slot)
+            {
+                albums.add(aid);
             }
             if let Some(pa) = play.primary {
                 let is_unbound = index.slot_artist_is_unbound.get(pa, false).unwrap_or(false);
                 let cand = (is_unbound, pa);
-                if self.artist_rows[slot].is_none_or(|cur| cand < cur) {
-                    self.artist_rows[slot] = Some(cand);
+                if let Some(ar) = self.artist_rows.get_mut(slot)
+                    && ar.is_none_or(|cur| cand < cur)
+                {
+                    *ar = Some(cand);
                 }
             }
             if let Some(title) = play.scrobble_title {
-                *self.spellings[slot].entry(title).or_default() += 1;
+                if let Some(sp) = self.spellings.get_mut(slot) {
+                    *sp.entry(title).or_default() += 1;
+                }
             } else {
                 self.fallback_title_pes.push((play.pe_id, slot));
             }
@@ -1709,7 +1755,10 @@ fn hydrate_song_winners(
     let mut needed_slots: BTreeSet<u32> = BTreeSet::new();
     let mut artistless_slots: Vec<(u32, usize)> = Vec::new();
     for (slot, &e) in winners.iter().enumerate() {
-        match index.songs[e as usize].kind {
+        let Some(entry) = index.songs.get(e as usize) else {
+            continue;
+        };
+        match entry.kind {
             SongRef::Bound(cid) => {
                 bound_cids.push(cid);
                 bound_rec_to_slot.insert(cid, slot);
@@ -1752,17 +1801,23 @@ fn hydrate_song_winners(
             let local_date: Option<i64> = row.get(c_date)?;
             let dow = if need_when { row.get(c_dow)? } else { None };
             let hour = if need_when { row.get(c_hour)? } else { None };
-            state.lifetimes[slot].add_play_raw(
-                at_ms,
-                local_date,
-                filter.from,
-                filter.to,
-                filter.today.now_ms,
-            );
+            if let Some(lt) = state.lifetimes.get_mut(slot) {
+                lt.add_play_raw(
+                    at_ms,
+                    local_date,
+                    filter.from,
+                    filter.to,
+                    filter.today.now_ms,
+                );
+            }
             if let Some(disp) = classify_for_hydration(filter, at_ms, local_date, dow, hour) {
-                state.tallies[slot].add_disposition(disp);
-                if let Some(aid) = row.get::<_, Option<i64>>(c_album)? {
-                    state.albums[slot].add(aid);
+                if let Some(tally) = state.tallies.get_mut(slot) {
+                    tally.add_disposition(disp);
+                }
+                if let Some(aid) = row.get::<_, Option<i64>>(c_album)?
+                    && let Some(albums) = state.albums.get_mut(slot)
+                {
+                    albums.add(aid);
                 }
             }
         }
@@ -1917,8 +1972,10 @@ fn hydrate_song_winners(
                 else {
                     continue;
                 };
-                if let Some(title) = obs_title(connection, kind, raw, &mut queued_titles)? {
-                    *state.spellings[slot].entry(title.into_owned()).or_default() += 1;
+                if let Some(title) = obs_title(connection, kind, raw, &mut queued_titles)?
+                    && let Some(sp) = state.spellings.get_mut(slot)
+                {
+                    *sp.entry(title.into_owned()).or_default() += 1;
                 }
             }
         }
@@ -1937,8 +1994,12 @@ fn hydrate_song_winners(
     let mut built_albums: Vec<Vec<ritornel_contract::SongAlbum>> =
         Vec::with_capacity(winners.len());
     for (slot, &e) in winners.iter().enumerate() {
-        let song_albums = build_song_albums(&state.albums[slot], &album_meta);
-        if let SongRef::Bound(cid) = index.songs[e as usize].kind
+        let song_albums = state
+            .albums
+            .get(slot)
+            .map(|a| build_song_albums(a, &album_meta))
+            .unwrap_or_default();
+        if let Some(SongRef::Bound(cid)) = index.songs.get(e as usize).map(|s| s.kind)
             && !song_albums.iter().any(|a| a.image_id.is_some())
         {
             missing_art_rids.push(cid);
@@ -1950,17 +2011,23 @@ fn hydrate_song_winners(
 
     let mut out = Vec::with_capacity(winners.len());
     for (slot, &e) in winners.iter().enumerate() {
-        let heard = finish_heard(
-            std::mem::take(&mut state.tallies[slot]),
-            &state.lifetimes[slot],
-            dated_only,
-        );
-        let song_albums = std::mem::take(&mut built_albums[slot]);
+        let (Some(tally), Some(lt), Some(song_entry)) = (
+            state.tallies.get_mut(slot),
+            state.lifetimes.get(slot),
+            index.songs.get(e as usize),
+        ) else {
+            continue;
+        };
+        let heard = finish_heard(std::mem::take(tally), lt, dated_only);
+        let song_albums = built_albums
+            .get_mut(slot)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let (mut image_id, mut dominant_color) = song_albums
             .iter()
             .find(|a| a.image_id.is_some())
             .map_or((None, None), |a| (a.image_id, a.dominant_color));
-        match index.songs[e as usize].kind {
+        match song_entry.kind {
             SongRef::Bound(cid) => {
                 let Some(meta) = bound_meta.get(&cid) else {
                     continue;
@@ -1990,17 +2057,22 @@ fn hydrate_song_winners(
                 });
             }
             SongRef::Unbound { title_key_id, .. } => {
-                let artist = match state.artist_rows[slot] {
+                let artist = match state.artist_rows.get(slot).copied().flatten() {
                     Some((_, hid)) => load_heard_artist_by_id(connection, hid)?.unwrap_or_default(),
                     None => ResolvedHeardArtist::default(),
                 };
+                let title = state
+                    .spellings
+                    .get(slot)
+                    .map(best_spelling)
+                    .unwrap_or_default();
                 out.push(HeardSong {
                     subject: HistorySubject::song_keys(
                         artist.key.clone(),
                         index.title_keys.get(title_key_id).to_owned(),
                     ),
                     artist_subject: artist.subject(),
-                    title: best_spelling(&state.spellings[slot]),
+                    title,
                     artist_name: artist.name,
                     image_id,
                     dominant_color,
@@ -2245,7 +2317,7 @@ fn count_scoped_artists(
         &counts,
         &active,
         artist_exact,
-        |e| index.artist_tie_ranks[e as usize],
+        |e| index.artist_tie_ranks.get(e as usize).copied().unwrap_or(0),
         limit,
     ))
 }
@@ -2298,7 +2370,7 @@ fn count_scoped_albums_and_songs(
             &album_counts,
             &album_active,
             q.album_exact,
-            |e| index.albums[e as usize].tie_rank,
+            |e| index.albums.get(e as usize).map_or(0, |a| a.tie_rank),
             limit,
         )
     } else {
@@ -2309,7 +2381,7 @@ fn count_scoped_albums_and_songs(
             &song_counts,
             &song_active,
             q.song_exact,
-            |e| index.songs[e as usize].tie_rank,
+            |e| index.songs.get(e as usize).map_or(0, |s| s.tie_rank),
             limit,
         )
     } else {

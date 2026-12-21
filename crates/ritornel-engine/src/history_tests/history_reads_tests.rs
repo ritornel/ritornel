@@ -12961,10 +12961,11 @@ fn checkpoint4_history_search_exact_first_totals_invalidation_concurrency_and_ca
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
 
-    // Pick 3 invented library tracks with covers (which now carry deterministic
-    // `image.dominant_color` from `invent`) for artwork/colour parity, merge,
-    // rename, and unbound capture tests.
-    let lib_tracks: Vec<(i64, String, i64, [u8; 16], i64, String, [u8; 16], [u8; 16])> = library
+    // Pick 3 invented library tracks with covers (whose `image.dominant_color`
+    // is seeded below) for artwork/colour parity, merge, rename, and unbound
+    // capture tests.
+    type SeedTrackRow = (i64, String, i64, [u8; 16], i64, String, [u8; 16], [u8; 16]);
+    let lib_tracks: Vec<SeedTrackRow> = library
         .read(|c| {
             let mut stmt = c.prepare(
                 "SELECT a.id, a.display_name, rg.id, rg.public_uuid, rec.id, rec.display_title,
@@ -13568,7 +13569,8 @@ fn checkpoint4_history_search_differential_thousands_of_queries() {
     // Rich adversarial fixture: accents, punctuation, leading "The", exact names,
     // shared titles across artists, non-Latin script, weekend vs weekday plays,
     // 2025 vs 2026 plays, and future-dated play.
-    let entries: &[(&str, Option<&str>, &str, i64, i64, usize)] = &[
+    type DiffEntry<'a> = (&'a str, Option<&'a str>, &'a str, i64, i64, usize);
+    let entries: &[DiffEntry<'_>] = &[
         (
             "The Pines",
             Some("North Woods"),
