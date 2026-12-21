@@ -6,75 +6,9 @@
 //! changes. See "History by artist and album" in docs/internals/history.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
 
-/// Fast non-cryptographic hasher for internal read-only aggregations over
-/// trusted local SQLite row IDs and catalog strings.
-#[derive(Default)]
-pub(crate) struct FxHasher(u64);
-
-impl FxHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    fn add_word(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
-            self.add_word(u64::from_ne_bytes(*chunk));
-            bytes = rest;
-        }
-        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
-            self.add_word(u64::from(u32::from_ne_bytes(*chunk)));
-            bytes = rest;
-        }
-        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
-            self.add_word(u64::from(u16::from_ne_bytes(*chunk)));
-            bytes = rest;
-        }
-        if let Some(&byte) = bytes.first() {
-            self.add_word(u64::from(byte));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add_word(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add_word(i);
-    }
-
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.add_word(i.cast_unsigned());
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.add_word(u64::from(i.cast_unsigned()));
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add_word(i as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-pub(crate) type FastHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
+pub(crate) type FastHashSet<K> = HashSet<K, foldhash::fast::FixedState>;
 
 /// Dense direct-indexed lookup table for positive SQLite row IDs (`0..len`),
 /// falling back to a [`FastHashMap`] when IDs are sparse or negative.
@@ -201,40 +135,9 @@ struct SubjectTitle<'a>(
     #[serde(borrow)] std::borrow::Cow<'a, str>,
 );
 
-/// Fast zero-copy extractor for the 3rd string element (`title`) of a compact
-/// JSON array `["artist","album","title"]` when no backslash escapes appear,
-/// falling back to [`serde_json`] for escaped or unusual JSON.
-fn extract_scrobble_subject_title(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let b = raw.as_bytes();
-    if b.first() == Some(&b'[') && b.last() == Some(&b']') && !b.contains(&b'\\') {
-        let mut i = 1usize;
-        for _ in 0..2 {
-            if b.get(i) != Some(&b'"') {
-                return serde_json::from_str::<SubjectTitle<'_>>(raw)
-                    .ok()
-                    .map(|SubjectTitle(_, _, t)| t);
-            }
-            i += 1;
-            let rel = b.get(i..)?.iter().position(|&c| c == b'"')?;
-            i += rel + 1;
-            if b.get(i) != Some(&b',') {
-                return serde_json::from_str::<SubjectTitle<'_>>(raw)
-                    .ok()
-                    .map(|SubjectTitle(_, _, t)| t);
-            }
-            i += 1;
-        }
-        if b.get(i) == Some(&b'"') && b.get(b.len() - 2) == Some(&b'"') {
-            let start = i + 1;
-            let end = b.len() - 2;
-            if start <= end
-                && b.get(start..end).is_some_and(|s| !s.contains(&b'"'))
-                && let Some(title) = raw.get(start..end)
-            {
-                return Some(std::borrow::Cow::Borrowed(title));
-            }
-        }
-    }
+/// Extracts the 3rd element (`title`) of a `scrobble_subject` `provider_key`
+/// JSON array (`[artist, album, title]`).
+fn scrobble_subject_title(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
     serde_json::from_str::<SubjectTitle<'_>>(raw)
         .ok()
         .map(|SubjectTitle(_, _, t)| t)
@@ -243,7 +146,7 @@ fn extract_scrobble_subject_title(raw: &str) -> Option<std::borrow::Cow<'_, str>
 /// Extracts and normalizes the song title from a `scrobble_subject`
 /// `source_item.provider_key` JSON array (`[artist, album, title]`).
 pub(crate) fn scrobble_subject_title_key(provider_key: &str) -> Option<String> {
-    let title = extract_scrobble_subject_title(provider_key)?;
+    let title = scrobble_subject_title(provider_key)?;
     let key = title_key(&title);
     (!key.is_empty()).then_some(key)
 }
@@ -2052,12 +1955,20 @@ pub(crate) fn load_heard_artists(
                     name,
                 }
             }
-            None => ResolvedHeardArtist {
-                canonical_artist: None,
-                artist_id: None,
-                key: row.get(c_nkey)?,
-                name: row.get(c_nname)?,
-            },
+            None => {
+                let (Some(key), Some(name)) = (
+                    row.get::<_, Option<String>>(c_nkey)?,
+                    row.get::<_, Option<String>>(c_nname)?,
+                ) else {
+                    continue;
+                };
+                ResolvedHeardArtist {
+                    canonical_artist: None,
+                    artist_id: None,
+                    key,
+                    name,
+                }
+            }
         };
         out.insert(hid, resolved);
     }
@@ -3066,28 +2977,12 @@ impl CountedFilter {
         self,
         row: &rusqlite::Row<'_>,
     ) -> Result<Option<PlayDisposition>, Error> {
-        let disposition = classify_play(
-            true,
-            false,
-            row.get("at_ms")?,
-            row.get("local_date")?,
-            self.today.now_ms,
-        );
-        if self.dated_only() {
-            let PlayDisposition::Dated { local_date, .. } = disposition else {
-                return Ok(None);
-            };
-            if self.from.is_some_and(|f| local_date < f) || self.to.is_some_and(|t| local_date > t)
-            {
-                return Ok(None);
-            }
-            if let Some(when) = self.when
-                && !when.matches(row.get("local_dow")?, row.get("local_hour")?)
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(disposition))
+        let (dow, hour) = if self.when.is_some() {
+            (row.get("local_dow")?, row.get("local_hour")?)
+        } else {
+            (None, None)
+        };
+        Ok(self.classify_cols(row.get("at_ms")?, row.get("local_date")?, dow, hour))
     }
 
     #[inline]
@@ -4222,6 +4117,9 @@ fn artists(
                     let entry = library
                         .entry(cid)
                         .or_insert_with(|| (hid, Tally::default()));
+                    if hid < entry.0 {
+                        entry.0 = hid;
+                    }
                     entry.1.merge(tally);
                 }
                 None => {
@@ -4387,28 +4285,55 @@ fn artists(
     })
 }
 
-/// Loads `heard_album.id -> canonical release_group.id` for every `heard_album`
-/// row linked to a library release group, plus the set of existing `heard_album`
-/// IDs when needed.
-fn load_heard_album_groups(connection: &Connection) -> Result<FastHashMap<i64, i64>, Error> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeardAlbumTarget {
+    Group(i64),
+    Unbound,
+}
+
+/// Loads every valid `heard_album.id` mapped to either its canonical
+/// `release_group.id` or `Unbound`, skipping rows whose `release_group_id` /
+/// `library_group_id` points at a missing `release_group` row (or whose unbound
+/// `heard_artist_id` is dangling) so dangling entries are excluded before
+/// ranking and `total` computation.
+fn load_heard_album_targets(
+    connection: &Connection,
+) -> Result<FastHashMap<i64, HeardAlbumTarget>, Error> {
     let mut stmt = connection.prepare_cached(
-        "SELECT h.id AS hid, g.id AS gid
+        "SELECT h.id AS hid,
+                coalesce(h.release_group_id, h.library_group_id) AS wanted_gid,
+                g.id AS gid,
+                h.heard_artist_id AS ha_id,
+                a.id AS existing_ha
          FROM heard_album h
          LEFT JOIN entity_successor sg
            ON sg.entity_id = coalesce(h.release_group_id, h.library_group_id)
          LEFT JOIN release_group g
-           ON g.id = coalesce(sg.successor_id, h.release_group_id, h.library_group_id)",
+           ON g.id = coalesce(sg.successor_id, h.release_group_id, h.library_group_id)
+         LEFT JOIN heard_artist a ON a.id = h.heard_artist_id",
     )?;
     let c_hid = stmt.column_index("hid")?;
+    let c_wanted = stmt.column_index("wanted_gid")?;
     let c_gid = stmt.column_index("gid")?;
+    let c_ha = stmt.column_index("ha_id")?;
+    let c_ex_ha = stmt.column_index("existing_ha")?;
     let mut rows = stmt.query([])?;
-    let mut groups: FastHashMap<i64, i64> = FastHashMap::default();
+    let mut targets: FastHashMap<i64, HeardAlbumTarget> = FastHashMap::default();
     while let Some(row) = rows.next()? {
-        if let Some(gid) = row.get::<_, Option<i64>>(c_gid)? {
-            groups.insert(row.get(c_hid)?, gid);
+        let hid: i64 = row.get(c_hid)?;
+        let wanted_gid: Option<i64> = row.get(c_wanted)?;
+        let gid: Option<i64> = row.get(c_gid)?;
+        if let Some(gid) = gid {
+            targets.insert(hid, HeardAlbumTarget::Group(gid));
+        } else if wanted_gid.is_none() {
+            let ha_id: Option<i64> = row.get(c_ha)?;
+            let existing_ha: Option<i64> = row.get(c_ex_ha)?;
+            if ha_id.is_none() || existing_ha.is_some() {
+                targets.insert(hid, HeardAlbumTarget::Unbound);
+            }
         }
     }
-    Ok(groups)
+    Ok(targets)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4422,7 +4347,7 @@ enum AlbumCanonKey {
 fn load_album_lifetime_stats(
     connection: &Connection,
     listener: i64,
-    linked_groups: &FastHashMap<i64, i64>,
+    album_targets: &FastHashMap<i64, HeardAlbumTarget>,
     targets: &FastHashSet<AlbumCanonKey>,
     from: Option<i64>,
     to: Option<i64>,
@@ -4433,10 +4358,12 @@ fn load_album_lifetime_stats(
         return Ok(out);
     }
     let mut hid_to_key: FastHashMap<i64, AlbumCanonKey> = FastHashMap::default();
-    for (&hid, &gid) in linked_groups {
-        let key = AlbumCanonKey::Group(gid);
-        if targets.contains(&key) {
-            hid_to_key.insert(hid, key);
+    for (&hid, &target) in album_targets {
+        if let HeardAlbumTarget::Group(gid) = target {
+            let key = AlbumCanonKey::Group(gid);
+            if targets.contains(&key) {
+                hid_to_key.insert(hid, key);
+            }
         }
     }
     for &key in targets {
@@ -4485,7 +4412,7 @@ fn load_album_lifetime_stats(
 fn load_album_series(
     connection: &Connection,
     listener: i64,
-    linked_groups: &FastHashMap<i64, i64>,
+    album_targets: &FastHashMap<i64, HeardAlbumTarget>,
     page_keys: &[AlbumCanonKey],
     subject: Option<&ResolvedSubject>,
     filter: CountedFilter,
@@ -4509,9 +4436,10 @@ fn load_album_series(
             let Some(aid) = play.heard_album_id else {
                 return Ok(());
             };
-            let key = match linked_groups.get(&aid).copied() {
-                Some(gid) => AlbumCanonKey::Group(gid),
-                None => AlbumCanonKey::Unbound(aid),
+            let key = match album_targets.get(&aid).copied() {
+                Some(HeardAlbumTarget::Group(gid)) => AlbumCanonKey::Group(gid),
+                Some(HeardAlbumTarget::Unbound) => AlbumCanonKey::Unbound(aid),
+                None => return Ok(()),
             };
             if let Some(&slot) = key_to_slot.get(&key)
                 && let Some(bucket) = span_bucket_key(local_date, play.local_hour, by)
@@ -4523,8 +4451,10 @@ fn load_album_series(
         })?;
     } else {
         let mut hid_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
-        for (&hid, &gid) in linked_groups {
-            if let Some(&slot) = key_to_slot.get(&AlbumCanonKey::Group(gid)) {
+        for (&hid, &target) in album_targets {
+            if let HeardAlbumTarget::Group(gid) = target
+                && let Some(&slot) = key_to_slot.get(&AlbumCanonKey::Group(gid))
+            {
                 hid_to_slot.insert(hid, slot);
             }
         }
@@ -4595,7 +4525,7 @@ fn albums(
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
-    let linked_groups = load_heard_album_groups(connection)?;
+    let album_targets = load_heard_album_targets(connection)?;
     let is_all_time = !filter.dated_only() && subject.is_none();
 
     enum AlbumCandidate {
@@ -4623,12 +4553,16 @@ fn albums(
     let mut preloaded_lifetime: Option<FastHashMap<AlbumCanonKey, LifetimeStats>> = None;
     if is_all_time {
         let mut group_counts: FastHashMap<i64, u32> = FastHashMap::default();
-        for &gid in linked_groups.values() {
-            *group_counts.entry(gid).or_default() += 1;
+        for &target in album_targets.values() {
+            if let HeardAlbumTarget::Group(gid) = target {
+                *group_counts.entry(gid).or_default() += 1;
+            }
         }
         let mut needs_days: FastHashSet<i64> = FastHashSet::default();
-        for (&hid, &gid) in &linked_groups {
-            if group_counts.get(&gid).copied().unwrap_or(0) > 1 {
+        for (&hid, &target) in &album_targets {
+            if let HeardAlbumTarget::Group(gid) = target
+                && group_counts.get(&gid).copied().unwrap_or(0) > 1
+            {
                 needs_days.insert(hid);
             }
         }
@@ -4639,8 +4573,10 @@ fn albums(
             listener,
             today,
             &needs_days,
-            |hid, tally, days| match linked_groups.get(&hid).copied() {
-                Some(gid) if group_counts.get(&gid).copied().unwrap_or(0) > 1 => {
+            |hid, tally, days| match album_targets.get(&hid).copied() {
+                Some(HeardAlbumTarget::Group(gid))
+                    if group_counts.get(&gid).copied().unwrap_or(0) > 1 =>
+                {
                     let part = Tally {
                         plays: tally.plays,
                         dated_plays: tally.dated_plays,
@@ -4654,7 +4590,7 @@ fn albums(
                     entry.0.push(hid);
                     entry.1.merge(part);
                 }
-                Some(gid) => {
+                Some(HeardAlbumTarget::Group(gid)) => {
                     candidates.push((
                         tally.rank(order),
                         AlbumCandidate::Group {
@@ -4664,13 +4600,15 @@ fn albums(
                         },
                     ));
                 }
-                None => {
+                Some(HeardAlbumTarget::Unbound) => {
                     candidates.push((tally.rank(order), AlbumCandidate::Unbound { hid, tally }));
                 }
+                None => {}
             },
         )?;
-        for (gid, (hids, tally)) in merged_groups {
+        for (gid, (mut hids, tally)) in merged_groups {
             if tally.plays > 0 {
+                hids.sort_unstable();
                 let ct = CompactTally::from_tally(&tally);
                 candidates.push((
                     ct.rank(order),
@@ -4709,22 +4647,24 @@ fn albums(
             if tally.plays == 0 {
                 continue;
             }
-            match linked_groups.get(&hid).copied() {
-                Some(gid) => {
+            match album_targets.get(&hid).copied() {
+                Some(HeardAlbumTarget::Group(gid)) => {
                     let entry = merged_groups
                         .entry(gid)
                         .or_insert_with(|| (Vec::new(), Tally::default()));
                     entry.0.push(hid);
                     entry.1.merge(tally);
                 }
-                None => {
+                Some(HeardAlbumTarget::Unbound) => {
                     let ct = CompactTally::from_tally(&tally);
                     candidates.push((ct.rank(order), AlbumCandidate::Unbound { hid, tally: ct }));
                 }
+                None => {}
             }
         }
-        for (gid, (hids, tally)) in merged_groups {
+        for (gid, (mut hids, tally)) in merged_groups {
             if tally.plays > 0 {
+                hids.sort_unstable();
                 let ct = CompactTally::from_tally(&tally);
                 candidates.push((
                     ct.rank(order),
@@ -4742,7 +4682,7 @@ fn albums(
             let stats = load_album_lifetime_stats(
                 connection,
                 listener,
-                &linked_groups,
+                &album_targets,
                 &targets,
                 filter.from,
                 filter.to,
@@ -4855,7 +4795,7 @@ fn albums(
                 load_album_lifetime_stats(
                     connection,
                     listener,
-                    &linked_groups,
+                    &album_targets,
                     &page_targets,
                     filter.from,
                     filter.to,
@@ -4874,7 +4814,7 @@ fn albums(
         let all_series = load_album_series(
             connection,
             listener,
-            &linked_groups,
+            &album_targets,
             &page_keys,
             subject.as_ref(),
             filter,
@@ -5051,8 +4991,8 @@ pub(crate) fn build_song_albums(
     counts: &SmallCounts<i64>,
     meta: &HashMap<i64, ResolvedAlbum>,
 ) -> Vec<SongAlbum> {
-    let mut by_group: BTreeMap<i64, (String, SongAlbum)> = BTreeMap::new();
-    let mut out: Vec<(String, SongAlbum)> = Vec::new();
+    let mut by_group: BTreeMap<i64, (String, String, SongAlbum)> = BTreeMap::new();
+    let mut out: Vec<(String, String, SongAlbum)> = Vec::new();
     counts.for_each(|ha_id, plays| {
         let Some(info) = meta.get(&ha_id) else {
             return;
@@ -5063,6 +5003,7 @@ pub(crate) fn build_song_albums(
                 .or_insert_with(|| {
                     (
                         info.key.clone(),
+                        info.artist_key.clone(),
                         SongAlbum {
                             subject: info.subject(),
                             name: info.name.clone(),
@@ -5072,11 +5013,12 @@ pub(crate) fn build_song_albums(
                         },
                     )
                 })
-                .1
+                .2
                 .plays += plays;
         } else {
             out.push((
                 info.key.clone(),
+                info.artist_key.clone(),
                 SongAlbum {
                     subject: info.subject(),
                     name: info.name.clone(),
@@ -5089,12 +5031,13 @@ pub(crate) fn build_song_albums(
     });
     out.extend(by_group.into_values());
     out.sort_by(|a, b| {
-        b.1.plays
-            .cmp(&a.1.plays)
-            .then_with(|| a.1.name.cmp(&b.1.name))
+        b.2.plays
+            .cmp(&a.2.plays)
+            .then_with(|| a.2.name.cmp(&b.2.name))
             .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
     });
-    out.into_iter().map(|(_, album)| album).collect()
+    out.into_iter().map(|(_, _, album)| album).collect()
 }
 
 /// Sentinel value for missing entries in [`IdMap<(u32, bool)>`].
@@ -5127,7 +5070,12 @@ impl SongInterner {
         key_to_slot.insert("", 0);
         let mut next_slot = 1u32;
         let mut pairs = Vec::with_capacity(heard_artists.len());
-        for (&hid, info) in &heard_artists {
+        let mut ordered_artists: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+            .iter()
+            .map(|(&hid, info)| (hid, info))
+            .collect();
+        ordered_artists.sort_unstable_by_key(|&(hid, _)| hid);
+        for (hid, info) in ordered_artists {
             let slot = match key_to_slot.get(info.key.as_str()) {
                 Some(&slot) => slot,
                 None => {
@@ -5227,7 +5175,7 @@ impl SongInterner {
                     .get_ref(c_pkey)?
                     .as_str()
                     .ok()
-                    .and_then(extract_scrobble_subject_title)
+                    .and_then(scrobble_subject_title)
                     .and_then(|title| self.intern_title(&title))
                     && let (Ok(r), Ok(k)) = (u32::try_from(raw_id), u32::try_from(key_id))
                 {
@@ -5792,6 +5740,36 @@ fn pack_song_key(artist_slot: u32, title_key_id: u32) -> u64 {
     (u64::from(artist_slot) << 32) | u64::from(title_key_id)
 }
 
+/// Filters a set of canonical recording IDs to those currently present in
+/// `recording`, so dangling `recording_id` references (e.g. derived-catalog
+/// rows removed with foreign keys off) are dropped before ranking and `total`.
+pub(crate) fn load_live_recording_ids(
+    connection: &Connection,
+    rids: &[i64],
+) -> Result<FastHashSet<i64>, Error> {
+    let mut live: FastHashSet<i64> = FastHashSet::default();
+    if rids.is_empty() {
+        return Ok(live);
+    }
+    if rids.len() <= 256 {
+        let json = serde_json::to_string(rids)?;
+        let mut stmt = connection.prepare_cached(
+            "SELECT id FROM recording WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([&json])?;
+        while let Some(row) = rows.next()? {
+            live.insert(row.get(0)?);
+        }
+    } else {
+        let mut stmt = connection.prepare_cached("SELECT id FROM recording")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            live.insert(row.get(0)?);
+        }
+    }
+    Ok(live)
+}
+
 /// Fast two-pass all-time `history.songs` path (`scope.subject == None`,
 /// unfiltered):
 /// 1. Pass 1 ranks all heard songs without allocating per-song album maps,
@@ -5818,7 +5796,12 @@ fn songs_lifetime(
     let mut next_slot = 1u32;
     let mut artist_pairs = Vec::with_capacity(heard_artists.len());
     let mut slot_to_hids: Vec<Vec<i64>> = vec![Vec::new()];
-    for (&hid, info) in &heard_artists {
+    let mut ordered_artists: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+        .iter()
+        .map(|(&hid, info)| (hid, info))
+        .collect();
+    ordered_artists.sort_unstable_by_key(|&(hid, _)| hid);
+    for (hid, info) in ordered_artists {
         let slot = match key_to_slot.get(info.key.as_str()) {
             Some(&slot) => slot,
             None => {
@@ -5875,7 +5858,7 @@ fn songs_lifetime(
                 let Ok(raw) = row.get_ref(c_pkey)?.as_str() else {
                     continue;
                 };
-                let Some(title) = extract_scrobble_subject_title(raw) else {
+                let Some(title) = scrobble_subject_title(raw) else {
                     continue;
                 };
                 let tkey = title_key(&title);
@@ -6082,10 +6065,13 @@ fn songs_lifetime(
             acc: LightUnboundSong,
         },
     }
+    let bound_rids_all: Vec<i64> = bound.keys().copied().collect();
+    let live_recordings = load_live_recording_ids(connection, &bound_rids_all)?;
     let mut candidates: Vec<(TallyRank, LightCandidate)> =
         Vec::with_capacity(bound.len() + unbound.len());
     for (rid, tally) in bound {
         if tally.plays > 0
+            && live_recordings.contains(&rid)
             && params.filter.is_none_or(|lf| {
                 let lt = LifetimeStats::from_all_time(
                     tally.plays,
@@ -6514,7 +6500,7 @@ fn songs_lifetime(
                 .get_ref(c_pkey)?
                 .as_str()
                 .ok()
-                .and_then(extract_scrobble_subject_title)
+                .and_then(scrobble_subject_title)
             {
                 item_titles.insert(sid, title.into_owned());
             }
@@ -6678,7 +6664,12 @@ pub(crate) fn load_song_lifetime_stats(
         }
         let need_artistless = target_artists.contains("");
         let mut target_hids: Vec<i64> = Vec::new();
-        for (&hid, info) in &heard_artists {
+        let mut ordered_artists: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+            .iter()
+            .map(|(&hid, info)| (hid, info))
+            .collect();
+        ordered_artists.sort_unstable_by_key(|&(hid, _)| hid);
+        for (hid, info) in ordered_artists {
             if target_artists.contains(info.key.as_str()) {
                 target_hids.push(hid);
             }
@@ -7336,6 +7327,12 @@ fn songs(
                 })
         });
         preloaded_lifetime = Some((b_stats, u_stats));
+    }
+
+    if !sink.bound.is_empty() {
+        let bound_ids: Vec<i64> = sink.bound.keys().copied().collect();
+        let live_recordings = load_live_recording_ids(connection, &bound_ids)?;
+        sink.bound.retain(|rid, _| live_recordings.contains(rid));
     }
 
     let order = params.order.unwrap_or_default();

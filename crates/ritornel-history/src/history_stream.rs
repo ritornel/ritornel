@@ -182,7 +182,7 @@ fn fallback_unlinked_plays(
     let mut credit_text =
         connection.prepare_cached("SELECT display_text FROM artist_credit WHERE id = ?1")?;
 
-    let mut month_by_pe: FastHashMap<i64, i64> = unlinked.iter().copied().collect();
+    let month_by_pe: FastHashMap<i64, i64> = unlinked.iter().copied().collect();
     let mut resolved: FastHashMap<i64, u32> = FastHashMap::default();
 
     let mut rows = statement.query([json])?;
@@ -297,7 +297,6 @@ fn fallback_unlinked_plays(
             resolved.insert(pe_id, idx);
         }
     }
-    let _ = &mut month_by_pe;
     let mut out = Vec::with_capacity(unlinked.len());
     for &(pe_id, month) in unlinked {
         let idx = match resolved.get(&pe_id) {
@@ -327,7 +326,12 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let mut entries: Vec<RiverArtistEntry> = Vec::with_capacity(heard_artists.len());
     let mut first_month: Vec<i64> = Vec::with_capacity(heard_artists.len());
     let mut ha_pairs: Vec<(i64, u32)> = Vec::with_capacity(heard_artists.len());
-    for (&ha_id, info) in &heard_artists {
+    let mut ordered_heard: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+        .iter()
+        .map(|(&ha_id, info)| (ha_id, info))
+        .collect();
+    ordered_heard.sort_unstable_by_key(|&(ha_id, _)| ha_id);
+    for (ha_id, info) in ordered_heard {
         let key = match info.canonical_artist {
             Some(cid) => RiverArtistKey::Library(cid),
             None => RiverArtistKey::Named(ha_id),

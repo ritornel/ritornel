@@ -1288,6 +1288,30 @@ fn imported_size() {
         page.plays,
     );
     assert!(
+        stream.as_millis() < 300,
+        "all-time history.stream too slow: {stream:?}"
+    );
+    assert!(
+        all_time_span_month.as_millis() < 300,
+        "all-time history.span (month) too slow: {all_time_span_month:?}"
+    );
+    assert!(
+        all_time_artists_6.as_millis() < 300,
+        "all-time history.artists (limit 6) too slow: {all_time_artists_6:?}"
+    );
+    assert!(
+        all_time_albums_6.as_millis() < 300,
+        "all-time history.albums (limit 6) too slow: {all_time_albums_6:?}"
+    );
+    assert!(
+        all_time_songs_6.as_millis() < 300,
+        "all-time history.songs (limit 6) too slow: {all_time_songs_6:?}"
+    );
+    assert!(
+        five_parallel.as_millis() < 500,
+        "five all-time overview reads (5-thread concurrent) too slow: {five_parallel:?}"
+    );
+    assert!(
         month_artists.as_millis() < 100,
         "month artists too slow: {month_artists:?}"
     );

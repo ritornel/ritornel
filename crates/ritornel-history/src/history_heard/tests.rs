@@ -2311,54 +2311,606 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
 }
 
 #[test]
-fn scrobble_subject_title_extractor_matches_serde_json_across_edge_cases() {
-    let cases = [
-        r#"["Stranger 1","Elsewhere 2","Unowned 3"]"#,
-        r#"["A","B","Plain Title (Live)"]"#,
-        r#"["A","B","He said \"hello\""]"#,
-        r#"["A","B","Back\\slash"]"#,
-        r#"["A","B","Éclair Brûlée"]"#,
-        r#"["A", "B", "Spaced JSON"]"#,
-        r#"["A","",""]"#,
-        r#"["A",null,"Null Album"]"#,
-        r#"not-json"#,
-        r#"["only-two","elements"]"#,
+fn history_stream_order_is_deterministic_for_tied_namesakes_across_33_calls() {
+    let rig = rig();
+    rig.record(&["Moss Arcade"], "Night Drives", &["Low Tide"]);
+    rig.record(&["Moss Arcade"], "Glasshouse", &["First Light"]);
+    let mut records = vec![
+        scrobble(3, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(2, "Moss Arcade", "Glasshouse", "First Light"),
     ];
-    for raw in cases {
-        let fast = super::extract_scrobble_subject_title(raw).map(std::borrow::Cow::into_owned);
-        let serde = serde_json::from_str::<super::SubjectTitle<'_>>(raw)
-            .ok()
-            .map(|super::SubjectTitle(_, _, t)| t.into_owned());
-        assert_eq!(fast, serde, "mismatch for {raw:?}");
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.source_key = format!("stream-tie-{idx}").into_bytes();
     }
+    rig.ingest(records);
+
+    let first = rig
+        .history()
+        .history_stream(rig.listener, rig.today())
+        .unwrap();
+    assert_eq!(first.artist_refs.as_ref().map(Vec::len), Some(2));
+    for call in 1..33 {
+        let again = rig
+            .history()
+            .history_stream(rig.listener, rig.today())
+            .unwrap();
+        assert_eq!(
+            again.artist_refs, first.artist_refs,
+            "artist_refs changed on call {call}"
+        );
+        assert_eq!(again.layers, first.layers, "layers changed on call {call}");
+    }
+}
+
+#[test]
+fn dangling_release_group_album_is_skipped_before_total_and_paging() {
+    struct TempDb(std::path::PathBuf);
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+    let db_path = TempDb(std::env::temp_dir().join(format!(
+        "ritornel-dangling-rg-{}.db",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_file(&db_path.0);
+    let clock = Arc::new(FixedClock::at(T0));
+    let entropy = Arc::new(CountingEntropy::default());
+    let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (server, _) = servers.ensure_identity("desk").unwrap();
+    let (library, _) = LibraryStore::create(
+        &db_path.0,
+        &server,
+        request("library.create"),
+        |_| String::new(),
+        clock,
+        entropy,
+    )
+    .unwrap();
+    let account = crate::History::new(&library)
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let listener = library
+        .read(|connection| {
+            Ok(
+                connection.query_row("SELECT public_uuid FROM listener LIMIT 1", [], |row| {
+                    Ok(Id::from_bytes(row.get(0)?))
+                })?,
+            )
+        })
+        .unwrap();
+    crate::History::new(&library)
+        .set_zone_periods(
+            request("history.setTimeZones"),
+            listener,
+            None,
+            vec![ZonePeriodRow {
+                zone_name: "Europe/London".to_owned(),
+                from_ms: None,
+                to_ms: None,
+            }],
+            |_| String::new(),
+        )
+        .unwrap();
+    let rig = Rig {
+        library,
+        account,
+        listener,
+    };
+
+    rig.record(&["Moss Arcade"], "Night Drives", &["Low Tide"]);
+    rig.record(&["Calla Brandt"], "Glasshouse", &["First Light"]);
+    rig.record(&["Vesper Bell"], "Still Water", &["Drift"]);
+    let mut records = vec![
+        scrobble(5, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(4, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(3, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(5, "Calla Brandt", "Glasshouse", "First Light"),
+        scrobble(4, "Calla Brandt", "Glasshouse", "First Light"),
+        scrobble(3, "Vesper Bell", "Still Water", "Drift"),
+    ];
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.source_key = format!("dangling-rg-{idx}").into_bytes();
+    }
+    rig.ingest(records);
+
+    // Imitate older derived-catalog rows removed with foreign keys off:
+    // delete the highest-played release_group row on a separate connection
+    // outside a transaction while heard_album still references it.
+    {
+        let raw = rusqlite::Connection::open(&db_path.0).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM release_group
+             WHERE id IN (SELECT release_group_id FROM release WHERE display_title = 'Night Drives');
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    }
+
+    let all = rig
+        .history()
+        .heard_albums(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(all.total, 2);
+    assert_eq!(all.albums.len(), 2);
+    assert_eq!(all.albums[0].name, "Glasshouse");
+    assert_eq!(all.albums[1].name, "Still Water");
+
+    // Verify limit=1 paging at offsets 0, 1, 2 never drops rows or shifts offsets.
+    let p0 = rig
+        .history()
+        .heard_albums(
+            rig.listener,
+            HeardListParams {
+                limit: Some(1),
+                offset: Some(0),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(p0.total, 2);
+    assert_eq!(p0.albums.len(), 1);
+    assert_eq!(p0.albums[0].name, "Glasshouse");
+
+    let p1 = rig
+        .history()
+        .heard_albums(
+            rig.listener,
+            HeardListParams {
+                limit: Some(1),
+                offset: Some(1),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(p1.total, 2);
+    assert_eq!(p1.albums.len(), 1);
+    assert_eq!(p1.albums[0].name, "Still Water");
+
+    let p2 = rig
+        .history()
+        .heard_albums(
+            rig.listener,
+            HeardListParams {
+                limit: Some(1),
+                offset: Some(2),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(p2.total, 2);
+    assert!(p2.albums.is_empty());
+
+    // Scoped path agrees identically.
+    let wide = ritornel_contract::HistoryScope {
+        from_date: Some("2020-01-01".to_owned()),
+        to_date: Some("2030-01-01".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    };
+    let scoped = rig
+        .history()
+        .heard_albums(
+            rig.listener,
+            HeardListParams {
+                scope: Some(wide),
+                ..HeardListParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(scoped, all);
+}
+
+#[test]
+fn non_adjacent_merged_plays_on_same_day_deduplicate_across_artists_albums_and_songs() {
+    let rig = rig();
+    rig.record(&["Moss Arcade"], "Night Drives", &["Low Tide"]);
+    rig.record(&["Moss Archive"], "Night Drives Alt", &["Low Tide Alt"]);
+    // Two plays on day -5 and two on day -3, interleaved across the two
+    // catalog entities that are then merged so plays on the same local date
+    // arrive non-adjacent across distinct heard_artist / heard_album /
+    // recording rows.
+    let mut records = vec![
+        scrobble(5, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(3, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(5, "Moss Archive", "Night Drives Alt", "Low Tide Alt"),
+        scrobble(3, "Moss Archive", "Night Drives Alt", "Low Tide Alt"),
+    ];
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.played_at_ms += (idx as i64) * 60_000;
+        rec.source_key = format!("merged-dedup-{idx}").into_bytes();
+    }
+    rig.ingest(records);
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.merge_all_three",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                let rev = write.rev();
+                let c = write.connection();
+                let a_keep: i64 = c.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Moss Arcade'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let a_old: i64 = c.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Moss Archive'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (a_old, a_keep, rev),
+                )?;
+                let g_keep: i64 = c.query_row(
+                    "SELECT release_group_id FROM release WHERE display_title = 'Night Drives'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let g_old: i64 = c.query_row(
+                    "SELECT release_group_id FROM release WHERE display_title = 'Night Drives Alt'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'release_group', ?2, ?3)",
+                    (g_old, g_keep, rev),
+                )?;
+                let r_keep: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Low Tide'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let r_old: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Low Tide Alt'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (r_old, r_keep, rev),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let artists = rig
+        .history()
+        .heard_artists(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(artists.artists.len(), 1);
+    assert_eq!(artists.artists[0].heard.plays, 4);
+    assert_eq!(artists.artists[0].heard.days, Some(2));
+
+    let albums = rig
+        .history()
+        .heard_albums(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(albums.albums.len(), 1);
+    assert_eq!(albums.albums[0].heard.plays, 4);
+    assert_eq!(albums.albums[0].heard.days, Some(2));
+
+    let songs = rig
+        .history()
+        .heard_songs(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    assert_eq!(songs.songs.len(), 1);
+    assert_eq!(songs.songs[0].heard.plays, 4);
+    assert_eq!(songs.songs[0].heard.days, Some(2));
+}
+
+#[test]
+fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_years() {
+    let rig = rig();
+    // Dates in UTC (matching Rig's UTC zone period):
+    // - 2024-01 (31 days): 1, 28, 29, 30, 31 -> 5 distinct days
+    // - 2024-02 (leap, 29 days): 1, 28, 29 -> 3 distinct days
+    // - 2024-04 (30 days): 1, 28, 29, 30 -> 4 distinct days
+    // - 2025-02 (non-leap, 28 days): 1, 28 -> 2 distinct days
+    let dates = [
+        (2024, 1, 1),
+        (2024, 1, 28),
+        (2024, 1, 29),
+        (2024, 1, 30),
+        (2024, 1, 31),
+        (2024, 1, 31), // duplicate on the 31st must still count as 1 day
+        (2024, 2, 1),
+        (2024, 2, 28),
+        (2024, 2, 29),
+        (2024, 4, 1),
+        (2024, 4, 28),
+        (2024, 4, 29),
+        (2024, 4, 30),
+        (2025, 2, 1),
+        (2025, 2, 28),
+    ];
+    let mut records = Vec::new();
+    for (idx, &(y, m, d)) in dates.iter().enumerate() {
+        let ts = jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(14, (idx % 60) as i8, 0, 0))
+            .unwrap()
+            .as_millisecond();
+        let mut rec = scrobble(1, "Calendar Echo", "Months", "Edge Day");
+        rec.played_at_ms = ts;
+        rec.source_key = format!("day-mask-{idx}").into_bytes();
+        records.push(rec);
+    }
+    rig.ingest(records);
+
+    let month_span = rig
+        .history()
+        .history_span(
+            rig.listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let month_days: Vec<(&str, u64, u64)> = month_span
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays, b.days))
+        .collect();
+    assert_eq!(
+        month_days,
+        [
+            ("2024-01", 6, 5),
+            ("2024-02", 3, 3),
+            ("2024-04", 4, 4),
+            ("2025-02", 2, 2),
+        ]
+    );
+    assert_eq!(month_span.days, 14);
+
+    let year_span = rig
+        .history()
+        .history_span(
+            rig.listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Year,
+                top_kind: None,
+                top_limit: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let year_days: Vec<(&str, u64, u64)> = year_span
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays, b.days))
+        .collect();
+    assert_eq!(year_days, [("2024", 13, 12), ("2025", 2, 2)]);
+    assert_eq!(year_span.days, 14);
+
+    let day_span = rig
+        .history()
+        .history_span(
+            rig.listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(day_span.buckets.len(), 14);
+    assert!(day_span.buckets.iter().all(|b| b.days == 1));
+    assert_eq!(day_span.days, 14);
+
+    let hour_span = rig
+        .history()
+        .history_span(
+            rig.listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Hour,
+                top_kind: None,
+                top_limit: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    // 14:00 UTC lands in one local hour in winter and one in DST (or one in
+    // UTC), so summing across hour buckets equals all 15 plays and 14 days.
+    assert_eq!(hour_span.buckets.iter().map(|b| b.plays).sum::<u64>(), 15);
+    assert_eq!(hour_span.buckets.iter().map(|b| b.days).sum::<u64>(), 14);
+    assert_eq!(hour_span.days, 14);
 }
 
 #[test]
 fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_and_merges() {
     let rig = rig();
     rig.record(&["Moss Arcade"], "Night Drives", &["Low Tide"]);
+    rig.record(&["Moss Arcade"], "Twin Echo", &["Twin Cut"]);
     rig.record(&["Calla Brandt"], "Glasshouse", &["First Light"]);
-    // Bound play + namesake unbound scrobbles across overlapping and distinct
-    // days so both artist and album merge two `heard_*` rows (exercises
-    // `needs_days`), plus tied unbound artists/albums/songs.
+    rig.record(&["Calla Old"], "Glasshouse Old", &["First Light Old"]);
+    rig.record(&["Alpha Duet", "Beta Duet"], "Split Sky", &["Shared Song"]);
+    // Bound plays, namesake artists, successor merges, a duet, an excluded
+    // play, a future-dated play, and tied unbound artists/albums/songs.
     let mut records = vec![
         scrobble(5, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(5, "Moss Arcade", "Twin Echo", "Twin Cut"),
         scrobble(5, "Moss Arcade", "Night Drives", "Unowned Cut"),
         scrobble(4, "Moss Arcade", "Night Drives", "Unowned Cut"),
         scrobble(3, "Moss Arcade", "Night Drives", "unowned cut"),
         scrobble(4, "Calla Brandt", "Glasshouse", "First Light"),
         scrobble(2, "Calla Brandt", "Glasshouse", "First Light"),
+        scrobble(4, "Calla Old", "Glasshouse Old", "First Light Old"),
+        scrobble(3, "Alpha Duet & Beta Duet", "Split Sky", "Shared Song"),
         scrobble(5, "Vesper Bell", "Still Water", "Drift"),
         scrobble(4, "Vesper Bell", "Still Water", "Drift"),
         scrobble(5, "Alder Finch", "Still Water", "Drift"),
         scrobble(4, "Alder Finch", "Still Water", "Drift"),
         scrobble(2, "Alder Finch", "Other Side", "Drift"),
+        scrobble(2, "Excluded Act", "Excluded LP", "Skip Me"),
+        scrobble(-3, "Future Act", "Tomorrow LP", "Ahead"),
     ];
     for (idx, rec) in records.iter_mut().enumerate() {
         rec.played_at_ms += (idx as i64) * 60_000;
         rec.source_key = format!("all-time-parity-{idx}").into_bytes();
     }
     rig.ingest(records);
+
+    // Merge Calla Old -> Calla Brandt (artist, release_group, recording) and
+    // exclude the "Excluded Act" play.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.parity_setup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                let rev = write.rev();
+                let c = write.connection();
+                let a_keep: i64 = c.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Calla Brandt'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let a_old: i64 = c.query_row(
+                    "SELECT id FROM artist WHERE display_name = 'Calla Old'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (a_old, a_keep, rev),
+                )?;
+                let g_keep: i64 = c.query_row(
+                    "SELECT release_group_id FROM release WHERE display_title = 'Glasshouse'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let g_old: i64 = c.query_row(
+                    "SELECT release_group_id FROM release WHERE display_title = 'Glasshouse Old'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'release_group', ?2, ?3)",
+                    (g_old, g_keep, rev),
+                )?;
+                let r_keep: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'First Light'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let r_old: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'First Light Old'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (r_old, r_keep, rev),
+                )?;
+                c.execute(
+                    "UPDATE play_event SET excluded = 1
+                     WHERE id IN (
+                       SELECT pe.id FROM play_event pe
+                       JOIN play_event_artist pa ON pa.play_event_id = pe.id
+                       JOIN heard_artist ha ON ha.id = pa.heard_artist_id
+                       WHERE ha.name = 'Excluded Act'
+                     )",
+                    [],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0
+                     WHERE play_event_id IN (SELECT id FROM play_event WHERE excluded = 1)",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Verify `history.stream` excludes Excluded Act and Future Act and stays
+    // deterministic across repeated reads.
+    let stream = rig
+        .history()
+        .history_stream(rig.listener, rig.today())
+        .unwrap();
+    assert!(!stream.artists.iter().any(|n| n == "Excluded Act"));
+    assert!(!stream.artists.iter().any(|n| n == "Future Act"));
+    assert_eq!(
+        stream,
+        rig.history()
+            .history_stream(rig.listener, rig.today())
+            .unwrap()
+    );
+
+    // Note: "Future Act" has a play stamped after `today` (undated in all-time
+    // lists, omitted in date-filtered lists). Drop it from the wide-range
+    // comparison by testing both that all-time includes it as undated (days=0)
+    // and that every dated entity agrees between all-time and wide-range.
+    let all_artists = rig
+        .history()
+        .heard_artists(rig.listener, HeardListParams::default(), rig.today())
+        .unwrap();
+    let future_row = all_artists
+        .artists
+        .iter()
+        .find(|a| a.name == "Future Act")
+        .expect("future play stays in all-time total");
+    assert_eq!(future_row.heard.plays, 1);
+    assert_eq!(future_row.heard.days, Some(0));
+    assert!(future_row.heard.first_played_date.is_none());
+    assert!(!all_artists.artists.iter().any(|a| a.name == "Excluded Act"));
+
+    // Remove the future play now so all-time vs wide-range lists match 1:1
+    // across every order, limit, and offset.
+    let now_ms = rig.today().now_ms;
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.drop_future",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                c.execute(
+                    "UPDATE play_event SET excluded = 1 WHERE event_at_ms > ?1",
+                    [now_ms],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0
+                     WHERE play_event_id IN (SELECT id FROM play_event WHERE excluded = 1)",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
 
     let wide = ritornel_contract::HistoryScope {
         from_date: Some("2020-01-01".to_owned()),

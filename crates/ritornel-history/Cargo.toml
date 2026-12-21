@@ -13,6 +13,7 @@ ritornel-store.workspace = true
 ritornel-source.workspace = true
 ritornel-device = { workspace = true, optional = true }
 blake3.workspace = true
+foldhash = { version = "0.2.0", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
