@@ -77,14 +77,17 @@ pub struct PlayedTrack {
     /// contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_subject: Option<HistorySubject>,
-    /// Cover art of the played release, or else of the library release group
-    /// matching this play's album. Left out when none exists or by servers
-    /// before contract 20.
+    /// Picture for this play's record, when the hub has one. Says nothing about
+    /// whether the music is in the library (told only by its subject). May
+    /// differ between reads of the same subject (key caches on `imageId`, never
+    /// on the subject), and a failed load must be treated as no picture. Left
+    /// out when none is available or by servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read; left out when absent, close to grey, not
-    /// yet measured, or by servers before contract 20.
+    /// decoded during a History read and says nothing about library membership;
+    /// left out when absent, close to grey, not yet measured, or by servers
+    /// before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_color: Option<DominantColor>,
 }
@@ -587,6 +590,10 @@ pub const MAX_SERIES_DAYS: u32 = 366;
 /// `history.songs`. Evaluated against each entity's own plays (ignoring
 /// `scope.subject` and `scope.when`), leaving an entity out only when a
 /// future-stamped play or an unknown-date interval could change the answer.
+/// With `scope.subject`, each returned row's `firstPlayedDate` and
+/// `lastPlayedDate` are narrowed to the subject while the filter still measures
+/// the entity's own plays, so a client must not try to re-derive the filter
+/// from the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -596,9 +603,12 @@ pub enum HeardFilter {
     /// future-stamped plays).
     New,
     /// Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year
-    /// away (`fromDate` required; `scope.when` refused as `invalid`; no
-    /// unknown-date interval falls in the gap or can move either end across the
-    /// one-year line; no future-stamped plays).
+    /// away (`fromDate` required; `scope.when` refused as `invalid`;
+    /// `scope.subject` allowed, with the filter measuring the entity's own
+    /// plays while the row's `firstPlayedDate` is narrowed to the subject so
+    /// clients must not re-derive `came_back` from the row; no unknown-date
+    /// interval falls in the gap or can move either end across the one-year
+    /// line; no future-stamped plays).
     CameBack,
     /// Every counted play ever falls inside the scope's date range, with at
     /// least [`ONLY_THEN_MIN_PLAYS`] (3) plays (`fromDate` or `toDate`
@@ -678,7 +688,11 @@ pub const MAX_HEARD: u32 = 1000;
 pub struct Heard {
     /// The plays.
     pub plays: u64,
-    /// The local date of the first, as `YYYY-MM-DD`, when one has a date.
+    /// The local date of the first play in scope, as `YYYY-MM-DD`, when one has
+    /// a date. When `scope.subject` is set, this date is narrowed to the
+    /// subject (while lifetime filters such as `came_back` evaluate the
+    /// entity's own plays across all time, so clients must not re-derive
+    /// filters from this field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_played_date: Option<String>,
     /// The local date of the last, as `YYYY-MM-DD`, when one has a date.
@@ -705,9 +719,12 @@ pub struct Heard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime_last_played_date: Option<String>,
     /// Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
-    /// entity strictly before `scope.fromDate`. Present only when
-    /// `scope.fromDate` is set and an earlier dated play exists; left out
-    /// otherwise and by servers before contract 20.
+    /// entity strictly before `scope.fromDate` (ignoring `scope.subject` and
+    /// `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+    /// is narrowed to the subject while `came_back` measures the entity's own
+    /// plays, so clients must not re-derive the filter from these two dates).
+    /// Present only when `scope.fromDate` is set and an earlier dated play
+    /// exists; left out otherwise and by servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played_before_scope: Option<String>,
     /// Per-bucket play counts of this entity within the queried scope, in
@@ -736,21 +753,26 @@ pub struct HeardArtist {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub subject: Option<HistorySubject>,
-    /// The artist's portrait, or else the cover of their earliest listed record
-    /// with one. Left out when they are not in the library or have none, and by
-    /// servers before contract 20.
+    /// The artist's portrait, or else a record cover standing in for one. Says
+    /// only that the hub has a picture for this row and nothing about whether
+    /// the artist is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture. Left out when
+    /// none is available or by servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
-    /// Whether `imageId` is an artist portrait rather than a record cover.
-    /// Present whenever `imageId` is set; left out otherwise and by servers
-    /// before contract 20.
+    /// Whether `imageId` is an artist portrait rather than a record cover
+    /// standing in for one. Says nothing about library membership. Present
+    /// whenever `imageId` is set; left out otherwise and by servers before
+    /// contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub portrait: Option<bool>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read; left out when absent, close to grey, not
-    /// yet measured, or by servers before contract 20.
+    /// decoded during a History read and says nothing about library membership;
+    /// left out when absent, close to grey, not yet measured, or by servers
+    /// before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -802,14 +824,18 @@ pub struct HeardAlbum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub artist_subject: Option<HistorySubject>,
-    /// Cover art of the library record, when linked and present. Left out
-    /// otherwise and by servers before contract 20.
+    /// Cover art for this album, when the hub has one. Says nothing about
+    /// whether the album is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture. Left out when
+    /// none is available or by servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read; left out when absent, close to grey, not
-    /// yet measured, or by servers before contract 20.
+    /// decoded during a History read and says nothing about library membership;
+    /// left out when absent, close to grey, not yet measured, or by servers
+    /// before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1200,19 +1226,23 @@ pub struct SpanTopItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub artist_subject: Option<HistorySubject>,
-    /// Artwork for this item (portrait or earliest own listed record cover for
-    /// artists; album cover for albums; top-played album cover in the bucket
-    /// or earliest listed release cover for bound songs), when present.
+    /// Picture for this item (for artists, the artist's portrait or else a
+    /// record cover standing in for one; for albums, a cover; for songs, a
+    /// cover from one of its albums), when the hub has one. Says nothing about
+    /// whether the music is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// For artists with an `imageId`: `true` if `imageId` is an artist
-    /// portrait, `false` if it fell back to an album cover. Omitted otherwise.
+    /// portrait, `false` if it is a record cover standing in for one. Says
+    /// nothing about library membership. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub portrait: Option<bool>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read.
+    /// decoded during a History read and says nothing about library membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1234,12 +1264,15 @@ pub struct SpanSeries {
     /// Display name of the record or song, or the four-digit cohort year
     /// (`YYYY`) for `layers: "first_played_year"`.
     pub name: String,
-    /// Cover art for this series, when linked to the library and present.
+    /// Cover art for this series, when the hub has one. Says nothing about
+    /// whether the music is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read.
+    /// decoded during a History read and says nothing about library membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1301,7 +1334,7 @@ pub struct SpanBucket {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SpanSubject {
+pub struct SubjectSummary {
     /// Canonical History reference for the resolved subject (follows merges
     /// and library links), accepted verbatim as `scope.subject`.
     pub subject: HistorySubject,
@@ -1329,19 +1362,23 @@ pub struct SpanSubject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub album_subject: Option<HistorySubject>,
-    /// Artwork for this subject (portrait or earliest own listed record cover
-    /// for artists; album cover for albums; primary album cover or earliest
-    /// listed release cover for songs), when present.
+    /// Picture for this subject (for artists, the artist's portrait or else a
+    /// record cover standing in for one; for albums, a cover; for songs, a
+    /// cover from one of its albums), when the hub has one. Says nothing about
+    /// whether the music is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// For artists with an `imageId`: `true` if `imageId` is an artist
-    /// portrait, `false` if it fell back to an album cover. Omitted otherwise.
+    /// portrait, `false` if it is a record cover standing in for one. Says
+    /// nothing about library membership. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub portrait: Option<bool>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read.
+    /// decoded during a History read and says nothing about library membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1357,7 +1394,7 @@ pub struct HistorySpan {
     /// it has zero plays in the narrowed scope). Omitted when `scope.subject`
     /// is absent or names an unknown unbound key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub about: Option<SpanSubject>,
+    pub about: Option<SubjectSummary>,
     /// Total counted plays in the span (includes `undated` when no date bound
     /// or `when` filter is set).
     pub plays: u64,
@@ -1399,14 +1436,23 @@ pub struct SongAlbum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub artist_subject: Option<HistorySubject>,
+    /// Display name of this album's credited artist, when known (present even
+    /// on compilations and re-credited records whose `artistSubject` is
+    /// omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_name: Option<String>,
     /// The album's display title.
     pub name: String,
-    /// Cover art of the library record, when linked and present.
+    /// Cover art for this album, when the hub has one. Says nothing about
+    /// whether the album is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read.
+    /// decoded during a History read and says nothing about library membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1432,13 +1478,16 @@ pub struct HeardSong {
     pub title: String,
     /// Display artist name.
     pub artist_name: String,
-    /// Cover art from the song's top-played album with a cover, or else from a
-    /// listed release holding the bound recording.
+    /// Cover art for this song (from one of its albums), when the hub has one.
+    /// Says nothing about whether the song is in the library (told only by
+    /// `subject`). May differ between reads of the same subject (key caches on
+    /// `imageId`, never on the subject), and a failed load must be treated as
+    /// no picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// Stored dominant colour of `imageId`, when already measured. Never
-    /// decoded during a History read.
+    /// decoded during a History read and says nothing about library membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
@@ -1888,22 +1937,39 @@ pub struct HistorySearchParams {
     pub limit: Option<u32>,
 }
 
+/// Total number of matching entities per kind with at least one counted play
+/// in scope for `history.search`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchTotals {
+    /// Total matching artists with at least one counted play in scope.
+    pub artists: u64,
+    /// Total matching albums with at least one counted play in scope.
+    pub albums: u64,
+    /// Total matching songs with at least one counted play in scope.
+    pub songs: u64,
+}
+
 /// The result of `history.search`: matching artists, albums, and songs that
-/// have at least one counted play in scope, ordered within each kind by plays
-/// in scope descending.
+/// have at least one counted play in scope, ordered within each kind with
+/// exact normalised name matches first and then by plays in scope descending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistorySearchResults {
-    /// Matching artists with at least one counted play in scope, ordered by
-    /// plays descending.
+    /// Matching artists with at least one counted play in scope, exact name
+    /// matches first, then plays descending.
     pub artists: Vec<HeardArtist>,
-    /// Matching albums with at least one counted play in scope, ordered by
-    /// plays descending.
+    /// Matching albums with at least one counted play in scope, exact title
+    /// matches first, then plays descending.
     pub albums: Vec<HeardAlbum>,
-    /// Matching songs with at least one counted play in scope, ordered by plays
-    /// descending.
+    /// Matching songs with at least one counted play in scope, exact title
+    /// matches first, then plays descending.
     pub songs: Vec<HeardSong>,
+    /// Exact total number of matches per kind with at least one counted play
+    /// in scope (before truncation to `limit`).
+    pub totals: HistorySearchTotals,
     /// The library revision this was read at.
     pub library_revision: u64,
 }

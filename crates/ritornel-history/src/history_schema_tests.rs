@@ -927,54 +927,24 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "play_event_artist_listed",
         ),
         (
-            "SEARCH_ALBUM_DATED_BY_IDS",
-            crate::history_search::SEARCH_ALBUM_DATED_BY_IDS,
-            "play_event_album_listed",
-        ),
-        (
-            "SEARCH_LIBRARY_ALBUMS_SQL",
-            crate::history_search::SEARCH_LIBRARY_ALBUMS_SQL,
-            "INTEGER PRIMARY KEY",
-        ),
-        (
-            "SEARCH_CREDIT_FIRST_ARTISTS_SQL",
-            crate::history_search::SEARCH_CREDIT_FIRST_ARTISTS_SQL,
-            "sqlite_autoindex_artist_credit_name_1",
-        ),
-        (
             "SEARCH_MERGED_CREDITS_SQL",
             crate::history_search::SEARCH_MERGED_CREDITS_SQL,
             "artist_credit_name_artist",
         ),
         (
-            "SEARCH_SPOTIFY_ITEMS_SQL",
-            crate::history_search::SEARCH_SPOTIFY_ITEMS_SQL,
-            "source_item_live_key",
+            "SEARCH_GROUP_CREDITS_SQL",
+            crate::history_search::SEARCH_GROUP_CREDITS_SQL,
+            "INTEGER PRIMARY KEY",
         ),
         (
-            "SEARCH_UNBOUND_FILE_ITEMS_SQL",
-            crate::history_search::SEARCH_UNBOUND_FILE_ITEMS_SQL,
-            "source_item_live_key",
+            "SEARCH_RECORDING_CREDITS_SQL",
+            crate::history_search::SEARCH_RECORDING_CREDITS_SQL,
+            "INTEGER PRIMARY KEY",
         ),
         (
-            "SEARCH_SAMPLE_OBS_BY_ITEM",
-            crate::history_search::SEARCH_SAMPLE_OBS_BY_ITEM,
-            "history_observation_source_item",
-        ),
-        (
-            "SEARCH_ITEMLESS_OBS_SQL",
-            crate::history_search::SEARCH_ITEMLESS_OBS_SQL,
-            "history_observation_source_item",
-        ),
-        (
-            "SEARCH_UNBOUND_PLAYS_BY_ITEMS",
-            crate::history_search::SEARCH_UNBOUND_PLAYS_BY_ITEMS,
-            "history_observation_source_item",
-        ),
-        (
-            "SEARCH_UNBOUND_PLAYS_BY_OBS",
-            crate::history_search::SEARCH_UNBOUND_PLAYS_BY_OBS,
-            "play_event_observation_observation",
+            "SEARCH_UNBOUND_PLAYS_BY_IDS",
+            crate::history_search::SEARCH_UNBOUND_PLAYS_BY_IDS,
+            "INTEGER PRIMARY KEY",
         ),
         (
             "SPAN_DATED_PLAYS_WITH_ARTISTS_SQL",
@@ -993,26 +963,13 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
         ),
     ];
 
-    // Deliberate full scans of the heard/recording candidate tables in
-    // `history.search` (no FTS table or new index): verify they scan only the
-    // intended candidate table and never allocate a `TEMP B-TREE`.
-    let deliberate_search_scans: &[(&str, &str, &str)] = &[
-        (
-            "SEARCH_HEARD_ALBUMS_SQL",
-            crate::history_search::SEARCH_HEARD_ALBUMS_SQL,
-            "SCAN h",
-        ),
-        (
-            "SEARCH_RECORDINGS_SQL",
-            crate::history_search::SEARCH_RECORDINGS_SQL,
-            "SCAN r",
-        ),
-        (
-            "LIVE_RECORDINGS_ALL",
-            crate::history_heard::LIVE_RECORDINGS_ALL,
-            "SCAN recording",
-        ),
-    ];
+    // Deliberate full scans of catalog candidate tables (no new index): verify
+    // they scan only the intended table and never allocate a `TEMP B-TREE`.
+    let deliberate_search_scans: &[(&str, &str, &str)] = &[(
+        "LIVE_RECORDINGS_ALL",
+        crate::history_heard::LIVE_RECORDINGS_ALL,
+        "SCAN recording",
+    )];
 
     for analyzed in [false, true] {
         if analyzed {

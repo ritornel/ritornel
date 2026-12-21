@@ -3103,6 +3103,8 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         lt
     };
 
+    let bounds = super::filter_bounds::FilterBoundsLoaded::for_unit_test();
+
     // came_back leap-day boundaries:
     // 2024-02-28 -> 2025-02-27 is NOT a calendar year; -> 2025-02-28 IS.
     assert!(!matches_heard_filter(
@@ -3111,6 +3113,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::CameBack,
@@ -3118,6 +3121,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
     // 2024-02-29 -> 2025-02-27 is NOT a calendar year; -> 2025-02-28 IS.
     assert!(!matches_heard_filter(
@@ -3126,6 +3130,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::CameBack,
@@ -3133,6 +3138,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
     // Non-leap -> leap: 2023-02-28 -> 2024-02-27 is NOT; -> 2024-02-28 IS.
     assert!(!matches_heard_filter(
@@ -3141,6 +3147,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20240101),
         Some(20241231),
         20261115,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::CameBack,
@@ -3148,6 +3155,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20240101),
         Some(20241231),
         20261115,
+        bounds,
     ));
 
     // gone_quiet exact 5-calendar-year boundary across 2020-02-29 and 2021-11-15.
@@ -3157,6 +3165,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         None,
         None,
         20250227,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::GoneQuiet,
@@ -3164,6 +3173,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         None,
         None,
         20250228,
+        bounds,
     ));
     assert!(!matches_heard_filter(
         HeardFilter::GoneQuiet,
@@ -3171,6 +3181,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         None,
         None,
         20261115,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::GoneQuiet,
@@ -3178,6 +3189,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         None,
         None,
         20261115,
+        bounds,
     ));
 
     // only_then exact minimum (2 fails, 3 passes).
@@ -3187,6 +3199,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
     assert!(matches_heard_filter(
         HeardFilter::OnlyThen,
@@ -3198,6 +3211,7 @@ fn calendar_years_leap_day_boundaries_and_only_then_minimum() {
         Some(20250101),
         Some(20251231),
         20261115,
+        bounds,
     ));
 }
 
@@ -3211,6 +3225,7 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
     let now = utc(20261115, 12);
     let from = Some(20250101);
     let to = Some(20251231);
+    let bounds = super::filter_bounds::FilterBoundsLoaded::for_unit_test();
 
     // 1. `new`: zoneless starting on/after fromDate passes; straddling fromDate fails.
     let mut new_ok = LifetimeStats::default();
@@ -3221,7 +3236,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &new_ok,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     let mut new_straddle = LifetimeStats::default();
@@ -3232,7 +3248,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &new_straddle,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // 2. `only_then`: 2 dated + 1 zoneless strictly inside passes; straddling toDate fails.
@@ -3245,7 +3262,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &only_ok,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     let mut only_straddle = only_ok;
@@ -3255,7 +3273,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &only_straddle,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // 3. `gone_quiet`: zoneless ending <= 2021-11-15 passes; straddling fails; open-hi fails.
@@ -3266,7 +3285,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &quiet_ok,
         None,
         None,
-        20261115
+        20261115,
+        bounds,
     ));
 
     let mut quiet_straddle = LifetimeStats::default();
@@ -3276,18 +3296,33 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &quiet_straddle,
         None,
         None,
-        20261115
+        20261115,
+        bounds,
     ));
 
-    let mut quiet_open = quiet_ok;
-    quiet_open.add_play_raw(None, None, None, None, now);
+    // Unresolved `event_at_ms IS NULL` play fails closed until bounds are resolved.
+    let mut quiet_unresolved = quiet_ok;
+    quiet_unresolved.add_play_raw(None, None, None, None, now);
+    assert!(quiet_unresolved.needs_undated_bounds());
+    assert!(!matches_heard_filter(
+        HeardFilter::GoneQuiet,
+        &quiet_unresolved,
+        None,
+        None,
+        20261115,
+        bounds,
+    ));
+
+    let mut quiet_open = quiet_unresolved;
     quiet_open.add_unknown_window(Some(utc(20200101, 0)), None, None, None);
+    quiet_open.mark_undated_resolved();
     assert!(!matches_heard_filter(
         HeardFilter::GoneQuiet,
         &quiet_open,
         None,
         None,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // 4. `came_back`:
@@ -3301,7 +3336,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &cb_ok,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // (b) zoneless moving B across 1-year line -> fails.
@@ -3314,7 +3350,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &cb_straddle,
         from,
         to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // (c) single interval straddling fromDate where both branches >= 1 year -> passes.
@@ -3340,7 +3377,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &cb_one_straddle_ok,
         from,
         two_yr_to,
-        20261115
+        20261115,
+        bounds,
     ));
     // Two intervals straddling fromDate -> fails (one can land Dec 31, one Jan 1).
     let mut cb_two_straddle = cb_one_straddle_ok;
@@ -3350,7 +3388,8 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         &cb_two_straddle,
         from,
         two_yr_to,
-        20261115
+        20261115,
+        bounds,
     ));
 
     // 5. Future-stamped play always excludes from all four filters.
@@ -3362,7 +3401,14 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
         HeardFilter::CameBack,
         HeardFilter::GoneQuiet,
     ] {
-        assert!(!matches_heard_filter(f, &with_future, from, to, 20261115));
+        assert!(!matches_heard_filter(
+            f,
+            &with_future,
+            from,
+            to,
+            20261115,
+            bounds
+        ));
     }
 }
 
@@ -3741,6 +3787,230 @@ fn focused_neighbors_self_transition_and_session_boundary() {
         )
         .unwrap();
     assert_eq!(prev.total, 0);
+}
+
+#[test]
+fn focused_neighbors_bound_self_transition_merged_recording_and_exact_30min_gap() {
+    use ritornel_contract::{
+        HistoryNeighborsParams, HistoryPlaysParams, HistoryScope, HistorySubject,
+        NeighborDirection, RecordingId,
+    };
+    use ritornel_domain::history::{SESSION_GAP_MS, start_of_day_ms};
+
+    let rig = rig();
+    rig.record(
+        &["Bound Band"],
+        "Bound LP",
+        &[
+            "Canon Cut",
+            "Old Cut",
+            "Same Session",
+            "Under 30m",
+            "Exact 30m",
+        ],
+    );
+    let canon_subject = rig
+        .library
+        .read(|c| {
+            let pid: [u8; 16] = c.query_row(
+                "SELECT public_uuid FROM recording WHERE display_title = 'Canon Cut'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(HistorySubject::song_recording(RecordingId::from_bytes(pid)))
+        })
+        .unwrap();
+
+    // Merge Old Cut -> Canon Cut via entity_successor so predecessor plays
+    // canonicalize to Canon Cut and self-transitions across the merge are suppressed.
+    let base = start_of_day_ms(20250602, "UTC").unwrap() + 10 * 3_600_000;
+    let dur: i64 = 200_000; // Rig::record sets display_duration_ms = 200_000
+    let make = |at_ms: i64, artist: &str, album: &str, title: &str, key: &str| {
+        let mut r = scrobble(0, artist, album, title);
+        r.played_at_ms = at_ms;
+        r.source_key = key.as_bytes().to_vec();
+        r
+    };
+    // Bound sequence (duration = 200_000 ms each):
+    // 1. Canon Cut @ t0
+    // 2. Canon Cut @ t0 + 250_000 (direct bound self-transition -> excluded)
+    // 3. Old Cut   @ t0 + 500_000 (merged predecessor self-transition -> excluded)
+    // 4. Same Session @ t0 + 750_000 (valid same-session next of Old Cut)
+    // 5. Canon Cut @ t1 = t0 + 5_000_000 (new session)
+    // 6. Under 30m @ t1 + dur + (SESSION_GAP_MS - 1) (gap = 1_799_999 ms -> SAME session)
+    // 7. Canon Cut @ t2 = t1 + 10_000_000 (new session)
+    // 8. Exact 30m @ t2 + dur + SESSION_GAP_MS (gap = 1_800_000 ms -> NEW session, kills >= -> >)
+    //
+    // Unbound sequence (no duration -> gap is start-to-start):
+    // 9.  Unbound A @ t3
+    // 10. Unbound In @ t3 + (SESSION_GAP_MS - 1) (gap = 1_799_999 ms -> SAME session)
+    // 11. Unbound A @ t4 = t3 + 10_000_000
+    // 12. Unbound Out @ t4 + SESSION_GAP_MS (gap = 1_800_000 ms -> NEW session)
+    let t0 = base;
+    let t1 = t0 + 5_000_000;
+    let t2 = t1 + 10_000_000;
+    let t3 = t2 + 10_000_000;
+    let t4 = t3 + 10_000_000;
+    rig.ingest(vec![
+        make(t0, "Bound Band", "Bound LP", "Canon Cut", "b1"),
+        make(t0 + 250_000, "Bound Band", "Bound LP", "Canon Cut", "b2"),
+        make(t0 + 500_000, "Bound Band", "Bound LP", "Old Cut", "b3"),
+        make(t0 + 750_000, "Bound Band", "Bound LP", "Same Session", "b4"),
+        make(t1, "Bound Band", "Bound LP", "Canon Cut", "b5"),
+        make(
+            t1 + dur + SESSION_GAP_MS - 1,
+            "Bound Band",
+            "Bound LP",
+            "Under 30m",
+            "b6",
+        ),
+        make(t2, "Bound Band", "Bound LP", "Canon Cut", "b7"),
+        make(
+            t2 + dur + SESSION_GAP_MS,
+            "Bound Band",
+            "Bound LP",
+            "Exact 30m",
+            "b8",
+        ),
+        make(t3, "Gap Band", "Gap LP", "Unbound A", "u1"),
+        make(
+            t3 + SESSION_GAP_MS - 1,
+            "Gap Band",
+            "Gap LP",
+            "Unbound In",
+            "u2",
+        ),
+        make(t4, "Gap Band", "Gap LP", "Unbound A", "u3"),
+        make(
+            t4 + SESSION_GAP_MS,
+            "Gap Band",
+            "Gap LP",
+            "Unbound Out",
+            "u4",
+        ),
+    ]);
+
+    rig.library
+        .write(
+            request("test.merge_old_cut")
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                let c = write.connection();
+                let old_id: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Old Cut'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let canon_id: i64 = c.query_row(
+                    "SELECT id FROM recording WHERE display_title = 'Canon Cut'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev) \
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (old_id, canon_id, write.rev()),
+                )?;
+                crate::history_store::catalog_changed(write, None)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let next_bound = rig
+        .history()
+        .history_neighbors(
+            rig.listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(canon_subject.clone()),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let mut next_titles: Vec<&str> = next_bound.songs.iter().map(|s| s.title.as_str()).collect();
+    next_titles.sort_unstable();
+    assert_eq!(
+        next_titles,
+        vec!["Same Session", "Under 30m"],
+        "direct & merged bound self-transitions and exact 30m gap must be excluded"
+    );
+
+    let prev_bound = rig
+        .history()
+        .history_neighbors(
+            rig.listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(canon_subject),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Previous,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(
+        prev_bound.total, 0,
+        "previous of Canon Cut / Old Cut are only self-transitions or past session breaks"
+    );
+
+    let next_unbound = rig
+        .history()
+        .history_neighbors(
+            rig.listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(HistorySubject::song_keys(
+                        "gap band".to_owned(),
+                        "unbound a".to_owned(),
+                    )),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            rig.today(),
+        )
+        .unwrap();
+    assert_eq!(next_unbound.total, 1);
+    assert_eq!(next_unbound.songs[0].title, "Unbound In");
+
+    // Confirm `history.plays` session_start agrees at the exact 1_799_999 vs 1_800_000 ms boundary.
+    let plays = rig
+        .history()
+        .history_plays(
+            rig.listener,
+            HistoryPlaysParams {
+                limit: Some(20),
+                ..HistoryPlaysParams::default()
+            },
+            rig.today(),
+        )
+        .unwrap();
+    let start_flag = |title: &str| {
+        plays
+            .plays
+            .iter()
+            .find(|p| p.play.title.as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("missing play {title}"))
+            .session_start
+    };
+    assert!(!start_flag("Under 30m"));
+    assert!(start_flag("Exact 30m"));
+    assert!(!start_flag("Unbound In"));
+    assert!(start_flag("Unbound Out"));
 }
 
 #[test]

@@ -5884,14 +5884,14 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership; left out when absent, close to grey, not yet measured, or by servers before contract 20."
             },
             "firstPlayedDate": {
-              "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
+              "description": "The local date of the first play in scope, as `YYYY-MM-DD`, when one has a date. When `scope.subject` is set, this date is narrowed to the subject (while lifetime filters such as `came_back` evaluate the entity's own plays across all time, so clients must not re-derive filters from this field).",
               "type": "string"
             },
             "imageId": {
-              "description": "Cover art of the library record, when linked and present. Left out otherwise and by servers before contract 20.",
+              "description": "Cover art for this album, when the hub has one. Says nothing about whether the album is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Left out when none is available or by servers before contract 20.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -5901,7 +5901,7 @@
               "type": "string"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6005,14 +6005,14 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership; left out when absent, close to grey, not yet measured, or by servers before contract 20."
             },
             "firstPlayedDate": {
-              "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
+              "description": "The local date of the first play in scope, as `YYYY-MM-DD`, when one has a date. When `scope.subject` is set, this date is narrowed to the subject (while lifetime filters such as `came_back` evaluate the entity's own plays across all time, so clients must not re-derive filters from this field).",
               "type": "string"
             },
             "imageId": {
-              "description": "The artist's portrait, or else the cover of their earliest listed record with one. Left out when they are not in the library or have none, and by servers before contract 20.",
+              "description": "The artist's portrait, or else a record cover standing in for one. Says only that the hub has a picture for this row and nothing about whether the artist is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Left out when none is available or by servers before contract 20.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -6022,7 +6022,7 @@
               "type": "string"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6054,7 +6054,7 @@
               "type": "integer"
             },
             "portrait": {
-              "description": "Whether `imageId` is an artist portrait rather than a record cover. Present whenever `imageId` is set; left out otherwise and by servers before contract 20.",
+              "description": "Whether `imageId` is an artist portrait rather than a record cover standing in for one. Says nothing about library membership. Present whenever `imageId` is set; left out otherwise and by servers before contract 20.",
               "type": "boolean"
             },
             "series": {
@@ -6132,20 +6132,20 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
             },
             "firstPlayedDate": {
-              "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
+              "description": "The local date of the first play in scope, as `YYYY-MM-DD`, when one has a date. When `scope.subject` is set, this date is narrowed to the subject (while lifetime filters such as `came_back` evaluate the entity's own plays across all time, so clients must not re-derive filters from this field).",
               "type": "string"
             },
             "imageId": {
-              "description": "Cover art from the song's top-played album with a cover, or else from a listed release holding the bound recording.",
+              "description": "Cover art for this song (from one of its albums), when the hub has one. Says nothing about whether the song is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate`. Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6568,17 +6568,17 @@
           "type": "object"
         },
         "HistorySearchResults": {
-          "description": "The result of `history.search`: matching artists, albums, and songs that have at least one counted play in scope, ordered within each kind by plays in scope descending.",
+          "description": "The result of `history.search`: matching artists, albums, and songs that have at least one counted play in scope, ordered within each kind with exact normalised name matches first and then by plays in scope descending.",
           "properties": {
             "albums": {
-              "description": "Matching albums with at least one counted play in scope, ordered by plays descending.",
+              "description": "Matching albums with at least one counted play in scope, exact title matches first, then plays descending.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/HeardAlbum"
               },
               "type": "array"
             },
             "artists": {
-              "description": "Matching artists with at least one counted play in scope, ordered by plays descending.",
+              "description": "Matching artists with at least one counted play in scope, exact name matches first, then plays descending.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/HeardArtist"
               },
@@ -6591,18 +6591,52 @@
               "type": "integer"
             },
             "songs": {
-              "description": "Matching songs with at least one counted play in scope, ordered by plays descending.",
+              "description": "Matching songs with at least one counted play in scope, exact title matches first, then plays descending.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/HeardSong"
               },
               "type": "array"
+            },
+            "totals": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySearchTotals",
+              "description": "Exact total number of matches per kind with at least one counted play in scope (before truncation to `limit`)."
             }
           },
           "required": [
             "artists",
             "albums",
             "songs",
+            "totals",
             "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "HistorySearchTotals": {
+          "description": "Total number of matching entities per kind with at least one counted play in scope for `history.search`.",
+          "properties": {
+            "albums": {
+              "description": "Total matching albums with at least one counted play in scope.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "artists": {
+              "description": "Total matching artists with at least one counted play in scope.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "songs": {
+              "description": "Total matching songs with at least one counted play in scope.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "artists",
+            "albums",
+            "songs"
           ],
           "type": "object"
         },
@@ -6877,7 +6911,7 @@
           "description": "The result of `history.span`.",
           "properties": {
             "about": {
-              "$ref": "#/$defs/fromServer/$defs/SpanSubject",
+              "$ref": "#/$defs/fromServer/$defs/SubjectSummary",
               "description": "Description of `scope.subject` when given and resolved (including when it has zero plays in the narrowed scope). Omitted when `scope.subject` is absent or names an unknown unbound key."
             },
             "buckets": {
@@ -11673,10 +11707,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership; left out when absent, close to grey, not yet measured, or by servers before contract 20."
             },
             "imageId": {
-              "description": "Cover art of the played release, or else of the library release group matching this play's album. Left out when none exists or by servers before contract 20.",
+              "description": "Picture for this play's record, when the hub has one. Says nothing about whether the music is in the library (told only by its subject). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Left out when none is available or by servers before contract 20.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14301,16 +14335,20 @@
         "SongAlbum": {
           "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
           "properties": {
+            "artistName": {
+              "description": "Display name of this album's credited artist, when known (present even on compilations and re-credited records whose `artistSubject` is omitted).",
+              "type": "string"
+            },
             "artistSubject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
               "description": "Canonical History reference for this album's credited artist, accepted verbatim as `scope.subject`. Follows the `HeardAlbum.artistSubject` rule: omitted when the album is a compilation or its credited artist has no counted plays on it."
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
             },
             "imageId": {
-              "description": "Cover art of the library record, when linked and present.",
+              "description": "Cover art for this album, when the hub has one. Says nothing about whether the album is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14602,10 +14640,10 @@
           "properties": {
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
             },
             "imageId": {
-              "description": "Cover art for this series, when linked to the library and present.",
+              "description": "Cover art for this series, when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14631,54 +14669,6 @@
           ],
           "type": "object"
         },
-        "SpanSubject": {
-          "description": "Description of the subject scoped to `history.span` (`HistorySpan.about`), present whenever `scope.subject` is given and resolves to a known artist, album, or song.",
-          "properties": {
-            "albumName": {
-              "description": "Primary album's display name for a song (most-played album across all time, falling back to earliest listed library release for bound songs). Omitted for artists, albums, and songs with no known album.",
-              "type": "string"
-            },
-            "albumSubject": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for `albumName`, accepted verbatim as `scope.subject`. Omitted whenever `albumName` is omitted."
-            },
-            "artistName": {
-              "description": "Display artist name for albums and songs. Omitted for artists.",
-              "type": "string"
-            },
-            "artistSubject": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists, and for albums whose credited artist has no counted plays on them (such as compilations)."
-            },
-            "dominantColor": {
-              "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
-            },
-            "imageId": {
-              "description": "Artwork for this subject (portrait or earliest own listed record cover for artists; album cover for albums; primary album cover or earliest listed release cover for songs), when present.",
-              "pattern": "^image_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "image"
-            },
-            "name": {
-              "description": "Display name of the artist, album, or song (canonical library name when linked; most-played spelling when unbound).",
-              "type": "string"
-            },
-            "portrait": {
-              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it fell back to an album cover. Omitted otherwise.",
-              "type": "boolean"
-            },
-            "subject": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for the resolved subject (follows merges and library links), accepted verbatim as `scope.subject`."
-            }
-          },
-          "required": [
-            "subject",
-            "name"
-          ],
-          "type": "object"
-        },
         "SpanTopItem": {
           "description": "One top subject inside a [`SpanBucket`].",
           "properties": {
@@ -14692,10 +14682,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
             },
             "imageId": {
-              "description": "Artwork for this item (portrait or earliest own listed record cover for artists; album cover for albums; top-played album cover in the bucket or earliest listed release cover for bound songs), when present.",
+              "description": "Picture for this item (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14711,7 +14701,7 @@
               "type": "integer"
             },
             "portrait": {
-              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it fell back to an album cover. Omitted otherwise.",
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted otherwise.",
               "type": "boolean"
             },
             "subject": {
@@ -14849,6 +14839,54 @@
           ],
           "description": "A rule that joins a scrobble to a stream.",
           "x-ritornel-enum-class": "open"
+        },
+        "SubjectSummary": {
+          "description": "Description of the subject scoped to `history.span` (`HistorySpan.about`), present whenever `scope.subject` is given and resolves to a known artist, album, or song.",
+          "properties": {
+            "albumName": {
+              "description": "Primary album's display name for a song (most-played album across all time, falling back to earliest listed library release for bound songs). Omitted for artists, albums, and songs with no known album.",
+              "type": "string"
+            },
+            "albumSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for `albumName`, accepted verbatim as `scope.subject`. Omitted whenever `albumName` is omitted."
+            },
+            "artistName": {
+              "description": "Display artist name for albums and songs. Omitted for artists.",
+              "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists, and for albums whose credited artist has no counted plays on them (such as compilations)."
+            },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+            },
+            "imageId": {
+              "description": "Picture for this subject (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "name": {
+              "description": "Display name of the artist, album, or song (canonical library name when linked; most-played spelling when unbound).",
+              "type": "string"
+            },
+            "portrait": {
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted otherwise.",
+              "type": "boolean"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for the resolved subject (follows merges and library links), accepted verbatim as `scope.subject`."
+            }
+          },
+          "required": [
+            "subject",
+            "name"
+          ],
+          "type": "object"
         },
         "Subscriptions": {
           "description": "The result of `events.subscribe` and `events.unsubscribe`.",
@@ -18373,7 +18411,7 @@
           ]
         },
         "HeardFilter": {
-          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`. Evaluated against each entity's own plays (ignoring `scope.subject` and `scope.when`), leaving an entity out only when a future-stamped play or an unknown-date interval could change the answer.",
+          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`. Evaluated against each entity's own plays (ignoring `scope.subject` and `scope.when`), leaving an entity out only when a future-stamped play or an unknown-date interval could change the answer. With `scope.subject`, each returned row's `firstPlayedDate` and `lastPlayedDate` are narrowed to the subject while the filter still measures the entity's own plays, so a client must not try to re-derive the filter from the row.",
           "oneOf": [
             {
               "const": "new",
@@ -18382,7 +18420,7 @@
             },
             {
               "const": "came_back",
-              "description": "Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year away (`fromDate` required; `scope.when` refused as `invalid`; no unknown-date interval falls in the gap or can move either end across the one-year line; no future-stamped plays).",
+              "description": "Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year away (`fromDate` required; `scope.when` refused as `invalid`; `scope.subject` allowed, with the filter measuring the entity's own plays while the row's `firstPlayedDate` is narrowed to the subject so clients must not re-derive `came_back` from the row; no unknown-date interval falls in the gap or can move either end across the one-year line; no future-stamped plays).",
               "type": "string"
             },
             {

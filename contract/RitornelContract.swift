@@ -6495,10 +6495,23 @@ public struct HistorySearchResults: Codable, Hashable, Sendable {
     public var artists: [HeardArtist]
     public var libraryRevision: Int64
     public var songs: [HeardSong]
-    public init(albums: [HeardAlbum], artists: [HeardArtist], libraryRevision: Int64, songs: [HeardSong]) {
+    public var totals: HistorySearchTotals
+    public init(albums: [HeardAlbum], artists: [HeardArtist], libraryRevision: Int64, songs: [HeardSong], totals: HistorySearchTotals) {
         self.albums = albums
         self.artists = artists
         self.libraryRevision = libraryRevision
+        self.songs = songs
+        self.totals = totals
+    }
+}
+
+public struct HistorySearchTotals: Codable, Hashable, Sendable {
+    public var albums: Int64
+    public var artists: Int64
+    public var songs: Int64
+    public init(albums: Int64, artists: Int64, songs: Int64) {
+        self.albums = albums
+        self.artists = artists
         self.songs = songs
     }
 }
@@ -6608,7 +6621,7 @@ public struct HistorySessions: Codable, Hashable, Sendable {
 }
 
 public struct HistorySpan: Codable, Hashable, Sendable {
-    public var about: SpanSubject?
+    public var about: SubjectSummary?
     public var buckets: [SpanBucket]
     public var days: Int64
     public var firstPlayedDate: String?
@@ -6617,7 +6630,7 @@ public struct HistorySpan: Codable, Hashable, Sendable {
     public var plays: Int64
     public var series: [SpanSeries]
     public var undated: Int64
-    public init(about: SpanSubject? = nil, buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
+    public init(about: SubjectSummary? = nil, buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
         self.about = about
         self.buckets = buckets
         self.days = days
@@ -8613,13 +8626,15 @@ public struct SocketTicket: Codable, Hashable, Sendable {
 }
 
 public struct SongAlbum: Codable, Hashable, Sendable {
+    public var artistName: String?
     public var artistSubject: HistorySubject?
     public var dominantColor: DominantColor?
     public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
     public var subject: HistorySubject
-    public init(artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+    public init(artistName: String? = nil, artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+        self.artistName = artistName
         self.artistSubject = artistSubject
         self.dominantColor = dominantColor
         self.imageId = imageId
@@ -8733,29 +8748,6 @@ public struct SpanSeries: Codable, Hashable, Sendable {
     }
 }
 
-public struct SpanSubject: Codable, Hashable, Sendable {
-    public var albumName: String?
-    public var albumSubject: HistorySubject?
-    public var artistName: String?
-    public var artistSubject: HistorySubject?
-    public var dominantColor: DominantColor?
-    public var imageId: RitornelID<IDKinds.image>?
-    public var name: String
-    public var portrait: Bool?
-    public var subject: HistorySubject
-    public init(albumName: String? = nil, albumSubject: HistorySubject? = nil, artistName: String? = nil, artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, portrait: Bool? = nil, subject: HistorySubject) {
-        self.albumName = albumName
-        self.albumSubject = albumSubject
-        self.artistName = artistName
-        self.artistSubject = artistSubject
-        self.dominantColor = dominantColor
-        self.imageId = imageId
-        self.name = name
-        self.portrait = portrait
-        self.subject = subject
-    }
-}
-
 public struct SpanTopItem: Codable, Hashable, Sendable {
     public var artistName: String?
     public var artistSubject: HistorySubject?
@@ -8808,6 +8800,29 @@ public enum StreamTier: RawRepresentable, Codable, Hashable, Sendable {
         case .renamed: return "renamed"
         case let .unrecognized(s): return s
         }
+    }
+}
+
+public struct SubjectSummary: Codable, Hashable, Sendable {
+    public var albumName: String?
+    public var albumSubject: HistorySubject?
+    public var artistName: String?
+    public var artistSubject: HistorySubject?
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var name: String
+    public var portrait: Bool?
+    public var subject: HistorySubject
+    public init(albumName: String? = nil, albumSubject: HistorySubject? = nil, artistName: String? = nil, artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, portrait: Bool? = nil, subject: HistorySubject) {
+        self.albumName = albumName
+        self.albumSubject = albumSubject
+        self.artistName = artistName
+        self.artistSubject = artistSubject
+        self.dominantColor = dominantColor
+        self.imageId = imageId
+        self.name = name
+        self.portrait = portrait
+        self.subject = subject
     }
 }
 

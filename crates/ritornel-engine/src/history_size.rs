@@ -153,22 +153,469 @@ const UNBOUND_TOP_SONGS: usize = 4_000;
 const UNBOUND_MID_SONGS: usize = 10_000;
 const UNBOUND_TAIL_SONGS: usize = 26_000;
 
+/// Common realistic artist prefixes (weighted toward common initials S, T, M,
+/// B, L, C, R, A plus `"The "` and non-ASCII entries) so prefix queries match
+/// thousands of entities as they do on a real listening history.
+const ARTIST_LEAD: &[&str] = &[
+    "Silver",
+    "Star",
+    "Stone",
+    "Still",
+    "Saint",
+    "Shadow",
+    "Summer",
+    "Sound",
+    "The Velvet",
+    "The Sunday",
+    "The Second",
+    "The Stranger",
+    "The Static",
+    "The Golden",
+    "The Copper",
+    "The Hollow",
+    "The Quiet",
+    "The Electric",
+    "Morning",
+    "Midnight",
+    "Modern",
+    "Moon",
+    "Blue",
+    "Black",
+    "Broken",
+    "Bright",
+    "Lost",
+    "Love",
+    "Live",
+    "Last",
+    "Light",
+    "Cold",
+    "Clear",
+    "Red",
+    "River",
+    "Rain",
+    "Autumn",
+    "Amber",
+    "Dark",
+    "Deep",
+    "Paper",
+    "Pale",
+    "Night",
+    "North",
+    "Café",
+    "Étoile",
+    "Björk",
+    "Sigur Rós",
+    "Mötley",
+    "François",
+    "Naïve",
+    "東京",
+];
+
+const ARTIST_TAIL: &[&str] = &[
+    "Arcade",
+    "Band",
+    "Choir",
+    "Club",
+    "Collective",
+    "District",
+    "Drift",
+    "Echo",
+    "Ensemble",
+    "Field",
+    "Garden",
+    "Glass",
+    "Harbor",
+    "Hearts",
+    "Hours",
+    "House",
+    "Islands",
+    "Lines",
+    "Lovers",
+    "Machines",
+    "Motel",
+    "Orchestra",
+    "Parade",
+    "Park",
+    "Quartet",
+    "Radio",
+    "Records",
+    "Riders",
+    "Rivers",
+    "Rooms",
+    "Runners",
+    "Saints",
+    "Shadows",
+    "Signals",
+    "Sisters",
+    "Skies",
+    "Society",
+    "Songs",
+    "Sound",
+    "Stars",
+    "Station",
+    "Stones",
+    "Stories",
+    "Streets",
+    "Strings",
+    "Summer",
+    "System",
+    "Tapes",
+    "Theory",
+    "Town",
+    "Trains",
+    "Trio",
+    "Union",
+    "Valley",
+    "Voices",
+    "Waves",
+    "Weather",
+    "Windows",
+    "Wire",
+    "Works",
+    "1975",
+    "1984",
+    "24",
+    "99",
+    "808",
+    "Noir",
+    "Soleil",
+    "Rêve",
+    "Vague",
+    "Lune",
+    "Nuit",
+    "Ciel",
+];
+
+const ALBUM_LEAD: &[&str] = &[
+    "Love",
+    "Live",
+    "Still",
+    "Silver",
+    "Star",
+    "Stone",
+    "Strange",
+    "Summer",
+    "The Last",
+    "The Long",
+    "The Love",
+    "The Midnight",
+    "The Silver",
+    "The Quiet",
+    "Lost",
+    "Light",
+    "Late",
+    "Midnight",
+    "Modern",
+    "Blue",
+    "Black",
+    "Bright",
+    "Cold",
+    "Clear",
+    "Red",
+    "Rain",
+    "Night",
+    "Paper",
+    "Gold",
+    "Open",
+    "Café",
+    "Été",
+    "Rêve",
+    "Chanson",
+    "Nuit",
+    "Lumières",
+    "東京",
+    "1999",
+];
+
+const ALBUM_TAIL: &[&str] = &[
+    "Songs",
+    "Sessions",
+    "Stories",
+    "Letters",
+    "Nights",
+    "Days",
+    "Dreams",
+    "Lines",
+    "Lights",
+    "Hours",
+    "Memories",
+    "Echoes",
+    "Rooms",
+    "Roads",
+    "Skies",
+    "Waves",
+    "Tapes",
+    "Tracks",
+    "Notes",
+    "Voices",
+    "Heart",
+    "Home",
+    "Time",
+    "Fire",
+    "Water",
+    "Glass",
+    "Stone",
+    "Gold",
+    "Blue",
+    "Rain",
+    "Snow",
+    "Wind",
+    "Live",
+    "Love",
+    "Remastered",
+    "Vol. 1",
+    "Vol. 2",
+    "1984",
+    "2001",
+    "2024",
+];
+
+const ALBUM_TAG: &[&str] = &[
+    "",
+    "",
+    "",
+    "",
+    "",
+    " (Remastered)",
+    " (Live)",
+    " (Deluxe)",
+    " Vol. 2",
+    " 1999",
+];
+
+/// Common song titles deliberately shared across many different artists.
+const SHARED_SONG_TITLES: &[&str] = &[
+    "Love Song",
+    "Stay",
+    "Still Here",
+    "Start Again",
+    "Starlight",
+    "Stone Cold",
+    "Summer Rain",
+    "Silver Line",
+    "Shadow Play",
+    "Someday",
+    "Stranger Things",
+    "Standing Still",
+    "Street Lights",
+    "Slow Motion",
+    "Second Chance",
+    "Sweet Dreams",
+    "The River",
+    "The Last Time",
+    "The Long Road",
+    "The Love We Made",
+    "Time After Time",
+    "Live Again",
+    "Lost in Time",
+    "Long Way Home",
+    "Love Me",
+    "Last Night",
+    "Midnight Train",
+    "Modern Love",
+    "Blue Rain",
+    "Black Water",
+    "Broken Glass",
+    "Cold Hands",
+    "Red Sky",
+    "Home",
+    "Night Drive",
+    "Paper Hearts",
+    "Café Lights",
+    "Étoile du Nord",
+    "Rêve Bleu",
+    "Naïve Melody",
+    "1984",
+    "24 Hours",
+];
+
+const SONG_LEAD: &[&str] = &[
+    "Still",
+    "Star",
+    "Stone",
+    "Silver",
+    "Stay",
+    "Start",
+    "Stand",
+    "Step",
+    "Strange",
+    "Summer",
+    "Shadow",
+    "Slow",
+    "Soft",
+    "Sweet",
+    "Small",
+    "Second",
+    "Love",
+    "Live",
+    "Lost",
+    "Last",
+    "Long",
+    "Late",
+    "Light",
+    "Low",
+    "The Last",
+    "The Love",
+    "The Long",
+    "The Silver",
+    "The Night",
+    "The Cold",
+    "Midnight",
+    "Morning",
+    "Modern",
+    "Blue",
+    "Black",
+    "Bright",
+    "Cold",
+    "Clear",
+    "Red",
+    "Rain",
+    "Night",
+    "Paper",
+    "Café",
+    "Étoile",
+    "Rêve",
+    "Chanson",
+];
+
+const SONG_TAIL: &[&str] = &[
+    "Song",
+    "Love",
+    "Live",
+    "Line",
+    "Light",
+    "Night",
+    "Time",
+    "Home",
+    "Road",
+    "Rain",
+    "Sky",
+    "Heart",
+    "Hand",
+    "Voice",
+    "Room",
+    "Door",
+    "Window",
+    "River",
+    "Bridge",
+    "Train",
+    "Station",
+    "Street",
+    "Garden",
+    "Harbor",
+    "Mirror",
+    "Shadow",
+    "Echo",
+    "Signal",
+    "Memory",
+    "Letter",
+    "Story",
+    "Dream",
+    "Fire",
+    "Water",
+    "Glass",
+    "Stone",
+    "Silver",
+    "Gold",
+    "Blue",
+    "Snow",
+    "Wind",
+    "Wave",
+    "Star",
+    "Moon",
+    "Sun",
+    "Hour",
+    "Day",
+    "Year",
+    "Again",
+    "Away",
+    "Here",
+    "Now",
+    "Down",
+    "Back",
+    "Over",
+    "Through",
+    "1975",
+    "1984",
+    "1999",
+    "2024",
+    "Part 1",
+    "Part 2",
+    "(Live)",
+    "(Remastered)",
+];
+
+/// Deterministic realistic artist name for `artist_id` (unique across `0..10_000`).
+fn unbound_artist_name(artist_id: usize) -> String {
+    let lead = ARTIST_LEAD[artist_id % ARTIST_LEAD.len()];
+    let q1 = artist_id / ARTIST_LEAD.len();
+    let tail = ARTIST_TAIL[q1 % ARTIST_TAIL.len()];
+    let q2 = q1 / ARTIST_TAIL.len();
+    if q2 == 0 {
+        format!("{lead} {tail}")
+    } else {
+        format!("{lead} {tail} {q2}")
+    }
+}
+
+/// Deterministic realistic album title for `(artist_id, local_album)`.
+fn unbound_album_name(album_id: usize) -> String {
+    let lead = ALBUM_LEAD[album_id % ALBUM_LEAD.len()];
+    let q1 = album_id / ALBUM_LEAD.len();
+    let tail = ALBUM_TAIL[q1 % ALBUM_TAIL.len()];
+    let q2 = q1 / ALBUM_TAIL.len();
+    let tag = ALBUM_TAG[album_id % ALBUM_TAG.len()];
+    if q2 == 0 {
+        format!("{lead} {tail}{tag}")
+    } else {
+        format!("{lead} {tail} {q2}{tag}")
+    }
+}
+
+/// Deterministic realistic song title for `song`, repeating common titles
+/// across different artists while remaining unique within each artist.
+fn unbound_song_title(song: usize, within_artist: usize) -> String {
+    if within_artist < 2 && song % 3 == 0 {
+        let base = SHARED_SONG_TITLES[(song / 3 + within_artist) % SHARED_SONG_TITLES.len()];
+        return base.to_owned();
+    }
+    let mix = song.wrapping_mul(37).wrapping_add(within_artist * 13);
+    let lead = SONG_LEAD[mix % SONG_LEAD.len()];
+    let tail = SONG_TAIL[(mix / SONG_LEAD.len()) % SONG_TAIL.len()];
+    let suffix = match within_artist {
+        0..=2 => String::new(),
+        3 => " (Live)".to_owned(),
+        4 => " (Remastered)".to_owned(),
+        n => format!(" No. {n}"),
+    };
+    let candidate = format!("{lead} {tail}{suffix}");
+    if within_artist >= 5 {
+        format!("{candidate} #{song}")
+    } else {
+        candidate
+    }
+}
+
 /// Maps an unbound song index `0..40_000` consistently to `(artist, album, song)`.
 fn unbound_track(song: usize) -> TrackText {
-    let (artist_id, album_id) = if song < UNBOUND_TOP_SONGS {
-        (song / 10, song / 5)
+    let (artist_id, album_id, within_artist) = if song < UNBOUND_TOP_SONGS {
+        (song / 10, song / 5, song % 10)
     } else if song < UNBOUND_TOP_SONGS + UNBOUND_MID_SONGS {
         let rel = song - UNBOUND_TOP_SONGS;
-        (400 + rel / 5, 800 + (rel * 2) / 5)
+        (400 + rel / 5, 800 + (rel * 2) / 5, rel % 5)
     } else {
         let rel = (song - UNBOUND_TOP_SONGS - UNBOUND_MID_SONGS) % UNBOUND_TAIL_SONGS;
         let rel_artist = (rel * 7_250) / UNBOUND_TAIL_SONGS;
-        (2_400 + rel_artist, 4_800 + rel_artist * 2 + (rel % 2))
+        (
+            2_400 + rel_artist,
+            4_800 + rel_artist * 2 + (rel % 2),
+            rel % 4,
+        )
     };
     TrackText {
-        artist: format!("Stranger {artist_id}"),
-        album: Some(format!("Elsewhere {album_id}")),
-        title: format!("Unowned {song}"),
+        artist: unbound_artist_name(artist_id),
+        album: Some(unbound_album_name(album_id)),
+        title: unbound_song_title(song, within_artist),
     }
 }
 
@@ -448,8 +895,156 @@ fn imported_size() {
         .unwrap();
     let listener = store.history().default_listener().unwrap().unwrap();
     zone(store, listener);
-    let took = import(store, account, PLAYS);
-    eprintln!("imported {PLAYS} plays through the ingest call in {took:?}");
+    let took = import(store, account, PLAYS - 2_650);
+    // Seed 2,500 Spotify-style `stream_import` plays across 600 distinct
+    // `spotify_track` items via real ingestion (`apply_streams`) so
+    // `history.search` exercises real `spotify_track` items as well.
+    let spotify_streams: Vec<ritornel_contract::SpotifyStream> = (0..2_500usize)
+        .map(|i| {
+            let track_idx = i % 600;
+            let artist_idx = 9_650 + (track_idx / 4);
+            let album_idx = 19_500 + (track_idx / 2);
+            let start_s = 1_514_764_800 + (i as i64) * 100_000 + 37; // 2018..2026
+            let played_ms = 195_000;
+            ritornel_contract::SpotifyStream {
+                ended_at_ms: start_s * 1000 + played_ms,
+                played_ms,
+                track_uri: format!("spotify:track:bench{track_idx:05}"),
+                title: format!(
+                    "Stream {}",
+                    unbound_song_title(40_000 + track_idx, track_idx % 4)
+                ),
+                artist: unbound_artist_name(artist_idx),
+                album: Some(unbound_album_name(album_idx)),
+                reason_start: Some("trackdone".to_owned()),
+                reason_end: Some("trackdone".to_owned()),
+                shuffle: Some(false),
+                skipped: Some(false),
+                offline: Some(false),
+                offline_timestamp: None,
+                incognito: Some(false),
+                platform: Some(ritornel_contract::Platform::Mac),
+                hardware_kind: Some(ritornel_contract::HardwareKind::Computer),
+                via: Some(ritornel_contract::PlayedVia::App),
+            }
+        })
+        .collect();
+    store
+        .history()
+        .apply_streams(
+            WriteRequest {
+                method: crate::APPLY_METHOD,
+                command: None,
+                client: None,
+            },
+            Id::from_bytes([0x59; 16]),
+            spotify_streams,
+            "bench".to_owned(),
+        )
+        .unwrap();
+    // Seed 150 itemless unbound observations (`source_item_id IS NULL`) with
+    // derived counted plays so `history.search` exercises itemless observations.
+    store
+        .write(
+            WriteRequest {
+                method: "test.seed_itemless_obs",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |write| {
+                let rev = write.rev();
+                let conn = write.connection();
+                let listener_row: i64 =
+                    conn.query_row("SELECT id FROM listener LIMIT 1", [], |r| r.get(0))?;
+                let endpoint_id: i64 = conn.query_row(
+                    "SELECT id FROM history_endpoint WHERE kind = 'import' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let mut ha_ids: Vec<(i64, String)> = Vec::new();
+                {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, name FROM heard_artist
+                         WHERE artist_id IS NULL AND library_artist_id IS NULL
+                         ORDER BY id DESC LIMIT 30",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        ha_ids.push((row.get(0)?, row.get(1)?));
+                    }
+                }
+                for i in 0..150usize {
+                    let (ha_id, artist_name) = &ha_ids[i % ha_ids.len()];
+                    let title = format!(
+                        "Itemless {}",
+                        SHARED_SONG_TITLES[i % SHARED_SONG_TITLES.len()]
+                    );
+                    let at_ms = 1_736_000_000_000 + (i as i64) * 3_600_000; // 2025
+                    let ymd = 20250104 + i64::try_from(i / 24).unwrap_or(0);
+                    let rec_json = serde_json::json!({
+                        "artist": artist_name,
+                        "title": title,
+                    })
+                    .to_string();
+                    let ext_key = format!("bench_itemless_{i}");
+                    conn.execute(
+                        "INSERT INTO history_observation (
+                           public_uuid, endpoint_id, external_key, kind, source_item_id,
+                           listener_id, captured_at_ms, received_at_ms, zone_basis,
+                           played_at_ms, ingested_at_revision, record_version, record, rev
+                         ) VALUES (
+                           randomblob(16), ?1, ?2, 'stream_import', NULL, ?3, ?4, ?4,
+                           'none', ?4, ?5, 1, ?6, ?5
+                         )",
+                        (
+                            endpoint_id,
+                            ext_key.as_bytes(),
+                            listener_row,
+                            at_ms,
+                            rev,
+                            rec_json,
+                        ),
+                    )?;
+                    let obs_id = conn.last_insert_rowid();
+                    conn.execute(
+                        "INSERT INTO play_event (
+                           public_uuid, listener_id, source_item_id,
+                           event_at_ms, time_anchor, clock_basis,
+                           zone_name, zone_basis, utc_offset_minutes,
+                           local_date_ymd, month_day, local_hour, local_dow, calendar_basis,
+                           evidence_class, outcome, counts, count_basis,
+                           play_rule_version, grouper_version, excluded, is_ours, rev
+                         ) VALUES (
+                           randomblob(16), ?1, NULL, ?2, 'start', 'source_utc',
+                           'America/New_York', 'assumed', -300, ?3, ?4, 14, 5, 'zone',
+                           'observed', 'listened', 1, 'source_verdict',
+                           2, 7, 0, 0, ?5
+                         )",
+                        (listener_row, at_ms, ymd, ymd % 10_000, rev),
+                    )?;
+                    let pe_id = conn.last_insert_rowid();
+                    conn.execute(
+                        "INSERT INTO play_event_observation (
+                           play_event_id, observation_id, role, rev
+                         ) VALUES (?1, ?2, 'primary', ?3)",
+                        (pe_id, obs_id, rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO play_event_artist (
+                           play_event_id, heard_artist_id, listener_id, counted,
+                           local_date_ymd, event_at_ms, rev
+                         ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                        (pe_id, ha_id, listener_row, ymd, at_ms, rev),
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    eprintln!(
+        "imported {PLAYS} plays (incl. 2,500 Spotify streams + 150 itemless obs) in {took:?}"
+    );
 
     let counts = store.play_counts(listener).unwrap();
     let songs = slowest(5, || {
@@ -1472,90 +2067,133 @@ fn imported_size() {
         assert!(res.older.is_none());
         assert!(res.newer.is_none());
     });
-    // `history.search` benchmarks on the 250k fixture:
-    // - `"42"` matches ~111 unbound artists, ~1,111 unbound albums, ~1,111 unbound songs
-    // - `"mo"` matches invented library artists, albums, and songs
-    // - `"zz"` matches nothing across all three kinds
-    let search_all_2letter = slowest(5, || {
-        let res = store
+    // Realistic `history.search` benchmarks on the reshaped 250k fixture
+    // (`limit: 8`, matching real keystrokes: common 1-letter initial, common
+    // 2-letter pair, common word, 2-word artist+title, and no-match — all time
+    // and within 2025).
+    let year_2025_scope = Some(ritornel_contract::HistoryScope {
+        from_date: Some("2025-01-01".to_owned()),
+        to_date: Some("2025-12-31".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    });
+    let search_call = |query: &str, scope: Option<ritornel_contract::HistoryScope>| {
+        store
             .history()
             .history_search(
                 listener,
                 ritornel_contract::HistorySearchParams {
-                    query: "42".to_owned(),
-                    scope: None,
-                    limit: None,
+                    query: query.to_owned(),
+                    scope,
+                    limit: Some(8),
                 },
                 today,
             )
-            .unwrap();
+            .unwrap()
+    };
+    let began_cold_search = Instant::now();
+    let cold_res = search_call("s", None);
+    let search_cold_first = began_cold_search.elapsed();
+    let search_index_bytes = store
+        .history()
+        .search_index_memory_bytes(listener)
+        .unwrap()
+        .expect("search index built on cold search");
+    eprintln!(
+        "search index memory: {} bytes ({:.2} MiB; 4x projected ~{:.2} MiB); \
+         cold totals: artists={} albums={} songs={}",
+        search_index_bytes,
+        search_index_bytes as f64 / (1024.0 * 1024.0),
+        (search_index_bytes * 4) as f64 / (1024.0 * 1024.0),
+        cold_res.totals.artists,
+        cold_res.totals.albums,
+        cold_res.totals.songs,
+    );
+    assert!(
+        !cold_res.artists.is_empty() && !cold_res.albums.is_empty() && !cold_res.songs.is_empty()
+    );
+    let search_all_1letter = slowest(5, || {
+        let res = search_call("s", None);
         assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
     });
-    let search_all_2letter_alpha = slowest(5, || {
-        let _ = store
-            .history()
-            .history_search(
-                listener,
-                ritornel_contract::HistorySearchParams {
-                    query: "mo".to_owned(),
-                    scope: None,
-                    limit: None,
-                },
-                today,
-            )
-            .unwrap();
+    let search_all_2letter = slowest(5, || {
+        let res = search_call("st", None);
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
+    });
+    let search_all_word = slowest(5, || {
+        let res = search_call("love", None);
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
+    });
+    let search_all_two_words = slowest(5, || {
+        let res = search_call("silver love", None);
+        assert!(!res.albums.is_empty() || !res.songs.is_empty());
     });
     let search_all_nomatch = slowest(5, || {
-        let res = store
-            .history()
-            .history_search(
-                listener,
-                ritornel_contract::HistorySearchParams {
-                    query: "zz".to_owned(),
-                    scope: None,
-                    limit: None,
-                },
-                today,
-            )
-            .unwrap();
+        let res = search_call("zzz", None);
         assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
+    });
+    let search_year_1letter = slowest(5, || {
+        let res = search_call("s", year_2025_scope.clone());
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
     });
     let search_year_2letter = slowest(5, || {
-        let _ = store
-            .history()
-            .history_search(
-                listener,
-                ritornel_contract::HistorySearchParams {
-                    query: "42".to_owned(),
-                    scope: Some(ritornel_contract::HistoryScope {
-                        from_date: Some("2025-01-01".to_owned()),
-                        to_date: Some("2025-12-31".to_owned()),
-                        ..ritornel_contract::HistoryScope::default()
-                    }),
-                    limit: None,
-                },
-                today,
-            )
-            .unwrap();
+        let res = search_call("st", year_2025_scope.clone());
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
+    });
+    let search_year_word = slowest(5, || {
+        let res = search_call("love", year_2025_scope.clone());
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
+    });
+    let search_year_two_words = slowest(5, || {
+        let res = search_call("silver love", year_2025_scope.clone());
+        assert!(!res.albums.is_empty() || !res.songs.is_empty());
     });
     let search_year_nomatch = slowest(5, || {
+        let res = search_call("zzz", year_2025_scope.clone());
+        assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
+    });
+    let span_about_bound_artist = slowest(5, || {
         let res = store
             .history()
-            .history_search(
+            .history_span(
                 listener,
-                ritornel_contract::HistorySearchParams {
-                    query: "zz".to_owned(),
+                ritornel_contract::HistorySpanParams {
                     scope: Some(ritornel_contract::HistoryScope {
-                        from_date: Some("2025-01-01".to_owned()),
-                        to_date: Some("2025-12-31".to_owned()),
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
                         ..ritornel_contract::HistoryScope::default()
                     }),
-                    limit: None,
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
                 },
                 today,
             )
             .unwrap();
-        assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
+        assert!(res.about.is_some());
+    });
+    let span_about_bound_album = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::Album {
+                            album: Some(album),
+                            artist_key: None,
+                            key: None,
+                        }),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.about.is_some());
     });
     let span_about_bound_song = slowest(5, || {
         let res = store
@@ -1565,6 +2203,26 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(ritornel_contract::HistoryScope {
                         subject: Some(top_bound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.about.is_some());
+    });
+    let span_about_unbound_song = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(heavy_unbound_song_subj.clone()),
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
@@ -1748,11 +2406,16 @@ fn imported_size() {
          {neighbors_bound_next:?} / {neighbors_unbound_prev:?}\n\
          empty landing (all-music, unmatched when over 250k plays): \
          {empty_landing_unmatched_when:?}\n\
-         search all-time (2-letter '42' / 2-letter 'mo' / no-match 'zz'): \
-         {search_all_2letter:?} / {search_all_2letter_alpha:?} / {search_all_nomatch:?}\n\
-         search 1-year (2-letter '42' / no-match 'zz'): \
-         {search_year_2letter:?} / {search_year_nomatch:?}\n\
-         span with about (bound song): {span_about_bound_song:?}\n\
+         search cold first ('s'): {search_cold_first:?}\n\
+         search all-time ('s' / 'st' / 'love' / 'silver love' / 'zzz'): \
+         {search_all_1letter:?} / {search_all_2letter:?} / {search_all_word:?} / \
+         {search_all_two_words:?} / {search_all_nomatch:?}\n\
+         search 1-year ('s' / 'st' / 'love' / 'silver love' / 'zzz'): \
+         {search_year_1letter:?} / {search_year_2letter:?} / {search_year_word:?} / \
+         {search_year_two_words:?} / {search_year_nomatch:?}\n\
+         span with about (bound artist / bound album / bound song / top unbound song): \
+         {span_about_bound_artist:?} / {span_about_bound_album:?} / \
+         {span_about_bound_song:?} / {span_about_unbound_song:?}\n\
          month span (by day / day_hour all / day_hour heavy artist / day_hour cohorts): \
          {month_days_span:?} / {month_day_hour_all:?} / {month_day_hour_heavy_artist:?} / \
          {month_day_hour_cohorts:?}\n\
@@ -1942,28 +2605,60 @@ fn imported_size() {
         "all-music empty landing with unmatched when too slow: {empty_landing_unmatched_when:?}"
     );
     assert!(
-        search_all_2letter.as_millis() < 100,
-        "all-time history.search (2-letter '42') too slow: {search_all_2letter:?}"
+        search_all_1letter.as_millis() < 50,
+        "all-time history.search ('s') too slow: {search_all_1letter:?}"
     );
     assert!(
-        search_all_2letter_alpha.as_millis() < 100,
-        "all-time history.search (2-letter 'mo') too slow: {search_all_2letter_alpha:?}"
+        search_all_2letter.as_millis() < 50,
+        "all-time history.search ('st') too slow: {search_all_2letter:?}"
     );
     assert!(
-        search_all_nomatch.as_millis() < 100,
-        "all-time history.search (no-match) too slow: {search_all_nomatch:?}"
+        search_all_word.as_millis() < 50,
+        "all-time history.search ('love') too slow: {search_all_word:?}"
     );
     assert!(
-        search_year_2letter.as_millis() < 150,
-        "1-year history.search (2-letter '42') too slow: {search_year_2letter:?}"
+        search_all_two_words.as_millis() < 50,
+        "all-time history.search ('silver love') too slow: {search_all_two_words:?}"
     );
     assert!(
-        search_year_nomatch.as_millis() < 150,
-        "1-year history.search (no-match) too slow: {search_year_nomatch:?}"
+        search_all_nomatch.as_millis() < 20,
+        "all-time history.search (no-match 'zzz') too slow: {search_all_nomatch:?}"
+    );
+    assert!(
+        search_year_1letter.as_millis() < 50,
+        "1-year history.search ('s') too slow: {search_year_1letter:?}"
+    );
+    assert!(
+        search_year_2letter.as_millis() < 50,
+        "1-year history.search ('st') too slow: {search_year_2letter:?}"
+    );
+    assert!(
+        search_year_word.as_millis() < 50,
+        "1-year history.search ('love') too slow: {search_year_word:?}"
+    );
+    assert!(
+        search_year_two_words.as_millis() < 50,
+        "1-year history.search ('silver love') too slow: {search_year_two_words:?}"
+    );
+    assert!(
+        search_year_nomatch.as_millis() < 20,
+        "1-year history.search (no-match 'zzz') too slow: {search_year_nomatch:?}"
+    );
+    assert!(
+        span_about_bound_artist.as_millis() < 50,
+        "history.span with about (bound artist) too slow: {span_about_bound_artist:?}"
+    );
+    assert!(
+        span_about_bound_album.as_millis() < 50,
+        "history.span with about (bound album) too slow: {span_about_bound_album:?}"
     );
     assert!(
         span_about_bound_song.as_millis() < 50,
         "history.span with about (bound song) too slow: {span_about_bound_song:?}"
+    );
+    assert!(
+        span_about_unbound_song.as_millis() < 50,
+        "history.span with about (top unbound song) too slow: {span_about_unbound_song:?}"
     );
     assert!(
         month_days_span.as_millis() < 50,

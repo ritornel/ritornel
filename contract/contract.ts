@@ -4156,14 +4156,18 @@ export type HeardAlbum = {
    */
   artistSubject?: HistorySubject,
   /**
-   * Cover art of the library record, when linked and present. Left out
-   * otherwise and by servers before contract 20.
+   * Cover art for this album, when the hub has one. Says nothing about
+   * whether the album is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture. Left out when
+   * none is available or by servers before contract 20.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read; left out when absent, close to grey, not
-   * yet measured, or by servers before contract 20.
+   * decoded during a History read and says nothing about library membership;
+   * left out when absent, close to grey, not yet measured, or by servers
+   * before contract 20.
    */
   dominantColor?: DominantColor,
   /**
@@ -4171,7 +4175,11 @@ export type HeardAlbum = {
    */
   plays: number,
   /**
-   * The local date of the first, as `YYYY-MM-DD`, when one has a date.
+   * The local date of the first play in scope, as `YYYY-MM-DD`, when one has
+   * a date. When `scope.subject` is set, this date is narrowed to the
+   * subject (while lifetime filters such as `came_back` evaluate the
+   * entity's own plays across all time, so clients must not re-derive
+   * filters from this field).
    */
   firstPlayedDate?: string,
   /**
@@ -4204,9 +4212,12 @@ export type HeardAlbum = {
   lifetimeLastPlayedDate?: string,
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
-   * entity strictly before `scope.fromDate`. Present only when
-   * `scope.fromDate` is set and an earlier dated play exists; left out
-   * otherwise and by servers before contract 20.
+   * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
+   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * is narrowed to the subject while `came_back` measures the entity's own
+   * plays, so clients must not re-derive the filter from these two dates).
+   * Present only when `scope.fromDate` is set and an earlier dated play
+   * exists; left out otherwise and by servers before contract 20.
    */
   lastPlayedBeforeScope?: string,
   /**
@@ -4258,21 +4269,26 @@ export type HeardArtist = {
    */
   subject?: HistorySubject,
   /**
-   * The artist's portrait, or else the cover of their earliest listed record
-   * with one. Left out when they are not in the library or have none, and by
-   * servers before contract 20.
+   * The artist's portrait, or else a record cover standing in for one. Says
+   * only that the hub has a picture for this row and nothing about whether
+   * the artist is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture. Left out when
+   * none is available or by servers before contract 20.
    */
   imageId?: `image_${string}`,
   /**
-   * Whether `imageId` is an artist portrait rather than a record cover.
-   * Present whenever `imageId` is set; left out otherwise and by servers
-   * before contract 20.
+   * Whether `imageId` is an artist portrait rather than a record cover
+   * standing in for one. Says nothing about library membership. Present
+   * whenever `imageId` is set; left out otherwise and by servers before
+   * contract 20.
    */
   portrait?: boolean,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read; left out when absent, close to grey, not
-   * yet measured, or by servers before contract 20.
+   * decoded during a History read and says nothing about library membership;
+   * left out when absent, close to grey, not yet measured, or by servers
+   * before contract 20.
    */
   dominantColor?: DominantColor,
   /**
@@ -4280,7 +4296,11 @@ export type HeardArtist = {
    */
   plays: number,
   /**
-   * The local date of the first, as `YYYY-MM-DD`, when one has a date.
+   * The local date of the first play in scope, as `YYYY-MM-DD`, when one has
+   * a date. When `scope.subject` is set, this date is narrowed to the
+   * subject (while lifetime filters such as `came_back` evaluate the
+   * entity's own plays across all time, so clients must not re-derive
+   * filters from this field).
    */
   firstPlayedDate?: string,
   /**
@@ -4313,9 +4333,12 @@ export type HeardArtist = {
   lifetimeLastPlayedDate?: string,
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
-   * entity strictly before `scope.fromDate`. Present only when
-   * `scope.fromDate` is set and an earlier dated play exists; left out
-   * otherwise and by servers before contract 20.
+   * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
+   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * is narrowed to the subject while `came_back` measures the entity's own
+   * plays, so clients must not re-derive the filter from these two dates).
+   * Present only when `scope.fromDate` is set and an earlier dated play
+   * exists; left out otherwise and by servers before contract 20.
    */
   lastPlayedBeforeScope?: string,
   /**
@@ -4349,6 +4372,10 @@ export type HeardArtists = {
  * `history.songs`. Evaluated against each entity's own plays (ignoring
  * `scope.subject` and `scope.when`), leaving an entity out only when a
  * future-stamped play or an unknown-date interval could change the answer.
+ * With `scope.subject`, each returned row's `firstPlayedDate` and
+ * `lastPlayedDate` are narrowed to the subject while the filter still measures
+ * the entity's own plays, so a client must not try to re-derive the filter
+ * from the row.
  */
 export type HeardFilter = "new" | "came_back" | "only_then" | "gone_quiet";
 
@@ -4420,13 +4447,16 @@ export type HeardSong = {
    */
   artistName: string,
   /**
-   * Cover art from the song's top-played album with a cover, or else from a
-   * listed release holding the bound recording.
+   * Cover art for this song (from one of its albums), when the hub has one.
+   * Says nothing about whether the song is in the library (told only by
+   * `subject`). May differ between reads of the same subject (key caches on
+   * `imageId`, never on the subject), and a failed load must be treated as
+   * no picture.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read.
+   * decoded during a History read and says nothing about library membership.
    */
   dominantColor?: DominantColor,
   /**
@@ -4438,7 +4468,11 @@ export type HeardSong = {
    */
   plays: number,
   /**
-   * The local date of the first, as `YYYY-MM-DD`, when one has a date.
+   * The local date of the first play in scope, as `YYYY-MM-DD`, when one has
+   * a date. When `scope.subject` is set, this date is narrowed to the
+   * subject (while lifetime filters such as `came_back` evaluate the
+   * entity's own plays across all time, so clients must not re-derive
+   * filters from this field).
    */
   firstPlayedDate?: string,
   /**
@@ -4471,9 +4505,12 @@ export type HeardSong = {
   lifetimeLastPlayedDate?: string,
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
-   * entity strictly before `scope.fromDate`. Present only when
-   * `scope.fromDate` is set and an earlier dated play exists; left out
-   * otherwise and by servers before contract 20.
+   * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
+   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * is narrowed to the subject while `came_back` measures the entity's own
+   * plays, so clients must not re-derive the filter from these two dates).
+   * Present only when `scope.fromDate` is set and an earlier dated play
+   * exists; left out otherwise and by servers before contract 20.
    */
   lastPlayedBeforeScope?: string,
   /**
@@ -5022,29 +5059,53 @@ export type HistorySearchParams = {
 
 /**
  * The result of `history.search`: matching artists, albums, and songs that
- * have at least one counted play in scope, ordered within each kind by plays
- * in scope descending.
+ * have at least one counted play in scope, ordered within each kind with
+ * exact normalised name matches first and then by plays in scope descending.
  */
 export type HistorySearchResults = {
   /**
-   * Matching artists with at least one counted play in scope, ordered by
-   * plays descending.
+   * Matching artists with at least one counted play in scope, exact name
+   * matches first, then plays descending.
    */
   artists: Array<HeardArtist>,
   /**
-   * Matching albums with at least one counted play in scope, ordered by
-   * plays descending.
+   * Matching albums with at least one counted play in scope, exact title
+   * matches first, then plays descending.
    */
   albums: Array<HeardAlbum>,
   /**
-   * Matching songs with at least one counted play in scope, ordered by plays
-   * descending.
+   * Matching songs with at least one counted play in scope, exact title
+   * matches first, then plays descending.
    */
   songs: Array<HeardSong>,
+  /**
+   * Exact total number of matches per kind with at least one counted play
+   * in scope (before truncation to `limit`).
+   */
+  totals: HistorySearchTotals,
   /**
    * The library revision this was read at.
    */
   libraryRevision: number,
+};
+
+/**
+ * Total number of matching entities per kind with at least one counted play
+ * in scope for `history.search`.
+ */
+export type HistorySearchTotals = {
+  /**
+   * Total matching artists with at least one counted play in scope.
+   */
+  artists: number,
+  /**
+   * Total matching albums with at least one counted play in scope.
+   */
+  albums: number,
+  /**
+   * Total matching songs with at least one counted play in scope.
+   */
+  songs: number,
 };
 
 /**
@@ -5390,7 +5451,7 @@ export type HistorySpan = {
    * it has zero plays in the narrowed scope). Omitted when `scope.subject`
    * is absent or names an unknown unbound key.
    */
-  about?: SpanSubject,
+  about?: SubjectSummary,
   /**
    * Total counted plays in the span (includes `undated` when no date bound
    * or `when` filter is set).
@@ -9397,15 +9458,18 @@ export type PlayedTrack = {
    */
   albumSubject?: HistorySubject,
   /**
-   * Cover art of the played release, or else of the library release group
-   * matching this play's album. Left out when none exists or by servers
-   * before contract 20.
+   * Picture for this play's record, when the hub has one. Says nothing about
+   * whether the music is in the library (told only by its subject). May
+   * differ between reads of the same subject (key caches on `imageId`, never
+   * on the subject), and a failed load must be treated as no picture. Left
+   * out when none is available or by servers before contract 20.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read; left out when absent, close to grey, not
-   * yet measured, or by servers before contract 20.
+   * decoded during a History read and says nothing about library membership;
+   * left out when absent, close to grey, not yet measured, or by servers
+   * before contract 20.
    */
   dominantColor?: DominantColor,
 };
@@ -11461,16 +11525,25 @@ export type SongAlbum = {
    */
   artistSubject?: HistorySubject,
   /**
+   * Display name of this album's credited artist, when known (present even
+   * on compilations and re-credited records whose `artistSubject` is
+   * omitted).
+   */
+  artistName?: string,
+  /**
    * The album's display title.
    */
   name: string,
   /**
-   * Cover art of the library record, when linked and present.
+   * Cover art for this album, when the hub has one. Says nothing about
+   * whether the album is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read.
+   * decoded during a History read and says nothing about library membership.
    */
   dominantColor?: DominantColor,
   /**
@@ -11699,73 +11772,21 @@ export type SpanSeries = {
    */
   name: string,
   /**
-   * Cover art for this series, when linked to the library and present.
+   * Cover art for this series, when the hub has one. Says nothing about
+   * whether the music is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read.
+   * decoded during a History read and says nothing about library membership.
    */
   dominantColor?: DominantColor,
   /**
    * Total dated plays of this series within the span.
    */
   plays: number,
-};
-
-/**
- * Description of the subject scoped to `history.span` (`HistorySpan.about`),
- * present whenever `scope.subject` is given and resolves to a known artist,
- * album, or song.
- */
-export type SpanSubject = {
-  /**
-   * Canonical History reference for the resolved subject (follows merges
-   * and library links), accepted verbatim as `scope.subject`.
-   */
-  subject: HistorySubject,
-  /**
-   * Display name of the artist, album, or song (canonical library name when
-   * linked; most-played spelling when unbound).
-   */
-  name: string,
-  /**
-   * Display artist name for albums and songs. Omitted for artists.
-   */
-  artistName?: string,
-  /**
-   * Canonical artist reference for albums and songs, when known, accepted
-   * verbatim as `scope.subject`. Omitted for artists, and for albums whose
-   * credited artist has no counted plays on them (such as compilations).
-   */
-  artistSubject?: HistorySubject,
-  /**
-   * Primary album's display name for a song (most-played album across all
-   * time, falling back to earliest listed library release for bound songs).
-   * Omitted for artists, albums, and songs with no known album.
-   */
-  albumName?: string,
-  /**
-   * Canonical History reference for `albumName`, accepted verbatim as
-   * `scope.subject`. Omitted whenever `albumName` is omitted.
-   */
-  albumSubject?: HistorySubject,
-  /**
-   * Artwork for this subject (portrait or earliest own listed record cover
-   * for artists; album cover for albums; primary album cover or earliest
-   * listed release cover for songs), when present.
-   */
-  imageId?: `image_${string}`,
-  /**
-   * For artists with an `imageId`: `true` if `imageId` is an artist
-   * portrait, `false` if it fell back to an album cover. Omitted otherwise.
-   */
-  portrait?: boolean,
-  /**
-   * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read.
-   */
-  dominantColor?: DominantColor,
 };
 
 /**
@@ -11791,19 +11812,23 @@ export type SpanTopItem = {
    */
   artistSubject?: HistorySubject,
   /**
-   * Artwork for this item (portrait or earliest own listed record cover for
-   * artists; album cover for albums; top-played album cover in the bucket
-   * or earliest listed release cover for bound songs), when present.
+   * Picture for this item (for artists, the artist's portrait or else a
+   * record cover standing in for one; for albums, a cover; for songs, a
+   * cover from one of its albums), when the hub has one. Says nothing about
+   * whether the music is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture.
    */
   imageId?: `image_${string}`,
   /**
    * For artists with an `imageId`: `true` if `imageId` is an artist
-   * portrait, `false` if it fell back to an album cover. Omitted otherwise.
+   * portrait, `false` if it is a record cover standing in for one. Says
+   * nothing about library membership. Omitted otherwise.
    */
   portrait?: boolean,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
-   * decoded during a History read.
+   * decoded during a History read and says nothing about library membership.
    */
   dominantColor?: DominantColor,
   /**
@@ -11961,6 +11986,65 @@ export type StreamLayer = {
  * A rule that joins a scrobble to a stream.
  */
 export type StreamTier = "start" | "during" | "renamed" | (string & {});
+
+/**
+ * Description of the subject scoped to `history.span` (`HistorySpan.about`),
+ * present whenever `scope.subject` is given and resolves to a known artist,
+ * album, or song.
+ */
+export type SubjectSummary = {
+  /**
+   * Canonical History reference for the resolved subject (follows merges
+   * and library links), accepted verbatim as `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
+   * Display name of the artist, album, or song (canonical library name when
+   * linked; most-played spelling when unbound).
+   */
+  name: string,
+  /**
+   * Display artist name for albums and songs. Omitted for artists.
+   */
+  artistName?: string,
+  /**
+   * Canonical artist reference for albums and songs, when known, accepted
+   * verbatim as `scope.subject`. Omitted for artists, and for albums whose
+   * credited artist has no counted plays on them (such as compilations).
+   */
+  artistSubject?: HistorySubject,
+  /**
+   * Primary album's display name for a song (most-played album across all
+   * time, falling back to earliest listed library release for bound songs).
+   * Omitted for artists, albums, and songs with no known album.
+   */
+  albumName?: string,
+  /**
+   * Canonical History reference for `albumName`, accepted verbatim as
+   * `scope.subject`. Omitted whenever `albumName` is omitted.
+   */
+  albumSubject?: HistorySubject,
+  /**
+   * Picture for this subject (for artists, the artist's portrait or else a
+   * record cover standing in for one; for albums, a cover; for songs, a
+   * cover from one of its albums), when the hub has one. Says nothing about
+   * whether the music is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * For artists with an `imageId`: `true` if `imageId` is an artist
+   * portrait, `false` if it is a record cover standing in for one. Says
+   * nothing about library membership. Omitted otherwise.
+   */
+  portrait?: boolean,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read and says nothing about library membership.
+   */
+  dominantColor?: DominantColor,
+};
 
 /**
  * The result of `events.subscribe` and `events.unsubscribe`.

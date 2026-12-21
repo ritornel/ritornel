@@ -12,11 +12,11 @@
 //! none of it.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
@@ -630,6 +630,115 @@ pub struct LibraryStore {
     write_revs: Arc<WriteRevs>,
     /// Set while this process rebuilds derived history.
     history_rebuild: AtomicBool,
+    /// Lazy in-memory History search index cache, dropped on every write commit
+    /// and pinned to `(listener_id, SearchIndexStamp)`.
+    search_cache: Arc<SearchCacheSlot>,
+}
+
+/// Committed database state stamp pinning a cached in-memory History search
+/// index to one consistent SQLite snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SearchIndexStamp {
+    /// `library_meta.rev`
+    pub rev: i64,
+    /// `library_meta.history_input_revision`
+    pub history_input_revision: i64,
+    /// `library_meta.catalog_revision`
+    pub catalog_revision: i64,
+    /// `library_meta.projected_catalog_revision`
+    pub projected_catalog_revision: i64,
+}
+
+type SearchCacheEntry = (SearchIndexStamp, Arc<dyn std::any::Any + Send + Sync>);
+
+/// Shared slot holding a lazily built, per-listener in-memory search index
+/// with single-flight construction across concurrent first readers.
+#[derive(Default)]
+pub struct SearchCacheSlot {
+    entries: RwLock<HashMap<i64, SearchCacheEntry>>,
+    build_lock: Mutex<()>,
+}
+
+impl fmt::Debug for SearchCacheSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SearchCacheSlot")
+    }
+}
+
+impl SearchCacheSlot {
+    /// Returns the cached index for `(listener, stamp)`, or builds it once
+    /// under a single-flight lock when missing or stale.
+    pub fn get_or_build<T, F>(
+        &self,
+        listener: i64,
+        stamp: SearchIndexStamp,
+        build: F,
+    ) -> Result<Arc<T>, Error>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce() -> Result<T, Error>,
+    {
+        if let Some(hit) = self.get_cached::<T>(listener, stamp)? {
+            return Ok(hit);
+        }
+        let _guard = self
+            .build_lock
+            .lock()
+            .map_err(|_| Error::Corrupt("search index build lock poisoned"))?;
+        if let Some(hit) = self.get_cached::<T>(listener, stamp)? {
+            return Ok(hit);
+        }
+        let built = Arc::new(build()?);
+        let stored: Arc<dyn std::any::Any + Send + Sync> = Arc::<T>::clone(&built);
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| Error::Corrupt("search index cache lock poisoned"))?;
+        if guard
+            .get(&listener)
+            .is_none_or(|(existing, _)| *existing <= stamp)
+        {
+            guard.insert(listener, (stamp, stored));
+        }
+        Ok(built)
+    }
+
+    fn get_cached<T: Send + Sync + 'static>(
+        &self,
+        listener: i64,
+        stamp: SearchIndexStamp,
+    ) -> Result<Option<Arc<T>>, Error> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| Error::Corrupt("search index cache lock poisoned"))?;
+        Ok(guard
+            .get(&listener)
+            .filter(|(cached, _)| *cached == stamp)
+            .and_then(|(_, val)| Arc::clone(val).downcast::<T>().ok()))
+    }
+
+    /// Returns the currently cached index for `listener` if present, without
+    /// building or validating its stamp (for diagnostics and tests).
+    pub fn get_if_present<T: Send + Sync + 'static>(
+        &self,
+        listener: i64,
+    ) -> Result<Option<Arc<T>>, Error> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| Error::Corrupt("search index cache lock poisoned"))?;
+        Ok(guard
+            .get(&listener)
+            .and_then(|(_, val)| Arc::clone(val).downcast::<T>().ok()))
+    }
+
+    /// Drops every cached search index without blocking on an in-flight build.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
 }
 
 struct HookSlot<H>(RwLock<Option<H>>);
@@ -796,6 +905,7 @@ impl LibraryStore {
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
+            search_cache: Arc::new(SearchCacheSlot::default()),
         };
         Ok((store, written))
     }
@@ -846,6 +956,7 @@ impl LibraryStore {
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
+            search_cache: Arc::new(SearchCacheSlot::default()),
         })
     }
 
@@ -967,6 +1078,7 @@ impl LibraryStore {
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
         let write_revs = Arc::clone(&self.write_revs);
+        let search_cache = Arc::clone(&self.search_cache);
         let on_commit = self.on_commit.get("commit hook lock poisoned")?;
         let on_history_input_change = self
             .on_history_input_change
@@ -992,6 +1104,9 @@ impl LibraryStore {
                 write_revs.record(request.scope, written.revision);
             }
             tx.commit()?;
+            if !written.replayed {
+                search_cache.clear();
+            }
             if !written.replayed && pending_portrait != 0 {
                 write_revs
                     .pending_portrait_rev
@@ -1056,6 +1171,7 @@ impl LibraryStore {
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
         let write_revs = Arc::clone(&self.write_revs);
+        let search_cache = Arc::clone(&self.search_cache);
         let on_commit = self.on_commit.get("commit hook lock poisoned")?;
         let on_history_input_change = self
             .on_history_input_change
@@ -1146,6 +1262,7 @@ impl LibraryStore {
                 &result_json,
             )?;
             tx.commit()?;
+            search_cache.clear();
             if pending_portrait != 0 && pending_portrait <= current_catalog_rev as u64 {
                 let _ = write_revs.pending_portrait_rev.compare_exchange(
                     pending_portrait,
@@ -1222,6 +1339,7 @@ impl LibraryStore {
         F: FnOnce(&HistoryProjection<'_>) -> Result<String, Error> + Send + 'static,
     {
         let (clock, hub) = (Arc::clone(&self.clock), self.hub);
+        let search_cache = Arc::clone(&self.search_cache);
         let on_commit = self.on_commit.get("commit hook lock poisoned")?;
         self.writer.call(move |connection| {
             let tx = ImmediateTx::begin(connection)?;
@@ -1257,6 +1375,7 @@ impl LibraryStore {
                 &result_json,
             )?;
             tx.commit()?;
+            search_cache.clear();
             let written = Written {
                 revision: rev,
                 catalog_revision,
@@ -1278,6 +1397,11 @@ impl LibraryStore {
             }
             Ok(written)
         })
+    }
+
+    /// Shared handle to this store's lazy in-memory History search cache.
+    pub fn search_cache(&self) -> Arc<SearchCacheSlot> {
+        Arc::clone(&self.search_cache)
     }
 
     /// Tells `hook` of every write from now on, after it commits. A second

@@ -8,7 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use ritornel_contract::{
     DEFAULT_SPAN_TOP, DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId,
     MAX_SPAN_DAY_HOUR_DAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId, SpanBucket,
-    SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanSubject, SpanTopItem, SpanTopKind,
+    SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
+    SubjectSummary,
 };
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_store::HistorySnapshotToken;
@@ -735,7 +736,7 @@ fn finalize_span(
     (top, top_limit): (TopAcc, usize),
     by: SpanGranularity,
     (about, scoped_album_art): (
-        Option<SpanSubject>,
+        Option<SubjectSummary>,
         Option<(ImageId, Option<DominantColor>)>,
     ),
     library_revision: u64,
@@ -1527,7 +1528,9 @@ fn read_span(
         scope.and_then(|s| s.subject.as_ref()),
         resolved_subject.as_ref(),
     ) {
-        (Some(subj), Some(resolved)) => describe_subject(connection, listener, subj, resolved)?,
+        (Some(subj), Some(resolved)) => {
+            describe_subject(connection, listener, subj, resolved, today)?
+        }
         _ => None,
     };
     if matches!(resolved_subject, Some(ResolvedSubject::Empty)) {

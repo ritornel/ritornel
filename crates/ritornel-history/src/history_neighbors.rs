@@ -597,7 +597,7 @@ fn neighbors(
     }
     // Omit `lastPlayedBeforeScope` on `history.neighbors`: beside transition
     // counts it would read as "last transition", which it is not.
-    let (b_stats, u_stats) = load_song_lifetime_stats(
+    let ((b_stats, u_stats), _) = load_song_lifetime_stats(
         connection,
         listener,
         &bound_rids,

@@ -764,13 +764,25 @@ fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
     heard_rows(&rows, heard.total, "songs", filtered)
 }
 
+fn render_search_heading(label: &str, shown: usize, total: u64) -> String {
+    if total > shown as u64 {
+        format!("{label} ({shown} of {total})\n")
+    } else {
+        format!("{label}\n")
+    }
+}
+
 fn render_search(found: &HistorySearchResults) -> String {
     if found.artists.is_empty() && found.albums.is_empty() && found.songs.is_empty() {
         return "No matching heard music.\n".to_owned();
     }
     let mut text = String::new();
     if !found.artists.is_empty() {
-        text.push_str("Artists\n");
+        text.push_str(&render_search_heading(
+            "Artists",
+            found.artists.len(),
+            found.totals.artists,
+        ));
         for a in &found.artists {
             text.push_str(&format!(
                 "  {} ({} plays)\n",
@@ -783,7 +795,11 @@ fn render_search(found: &HistorySearchResults) -> String {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str("Albums\n");
+        text.push_str(&render_search_heading(
+            "Albums",
+            found.albums.len(),
+            found.totals.albums,
+        ));
         for a in &found.albums {
             text.push_str(&format!(
                 "  {} — {} ({} plays)\n",
@@ -797,7 +813,11 @@ fn render_search(found: &HistorySearchResults) -> String {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str("Songs\n");
+        text.push_str(&render_search_heading(
+            "Songs",
+            found.songs.len(),
+            found.totals.songs,
+        ));
         for s in &found.songs {
             if s.artist_name.is_empty() {
                 text.push_str(&format!(
