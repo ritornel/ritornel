@@ -588,12 +588,6 @@ impl State {
             let ended = old.end(at, end);
             s.current.began = true;
             s.current.sampled = Some(now);
-            if was_playing && playing {
-                s.current.eof_clock = Some(EofClock {
-                    position_ms: 0,
-                    playing_at: Some(now),
-                });
-            }
             s.previous = Some((old.span, old.file, old.meta));
             s.stage = LoadedStage::Active {
                 playing: was_playing,

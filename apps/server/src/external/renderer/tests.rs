@@ -1496,6 +1496,7 @@ struct PlayerRig {
     player: ritornel_playback::Player,
     first_track_id: ritornel_contract::Id,
     second_track_id: ritornel_contract::Id,
+    track_ids: Vec<ritornel_contract::Id>,
     mono: Arc<std::sync::atomic::AtomicI64>,
     clock: Instant,
 }
@@ -1522,6 +1523,10 @@ fn write_silent_wav(path: &Path, seconds: u32, fill: u8) {
 
 impl PlayerRig {
     async fn new_tracks(seconds: u32) -> Self {
+        Self::new_tracks_with_durations(&[seconds, seconds]).await
+    }
+
+    async fn new_tracks_with_durations(durations: &[u32]) -> Self {
         use crate::testing::SetClock;
         use ritornel_contract::Id;
         use ritornel_engine::{
@@ -1550,8 +1555,10 @@ impl PlayerRig {
         let scratch = crate::testing::Scratch::new();
         let music = scratch.path().join("music");
         std::fs::create_dir_all(&music).unwrap();
-        write_silent_wav(&music.join("01-first.wav"), seconds, 0x80);
-        write_silent_wav(&music.join("02-second.wav"), seconds, 0x81);
+        for (idx, &seconds) in durations.iter().enumerate() {
+            let name = format!("{:02}-track.wav", idx + 1);
+            write_silent_wav(&music.join(name), seconds, 0x80 + idx as u8);
+        }
 
         let clock: Arc<dyn ritornel_engine::Clock> = Arc::new(SetClock::at(1_794_776_400_000));
         let entropy: Arc<dyn ritornel_engine::Entropy> = Arc::new(OsEntropy);
@@ -1611,14 +1618,15 @@ impl PlayerRig {
         let row = job.id;
         run_scan(job, &server, &library, ScanSettings::default()).unwrap();
         server.finish_job(row, JobState::Succeeded, None).unwrap();
-        let mut tracks = library
-            .list_tracks(&Default::default())
-            .unwrap()
-            .items
-            .into_iter()
-            .map(|t| Id::from(t.track_id));
-        let first_track_id = tracks.next().unwrap();
-        let second_track_id = tracks.next().unwrap();
+        let listed = library.list_tracks(&Default::default()).unwrap().items;
+        assert_eq!(listed.len(), durations.len());
+        let mut track_ids = Vec::with_capacity(listed.len());
+        for (item, &seconds) in listed.iter().zip(durations.iter()) {
+            assert_eq!(item.duration_ms, Some(i64::from(seconds) * 1_000));
+            track_ids.push(Id::from(item.track_id));
+        }
+        let first_track_id = track_ids[0];
+        let second_track_id = track_ids[1];
 
         let mock = Mock::new().await;
         let device = mock.device().await;
@@ -1659,6 +1667,7 @@ impl PlayerRig {
             player,
             first_track_id,
             second_track_id,
+            track_ids,
             mono,
             clock: Instant::now(),
         }
@@ -1748,6 +1757,16 @@ impl PlayerRig {
     fn pause(&mut self, cmd_byte: u8) {
         self.player
             .pause(Self::req(cmd_byte, "playback.pause"), &self.server)
+            .unwrap();
+    }
+
+    fn resume(&mut self, cmd_byte: u8) {
+        self.player
+            .resume(
+                Self::req(cmd_byte, "playback.resume"),
+                &self.server,
+                Some(self.library.store()),
+            )
             .unwrap();
     }
 
@@ -2564,5 +2583,284 @@ async fn gapless_join_between_five_minute_tracks_and_load_window_stopped() {
     assert_eq!(
         rig.player.state().current.as_ref().unwrap().entry_id,
         entry2_id
+    );
+}
+
+#[tokio::test]
+async fn gapless_join_without_confirmed_position_does_not_drain_on_stopped() {
+    // 1. Join a 2 s track with PLAYING and RelTime=NOT_IMPLEMENTED, then STOPPED 1 s later:
+    //    must report TakenOver and never load entry 3.
+    let mut rig = PlayerRig::new_tracks_with_durations(&[300, 2, 300]).await;
+    let ids = rig.track_ids.clone();
+    rig.mock.set("TrackDuration", "00:05:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(72, ids);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    rig.poll(1_000).await;
+    let entry2_uri = rig.mock.firmware.lock().unwrap().next.clone();
+    assert!(!entry2_uri.is_empty());
+
+    rig.mock.set("RelTime", "00:04:59");
+    rig.poll(298_000).await;
+
+    rig.mock.set("TrackURI", &entry2_uri);
+    rig.mock.set("TrackDuration", "00:00:02");
+    rig.mock.set("RelTime", "NOT_IMPLEMENTED");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    let entry2_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    assert_ne!(entry2_id, entry1_id);
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("RelTime", "00:00:02");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    assert_eq!(
+        rig.player.state().output_failing.unwrap().reason,
+        Some(OutputProblemReason::TakenOver)
+    );
+    assert_eq!(rig.calls("SetAVTransportURI"), 0);
+    assert_eq!(rig.calls("Play"), 0);
+    assert_eq!(
+        rig.player.state().current.as_ref().unwrap().entry_id,
+        entry2_id
+    );
+
+    // 2. Join a 5 s track carrying entry 1's trailing RelTime (discarded by CarryOver),
+    //    then STOPPED 3.1 s later: must report TakenOver and never load entry 3.
+    let mut rig = PlayerRig::new_tracks_with_durations(&[300, 5, 300]).await;
+    let ids = rig.track_ids.clone();
+    rig.mock.set("TrackDuration", "00:05:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(74, ids);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    rig.poll(1_000).await;
+    let entry2_uri = rig.mock.firmware.lock().unwrap().next.clone();
+    assert!(!entry2_uri.is_empty());
+
+    rig.mock.set("RelTime", "00:04:59");
+    rig.poll(298_000).await;
+
+    rig.mock.set("TrackURI", &entry2_uri);
+    rig.mock.set("TrackDuration", "00:00:05");
+    rig.mock.set("RelTime", "00:04:59");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    let entry2_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    assert_ne!(entry2_id, entry1_id);
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("RelTime", "00:00:05");
+    rig.poll(3_100).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    assert_eq!(
+        rig.player.state().output_failing.unwrap().reason,
+        Some(OutputProblemReason::TakenOver)
+    );
+    assert_eq!(rig.calls("SetAVTransportURI"), 0);
+    assert_eq!(rig.calls("Play"), 0);
+    assert_eq!(
+        rig.player.state().current.as_ref().unwrap().entry_id,
+        entry2_id
+    );
+}
+
+#[tokio::test]
+async fn gapless_join_with_confirmed_positions_drains_and_advances() {
+    let mut rig = PlayerRig::new_tracks_with_durations(&[300, 5, 300]).await;
+    let ids = rig.track_ids.clone();
+    rig.mock.set("TrackDuration", "00:05:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(76, ids);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    rig.poll(1_000).await;
+    let entry2_uri = rig.mock.firmware.lock().unwrap().next.clone();
+    assert!(!entry2_uri.is_empty());
+
+    rig.mock.set("RelTime", "00:04:59");
+    rig.poll(298_000).await;
+
+    // Gapless join to entry 2, followed by confirmed PLAYING positions on entry 2.
+    rig.mock.set("TrackURI", &entry2_uri);
+    rig.mock.set("TrackDuration", "00:00:05");
+    rig.mock.set("RelTime", "00:00:01");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    let entry2_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    assert_ne!(entry2_id, entry1_id);
+
+    rig.mock.set("RelTime", "00:00:04");
+    rig.poll(3_000).await;
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("RelTime", "00:00:05");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    assert!(rig.player.state().output_failing.is_none());
+    let entry3_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    assert_ne!(entry3_id, entry1_id);
+    assert_ne!(entry3_id, entry2_id);
+    assert_eq!(rig.calls("SetAVTransportURI"), 1);
+    assert_eq!(rig.calls("Play"), 1);
+}
+
+#[tokio::test]
+async fn backward_seek_from_near_end_followed_by_stopped_is_takeover() {
+    let mut rig = PlayerRig::new_tracks(300).await;
+    lock(&rig.actor.shared).timing.seek_settle = Duration::from_secs(60);
+    let first = rig.first_track_id;
+    let second = rig.second_track_id;
+    rig.mock.set("TrackDuration", "00:05:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(80, vec![first, second]);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.mock.set("RelTime", "00:04:59");
+    rig.poll(299_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    rig.seek(81, 8_000);
+    rig.flush().await;
+    rig.clock = Instant::now();
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("PlayMedium", "THIRD-DLNA");
+    rig.mock.set("RelTime", "00:05:00");
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    // Still inside settle window: tolerated.
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    assert!(rig.player.state().output_failing.is_none());
+
+    // After settle window expires without a confirming PLAYING sample: TakenOver.
+    rig.poll(60_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    assert_eq!(
+        rig.player.state().output_failing.unwrap().reason,
+        Some(OutputProblemReason::TakenOver)
+    );
+    assert_eq!(rig.calls("SetAVTransportURI"), 0);
+    assert_eq!(rig.calls("Play"), 0);
+    assert_eq!(rig.calls("Stop"), 0);
+    assert_eq!(
+        rig.player.state().current.as_ref().unwrap().entry_id,
+        entry1_id
+    );
+}
+
+#[tokio::test]
+async fn pause_without_polls_then_resume_and_immediate_stopped_is_takeover() {
+    let mut rig = PlayerRig::new_tracks(300).await;
+    let first = rig.first_track_id;
+    let second = rig.second_track_id;
+    rig.mock.set("TrackDuration", "00:05:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(84, vec![first, second]);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.mock.set("RelTime", "00:04:45");
+    rig.poll(285_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    // Pause, wait 20 s with zero polls, resume, then receive STOPPED before any PLAYING poll.
+    rig.pause(85);
+    rig.flush().await;
+    rig.clock += Duration::from_secs(20);
+    rig.resume(86);
+    rig.flush().await;
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("PlayMedium", "THIRD-DLNA");
+    rig.mock.set("RelTime", "00:05:00");
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    assert_eq!(
+        rig.player.state().output_failing.unwrap().reason,
+        Some(OutputProblemReason::TakenOver)
+    );
+    assert_eq!(rig.calls("SetAVTransportURI"), 0);
+    assert_eq!(rig.calls("Play"), 0);
+    assert_eq!(rig.calls("Stop"), 0);
+    assert_eq!(
+        rig.player.state().current.as_ref().unwrap().entry_id,
+        entry1_id
     );
 }
