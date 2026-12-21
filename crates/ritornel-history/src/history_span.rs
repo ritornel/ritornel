@@ -18,9 +18,10 @@ use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, PLAY_ARTISTS_LOOKUP, PlayScope,
     ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject, SmallCounts, SmallDays, SongInterner,
     SongPlayKind, Tally, UnboundSongResolver, best_spelling, build_song_albums,
-    canonical_recording, for_each_counted_play, for_each_song_play, load_artist_images,
-    load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers, parse_date_range,
-    parse_when, resolve_heard_albums_meta, resolve_subject, revision,
+    canonical_recording, for_each_counted_play, for_each_song_play, hydrate_album_art_and_artists,
+    load_artist_images, load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers,
+    parse_date_range, parse_when, resolve_heard_albums_index, resolve_heard_albums_meta,
+    resolve_subject, revision,
 };
 use crate::history_pages::date;
 use crate::{Error, Id, Today};
@@ -253,7 +254,7 @@ fn resolve_top_artists(
                     subject: w.subject,
                     name: w.name,
                     artist_name: None,
-                    artist: None,
+                    artist_subject: None,
                     image_id: img.map(|i| i.image_id),
                     portrait: img.map(|i| i.portrait),
                     dominant_color: img.and_then(|i| i.dominant_color),
@@ -267,17 +268,21 @@ fn resolve_top_artists(
 }
 
 fn resolve_top_albums(
+    connection: &Connection,
+    listener: i64,
     bucket_keys: &[i64],
     counts: &HashMap<i64, HashMap<i64, u64>>,
-    album_meta: &HashMap<i64, ResolvedAlbum>,
+    album_index: &HashMap<i64, ResolvedAlbum>,
     top_limit: usize,
-) -> HashMap<i64, Vec<SpanTopItem>> {
+) -> Result<HashMap<i64, Vec<SpanTopItem>>, Error> {
     struct Candidate<'a> {
         info: &'a ResolvedAlbum,
+        hids: Vec<i64>,
         tie: i64,
         plays: u64,
     }
-    let mut out = HashMap::with_capacity(bucket_keys.len());
+    let mut per_bucket: Vec<(i64, Vec<Candidate<'_>>)> = Vec::with_capacity(bucket_keys.len());
+    let mut winner_groups: HashMap<i64, BTreeSet<i64>> = HashMap::new();
     for &period_key in bucket_keys {
         let mut by_group: HashMap<i64, Candidate<'_>> = HashMap::new();
         let mut items: Vec<Candidate<'_>> = Vec::new();
@@ -286,22 +291,23 @@ fn resolve_top_albums(
                 if plays == 0 {
                     continue;
                 }
-                let Some(info) = album_meta.get(&hid) else {
+                let Some(info) = album_index.get(&hid) else {
                     continue;
                 };
                 match info.canonical_group {
                     Some(gid) => {
-                        by_group
-                            .entry(gid)
-                            .or_insert_with(|| Candidate {
-                                info,
-                                tie: gid,
-                                plays: 0,
-                            })
-                            .plays += plays;
+                        let entry = by_group.entry(gid).or_insert_with(|| Candidate {
+                            info,
+                            hids: Vec::new(),
+                            tie: gid,
+                            plays: 0,
+                        });
+                        entry.hids.push(hid);
+                        entry.plays += plays;
                     }
                     None => items.push(Candidate {
                         info,
+                        hids: vec![hid],
                         tie: -hid,
                         plays,
                     }),
@@ -317,22 +323,48 @@ fn resolve_top_albums(
                 .then_with(|| a.tie.cmp(&b.tie))
         });
         items.truncate(top_limit);
+        for c in &items {
+            if let Some(gid) = c.info.canonical_group {
+                winner_groups.entry(gid).or_default().extend(&c.hids);
+            }
+        }
+        per_bucket.push((period_key, items));
+    }
+    let group_hids: HashMap<i64, Vec<i64>> = winner_groups
+        .into_iter()
+        .map(|(gid, set)| (gid, set.into_iter().collect()))
+        .collect();
+    let hydrated = hydrate_album_art_and_artists(connection, listener, &group_hids)?;
+    let mut out = HashMap::with_capacity(per_bucket.len());
+    for (period_key, items) in per_bucket {
         let top = items
             .into_iter()
-            .map(|c| SpanTopItem {
-                subject: c.info.subject(),
-                name: c.info.name.clone(),
-                artist_name: (!c.info.artist_name.is_empty()).then(|| c.info.artist_name.clone()),
-                artist: c.info.artist_subject.clone(),
-                image_id: c.info.image_id,
-                portrait: None,
-                dominant_color: c.info.dominant_color,
-                plays: c.plays,
+            .map(|c| {
+                let (image_id, dominant_color, artist_subject) =
+                    match c.info.canonical_group.and_then(|gid| hydrated.get(&gid)) {
+                        Some(h) => (h.image_id, h.dominant_color, h.artist_subject.clone()),
+                        None => (
+                            c.info.image_id,
+                            c.info.dominant_color,
+                            c.info.artist_subject.clone(),
+                        ),
+                    };
+                SpanTopItem {
+                    subject: c.info.subject(),
+                    name: c.info.name.clone(),
+                    artist_name: (!c.info.artist_name.is_empty())
+                        .then(|| c.info.artist_name.clone()),
+                    artist_subject,
+                    image_id,
+                    portrait: None,
+                    dominant_color,
+                    plays: c.plays,
+                }
             })
             .collect();
         out.insert(period_key, top);
     }
-    out
+    Ok(out)
 }
 
 fn threshold_for_top(plays_iter: impl Iterator<Item = u64>, top_limit: usize) -> u64 {
@@ -501,7 +533,7 @@ fn resolve_top_songs(
                     subject: row.subject,
                     name: row.name,
                     artist_name: (!row.artist_name.is_empty()).then_some(row.artist_name),
-                    artist: row.artist,
+                    artist_subject: row.artist,
                     image_id: art.map(|(img, _)| img),
                     portrait: None,
                     dominant_color: art.and_then(|(_, c)| c),
@@ -541,6 +573,7 @@ fn resolve_top_songs(
 
 fn finalize_span(
     connection: &Connection,
+    listener: i64,
     acc: SpanAcc,
     top: TopAcc,
     top_limit: usize,
@@ -548,13 +581,13 @@ fn finalize_span(
     scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
     library_revision: u64,
 ) -> Result<HistorySpan, Error> {
-    let mut album_ids = BTreeSet::new();
+    let mut series_album_ids = BTreeSet::new();
     let mut rec_ids = BTreeSet::new();
     for bucket in acc.buckets.values() {
         for layer in bucket.layers.keys() {
             match layer {
                 LayerKey::HeardAlbum(id) => {
-                    album_ids.insert(*id);
+                    series_album_ids.insert(*id);
                 }
                 LayerKey::Recording(id) => {
                     rec_ids.insert(*id);
@@ -563,13 +596,15 @@ fn finalize_span(
             }
         }
     }
+    let mut top_album_ids = BTreeSet::new();
     if let TopAcc::Albums(ref counts) = top {
         for bucket in counts.values() {
-            album_ids.extend(bucket.keys().copied());
+            top_album_ids.extend(bucket.keys().copied());
         }
     }
 
-    let album_meta = resolve_heard_albums_meta(connection, &album_ids)?;
+    let album_meta = resolve_heard_albums_meta(connection, &series_album_ids)?;
+    let top_album_index = resolve_heard_albums_index(connection, &top_album_ids)?;
     let rec_list: Vec<i64> = rec_ids.iter().copied().collect();
     let mut rec_meta: HashMap<i64, (RecordingId, String)> = HashMap::new();
     if !rec_list.is_empty() {
@@ -602,11 +637,13 @@ fn finalize_span(
             top_limit,
         )?),
         TopAcc::Albums(counts) => Some(resolve_top_albums(
+            connection,
+            listener,
             &bucket_keys,
             &counts,
-            &album_meta,
+            &top_album_index,
             top_limit,
-        )),
+        )?),
         TopAcc::Songs { interner, buckets } => Some(resolve_top_songs(
             connection,
             &bucket_keys,
@@ -784,6 +821,18 @@ fn read_span(
         .and_then(|s| s.subject.as_ref())
         .map(|s| resolve_subject(connection, s))
         .transpose()?;
+    if matches!(resolved_subject, Some(ResolvedSubject::Empty)) {
+        return Ok(HistorySpan {
+            plays: 0,
+            days: 0,
+            first_played_date: None,
+            last_played_date: None,
+            undated: 0,
+            buckets: Vec::new(),
+            series: Vec::new(),
+            library_revision,
+        });
+    }
 
     let mut acc = SpanAcc::default();
     let mut scoped_album_art = None;
@@ -883,6 +932,9 @@ fn read_span(
                 .get(hit.title_key_id)
                 .cloned()
                 .unwrap_or_default();
+            if akey.is_empty() || tkey.is_empty() {
+                continue;
+            }
             let raw = interner
                 .raw_titles
                 .get(hit.raw_title_id)
@@ -902,6 +954,7 @@ fn read_span(
         }
         return finalize_span(
             connection,
+            listener,
             acc,
             TopAcc::Songs {
                 interner: Box::new(interner),
@@ -1023,7 +1076,10 @@ fn read_span(
                             &mut rec_cache,
                             rec,
                         )?))
-                    } else if let Some(info) = unbound.resolve(connection, play.id)? {
+                    } else if let Some(info) = unbound.resolve(connection, play.id)?
+                        && !info.artist_key.is_empty()
+                        && !info.title_key.is_empty()
+                    {
                         *acc.unbound_titles
                             .entry((info.artist_key.clone(), info.title_key.clone()))
                             .or_default()
@@ -1105,6 +1161,7 @@ fn read_span(
                 },
             )?;
         }
+        Some(ResolvedSubject::Empty) => unreachable!(),
     }
 
     let top = match params.top_kind {
@@ -1115,6 +1172,7 @@ fn read_span(
     };
     finalize_span(
         connection,
+        listener,
         acc,
         top,
         top_limit,

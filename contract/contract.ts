@@ -4141,10 +4141,12 @@ export type HeardAlbum = {
    */
   subject?: HistorySubject,
   /**
-   * Canonical History reference for this album's primary artist, accepted
-   * verbatim as `scope.subject`. Left out by servers before contract 20.
+   * Canonical History reference for this album's credited artist, accepted
+   * verbatim as `scope.subject`. Omitted when the album is a compilation or
+   * its credited artist has no counted plays on it, and by servers before
+   * contract 20.
    */
-  artist?: HistorySubject,
+  artistSubject?: HistorySubject,
   /**
    * Cover art of the library record, when linked and present. Left out
    * otherwise and by servers before contract 20.
@@ -4316,7 +4318,7 @@ export type HeardSong = {
    * Canonical History reference for the song's primary artist, when known,
    * accepted verbatim as `scope.subject`.
    */
-  artist?: HistorySubject,
+  artistSubject?: HistorySubject,
   /**
    * Display title (library recording title, or most-played spelling).
    */
@@ -11194,10 +11196,11 @@ export type SpanTopItem = {
    */
   artistName?: string,
   /**
-   * Canonical primary-artist reference for albums and songs, when known,
-   * accepted verbatim as `scope.subject`. Omitted for artists.
+   * Canonical artist reference for albums and songs, when known, accepted
+   * verbatim as `scope.subject`. Omitted for artists, and for albums whose
+   * credited artist has no counted plays on them (such as compilations).
    */
-  artist?: HistorySubject,
+  artistSubject?: HistorySubject,
   /**
    * Artwork for this item (portrait or earliest own listed record cover for
    * artists; album cover for albums; top-played album cover in the bucket

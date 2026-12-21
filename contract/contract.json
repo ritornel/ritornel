@@ -5864,10 +5864,6 @@
         "HeardAlbum": {
           "description": "One album heard, with files or not.",
           "properties": {
-            "artist": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for this album's primary artist, accepted verbatim as `scope.subject`. Left out by servers before contract 20."
-            },
             "artistKey": {
               "description": "Its artist's key, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
               "type": "string"
@@ -5875,6 +5871,10 @@
             "artistName": {
               "description": "Its artist's name and its own.",
               "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this album's credited artist, accepted verbatim as `scope.subject`. Omitted when the album is a compilation or its credited artist has no counted plays on it, and by servers before contract 20."
             },
             "days": {
               "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
@@ -6066,13 +6066,13 @@
               },
               "type": "array"
             },
-            "artist": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for the song's primary artist, when known, accepted verbatim as `scope.subject`."
-            },
             "artistName": {
               "description": "Display artist name.",
               "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for the song's primary artist, when known, accepted verbatim as `scope.subject`."
             },
             "days": {
               "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
@@ -14276,13 +14276,13 @@
         "SpanTopItem": {
           "description": "One top subject inside a [`SpanBucket`].",
           "properties": {
-            "artist": {
-              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical primary-artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists."
-            },
             "artistName": {
               "description": "Display artist name for albums and songs. Omitted for artists.",
               "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists, and for albums whose credited artist has no counted plays on them (such as compilations)."
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",

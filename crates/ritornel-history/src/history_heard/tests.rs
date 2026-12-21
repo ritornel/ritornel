@@ -2276,7 +2276,7 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
             .find(|s| s.title == "Ambiguous Song")
             .unwrap_or_else(|| panic!("{label}: missing Ambiguous Song: {list:?}"));
         assert_eq!(
-            ambiguous.artist,
+            ambiguous.artist_subject,
             Some(ritornel_contract::HistorySubject::artist_key(
                 "moss arcade".to_owned()
             )),
@@ -2292,7 +2292,7 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
             .find(|s| s.title == "Second Solo")
             .unwrap_or_else(|| panic!("{label}: missing Second Solo: {list:?}"));
         assert_eq!(
-            second_solo.artist,
+            second_solo.artist_subject,
             Some(ritornel_contract::HistorySubject::artist_id(
                 second_artist_id
             )),

@@ -220,8 +220,9 @@ shipped = true
 # span year/hour buckets, per-bucket listening days, sessionStartPlayId walks, and first-ever marks raise it to 18,287;
 # HistorySnapshotToken guards on device_plays and device_play_counts raise it to 18,289;
 # whole-session expansion, clipping, session-boundary paging, and single-session open on history.plays raise it to 18,938;
-# per-bucket top subjects (artists, albums, songs) and shared song-play streaming on history.span raise it to 19,773.
-max_loc = 19773
+# per-bucket top subjects (artists, albums, songs) and shared song-play streaming on history.span raise it to 19,773;
+# uniform subject resolution and page-scoped album artwork/artistSubject verification raise it to 20,160.
+max_loc = 20160
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

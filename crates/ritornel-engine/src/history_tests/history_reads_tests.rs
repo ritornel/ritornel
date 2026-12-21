@@ -4,8 +4,9 @@
 //! fail-closed behavior during rebuilds).
 
 use ritornel_contract::{
-    HeardListParams, HeardOrder, HistoryPlaysParams, HistoryScope, HistorySpanParams,
-    HistorySubject, HistoryWhen, PlayCursor, SpanGranularity, Weekday,
+    HeardListParams, HeardOrder, HistoryPlaysContext, HistoryPlaysParams, HistoryScope,
+    HistorySpanParams, HistorySubject, HistoryWhen, PlayCursor, RecordingId, SpanGranularity,
+    SpanTopKind, Weekday,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -2016,7 +2017,7 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
         let s = a.subject.clone().expect("v20 album subject");
         assert_canonical(&s);
         emitted.push(s);
-        if let Some(artist) = &a.artist {
+        if let Some(artist) = &a.artist_subject {
             assert_canonical(artist);
             emitted.push(artist.clone());
         }
@@ -2029,7 +2030,7 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
     for s in &songs.songs {
         assert_canonical(&s.subject);
         emitted.push(s.subject.clone());
-        if let Some(artist) = &s.artist {
+        if let Some(artist) = &s.artist_subject {
             assert_canonical(artist);
             emitted.push(artist.clone());
         }
@@ -2043,6 +2044,37 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
     for r in stream.artist_refs.as_ref().unwrap().iter().flatten() {
         assert_canonical(r);
         emitted.push(r.clone());
+    }
+
+    // Also collect subjects emitted by Checkpoint 2 (`history.span` top items
+    // and `history.plays` with `context: "sessions"` / `sessionStartPlayId`).
+    for kind in [
+        SpanTopKind::Artists,
+        SpanTopKind::Albums,
+        SpanTopKind::Songs,
+    ] {
+        let top_span = history
+            .history_span(
+                listener,
+                HistorySpanParams {
+                    scope: None,
+                    by: SpanGranularity::Year,
+                    top_kind: Some(kind),
+                    top_limit: Some(3),
+                },
+                TODAY,
+            )
+            .unwrap();
+        for b in &top_span.buckets {
+            for item in b.top.as_deref().unwrap_or_default() {
+                assert_canonical(&item.subject);
+                emitted.push(item.subject.clone());
+                if let Some(artist) = &item.artist_subject {
+                    assert_canonical(artist);
+                    emitted.push(artist.clone());
+                }
+            }
+        }
     }
 
     // Round-trip every emitted subject through JSON into HistoryScope and every History read.
@@ -2098,6 +2130,47 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
             )
             .unwrap();
         assert!(!plays.plays.is_empty(), "empty plays for {subject:?}");
+
+        let sessions = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope.clone()),
+                    context: Some(HistoryPlaysContext::Sessions),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(
+            !sessions.sessions.as_deref().unwrap_or_default().is_empty(),
+            "empty sessions for {subject:?}"
+        );
+        for p in &sessions.plays {
+            for s in [
+                p.play.song_subject.as_ref(),
+                p.play.artist_subject.as_ref(),
+                p.play.album_subject.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert_canonical(s);
+            }
+        }
+        let open_id = sessions.sessions.as_ref().unwrap()[0].session_start_play_id;
+        let opened = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    session_start_play_id: Some(open_id),
+                    scope: Some(scope.clone()),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(!opened.plays.is_empty());
 
         let list_params = HeardListParams {
             scope: Some(scope),
@@ -3386,7 +3459,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
             saturation: 70,
         })
     );
-    assert!(top2025[0].artist_name.is_none() && top2025[0].artist.is_none());
+    assert!(top2025[0].artist_name.is_none() && top2025[0].artist_subject.is_none());
     assert_eq!(top2025[1].name, *artist2_name);
     assert_eq!(top2025[1].plays, 2);
     assert_eq!(top2025[1].image_id, Some(Id::from_bytes(*img2_uuid).into()));
@@ -3495,9 +3568,10 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
         alb_top_2025[0].artist_name.as_deref(),
         Some(artist1_name.as_str())
     );
-    assert!(alb_top_2025[0].artist.is_some());
+    assert!(alb_top_2025[0].artist_subject.is_some());
     let album1_subject = alb_top_2025[0].subject.clone();
     subjects_to_roundtrip.extend(alb_top_2025.iter().map(|i| i.subject.clone()));
+    subjects_to_roundtrip.extend(alb_top_2025.iter().filter_map(|i| i.artist_subject.clone()));
 
     // 5a. Top 3 songs per month for album1 (preserves song series/layers + cover art).
     let album_songs = history
@@ -3662,5 +3736,472 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
             ),
             "expected Invalid for {bad:?}"
         );
+    }
+}
+
+#[test]
+fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
+    use crate::invent::testing::library_drawing;
+    use ritornel_contract::{ArtistId, ReleaseGroupId};
+
+    let drawn = library_drawing(5);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "tester", None)
+        .unwrap();
+
+    // Pick 3 distinct library artists:
+    // - `comp_artist` will be credited on `comp_release` as album artist, with ZERO plays.
+    // - `track_a` and `track_b` are two tracks on `comp_release`, each credited to a different
+    //   artist (`artist_a`, `artist_b`).
+    let info: Vec<(i64, [u8; 16], i64, i64, String, String, String, i64, i64)> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.id, a.public_uuid, rel.id, rel.release_group_id,
+                        ac.display_text, rel.display_title, ta.display_title,
+                        ta.id, ta.display_artist_credit_id
+                 FROM release rel
+                 JOIN artist_credit ac ON ac.id = rel.display_artist_credit_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id = ac.id AND acn.position = 0
+                 JOIN artist a ON a.id = acn.artist_id
+                 JOIN track ta ON ta.release_id = rel.id
+                 WHERE ta.id = (SELECT min(t2.id) FROM track t2 WHERE t2.release_id = rel.id)
+                 GROUP BY a.id
+                 ORDER BY rel.id
+                 LIMIT 4",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(info.len() >= 3);
+
+    let (comp_artist_id, comp_artist_uuid, _, _, comp_artist_name, _, _, _, comp_credit_id) =
+        &info[0];
+    let (_, _, comp_rel_id, comp_rg_id, artist_a_name, comp_album_title, track_a_title, _, _) =
+        &info[1];
+    let (_, _, _, _, artist_b_name, _, track_b_title, _, track_b_credit_id) = &info[2];
+
+    // Re-credit `comp_rel_id` to `comp_artist` while keeping its tracks credited to
+    // `artist_a` and `artist_b` (a compilation / soundtrack credited to an unplayed artist).
+    let (track_a2_id, track_a2_title, comp_rg_uuid): (i64, String, [u8; 16]) = library
+        .read(|c| {
+            let (tid, title): (i64, String) = c.query_row(
+                "SELECT id, display_title FROM track
+                 WHERE release_id = ?1 ORDER BY id LIMIT 1 OFFSET 1",
+                [*comp_rel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let rg_uuid: [u8; 16] = c.query_row(
+                "SELECT public_uuid FROM release_group WHERE id = ?1",
+                [*comp_rg_id],
+                |r| r.get(0),
+            )?;
+            Ok((tid, title, rg_uuid))
+        })
+        .unwrap();
+    let (comp_credit_id_v, comp_rel_id_v, track_b_credit_id_v) =
+        (*comp_credit_id, *comp_rel_id, *track_b_credit_id);
+    library
+        .write(
+            WriteRequest {
+                method: "test.recredit_compilation",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |w| {
+                w.connection().execute(
+                    "UPDATE release SET display_artist_credit_id = ?1 WHERE id = ?2",
+                    (comp_credit_id_v, comp_rel_id_v),
+                )?;
+                w.connection().execute(
+                    "UPDATE track SET display_artist_credit_id = ?1 WHERE id = ?2",
+                    (track_b_credit_id_v, track_a2_id),
+                )?;
+                ritornel_history::catalog_changed(w, None)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let _ = track_b_title;
+
+    // Scrobble both tracks on the compilation album.
+    let t0 = NOW - 30 * DAY;
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &Batch {
+                records: vec![
+                    scrobble(t0, artist_a_name, Some(comp_album_title), track_a_title, 1),
+                    scrobble(
+                        t0 + 5 * MINUTE,
+                        artist_b_name,
+                        Some(comp_album_title),
+                        &track_a2_title,
+                        2,
+                    ),
+                ],
+                span: Span {
+                    from_ms: t0 - HOUR,
+                    to_ms: t0 + HOUR,
+                },
+                cursor: "{}".into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    let comp_album_subject = HistorySubject::album_group(Id::from_bytes(comp_rg_uuid).into());
+    let albums = history
+        .heard_albums(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    let comp_row = albums
+        .albums
+        .iter()
+        .find(|a| a.subject.as_ref() == Some(&comp_album_subject))
+        .expect("compilation album row");
+    assert_eq!(comp_row.artist_name, *comp_artist_name);
+    assert_eq!(
+        comp_row.artist_subject, None,
+        "compilation whose album artist has no plays must omit artistSubject"
+    );
+
+    let top_albums = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Year,
+                top_kind: Some(SpanTopKind::Albums),
+                top_limit: Some(5),
+            },
+            TODAY,
+        )
+        .unwrap();
+    let top_comp = top_albums.buckets[0]
+        .top
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.subject == comp_album_subject)
+        .expect("compilation in span top albums");
+    assert_eq!(
+        top_comp.artist_name.as_deref(),
+        Some(comp_artist_name.as_str())
+    );
+    assert_eq!(top_comp.artist_subject, None);
+
+    // Helper: assert a valid subject with zero plays returns empty uniformly on every read.
+    let any_session_start = history
+        .history_plays(listener, HistoryPlaysParams::default(), TODAY)
+        .unwrap()
+        .plays[0]
+        .session_start_play_id;
+    let assert_empty_everywhere = |subject: HistorySubject| {
+        let scope = HistoryScope {
+            subject: Some(subject.clone()),
+            ..HistoryScope::default()
+        };
+        let list_p = HeardListParams {
+            scope: Some(scope.clone()),
+            ..HeardListParams::default()
+        };
+        assert_eq!(
+            history
+                .heard_artists(listener, list_p.clone(), TODAY)
+                .unwrap()
+                .total,
+            0,
+            "heard_artists for {subject:?}"
+        );
+        assert_eq!(
+            history
+                .heard_albums(listener, list_p.clone(), TODAY)
+                .unwrap()
+                .total,
+            0,
+            "heard_albums for {subject:?}"
+        );
+        assert_eq!(
+            history.heard_songs(listener, list_p, TODAY).unwrap().total,
+            0,
+            "heard_songs for {subject:?}"
+        );
+        let sp = history
+            .history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(scope.clone()),
+                    by: SpanGranularity::Month,
+                    top_kind: Some(SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert_eq!(sp.plays, 0, "span for {subject:?}");
+        assert!(sp.buckets.is_empty());
+        let pl = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope.clone()),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(pl.plays.is_empty(), "plays for {subject:?}");
+        let sess = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope.clone()),
+                    context: Some(HistoryPlaysContext::Sessions),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(sess.plays.is_empty());
+        assert_eq!(sess.sessions.as_deref(), Some(&[][..]));
+        let opened = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    session_start_play_id: Some(any_session_start.into()),
+                    scope: Some(scope),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(!opened.plays.is_empty());
+        assert!(opened.plays.iter().all(|p| p.matched == Some(false)));
+        assert_eq!(opened.sessions.as_ref().unwrap()[0].matched_count, Some(0));
+    };
+
+    // An existing library artist with zero plays gets an empty answer everywhere.
+    assert_empty_everywhere(HistorySubject::artist_id(
+        Id::from_bytes(*comp_artist_uuid).into(),
+    ));
+    // A well-formed opaque key with no heard rows also gets an empty answer everywhere.
+    assert_empty_everywhere(HistorySubject::artist_key("never heard name".into()));
+    assert_empty_everywhere(HistorySubject::album_keys(
+        "never heard name".into(),
+        "never heard album".into(),
+    ));
+    assert_empty_everywhere(HistorySubject::song_keys(
+        "never heard name".into(),
+        "never heard song".into(),
+    ));
+
+    // Non-existent library IDs return NotFound uniformly on every read.
+    let missing_artist = HistorySubject::artist_id(ArtistId::from(Id::from_bytes([0xee; 16])));
+    let missing_album =
+        HistorySubject::album_group(ReleaseGroupId::from(Id::from_bytes([0xee; 16])));
+    let missing_song =
+        HistorySubject::song_recording(RecordingId::from(Id::from_bytes([0xee; 16])));
+    for missing in [missing_artist, missing_album, missing_song] {
+        let scope = HistoryScope {
+            subject: Some(missing.clone()),
+            ..HistoryScope::default()
+        };
+        let list_p = HeardListParams {
+            scope: Some(scope.clone()),
+            ..HeardListParams::default()
+        };
+        assert!(matches!(
+            history.heard_artists(listener, list_p.clone(), TODAY),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.heard_albums(listener, list_p.clone(), TODAY),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.heard_songs(listener, list_p, TODAY),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(scope.clone()),
+                    by: SpanGranularity::Month,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                TODAY,
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope.clone()),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope.clone()),
+                    context: Some(HistoryPlaysContext::Sessions),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history.history_plays(
+                listener,
+                HistoryPlaysParams {
+                    session_start_play_id: Some(any_session_start.into()),
+                    scope: Some(scope),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            ),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    // Malformed / empty-key subjects return Invalid uniformly on every read.
+    for bad in [
+        HistorySubject::artist_key(String::new()),
+        HistorySubject::album_keys("a".into(), String::new()),
+        HistorySubject::song_keys(String::new(), "t".into()),
+    ] {
+        let scope = HistoryScope {
+            subject: Some(bad.clone()),
+            ..HistoryScope::default()
+        };
+        assert!(matches!(
+            history.heard_artists(
+                listener,
+                HeardListParams {
+                    scope: Some(scope.clone()),
+                    ..HeardListParams::default()
+                },
+                TODAY,
+            ),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            history.history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(scope.clone()),
+                    by: SpanGranularity::Month,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                TODAY,
+            ),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            history.history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: Some(scope),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            ),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    // Stream fallback case: simulate pre-rebuild unlinked plays (both a library-credited
+    // play and a display-text-only credit play with no `play_event_artist` / `heard_artist`
+    // rows). Every `artistRefs` subject `history.stream` emits must be accepted verbatim by
+    // every History read.
+    let _ = comp_artist_id;
+    library
+        .write(
+            WriteRequest {
+                method: "test.stream_fallback",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |w| {
+                // Add a display-text-only artist credit (no `artist_credit_name` row) on
+                // track 2 and remove `play_event_artist` + `heard_artist` rows so
+                // `history.stream` uses both its library-artist and display-text fallbacks.
+                w.connection().execute(
+                    "INSERT INTO artist_credit (display_text, rev)
+                     VALUES ('Unlinked Display Only', 1)",
+                    [],
+                )?;
+                let text_credit_id = w.connection().last_insert_rowid();
+                w.connection().execute(
+                    "UPDATE track SET display_artist_credit_id = ?1
+                     WHERE id = (SELECT track_id FROM play_event
+                                 WHERE track_id IS NOT NULL ORDER BY id DESC LIMIT 1)",
+                    [text_credit_id],
+                )?;
+                w.connection()
+                    .execute("DELETE FROM play_event_artist", [])?;
+                w.connection()
+                    .execute("UPDATE play_event SET heard_album_id = NULL", [])?;
+                w.connection().execute("DELETE FROM heard_album", [])?;
+                w.connection().execute("DELETE FROM heard_artist", [])?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let stream = history.history_stream(listener, TODAY).unwrap();
+    let refs: Vec<HistorySubject> = stream
+        .artist_refs
+        .as_ref()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert!(
+        refs.iter().any(|r| matches!(
+            r,
+            HistorySubject::Artist {
+                artist_id: Some(_),
+                ..
+            }
+        )),
+        "expected library-id stream fallback ref: {refs:?}"
+    );
+    assert!(
+        refs.iter()
+            .any(|r| matches!(r, HistorySubject::Artist { key: Some(_), .. })),
+        "expected display-text key stream fallback ref: {refs:?}"
+    );
+    for r in refs {
+        assert_empty_everywhere(r);
     }
 }

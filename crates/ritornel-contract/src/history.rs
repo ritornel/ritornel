@@ -694,11 +694,13 @@ pub struct HeardAlbum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub subject: Option<HistorySubject>,
-    /// Canonical History reference for this album's primary artist, accepted
-    /// verbatim as `scope.subject`. Left out by servers before contract 20.
+    /// Canonical History reference for this album's credited artist, accepted
+    /// verbatim as `scope.subject`. Omitted when the album is a compilation or
+    /// its credited artist has no counted plays on it, and by servers before
+    /// contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub artist: Option<HistorySubject>,
+    pub artist_subject: Option<HistorySubject>,
     /// Cover art of the library record, when linked and present. Left out
     /// otherwise and by servers before contract 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1064,11 +1066,12 @@ pub struct SpanTopItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub artist_name: Option<String>,
-    /// Canonical primary-artist reference for albums and songs, when known,
-    /// accepted verbatim as `scope.subject`. Omitted for artists.
+    /// Canonical artist reference for albums and songs, when known, accepted
+    /// verbatim as `scope.subject`. Omitted for artists, and for albums whose
+    /// credited artist has no counted plays on them (such as compilations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub artist: Option<HistorySubject>,
+    pub artist_subject: Option<HistorySubject>,
     /// Artwork for this item (portrait or earliest own listed record cover for
     /// artists; album cover for albums; top-played album cover in the bucket
     /// or earliest listed release cover for bound songs), when present.
@@ -1213,7 +1216,7 @@ pub struct HeardSong {
     /// accepted verbatim as `scope.subject`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub artist: Option<HistorySubject>,
+    pub artist_subject: Option<HistorySubject>,
     /// Display title (library recording title, or most-played spelling).
     pub title: String,
     /// Display artist name.

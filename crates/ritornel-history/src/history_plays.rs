@@ -1163,6 +1163,7 @@ fn load_subject_plays(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     match resolve_subject(connection, subject)? {
+        ResolvedSubject::Empty => return Ok(Vec::new()),
         ResolvedSubject::Artists(ha_ids) => {
             drain_subject_ids(
                 connection,

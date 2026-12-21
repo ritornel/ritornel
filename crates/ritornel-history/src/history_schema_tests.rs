@@ -716,6 +716,36 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_ARTIST,
             "play_event_artist_heard",
         ),
+        (
+            "ARTIST_PREDECESSORS_BATCH",
+            crate::history_heard::ARTIST_PREDECESSORS_BATCH,
+            "entity_successor_successor",
+        ),
+        (
+            "ARTIST_NAMES_BY_IDS_BATCH",
+            crate::history_heard::ARTIST_NAMES_BY_IDS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "HEARD_ARTISTS_BY_IDS_BATCH",
+            crate::history_heard::HEARD_ARTISTS_BY_IDS_BATCH,
+            "sqlite_autoindex_heard_artist_1",
+        ),
+        (
+            "HEARD_ARTISTS_BY_KEYS_BATCH",
+            crate::history_heard::HEARD_ARTISTS_BY_KEYS_BATCH,
+            "heard_artist_name",
+        ),
+        (
+            "ALBUM_PAGE_ART_AND_ARTIST",
+            crate::history_heard::ALBUM_PAGE_ART_AND_ARTIST,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "ALBUM_ARTIST_HAS_PLAY",
+            crate::history_heard::ALBUM_ARTIST_HAS_PLAY,
+            "play_event_album_listed",
+        ),
     ];
 
     for analyzed in [false, true] {
