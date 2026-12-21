@@ -8611,3 +8611,311 @@ mod failed_call_says {
         assert!(began < progress, "{events:?}");
     }
 }
+
+mod listen_end_guards {
+    use super::*;
+
+    #[test]
+    fn explicit_stop_while_output_lost_preserves_noted_reason() {
+        let mut rig = Rig::new();
+        rig.play_tracks(&[0]);
+        rig.pass(5_000);
+        // The renderer reports lost while still holding the span so `leave`
+        // notes `Stopped`, unloads (`Ended(Replaced)`), and folds while
+        // `progress.lost` is `Some`.
+        rig.fake.lose_output();
+        let req = rig.request("playback.stop");
+        rig.player.stop(req, &rig.server).unwrap();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason,
+            EndReason::Stopped
+        );
+        assert_eq!(
+            crate::store::playback_session(&rig.server, rig.player.player_id())
+                .unwrap()
+                .resume_listen,
+            None
+        );
+    }
+
+    #[test]
+    fn non_resumable_fold_end_does_not_set_resume_listen() {
+        use crate::timekeeping::Timekeeper;
+        use crate::{End, Event, Played};
+
+        for (end, expected_reason) in [
+            (End::Failed("decode error".to_owned()), EndReason::Error),
+            (End::Replaced, EndReason::Stopped),
+        ] {
+            let mut rig = Rig::new();
+            rig.play_tracks(&[0]);
+            rig.pass(5_000);
+            let now = u64::try_from(rig.keeper.mono_ms()).unwrap() * 1_000_000;
+            rig.fake.remote(Event::Ended {
+                span: 1,
+                played: Played::frames(5 * 48_000, 48_000),
+                at: now,
+                end,
+            });
+            // `set_volume` runs `sync()` -> `take_in()` + `save()` without
+            // calling `leave()`, directly pinning `take_in()`'s `resumable`
+            // guard.
+            let req = rig.request("playback.set_volume");
+            rig.player
+                .set_volume(req, Some(0.5), None, &rig.server)
+                .unwrap();
+
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1, "staged: {staged:?}");
+            assert_eq!(
+                staged[0].ended.as_ref().unwrap().end_reason,
+                expected_reason
+            );
+            assert_eq!(
+                crate::store::playback_session(&rig.server, rig.player.player_id())
+                    .unwrap()
+                    .resume_listen,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn removed_track_output_loss_in_same_drain_does_not_become_current_continuation() {
+        use crate::timekeeping::Timekeeper;
+        use crate::{End, Event, Played};
+
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        rig.play_tracks(&[0, 1]);
+        let entries = rig.queue();
+        let removed = entries[1].0;
+        rig.fake.advance(239_995);
+        rig.between_ticks(239_995);
+        // Output crosses into the removed next track during `cancel_next`, so
+        // `entries[1]` leaves the queue while `entries[0]` stays current.
+        rig.busy(10);
+        let req = rig.request("queue.remove");
+        rig.player
+            .remove(req, None, &[removed], &rig.server, Some(&rig.library))
+            .unwrap();
+        rig.busy(0);
+        assert_eq!(rig.entry(), entries[0].0);
+
+        // Output is lost and ends span 2 in the same drain as the join.
+        let now = u64::try_from(rig.keeper.mono_ms()).unwrap() * 1_000_000;
+        rig.fake.lose_output();
+        rig.fake.remote(Event::Ended {
+            span: 2,
+            played: Played::frames(5 * 48, 48_000),
+            at: now,
+            end: End::Replaced,
+        });
+        rig.tick();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 2, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason,
+            EndReason::Finished
+        );
+        assert_eq!(
+            staged[1].ended.as_ref().unwrap().end_reason,
+            EndReason::OutputLost
+        );
+        assert_eq!(
+            crate::store::playback_session(&rig.server, rig.player.player_id())
+                .unwrap()
+                .resume_listen,
+            None
+        );
+
+        let seek = rig.request("playback.seek");
+        rig.player
+            .seek(seek, entries[0].0, 1_000, &rig.server, Some(&rig.library))
+            .unwrap();
+        let req = rig.request("playback.resume");
+        rig.player
+            .resume(req, &rig.server, Some(&rig.library))
+            .unwrap();
+        rig.pass(1_000);
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 3, "staged: {staged:?}");
+        assert_eq!(staged[2].started.appearance, rig.tracks[0]);
+        assert_eq!(staged[2].started.continues, None);
+    }
+
+    #[test]
+    fn stale_close_joining_into_removed_track_does_not_transfer_hold() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::{End, Event, Played};
+
+        #[derive(Debug)]
+        struct StaleJoinOnClose {
+            inner: Box<dyn crate::Renderer>,
+            refuse_cancel: Arc<AtomicBool>,
+            stale: Arc<AtomicBool>,
+            pending: Vec<Event>,
+        }
+
+        impl crate::Renderer for StaleJoinOnClose {
+            fn rate(&self) -> u32 {
+                self.inner.rate()
+            }
+            fn name(&self) -> String {
+                self.inner.name()
+            }
+            fn channels(&self) -> u32 {
+                self.inner.channels()
+            }
+            fn load(
+                &mut self,
+                path: &std::path::Path,
+                facts: crate::FileFacts,
+                meta: &crate::TrackMeta,
+                start_ms: u64,
+                span: u64,
+            ) -> Result<crate::Format, crate::RenderError> {
+                self.stale.store(false, Ordering::SeqCst);
+                self.inner.load(path, facts, meta, start_ms, span)
+            }
+            fn play(&mut self) {
+                self.inner.play();
+            }
+            fn pause(&mut self) {
+                self.inner.pause();
+            }
+            fn seek(
+                &mut self,
+                of: u64,
+                position_ms: u64,
+                span: u64,
+            ) -> Result<(), crate::RenderError> {
+                self.inner.seek(of, position_ms, span)
+            }
+            fn unload(&mut self) {
+                self.inner.unload();
+            }
+            fn drain(&mut self) -> Vec<Event> {
+                let mut out = self.inner.drain();
+                out.append(&mut self.pending);
+                out
+            }
+            fn progress(&self) -> crate::Progress {
+                self.inner.progress()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn close(&mut self) -> bool {
+                self.inner.close()
+            }
+            fn close_for_reopen(&mut self) -> bool {
+                let at = self.inner.now();
+                assert!(self.inner.close());
+                let _ = self.inner.drain();
+                self.pending.extend([
+                    Event::Ended {
+                        span: 1,
+                        played: Played::frames(10 * 48_000, 48_000),
+                        at,
+                        end: End::Joined { next: 2 },
+                    },
+                    Event::Began { span: 2, at },
+                    Event::Ended {
+                        span: 2,
+                        played: Played::frames(11 * 48, 48_000),
+                        at,
+                        end: End::Replaced,
+                    },
+                ]);
+                true
+            }
+            fn stale(&self) -> bool {
+                self.stale.load(Ordering::SeqCst)
+            }
+            fn set_volume(&mut self, volume: f32) {
+                self.inner.set_volume(volume);
+            }
+            fn queue_next(
+                &mut self,
+                path: &std::path::Path,
+                facts: crate::FileFacts,
+                meta: &crate::TrackMeta,
+                span: u64,
+            ) -> Result<Option<crate::Format>, crate::RenderError> {
+                self.inner.queue_next(path, facts, meta, span)
+            }
+            fn cancel_next(&mut self) -> bool {
+                if self.refuse_cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                self.inner.cancel_next()
+            }
+        }
+
+        let mut rig = Rig::new();
+        rig.fake.gapless();
+        let refuse_cancel = Arc::new(AtomicBool::new(false));
+        let stale = Arc::new(AtomicBool::new(false));
+        let wrapped = StaleJoinOnClose {
+            inner: rig.fake.renderer(),
+            refuse_cancel: Arc::clone(&refuse_cancel),
+            stale: Arc::clone(&stale),
+            pending: Vec::new(),
+        };
+        rig.player = Player::restore(
+            setup(
+                &rig.identity,
+                rig.run,
+                &rig.clock,
+                &rig.keeper,
+                &rig.entropy,
+            ),
+            Box::new(wrapped),
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap()
+        .0;
+
+        rig.play_tracks(&[0, 1]);
+        rig.pass(1_000);
+        let removed = rig.queue()[1].0;
+        refuse_cancel.store(true, Ordering::SeqCst);
+        let req = rig.request("queue.remove");
+        rig.player
+            .remove(req, None, &[removed], &rig.server, Some(&rig.library))
+            .unwrap();
+
+        // Stale reopen closes the output while a join into the removed track
+        // lands during close; hold must NOT transfer to the removed track's
+        // listen, and the reopened output for track 0 must not continue it.
+        stale.store(true, Ordering::SeqCst);
+        rig.tick();
+        rig.pass(1_000);
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 3, "staged: {staged:?}");
+        assert_eq!(staged[0].started.appearance, rig.tracks[0]);
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason,
+            EndReason::Finished
+        );
+        assert_eq!(staged[1].started.appearance, rig.tracks[1]);
+        assert!(
+            staged[1].ended.is_some(),
+            "removed track's listen must not stay held across stale reopen: {staged:?}"
+        );
+        assert_eq!(staged[2].started.appearance, rig.tracks[0]);
+        assert_eq!(
+            staged[2].started.continues, None,
+            "reopened track 0 must not continue removed track 1's listen: {staged:?}"
+        );
+        assert_eq!(staged[2].ended, None);
+    }
+}

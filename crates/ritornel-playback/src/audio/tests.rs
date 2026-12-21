@@ -4656,22 +4656,26 @@ mod teardown {
     use super::*;
     use crate::Status;
 
-    const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+    pub(super) const WAIT_DEADLINE: Duration = Duration::from_secs(60);
 
     /// Wraps a stepped output and drains buffered frames inside `Drop`, forcing
     /// the callback to run right as `AudioRenderer::running` is dropped.
     #[derive(Debug)]
-    struct DrainOnDrop {
+    pub(super) struct DrainOnDrop {
         inner: Box<dyn super::super::Running>,
         driver: super::super::StepDriver,
         observe_stop: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
         arm_loss_on_control: Option<(Arc<AtomicBool>, Arc<super::super::output::Shared>)>,
         hold_on_control: Option<(Arc<AtomicBool>, super::super::HostAudio)>,
-        ignore_control: Option<Arc<AtomicBool>>,
+        pub(super) ignore_control: Option<Arc<AtomicBool>>,
+        pub(super) drop_frames: Option<usize>,
     }
 
     impl DrainOnDrop {
-        fn new(inner: Box<dyn super::super::Running>, driver: super::super::StepDriver) -> Self {
+        pub(super) fn new(
+            inner: Box<dyn super::super::Running>,
+            driver: super::super::StepDriver,
+        ) -> Self {
             Self {
                 inner,
                 driver,
@@ -4679,6 +4683,7 @@ mod teardown {
                 arm_loss_on_control: None,
                 hold_on_control: None,
                 ignore_control: None,
+                drop_frames: None,
             }
         }
     }
@@ -4710,9 +4715,18 @@ mod teardown {
             if let Some((decoder_stop, saw_stopped)) = &self.observe_stop {
                 saw_stopped.store(decoder_stop.load(Ordering::SeqCst), Ordering::SeqCst);
             }
-            let mut buf = [0.0_f32; 4_096];
-            for _ in 0..8 {
-                self.driver.render_into(&mut buf);
+            match self.drop_frames {
+                Some(0) => {}
+                Some(frames) => {
+                    let mut buf = vec![0.0_f32; frames];
+                    self.driver.render_into(&mut buf);
+                }
+                None => {
+                    let mut buf = [0.0_f32; 4_096];
+                    for _ in 0..8 {
+                        self.driver.render_into(&mut buf);
+                    }
+                }
             }
         }
     }
@@ -4724,7 +4738,7 @@ mod teardown {
 
     impl super::super::Running for UnresponsiveRunning {}
 
-    fn stepped_teardown_renderer(
+    pub(super) fn stepped_teardown_renderer(
         host: super::super::HostAudio,
     ) -> (AudioRenderer, super::super::StepDriver) {
         let (mut renderer, driver) =
@@ -4733,7 +4747,7 @@ mod teardown {
         (renderer, driver)
     }
 
-    fn render_until_audio(driver: &super::super::StepDriver) {
+    pub(super) fn render_until_audio(driver: &super::super::StepDriver) {
         let mut buf = [0.0_f32; 256];
         let deadline = Instant::now() + WAIT_DEADLINE;
         loop {
@@ -5389,6 +5403,588 @@ mod teardown {
         assert_eq!(
             drain_lingering_and_ended(&mut renderer, &driver),
             [(1, End::Replaced), (2, End::Replaced)]
+        );
+    }
+}
+
+mod listen_end_classification {
+    use std::sync::{Arc, Mutex};
+
+    use super::teardown::{
+        DrainOnDrop, WAIT_DEADLINE, render_until_audio, stepped_teardown_renderer,
+    };
+    use super::*;
+    use crate::Status;
+
+    fn render_frames(driver: &super::super::StepDriver, mut remaining: usize) {
+        let mut buf = [0.0_f32; 256];
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while remaining > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "track never produced enough audio"
+            );
+            let chunk = remaining.min(buf.len());
+            let took = driver.render_into(&mut buf[..chunk]);
+            remaining -= took;
+            if took < chunk {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn stepped_pipeline_with_reopen(
+        durations_ms: &[i64],
+        host: super::super::HostAudio,
+        ignore_control: Option<Arc<AtomicBool>>,
+        drop_frames: usize,
+    ) -> (
+        Pipeline,
+        super::super::StepDriver,
+        Arc<super::super::output::Shared>,
+        Arc<Mutex<Option<super::super::StepDriver>>>,
+    ) {
+        let (mut first, first_driver) = stepped_teardown_renderer(host.clone());
+        let first_shared = Arc::clone(&first.shared);
+        let inner = first.running.take().unwrap();
+        let mut hook = DrainOnDrop::new(inner, first_driver.clone());
+        hook.ignore_control = ignore_control;
+        hook.drop_frames = Some(drop_frames);
+        first.running = Some(Box::new(hook));
+
+        let reopened_driver = Arc::new(Mutex::new(None));
+        let opener = super::super::OutputOpener::new({
+            let host = host.clone();
+            let reopened_driver = Arc::clone(&reopened_driver);
+            move |_, curve, _| {
+                let (mut renderer, driver) = stepped_renderer_with_host(AS_IS, curve, host.clone());
+                renderer.stale_after = Duration::MAX;
+                *reopened_driver.lock().unwrap() = Some(driver);
+                Ok(renderer)
+            }
+        });
+        let mut backend = super::super::LocalAudioBackend::new(Output::Null { speed: 1 })
+            .with_host_audio(host)
+            .with_opener(Some(opener));
+        backend.opened = Some(first);
+        let rig = Pipeline::new(durations_ms, Box::new(backend));
+        (rig, first_driver, first_shared, reopened_driver)
+    }
+
+    fn fill_control_queue_via_volume(rig: &mut Pipeline, count: usize) {
+        for i in 0..count {
+            let volume = if i % 2 == 0 { 0.4 } else { 0.6 };
+            let req = rig.request("playback.set_volume");
+            rig.player
+                .set_volume(req, Some(volume), None, &rig.server)
+                .unwrap();
+        }
+    }
+
+    fn ended_events(events: &[Event]) -> Vec<(u64, End)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Ended { span, end, .. } => Some((*span, end.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_healthy_meanwhile(
+        wav: &Path,
+        inject_failure: Option<&str>,
+        render_during_meanwhile: Option<usize>,
+        action: impl FnOnce(&mut AudioRenderer),
+    ) -> (Vec<Event>, Vec<(u64, End)>) {
+        let (mut renderer, driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        renderer.load(wav, facts(wav), &NO_META, 0, 1).unwrap();
+        assert!(
+            renderer
+                .queue_next(wav, facts(wav), &NO_META, 3)
+                .unwrap()
+                .is_some()
+        );
+        renderer.play();
+
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while renderer
+            .decoding
+            .as_ref()
+            .and_then(|d| d.decoder.thread.as_ref())
+            .is_none_or(|t| !t.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "decoder never finished queued short wavs"
+            );
+            std::thread::yield_now();
+        }
+        let decoding = renderer.decoding.as_mut().unwrap();
+        decoding.decoder.join();
+        if let Some(why) = inject_failure {
+            decoding.decoder.failed = Some(why.to_owned());
+        }
+        let mut half = [0.0_f32; 800];
+        assert_eq!(driver.render_into(&mut half), 800);
+
+        renderer.meanwhile = Some(super::super::Meanwhile(Box::new({
+            let driver = driver.clone();
+            move || match render_during_meanwhile {
+                Some(frames) => {
+                    let mut buf = vec![0.0_f32; frames];
+                    assert_eq!(driver.render_into(&mut buf), frames);
+                }
+                None => {
+                    let mut buf = [0.0_f32; 4_096];
+                    for _ in 0..4 {
+                        driver.render_into(&mut buf);
+                    }
+                }
+            }
+        })));
+        action(&mut renderer);
+        let events = renderer.drain();
+        let ended = ended_events(&events);
+        (events, ended)
+    }
+
+    /// Loads span 1 and queues span 3, then replaces the decoder thread so
+    /// span 3 has been taken from `handoff` but does not publish its join
+    /// marker until `decoder.stop()` sets the stop flag during `retire()`.
+    fn late_marker_renderer(wav: &Path) -> AudioRenderer {
+        use super::super::decode::Stream as _;
+
+        let (mut renderer, driver) =
+            stepped_teardown_renderer(super::super::HostAudio::unmanaged());
+        renderer.load(wav, facts(wav), &NO_META, 0, 1).unwrap();
+        assert!(
+            renderer
+                .queue_next(wav, facts(wav), &NO_META, 3)
+                .unwrap()
+                .is_some()
+        );
+        {
+            let decoder = &mut renderer.decoding.as_mut().unwrap().decoder;
+            let (_source, mut stream) = decoder.unstarted.take().unwrap();
+            assert!(stream.write(&[0.5_f32; 512]));
+            let taken = stream.handoff.take_or_close();
+            assert_eq!(taken.map(|(span, _)| span), Some(3));
+            decoder.thread = Some(
+                std::thread::Builder::new()
+                    .name("late-marker".into())
+                    .spawn(move || {
+                        while !stream.stop.load(Ordering::SeqCst) {
+                            std::thread::park();
+                        }
+                        stream.mark(512, 3);
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        renderer.play();
+        render_until_audio(&driver);
+        renderer
+    }
+
+    #[test]
+    fn abandoned_output_on_full_control_queue_records_output_lost_and_continues_on_resume() {
+        let ignore = Arc::new(AtomicBool::new(false));
+        let (mut rig, first_driver, _first_shared, reopened_driver) = stepped_pipeline_with_reopen(
+            &[5_000],
+            super::super::HostAudio::unmanaged(),
+            Some(Arc::clone(&ignore)),
+            0,
+        );
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+        assert_eq!(rig.player.state().status, Status::Playing);
+
+        // Output stops reading its control queue; 65 volume commands overflow
+        // the 64-slot queue and abandon the output.
+        ignore.store(true, Ordering::SeqCst);
+        fill_control_queue_via_volume(&mut rig, 65);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Paused);
+        assert!(rig.player.state().output_failing.is_some());
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "output_lost",
+            "staged: {staged:?}"
+        );
+        assert!(staged[0].heard.played_ms > 0);
+        assert_eq!(staged[0].heard.pause_count, 0);
+        let first_id = staged[0].started.listen_id;
+        let first_end_pos = staged[0].ended.as_ref().unwrap().end_position_ms;
+
+        // Resuming after the output loss opens a continuation listen.
+        let req = rig.request("playback.resume");
+        rig.player
+            .resume(req, &rig.server, Some(&rig.library))
+            .unwrap();
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resume should open a fresh output");
+        render_until_audio(&second_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Playing);
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 2, "staged: {staged:?}");
+        assert_eq!(staged[1].started.start_reason.as_str(), "resume");
+        assert_eq!(staged[1].started.continues, Some(first_id));
+        assert_eq!(staged[1].started.start_position_ms, first_end_pos);
+        assert_eq!(staged[1].ended, None);
+    }
+
+    #[test]
+    fn pause_abandon_on_full_control_queue_records_output_lost_and_continues_on_resume() {
+        let ignore = Arc::new(AtomicBool::new(false));
+        let (mut rig, first_driver, _first_shared, reopened_driver) = stepped_pipeline_with_reopen(
+            &[5_000],
+            super::super::HostAudio::unmanaged(),
+            Some(Arc::clone(&ignore)),
+            0,
+        );
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        // Fill all 64 slots so the pause command itself overflows and abandons.
+        ignore.store(true, Ordering::SeqCst);
+        fill_control_queue_via_volume(&mut rig, 64);
+        let req = rig.request("playback.pause");
+        rig.player.pause(req, &rig.server).unwrap();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Paused);
+        assert!(rig.player.state().output_failing.is_some());
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "output_lost",
+            "staged: {staged:?}"
+        );
+        assert!(staged[0].heard.played_ms > 0);
+        assert_eq!(staged[0].heard.pause_count, 0);
+        let first_id = staged[0].started.listen_id;
+
+        let req = rig.request("playback.resume");
+        rig.player
+            .resume(req, &rig.server, Some(&rig.library))
+            .unwrap();
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resume should open a fresh output");
+        render_until_audio(&second_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 2, "staged: {staged:?}");
+        assert_eq!(staged[1].started.start_reason.as_str(), "resume");
+        assert_eq!(staged[1].started.continues, Some(first_id));
+    }
+
+    #[test]
+    fn drain_hold_abandon_on_full_control_queue_records_output_lost() {
+        let host = super::super::HostAudio::new();
+        let ignore = Arc::new(AtomicBool::new(false));
+        let (mut rig, first_driver, _first_shared, reopened_driver) =
+            stepped_pipeline_with_reopen(&[5_000], host.clone(), Some(Arc::clone(&ignore)), 0);
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        // Fill all 64 slots, then trigger a host hold so `drain()`'s `collect()`
+        // overflows `send(Pause)` and abandons after `progress()` was read.
+        ignore.store(true, Ordering::SeqCst);
+        fill_control_queue_via_volume(&mut rig, 64);
+        host.hold();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Paused);
+        assert!(rig.player.state().output_failing.is_some());
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "output_lost",
+            "staged: {staged:?}"
+        );
+        assert!(staged[0].heard.played_ms > 0);
+        assert_eq!(staged[0].heard.pause_count, 0);
+        let first_id = staged[0].started.listen_id;
+
+        host.release();
+        let req = rig.request("playback.resume");
+        rig.player
+            .resume(req, &rig.server, Some(&rig.library))
+            .unwrap();
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resume should open a fresh output");
+        render_until_audio(&second_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 2, "staged: {staged:?}");
+        assert_eq!(staged[1].started.start_reason.as_str(), "resume");
+        assert_eq!(staged[1].started.continues, Some(first_id));
+    }
+
+    #[test]
+    fn explicit_stop_still_records_stopped() {
+        let (mut rig, first_driver, first_shared, reopened_driver) =
+            stepped_pipeline_with_reopen(&[5_000], super::super::HostAudio::new(), None, 0);
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        // An explicit Stop on a local backend (including after stream
+        // invalidation) records `stopped` and is not continued by a later
+        // resume; the `note_span_if_unnoted` branch while `progress.lost` is
+        // still set is pinned separately in the player tests.
+        first_shared.record_stream_invalidation();
+        let req = rig.request("playback.stop");
+        rig.player.stop(req, &rig.server).unwrap();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "stopped"
+        );
+        assert!(staged[0].heard.played_ms > 0);
+        assert_eq!(staged[0].heard.pause_count, 0);
+
+        let req = rig.request("playback.resume");
+        rig.player
+            .resume(req, &rig.server, Some(&rig.library))
+            .unwrap();
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resume after stop should open output");
+        render_until_audio(&second_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 2, "staged: {staged:?}");
+        assert_eq!(staged[1].started.continues, None);
+    }
+
+    #[test]
+    fn gapless_join_during_stream_drop_keeps_successor_as_one_listen() {
+        let host = super::super::HostAudio::new();
+        let (mut rig, first_driver, first_shared, reopened_driver) =
+            stepped_pipeline_with_reopen(&[1_000, 5_000], host, None, 256);
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+        assert_eq!(rig.player.state().status, Status::Playing);
+
+        // Advance Track A (1,000 ms = 16,000 frames) to 80 frames before its
+        // end, then wait (without consuming further frames) until Track B's
+        // initial frames are buffered behind A's remaining 80 in the ring.
+        let already = usize::try_from(first_shared.progress().1).unwrap();
+        assert!(already < 15_920);
+        render_frames(&first_driver, 15_920 - already);
+        assert_eq!(first_shared.progress(), (1, 15_920));
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while first_shared.ring_frames().1 < 256 {
+            assert!(
+                Instant::now() < deadline,
+                "decoder never buffered successor track B into ring"
+            );
+            first_driver.render_into(&mut []);
+            std::thread::yield_now();
+        }
+        assert_eq!(first_shared.progress(), (1, 15_920));
+
+        // Invalidate: tick closes via `close_output_with(true)`, whose drop
+        // renders one 256-frame callback (finishing A's 80 frames, joining into
+        // B, and playing 176 frames = 11 ms of B) before reopening B at 11 ms.
+        first_shared.record_stream_invalidation();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        let second_driver = reopened_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("stale reopen should open fresh output for B");
+        render_frames(&second_driver, 320);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        assert_eq!(rig.player.state().status, Status::Playing);
+        let staged = rig.staged();
+        assert_eq!(
+            staged.len(),
+            2,
+            "join during close must yield one finished A and one continuing B: {staged:?}"
+        );
+        assert_eq!(staged[0].heard.played_ms, 1_000);
+        assert_eq!(staged[0].heard.pause_count, 0);
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "finished"
+        );
+        assert_eq!(staged[1].ended, None);
+        assert_eq!(staged[1].started.start_position_ms, 0);
+        assert_eq!(staged[1].heard.played_ms, 31);
+        assert_eq!(staged[1].heard.pause_count, 0);
+    }
+
+    #[test]
+    fn real_finish_before_close_still_records_finished() {
+        let host = super::super::HostAudio::new();
+        let (mut rig, first_driver, first_shared, _reopened) =
+            stepped_pipeline_with_reopen(&[100], host, None, 256);
+        rig.play();
+        render_until_audio(&first_driver);
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        // Finish the 100 ms track and settle its natural drain before invalidating.
+        let mut buf = [0.0_f32; 256];
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while first_shared.progress().1 < 1_600 {
+            assert!(Instant::now() < deadline);
+            first_driver.render_into(&mut buf);
+            std::thread::yield_now();
+        }
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            assert!(Instant::now() < deadline);
+            let before = first_shared.glitches().underruns;
+            first_driver.render_into(&mut buf);
+            if first_shared.glitches().underruns == before {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        first_driver.render_into(&mut buf);
+
+        first_shared.record_stream_invalidation();
+        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+        let staged = rig.staged();
+        assert_eq!(staged.len(), 1, "staged: {staged:?}");
+        assert_eq!(staged[0].heard.played_ms, 100);
+        assert_eq!(staged[0].heard.pause_count, 0);
+        assert_eq!(
+            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+            "finished"
+        );
+    }
+
+    #[test]
+    fn healthy_unload_after_join_into_failed_next_preserves_failure() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        let (events, ended) =
+            run_healthy_meanwhile(&wav, Some("corrupt frame"), None, AudioRenderer::unload);
+        assert_eq!(
+            ended,
+            [
+                (1, End::Joined { next: 3 }),
+                (3, End::Failed("corrupt frame".to_owned())),
+            ],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn healthy_seek_after_join_into_failed_next_preserves_failure() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        let (events, ended) = run_healthy_meanwhile(&wav, Some("corrupt frame"), None, |r| {
+            r.seek(1, 0, 2).unwrap();
+        });
+        assert_eq!(
+            ended,
+            [
+                (1, End::Joined { next: 3 }),
+                (3, End::Failed("corrupt frame".to_owned())),
+            ],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn healthy_unload_after_join_into_healthy_next_still_joins() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        // Case 1: join lands during unload while healthy next track still has
+        // frames left — next track is replaced, first track still joins cleanly.
+        let (events, ended) = run_healthy_meanwhile(&wav, None, Some(900), AudioRenderer::unload);
+        assert_eq!(
+            ended,
+            [(1, End::Joined { next: 3 }), (3, End::Replaced)],
+            "events: {events:?}"
+        );
+
+        // Case 2: healthy next track also finishes naturally before Clear.
+        let (events, ended) = run_healthy_meanwhile(&wav, None, None, AudioRenderer::unload);
+        assert_eq!(
+            ended,
+            [(1, End::Joined { next: 3 }), (3, End::Drained)],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn unload_with_late_marker_still_ends_queued_span() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        let mut renderer = late_marker_renderer(&wav);
+        renderer.unload();
+        assert!(renderer.given.is_empty(), "given: {:?}", renderer.given);
+        let events = renderer.drain();
+        let mut ends = ended_events(&events);
+        ends.sort_by_key(|(span, _)| *span);
+        assert_eq!(
+            ends,
+            [(1, End::Replaced), (3, End::Replaced)],
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn seek_with_late_marker_still_ends_queued_span() {
+        let scratch = crate::testing::scratch();
+        let wav = scratch.path().join("short.wav");
+        short_wav(&wav, 1_600);
+
+        let mut renderer = late_marker_renderer(&wav);
+        renderer.seek(1, 0, 2).unwrap();
+        assert_eq!(renderer.given, [2], "given: {:?}", renderer.given);
+        let events = renderer.drain();
+        let mut ends = ended_events(&events);
+        ends.sort_by_key(|(span, _)| *span);
+        assert_eq!(
+            ends,
+            [(1, End::Replaced), (3, End::Replaced)],
+            "events: {events:?}"
         );
     }
 }
