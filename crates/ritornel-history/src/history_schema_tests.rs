@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::history_store::{
-    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS, SCROBBLES_AT,
+    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS_BATCH, SCROBBLES_AT,
 };
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
 use crate::import_store::IMPORTS_IN;
@@ -179,7 +179,7 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
-        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS);
+        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS_BATCH);
         assert!(
             member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
             "play_members temp sort (analyzed={analyzed}): {member_steps:?}"
@@ -397,8 +397,23 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
              INSERT INTO recording (id, public_uuid, rev)
              SELECT 10000 + n, randomblob(16), 1 FROM seq;
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
-             INSERT INTO track (id, public_uuid, recording_id, filed_title, rev)
-             SELECT n, randomblob(16), 10000 + n, 'song', 1 FROM seq;
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+             SELECT n, randomblob(16), 10000 + n, 30000 + (n % 200) + 1, 'song', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+             SELECT n, randomblob(16), randomblob(32), 'image/jpeg', 100, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, display_image_id, rev)
+             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1, n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO artist_image
+               (id, artist_id, kind, image_id, folder_id, path, matched_by, rev)
+             SELECT n, n, 'portrait', n, 1, 'p' || n || '.jpg', 'name', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO artist_tile_shelf
+               (artist_id, shelf, year, filed_title, tile_key, rev)
+             SELECT n, 0, 2020, 'album', 20000 + n, 1 FROM seq;
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
              INSERT INTO heard_artist (id, name_key, name, rev)
              SELECT n, 'artist ' || n, 'Artist ' || n, 1 FROM seq;
@@ -534,6 +549,31 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
         (
             "PLAY_ARTISTS_LOOKUP",
             crate::history_heard::PLAY_ARTISTS_LOOKUP,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "ARTIST_PORTRAITS_BY_IDS",
+            crate::history_heard::ARTIST_PORTRAITS_BY_IDS,
+            "sqlite_autoindex_artist_image_1",
+        ),
+        (
+            "ARTIST_FALLBACK_COVERS_BY_IDS",
+            crate::history_heard::ARTIST_FALLBACK_COVERS_BY_IDS,
+            "discography",
+        ),
+        (
+            "RECORDING_FALLBACK_COVERS_BY_IDS",
+            crate::history_heard::RECORDING_FALLBACK_COVERS_BY_IDS,
+            "track_recording",
+        ),
+        (
+            "PLAY_LISTEN_MEMBERS_BATCH",
+            crate::history_store::PLAY_LISTEN_MEMBERS_BATCH,
+            "play_members",
+        ),
+        (
+            "PLAY_PRIMARY_ARTISTS_BATCH",
+            crate::history_store::PLAY_PRIMARY_ARTISTS_BATCH,
             "sqlite_autoindex_play_event_artist_1",
         ),
         (

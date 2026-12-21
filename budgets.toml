@@ -214,7 +214,8 @@ max_loc = 12300
 baseline_loc = 0
 shipped = true
 # History period reads took the crate past the feature-period headroom and more History work follows.
-max_loc = 17500
+# Contract v20 page-scoped artwork/stored-colour queries, PlayedTrack subjects, and batched hydrate_plays raise it to 17,672.
+max_loc = 17672
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

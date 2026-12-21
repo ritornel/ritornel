@@ -2096,3 +2096,331 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
         .collect();
     assert_eq!(titles, ["Driftwood", "Harbor Bell"]);
 }
+
+#[test]
+fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_decoding() {
+    use crate::invent::testing::library_drawing;
+    use ritornel_contract::DominantColor;
+
+    let drawn = library_drawing(4);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "tester", None)
+        .unwrap();
+
+    // Pick two distinct library artists (each with a listed release & cover image).
+    let picked: Vec<(i64, String, String, String, i64, [u8; 16])> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.id, ac.display_text, rel.display_title, ta.display_title,
+                        img.id, img.public_uuid
+                 FROM track ta
+                 JOIN release rel ON rel.id = ta.release_id AND rel.listed = 1
+                 JOIN image img ON img.id = rel.display_image_id
+                 JOIN artist_credit ac ON ac.id = rel.display_artist_credit_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id = rel.display_artist_credit_id AND acn.position = 0
+                 JOIN artist a ON a.id = acn.artist_id
+                 GROUP BY a.id
+                 ORDER BY a.id
+                 LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(picked.len(), 2);
+    let (artist1_row, artist1_name, album1_name, song1_name, img1_row, img1_uuid) = &picked[0];
+    let (_artist2_row, artist2_name, album2_name, song2_name, img2_row, img2_uuid) = &picked[1];
+    let (a1_id, i1_id, i2_id) = (*artist1_row, *img1_row, *img2_row);
+    assert_ne!(i1_id, i2_id);
+
+    // Give artist1 a portrait with a stored dominant_color, and leave img2_row
+    // unmeasured (`dominant_color IS NULL`) to prove History reads never decode.
+    let portrait_uuid = [0xAB_u8; 16];
+    let packed_portrait_color: i64 = (210 << 8) | 65;
+    let packed_cover1_color: i64 = (45 << 8) | 80;
+    library
+        .write(
+            WriteRequest {
+                method: "test.seed_artwork",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            move |write| {
+                let c = write.connection();
+                c.execute(
+                    "UPDATE image SET dominant_color = ?1 WHERE id = ?2",
+                    (packed_cover1_color, i1_id),
+                )?;
+                c.execute(
+                    "UPDATE image SET dominant_color = NULL WHERE id = ?1",
+                    [i2_id],
+                )?;
+                c.execute(
+                    "INSERT INTO image
+                       (public_uuid, content_hash, dominant_color, mime_type, size_bytes, rev)
+                     VALUES (?1, randomblob(32), ?2, 'image/jpeg', 128, 1)",
+                    (&portrait_uuid[..], packed_portrait_color),
+                )?;
+                let portrait_img_id = c.last_insert_rowid();
+                let folder_id: i64 =
+                    c.query_row("SELECT id FROM source LIMIT 1", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO artist_image
+                       (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+                     VALUES (?1, 'portrait', ?2, ?3, 'portrait.jpg', 'name', 1)",
+                    (a1_id, portrait_img_id, folder_id),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let base = ritornel_domain::history::start_of_day_ms(20260712, "UTC").unwrap() + 12 * HOUR;
+    let records = vec![
+        scrobble(base, artist1_name, Some(album1_name), song1_name, 1),
+        scrobble(
+            base + 4 * MINUTE,
+            artist2_name,
+            Some(album2_name),
+            song2_name,
+            2,
+        ),
+        scrobble(
+            base + 8 * MINUTE,
+            "Unowned Band",
+            Some("Lost Tape"),
+            "Ghost Track",
+            3,
+        ),
+    ];
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: base,
+                    to_ms: base + HOUR,
+                },
+                cursor: "{}".to_owned(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    // 1. Artists: artist1 gets its portrait + stored color; artist2 falls back
+    //    to its cover (`portrait: Some(false)`) with unmeasured color (`None`);
+    //    unbound artist gets no image or portrait flag.
+    let artists = history
+        .heard_artists(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    let a1 = artists
+        .artists
+        .iter()
+        .find(|a| a.name == *artist1_name)
+        .unwrap();
+    assert_eq!(a1.image_id, Some(Id::from_bytes(portrait_uuid).into()));
+    assert_eq!(a1.portrait, Some(true));
+    assert_eq!(
+        a1.dominant_color,
+        Some(DominantColor {
+            hue: 210,
+            saturation: 65,
+        })
+    );
+    let a2 = artists
+        .artists
+        .iter()
+        .find(|a| a.name == *artist2_name)
+        .unwrap();
+    assert_eq!(a2.image_id, Some(Id::from_bytes(*img2_uuid).into()));
+    assert_eq!(a2.portrait, Some(false));
+    assert_eq!(a2.dominant_color, None);
+    let a_unbound = artists
+        .artists
+        .iter()
+        .find(|a| a.name == "Unowned Band")
+        .unwrap();
+    assert_eq!(a_unbound.image_id, None);
+    assert_eq!(a_unbound.portrait, None);
+    assert_eq!(a_unbound.dominant_color, None);
+
+    // 2. Albums, songs, and span series carry cover art & stored colors.
+    let albums = history
+        .heard_albums(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    let alb1 = albums
+        .albums
+        .iter()
+        .find(|a| a.name == *album1_name)
+        .unwrap();
+    assert_eq!(alb1.image_id, Some(Id::from_bytes(*img1_uuid).into()));
+    assert_eq!(
+        alb1.dominant_color,
+        Some(DominantColor {
+            hue: 45,
+            saturation: 80,
+        })
+    );
+    let alb2 = albums
+        .albums
+        .iter()
+        .find(|a| a.name == *album2_name)
+        .unwrap();
+    assert_eq!(alb2.image_id, Some(Id::from_bytes(*img2_uuid).into()));
+    assert_eq!(alb2.dominant_color, None);
+
+    let songs = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    let s1 = songs.songs.iter().find(|s| s.title == *song1_name).unwrap();
+    assert_eq!(s1.image_id, Some(Id::from_bytes(*img1_uuid).into()));
+    assert_eq!(
+        s1.dominant_color,
+        Some(DominantColor {
+            hue: 45,
+            saturation: 80,
+        })
+    );
+    assert_eq!(
+        s1.albums[0].image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+
+    let artist_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: a1.subject.clone(),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Month,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(
+        artist_span.series[0].image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+    assert_eq!(
+        artist_span.series[0].dominant_color,
+        Some(DominantColor {
+            hue: 45,
+            saturation: 80,
+        })
+    );
+
+    let album_span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: alb1.subject.clone(),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Month,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(
+        album_span.series[0].image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+    assert_eq!(
+        album_span.series[0].dominant_color,
+        Some(DominantColor {
+            hue: 45,
+            saturation: 80,
+        })
+    );
+
+    // 3. `history.plays` and `history.recent` carry subjects, cover art, stored
+    //    colors, and preserve chronological order through batched hydration.
+    let plays = history
+        .history_plays(listener, HistoryPlaysParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(plays.plays.len(), 3);
+    assert_eq!(plays.plays[0].0.title.as_deref(), Some(song1_name.as_str()));
+    assert_eq!(plays.plays[1].0.title.as_deref(), Some(song2_name.as_str()));
+    assert_eq!(plays.plays[2].0.title.as_deref(), Some("Ghost Track"));
+    assert_eq!(
+        plays.plays[0].0.image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+    assert_eq!(
+        plays.plays[0].0.dominant_color,
+        Some(DominantColor {
+            hue: 45,
+            saturation: 80,
+        })
+    );
+    assert_eq!(
+        plays.plays[1].0.image_id,
+        Some(Id::from_bytes(*img2_uuid).into())
+    );
+    assert_eq!(plays.plays[1].0.dominant_color, None);
+    assert_eq!(plays.plays[2].0.image_id, None);
+    assert_eq!(plays.plays[2].0.dominant_color, None);
+
+    // Every emitted PlayRow subject round-trips verbatim into `history.plays`.
+    for (row, _) in &plays.plays {
+        for subject in [
+            row.song_subject.clone(),
+            row.artist_subject.clone(),
+            row.album_subject.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let round = history
+                .history_plays(
+                    listener,
+                    HistoryPlaysParams {
+                        scope: Some(HistoryScope {
+                            subject: Some(subject.clone()),
+                            ..HistoryScope::default()
+                        }),
+                        ..HistoryPlaysParams::default()
+                    },
+                    TODAY,
+                )
+                .unwrap();
+            assert!(
+                round.plays.iter().any(|(p, _)| p.play_id == row.play_id),
+                "emitted PlayedTrack subject {subject:?} did not find its play"
+            );
+        }
+    }
+
+    // Confirm `img2_row`'s dominant_color remained untouched (`NULL`) — no decoding.
+    let still_null: Option<i64> = library
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT dominant_color FROM image WHERE id = ?1",
+                [i2_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(still_null, None);
+}

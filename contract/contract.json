@@ -5882,9 +5882,19 @@
               "minimum": 0,
               "type": "integer"
             },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+            },
             "firstPlayedDate": {
               "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "imageId": {
+              "description": "Cover art of the library record, when linked and present. Left out otherwise and by servers before contract 20.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
             },
             "key": {
               "description": "Its own key, under its artist, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
@@ -5968,9 +5978,19 @@
               "minimum": 0,
               "type": "integer"
             },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+            },
             "firstPlayedDate": {
               "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "imageId": {
+              "description": "The artist's portrait, or else the cover of their earliest listed record with one. Left out when they are not in the library or have none, and by servers before contract 20.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
             },
             "key": {
               "description": "Their name's key, which `history.artist` takes. The key is opaque and not to be stored long-term: store `artistId` when there is one.",
@@ -5989,6 +6009,10 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "portrait": {
+              "description": "Whether `imageId` is an artist portrait rather than a record cover. Present whenever `imageId` is set; left out otherwise and by servers before contract 20.",
+              "type": "boolean"
             },
             "subject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
@@ -6056,9 +6080,19 @@
               "minimum": 0,
               "type": "integer"
             },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+            },
             "firstPlayedDate": {
               "description": "The local date of the first, as `YYYY-MM-DD`, when one has a date.",
               "type": "string"
+            },
+            "imageId": {
+              "description": "Cover art from the song's top-played album with a cover, or else from a listed release holding the bound recording.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
             },
             "lastPlayedDate": {
               "description": "The local date of the last, as `YYYY-MM-DD`, when one has a date.",
@@ -11204,15 +11238,37 @@
               "description": "The album.",
               "type": "string"
             },
+            "albumSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this play's album, accepted verbatim as `scope.subject`. Left out when no album is known or by servers before contract 20."
+            },
             "artist": {
               "description": "The artist credit.",
               "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this play's primary (first-credited) artist, accepted verbatim as `scope.subject`. Left out when unattributed or by servers before contract 20."
+            },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read; left out when absent, close to grey, not yet measured, or by servers before contract 20."
+            },
+            "imageId": {
+              "description": "Cover art of the played release, or else of the library release group matching this play's album. Left out when none exists or by servers before contract 20.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
             },
             "recordingId": {
               "description": "The recording the play is bound to.",
               "pattern": "^recording_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "recording"
+            },
+            "songSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this play's song, accepted verbatim as `scope.subject`. Left out when the play has no title or by servers before contract 20."
             },
             "title": {
               "description": "The title.",
@@ -13824,6 +13880,16 @@
         "SongAlbum": {
           "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
           "properties": {
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+            },
+            "imageId": {
+              "description": "Cover art of the library record, when linked and present.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
             "name": {
               "description": "The album's display title.",
               "type": "string"
@@ -14085,6 +14151,16 @@
         "SpanSeries": {
           "description": "One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a song of an album.",
           "properties": {
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+            },
+            "imageId": {
+              "description": "Cover art for this series, when linked to the library and present.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
             "name": {
               "description": "Display name of the record or song.",
               "type": "string"

@@ -4146,6 +4146,17 @@ export type HeardAlbum = {
    */
   artist?: HistorySubject,
   /**
+   * Cover art of the library record, when linked and present. Left out
+   * otherwise and by servers before contract 20.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read; left out when absent, close to grey, not
+   * yet measured, or by servers before contract 20.
+   */
+  dominantColor?: DominantColor,
+  /**
    * The plays.
    */
   plays: number,
@@ -4205,6 +4216,24 @@ export type HeardArtist = {
    * Left out by servers before contract 20.
    */
   subject?: HistorySubject,
+  /**
+   * The artist's portrait, or else the cover of their earliest listed record
+   * with one. Left out when they are not in the library or have none, and by
+   * servers before contract 20.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Whether `imageId` is an artist portrait rather than a record cover.
+   * Present whenever `imageId` is set; left out otherwise and by servers
+   * before contract 20.
+   */
+  portrait?: boolean,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read; left out when absent, close to grey, not
+   * yet measured, or by servers before contract 20.
+   */
+  dominantColor?: DominantColor,
   /**
    * The plays.
    */
@@ -4296,6 +4325,16 @@ export type HeardSong = {
    * Display artist name.
    */
   artistName: string,
+  /**
+   * Cover art from the song's top-played album with a cover, or else from a
+   * listed release holding the bound recording.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read.
+   */
+  dominantColor?: DominantColor,
   /**
    * Albums this song was heard from, ordered by plays descending.
    */
@@ -8716,6 +8755,36 @@ export type PlayedTrack = {
    * The album.
    */
   album?: string,
+  /**
+   * Canonical History reference for this play's song, accepted verbatim as
+   * `scope.subject`. Left out when the play has no title or by servers
+   * before contract 20.
+   */
+  songSubject?: HistorySubject,
+  /**
+   * Canonical History reference for this play's primary (first-credited)
+   * artist, accepted verbatim as `scope.subject`. Left out when unattributed
+   * or by servers before contract 20.
+   */
+  artistSubject?: HistorySubject,
+  /**
+   * Canonical History reference for this play's album, accepted verbatim as
+   * `scope.subject`. Left out when no album is known or by servers before
+   * contract 20.
+   */
+  albumSubject?: HistorySubject,
+  /**
+   * Cover art of the played release, or else of the library release group
+   * matching this play's album. Left out when none exists or by servers
+   * before contract 20.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read; left out when absent, close to grey, not
+   * yet measured, or by servers before contract 20.
+   */
+  dominantColor?: DominantColor,
 };
 
 /**
@@ -10766,6 +10835,15 @@ export type SongAlbum = {
    */
   name: string,
   /**
+   * Cover art of the library record, when linked and present.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read.
+   */
+  dominantColor?: DominantColor,
+  /**
    * Counted plays of this song from this album in the queried period.
    */
   plays: number,
@@ -10959,6 +11037,15 @@ export type SpanSeries = {
    * Display name of the record or song.
    */
   name: string,
+  /**
+   * Cover art for this series, when linked to the library and present.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read.
+   */
+  dominantColor?: DominantColor,
   /**
    * Total dated plays of this series within the span.
    */

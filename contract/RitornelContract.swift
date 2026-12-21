@@ -6121,19 +6121,23 @@ public struct HeardAlbum: Codable, Hashable, Sendable {
     public var artistKey: String
     public var artistName: String
     public var days: Int64?
+    public var dominantColor: DominantColor?
     public var firstPlayedDate: String?
+    public var imageId: RitornelID<IDKinds.image>?
     public var key: String
     public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
     public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
     public var subject: HistorySubject?
-    public init(artist: HistorySubject? = nil, artistKey: String, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil, subject: HistorySubject? = nil) {
+    public init(artist: HistorySubject? = nil, artistKey: String, artistName: String, days: Int64? = nil, dominantColor: DominantColor? = nil, firstPlayedDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil, subject: HistorySubject? = nil) {
         self.artist = artist
         self.artistKey = artistKey
         self.artistName = artistName
         self.days = days
+        self.dominantColor = dominantColor
         self.firstPlayedDate = firstPlayedDate
+        self.imageId = imageId
         self.key = key
         self.lastPlayedDate = lastPlayedDate
         self.name = name
@@ -6157,20 +6161,26 @@ public struct HeardAlbums: Codable, Hashable, Sendable {
 public struct HeardArtist: Codable, Hashable, Sendable {
     public var artistId: RitornelID<IDKinds.artist>?
     public var days: Int64?
+    public var dominantColor: DominantColor?
     public var firstPlayedDate: String?
+    public var imageId: RitornelID<IDKinds.image>?
     public var key: String
     public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
+    public var portrait: Bool?
     public var subject: HistorySubject?
-    public init(artistId: RitornelID<IDKinds.artist>? = nil, days: Int64? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, subject: HistorySubject? = nil) {
+    public init(artistId: RitornelID<IDKinds.artist>? = nil, days: Int64? = nil, dominantColor: DominantColor? = nil, firstPlayedDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, portrait: Bool? = nil, subject: HistorySubject? = nil) {
         self.artistId = artistId
         self.days = days
+        self.dominantColor = dominantColor
         self.firstPlayedDate = firstPlayedDate
+        self.imageId = imageId
         self.key = key
         self.lastPlayedDate = lastPlayedDate
         self.name = name
         self.plays = plays
+        self.portrait = portrait
         self.subject = subject
     }
 }
@@ -6191,17 +6201,21 @@ public struct HeardSong: Codable, Hashable, Sendable {
     public var artist: HistorySubject?
     public var artistName: String
     public var days: Int64?
+    public var dominantColor: DominantColor?
     public var firstPlayedDate: String?
+    public var imageId: RitornelID<IDKinds.image>?
     public var lastPlayedDate: String?
     public var plays: Int64
     public var subject: HistorySubject
     public var title: String
-    public init(albums: [SongAlbum], artist: HistorySubject? = nil, artistName: String, days: Int64? = nil, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, plays: Int64, subject: HistorySubject, title: String) {
+    public init(albums: [SongAlbum], artist: HistorySubject? = nil, artistName: String, days: Int64? = nil, dominantColor: DominantColor? = nil, firstPlayedDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, lastPlayedDate: String? = nil, plays: Int64, subject: HistorySubject, title: String) {
         self.albums = albums
         self.artist = artist
         self.artistName = artistName
         self.days = days
+        self.dominantColor = dominantColor
         self.firstPlayedDate = firstPlayedDate
+        self.imageId = imageId
         self.lastPlayedDate = lastPlayedDate
         self.plays = plays
         self.subject = subject
@@ -7511,14 +7525,24 @@ public struct PlayedCapture: Codable, Hashable, Sendable {
 
 public struct PlayedTrack: Codable, Hashable, Sendable {
     public var album: String?
+    public var albumSubject: HistorySubject?
     public var artist: String?
+    public var artistSubject: HistorySubject?
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
     public var recordingId: RitornelID<IDKinds.recording>?
+    public var songSubject: HistorySubject?
     public var title: String?
     public var trackId: RitornelID<IDKinds.track>?
-    public init(album: String? = nil, artist: String? = nil, recordingId: RitornelID<IDKinds.recording>? = nil, title: String? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
+    public init(album: String? = nil, albumSubject: HistorySubject? = nil, artist: String? = nil, artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, recordingId: RitornelID<IDKinds.recording>? = nil, songSubject: HistorySubject? = nil, title: String? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
         self.album = album
+        self.albumSubject = albumSubject
         self.artist = artist
+        self.artistSubject = artistSubject
+        self.dominantColor = dominantColor
+        self.imageId = imageId
         self.recordingId = recordingId
+        self.songSubject = songSubject
         self.title = title
         self.trackId = trackId
     }
@@ -8326,10 +8350,14 @@ public struct SocketTicket: Codable, Hashable, Sendable {
 }
 
 public struct SongAlbum: Codable, Hashable, Sendable {
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
     public var subject: HistorySubject
-    public init(name: String, plays: Int64, subject: HistorySubject) {
+    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+        self.dominantColor = dominantColor
+        self.imageId = imageId
         self.name = name
         self.plays = plays
         self.subject = subject
@@ -8418,10 +8446,14 @@ public struct SpanLayerPlays: Codable, Hashable, Sendable {
 }
 
 public struct SpanSeries: Codable, Hashable, Sendable {
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
     public var subject: HistorySubject
-    public init(name: String, plays: Int64, subject: HistorySubject) {
+    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+        self.dominantColor = dominantColor
+        self.imageId = imageId
         self.name = name
         self.plays = plays
         self.subject = subject

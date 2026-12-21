@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{
-    HistorySpan, HistorySpanParams, HistorySubject, RecordingId, SpanBucket, SpanGranularity,
-    SpanLayerPlays, SpanSeries,
+    DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId, RecordingId,
+    SpanBucket, SpanGranularity, SpanLayerPlays, SpanSeries,
 };
 use ritornel_domain::history::PlayDisposition;
 use ritornel_store::HistorySnapshotToken;
@@ -14,8 +14,8 @@ use rusqlite::Connection;
 
 use crate::history_heard::{
     CountedFilter, PlayScope, ResolvedSubject, Tally, UnboundSongResolver, best_spelling,
-    canonical_recording, for_each_counted_play, parse_date_range, parse_when,
-    resolve_heard_albums_meta, resolve_subject, revision,
+    canonical_recording, for_each_counted_play, load_recording_fallback_covers, parse_date_range,
+    parse_when, resolve_heard_albums_meta, resolve_subject, revision,
 };
 use crate::history_pages::date;
 use crate::{Error, Id, Today};
@@ -84,6 +84,7 @@ fn finalize_series(
     connection: &Connection,
     acc: SpanAcc,
     by: SpanGranularity,
+    scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
     library_revision: u64,
 ) -> Result<HistorySpan, Error> {
     let mut album_ids = BTreeSet::new();
@@ -103,9 +104,10 @@ fn finalize_series(
     }
 
     let album_meta = resolve_heard_albums_meta(connection, &album_ids)?;
+    let rec_list: Vec<i64> = rec_ids.iter().copied().collect();
     let mut rec_meta: HashMap<i64, (RecordingId, String)> = HashMap::new();
-    if !rec_ids.is_empty() {
-        let json = serde_json::to_string(&rec_ids.iter().copied().collect::<Vec<_>>())?;
+    if !rec_list.is_empty() {
+        let json = serde_json::to_string(&rec_list)?;
         let mut stmt = connection.prepare_cached(
             "SELECT id AS rid, public_uuid AS ruuid, display_title AS title
              FROM recording WHERE id IN (SELECT value FROM json_each(?1))",
@@ -118,6 +120,11 @@ fn finalize_series(
             rec_meta.insert(rid, (id, title));
         }
     }
+    let rec_covers = if scoped_album_art.is_none() && !rec_list.is_empty() {
+        load_recording_fallback_covers(connection, &rec_list)?
+    } else {
+        HashMap::new()
+    };
 
     let mut totals: HashMap<SeriesId, SpanSeries> = HashMap::new();
     let mut merged_buckets = Vec::with_capacity(acc.buckets.len());
@@ -134,16 +141,21 @@ fn finalize_series(
                         SpanSeries {
                             subject: info.subject(),
                             name: info.name.clone(),
+                            image_id: info.image_id,
+                            dominant_color: info.dominant_color,
                             plays: 0,
                         },
                     )
                 }),
                 LayerKey::Recording(rid) => rec_meta.get(rid).map(|(rec_id, title)| {
+                    let art = scoped_album_art.or_else(|| rec_covers.get(rid).copied());
                     (
                         SeriesId::Recording(*rid),
                         SpanSeries {
                             subject: HistorySubject::song_recording(*rec_id),
                             name: title.clone(),
+                            image_id: art.map(|(img, _)| img),
+                            dominant_color: art.and_then(|(_, c)| c),
                             plays: 0,
                         },
                     )
@@ -157,6 +169,8 @@ fn finalize_series(
                             .get(&(ak.clone(), tk.clone()))
                             .map(best_spelling)
                             .unwrap_or_default(),
+                        image_id: scoped_album_art.map(|(img, _)| img),
+                        dominant_color: scoped_album_art.and_then(|(_, c)| c),
                         plays: 0,
                     },
                 )),
@@ -239,6 +253,7 @@ fn read_span(
     };
     let by = params.by;
     let mut acc = SpanAcc::default();
+    let mut scoped_album_art = None;
 
     match scope
         .and_then(|s| s.subject.as_ref())
@@ -268,6 +283,11 @@ fn read_span(
             )?;
         }
         Some(ResolvedSubject::Albums(ha_ids)) => {
+            let album_set: BTreeSet<i64> = ha_ids.iter().copied().collect();
+            let meta = resolve_heard_albums_meta(connection, &album_set)?;
+            scoped_album_art = meta
+                .values()
+                .find_map(|info| info.image_id.map(|img| (img, info.dominant_color)));
             let mut rec_cache: HashMap<i64, i64> = HashMap::new();
             let mut unbound = UnboundSongResolver::default();
             for_each_counted_play(
@@ -330,7 +350,7 @@ fn read_span(
             )?;
         }
     }
-    finalize_series(connection, acc, by, library_revision)
+    finalize_series(connection, acc, by, scoped_album_art, library_revision)
 }
 
 impl crate::History<'_> {

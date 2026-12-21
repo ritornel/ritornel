@@ -19,8 +19,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, AlbumTile, Receipt};
-use crate::{ArtistId, CommandId, ObservationId, PlayId, RecordingId, ReleaseGroupId, TrackId};
+use crate::{AlbumRef, AlbumTile, DominantColor, Receipt};
+use crate::{
+    ArtistId, CommandId, ImageId, ObservationId, PlayId, RecordingId, ReleaseGroupId, TrackId,
+};
 
 open_enum! {
     /// What became of a play.
@@ -60,6 +62,31 @@ pub struct PlayedTrack {
     /// The album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    /// Canonical History reference for this play's song, accepted verbatim as
+    /// `scope.subject`. Left out when the play has no title or by servers
+    /// before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_subject: Option<HistorySubject>,
+    /// Canonical History reference for this play's primary (first-credited)
+    /// artist, accepted verbatim as `scope.subject`. Left out when unattributed
+    /// or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_subject: Option<HistorySubject>,
+    /// Canonical History reference for this play's album, accepted verbatim as
+    /// `scope.subject`. Left out when no album is known or by servers before
+    /// contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_subject: Option<HistorySubject>,
+    /// Cover art of the played release, or else of the library release group
+    /// matching this play's album. Left out when none exists or by servers
+    /// before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read; left out when absent, close to grey, not
+    /// yet measured, or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant_color: Option<DominantColor>,
 }
 
 /// One capture behind a play: a listen this or another server recorded.
@@ -608,6 +635,24 @@ pub struct HeardArtist {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub subject: Option<HistorySubject>,
+    /// The artist's portrait, or else the cover of their earliest listed record
+    /// with one. Left out when they are not in the library or have none, and by
+    /// servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Whether `imageId` is an artist portrait rather than a record cover.
+    /// Present whenever `imageId` is set; left out otherwise and by servers
+    /// before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub portrait: Option<bool>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read; left out when absent, close to grey, not
+    /// yet measured, or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
     /// How often and when.
     #[serde(flatten)]
     pub heard: Heard,
@@ -654,6 +699,17 @@ pub struct HeardAlbum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub artist: Option<HistorySubject>,
+    /// Cover art of the library record, when linked and present. Left out
+    /// otherwise and by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read; left out when absent, close to grey, not
+    /// yet measured, or by servers before contract 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
     /// How often and when.
     #[serde(flatten)]
     pub heard: Heard,
@@ -968,6 +1024,15 @@ pub struct SpanSeries {
     pub subject: HistorySubject,
     /// Display name of the record or song.
     pub name: String,
+    /// Cover art for this series, when linked to the library and present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
     /// Total dated plays of this series within the span.
     pub plays: u64,
 }
@@ -1038,6 +1103,15 @@ pub struct SongAlbum {
     pub subject: HistorySubject,
     /// The album's display title.
     pub name: String,
+    /// Cover art of the library record, when linked and present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
     /// Counted plays of this song from this album in the queried period.
     pub plays: u64,
 }
@@ -1060,6 +1134,16 @@ pub struct HeardSong {
     pub title: String,
     /// Display artist name.
     pub artist_name: String,
+    /// Cover art from the song's top-played album with a cover, or else from a
+    /// listed release holding the bound recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
     /// Albums this song was heard from, ordered by plays descending.
     pub albums: Vec<SongAlbum>,
     /// How often and when.

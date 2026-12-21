@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
-    ArtistId, DEFAULT_HEARD, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
-    HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryScope, HistorySubject, HistoryWhen,
-    MAX_HEARD, SongAlbum, TrackId,
+    ArtistId, DEFAULT_HEARD, DominantColor, Heard, HeardAlbum, HeardAlbums, HeardArtist,
+    HeardArtists, HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryScope, HistorySubject,
+    HistoryWhen, ImageId, MAX_HEARD, SongAlbum, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -1397,6 +1397,155 @@ pub(crate) const DATED_ARTISTS_RANGE: &str = concat!(
     "AND pe.local_date_ymd IS NOT NULL AND pe.local_date_ymd >= ?2 AND pe.local_date_ymd <= ?3"
 );
 
+/// Shelf code for `Shelf::AppearsOn` in `artist_tile_shelf` (matching
+/// `ritornel-catalog`'s `discography::APPEARS_ON`): `shelf < 1000` selects an
+/// artist's own records.
+const ARTIST_SHELF_APPEARS_ON: i64 = 1000;
+
+/// Batched portrait lookup for a page of canonical library `artist.id`s.
+pub(crate) const ARTIST_PORTRAITS_BY_IDS: &str = "SELECT ap.artist_id AS aid, \
+    p.public_uuid AS img_uuid, p.dominant_color AS color \
+    FROM artist_image ap \
+    JOIN image p ON p.id = ap.image_id \
+    WHERE ap.artist_id IN (SELECT value FROM json_each(?1)) AND ap.kind = 'portrait'";
+
+/// Batched fallback cover lookup for library `artist.id`s without a portrait,
+/// matching `artists.list` (earliest listed own record with a cover).
+pub(crate) const ARTIST_FALLBACK_COVERS_BY_IDS: &str = "SELECT s.artist_id AS aid, \
+    r.id AS rid, r.sort_year AS sort_year, r.plain_title AS title_key, \
+    p.public_uuid AS img_uuid, p.dominant_color AS color \
+    FROM artist_tile_shelf s \
+    JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1) \
+    JOIN image p ON p.id = r.display_image_id \
+    WHERE s.artist_id IN (SELECT value FROM json_each(?1)) AND s.shelf < 1000";
+
+/// Batched fallback cover lookup for bound recordings whose played albums had
+/// no cover, picking the earliest listed release holding each recording.
+pub(crate) const RECORDING_FALLBACK_COVERS_BY_IDS: &str = "SELECT t.recording_id AS rid, \
+    r.sort_year AS sort_year, r.id AS rel_id, \
+    p.public_uuid AS img_uuid, p.dominant_color AS color \
+    FROM track t \
+    JOIN release r ON r.id = t.release_id AND likely(r.listed = 1) \
+    JOIN image p ON p.id = r.display_image_id \
+    WHERE t.recording_id IN (SELECT value FROM json_each(?1))";
+
+/// Decodes the stored `image.dominant_color` packed integer (`(hue << 8) | sat`)
+/// without decoding any image bytes.
+pub(crate) fn decode_dominant_color(raw: Option<i64>) -> Option<DominantColor> {
+    let v = raw?;
+    let hue = u16::try_from(v >> 8).ok()?;
+    let saturation = u8::try_from(v & 255).ok()?;
+    Some(DominantColor { hue, saturation })
+}
+
+/// Page-scoped artwork resolved for a library artist (portrait or earliest own
+/// listed record cover).
+pub(crate) struct ArtistImage {
+    pub(crate) image_id: ImageId,
+    pub(crate) portrait: bool,
+    pub(crate) dominant_color: Option<DominantColor>,
+}
+
+/// Loads portraits (falling back to earliest own listed record cover) for only
+/// the given canonical library `artist.id`s.
+fn load_artist_images(
+    connection: &Connection,
+    artist_ids: &[i64],
+) -> Result<HashMap<i64, ArtistImage>, Error> {
+    if artist_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out: HashMap<i64, ArtistImage> = HashMap::with_capacity(artist_ids.len());
+    let json = serde_json::to_string(artist_ids)?;
+    let mut stmt = connection.prepare_cached(ARTIST_PORTRAITS_BY_IDS)?;
+    let mut rows = stmt.query([json])?;
+    while let Some(row) = rows.next()? {
+        let aid: i64 = row.get("aid")?;
+        let image_id: ImageId = Id::from_bytes(row.get("img_uuid")?).into();
+        let dominant_color = decode_dominant_color(row.get("color")?);
+        out.insert(
+            aid,
+            ArtistImage {
+                image_id,
+                portrait: true,
+                dominant_color,
+            },
+        );
+    }
+    let missing: Vec<i64> = artist_ids
+        .iter()
+        .copied()
+        .filter(|id| !out.contains_key(id))
+        .collect();
+    if !missing.is_empty() {
+        debug_assert_eq!(ARTIST_SHELF_APPEARS_ON, 1000);
+        let mjson = serde_json::to_string(&missing)?;
+        let mut best = HashMap::with_capacity(missing.len());
+        let mut stmt = connection.prepare_cached(ARTIST_FALLBACK_COVERS_BY_IDS)?;
+        let mut rows = stmt.query([mjson])?;
+        while let Some(row) = rows.next()? {
+            let aid: i64 = row.get("aid")?;
+            let rid: i64 = row.get("rid")?;
+            let sort_year = row.get::<_, Option<i64>>("sort_year")?.unwrap_or(i64::MAX);
+            let title_key: Option<String> = row.get("title_key")?;
+            let image_id: ImageId = Id::from_bytes(row.get("img_uuid")?).into();
+            let color = decode_dominant_color(row.get("color")?);
+            let replace = match best.get(&aid) {
+                None => true,
+                Some((by, bt, br, _, _)) => (sort_year, &title_key, rid) < (*by, bt, *br),
+            };
+            if replace {
+                best.insert(aid, (sort_year, title_key, rid, image_id, color));
+            }
+        }
+        for (aid, (_, _, _, image_id, dominant_color)) in best {
+            out.insert(
+                aid,
+                ArtistImage {
+                    image_id,
+                    portrait: false,
+                    dominant_color,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Loads fallback cover art for bound recordings from their earliest listed
+/// release with a cover.
+pub(crate) fn load_recording_fallback_covers(
+    connection: &Connection,
+    recording_ids: &[i64],
+) -> Result<HashMap<i64, (ImageId, Option<DominantColor>)>, Error> {
+    if recording_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json = serde_json::to_string(recording_ids)?;
+    let mut best: HashMap<i64, (i64, i64, ImageId, Option<DominantColor>)> =
+        HashMap::with_capacity(recording_ids.len());
+    let mut stmt = connection.prepare_cached(RECORDING_FALLBACK_COVERS_BY_IDS)?;
+    let mut rows = stmt.query([json])?;
+    while let Some(row) = rows.next()? {
+        let rid: i64 = row.get("rid")?;
+        let sort_year = row.get::<_, Option<i64>>("sort_year")?.unwrap_or(i64::MAX);
+        let rel_id: i64 = row.get("rel_id")?;
+        let image_id: ImageId = Id::from_bytes(row.get("img_uuid")?).into();
+        let color = decode_dominant_color(row.get("color")?);
+        let replace = match best.get(&rid) {
+            None => true,
+            Some((by, br, _, _)) => (sort_year, rel_id) < (*by, *br),
+        };
+        if replace {
+            best.insert(rid, (sort_year, rel_id, image_id, color));
+        }
+    }
+    Ok(best
+        .into_iter()
+        .map(|(rid, (_, _, img, color))| (rid, (img, color)))
+        .collect())
+}
+
 /// Covering-index lookup of `heard_artist_id`s linked to one play.
 pub(crate) const PLAY_ARTISTS_LOOKUP: &str = concat!(
     "SELECT heard_artist_id AS artist_row, id AS link_id ",
@@ -2260,6 +2409,8 @@ pub(crate) struct ResolvedAlbum {
     pub(crate) key: String,
     pub(crate) artist_name: String,
     pub(crate) name: String,
+    pub(crate) image_id: Option<ImageId>,
+    pub(crate) dominant_color: Option<DominantColor>,
 }
 
 impl ResolvedAlbum {
@@ -2333,6 +2484,8 @@ pub(crate) fn resolve_heard_albums_meta(
                 key,
                 artist_name,
                 name,
+                image_id: None,
+                dominant_color: None,
             },
         );
     }
@@ -2340,7 +2493,8 @@ pub(crate) fn resolve_heard_albums_meta(
         let mut record = connection.prepare_cached(
             "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,
                     credit.display_text AS credit_text,
-                    first.public_uuid AS first_uuid, first.display_name AS first_artist
+                    first.public_uuid AS first_uuid, first.display_name AS first_artist,
+                    img.public_uuid AS img_uuid, img.dominant_color AS img_color
              FROM release_group rg
              LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
                (SELECT r.id FROM release r WHERE r.release_group_id = rg.id
@@ -2352,6 +2506,7 @@ pub(crate) fn resolve_heard_albums_meta(
                LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
                WHERE acn.artist_credit_id = shown.display_artist_credit_id
                ORDER BY acn.position LIMIT 1)
+             LEFT JOIN image img ON img.id = shown.display_image_id
              WHERE rg.id IN (SELECT value FROM json_each(?1))",
         )?;
         let gjson = serde_json::to_string(&groups.iter().copied().collect::<Vec<_>>())?;
@@ -2377,6 +2532,11 @@ pub(crate) fn resolve_heard_albums_meta(
                 None
             };
             let key = album_key(&name);
+            let image_id: Option<ImageId> = row
+                .get::<_, Option<[u8; 16]>>("img_uuid")?
+                .map(|b| Id::from_bytes(b).into());
+            let dominant_color =
+                image_id.and_then(|_| decode_dominant_color(row.get("img_color").ok().flatten()));
             by_group.insert(
                 gid,
                 ResolvedAlbum {
@@ -2387,6 +2547,8 @@ pub(crate) fn resolve_heard_albums_meta(
                     key,
                     artist_name,
                     name,
+                    image_id,
+                    dominant_color,
                 },
             );
         }
@@ -2538,7 +2700,7 @@ fn artists(
         by_artist
     };
     let resolved = load_heard_artists(connection)?;
-    let mut library: BTreeMap<i64, Listed<HeardArtist>> = BTreeMap::new();
+    let mut library: BTreeMap<i64, Listed<(Option<i64>, HeardArtist)>> = BTreeMap::new();
     let mut named = Vec::new();
     for (id, tally) in tallies {
         let Some(info) = resolved.get(&id) else {
@@ -2549,12 +2711,15 @@ fn artists(
             name: info.name.clone(),
             artist_id: info.artist_id,
             subject: info.subject(),
+            image_id: None,
+            portrait: None,
+            dominant_color: None,
             heard: Heard::default(),
         };
         match info.canonical_artist {
             Some(canonical) => {
                 let entry = library.entry(canonical).or_insert_with(|| Listed {
-                    item,
+                    item: (Some(canonical), item),
                     key: info.key.clone(),
                     tie: canonical,
                     tally: Tally::default(),
@@ -2562,7 +2727,7 @@ fn artists(
                 entry.tally.merge(tally);
             }
             None => named.push(Listed {
-                item,
+                item: (None, item),
                 key: info.key.clone(),
                 tie: -id,
                 tally,
@@ -2570,12 +2735,20 @@ fn artists(
         }
     }
     let (listed, total) = page(library.into_values().chain(named).collect(), params);
+    let page_artist_ids: Vec<i64> = listed.iter().filter_map(|entry| entry.item.0).collect();
+    let images = load_artist_images(connection, &page_artist_ids)?;
     Ok(HeardArtists {
         artists: listed
             .into_iter()
-            .map(|entry| HeardArtist {
-                heard: entry.tally.into_heard(),
-                ..entry.item
+            .map(|entry| {
+                let (canonical, mut item) = entry.item;
+                if let Some(img) = canonical.and_then(|cid| images.get(&cid)) {
+                    item.image_id = Some(img.image_id);
+                    item.portrait = Some(img.portrait);
+                    item.dominant_color = img.dominant_color;
+                }
+                item.heard = entry.tally.into_heard();
+                item
             })
             .collect(),
         total,
@@ -2632,6 +2805,8 @@ fn albums(
             release_group_id: info.release_group_id,
             subject: Some(info.subject()),
             artist: info.artist_subject.clone(),
+            image_id: info.image_id,
+            dominant_color: info.dominant_color,
             heard: Heard::default(),
         };
         match info.canonical_group {
@@ -2826,6 +3001,8 @@ fn build_song_albums(
                         SongAlbum {
                             subject: info.subject(),
                             name: info.name.clone(),
+                            image_id: info.image_id,
+                            dominant_color: info.dominant_color,
                             plays: 0,
                         },
                     )
@@ -2838,6 +3015,8 @@ fn build_song_albums(
                 SongAlbum {
                     subject: info.subject(),
                     name: info.name.clone(),
+                    image_id: info.image_id,
+                    dominant_color: info.dominant_color,
                     plays,
                 },
             ));
@@ -3406,7 +3585,7 @@ fn hydrate_song_window(
         .collect();
     let bound_meta = load_bound_songs_meta(connection, &bound_ids)?;
     let empty_artist = ResolvedHeardArtist::default();
-    let mut listed: Vec<Listed<(HeardSong, SmallCounts<i64>)>> = Vec::with_capacity(window.len());
+    let mut listed = Vec::with_capacity(window.len());
     for candidate in window {
         match candidate {
             SongCandidate::Bound { rid, acc } => {
@@ -3427,11 +3606,14 @@ fn hydrate_song_window(
                     tie: rid,
                     tally: acc.tally,
                     item: (
+                        Some(rid),
                         HeardSong {
                             subject: HistorySubject::song_recording(meta.recording_id),
                             artist,
                             title: meta.title.clone(),
                             artist_name: meta.artist_name.clone(),
+                            image_id: None,
+                            dominant_color: None,
                             albums: Vec::new(),
                             heard: Heard::default(),
                         },
@@ -3454,11 +3636,14 @@ fn hydrate_song_window(
                     tie: -1,
                     tally: acc.tally,
                     item: (
+                        None,
                         HeardSong {
                             subject: HistorySubject::song_keys(artist.key.clone(), tkey),
                             artist: artist.subject(),
                             title: interner.best_spelling(&acc.spellings),
                             artist_name: artist.name.clone(),
+                            image_id: None,
+                            dominant_color: None,
                             albums: Vec::new(),
                             heard: Heard::default(),
                         },
@@ -3477,20 +3662,38 @@ fn hydrate_song_window(
     let (paged, _) = page(listed, &window_params);
     let mut page_album_ids: BTreeSet<i64> = BTreeSet::new();
     for entry in &paged {
-        entry.item.1.for_each(|aid, _| {
+        entry.item.2.for_each(|aid, _| {
             page_album_ids.insert(aid);
         });
     }
     let album_meta = resolve_heard_albums_meta(connection, &page_album_ids)?;
-    Ok(paged
+    let mut rows: Vec<(Option<i64>, HeardSong)> = paged
         .into_iter()
         .map(|entry| {
-            let (mut item, album_counts) = entry.item;
+            let (rid, mut item, album_counts) = entry.item;
             item.albums = build_song_albums(&album_counts, &album_meta);
+            if let Some(first_art) = item.albums.iter().find(|a| a.image_id.is_some()) {
+                item.image_id = first_art.image_id;
+                item.dominant_color = first_art.dominant_color;
+            }
             item.heard = entry.tally.into_heard();
-            item
+            (rid, item)
         })
-        .collect())
+        .collect();
+    let fallback_rids: Vec<i64> = rows
+        .iter()
+        .filter_map(|(rid, item)| item.image_id.is_none().then_some(*rid).flatten())
+        .collect();
+    let fallback_covers = load_recording_fallback_covers(connection, &fallback_rids)?;
+    for (rid, item) in &mut rows {
+        if item.image_id.is_none()
+            && let Some((img, color)) = rid.and_then(|id| fallback_covers.get(&id))
+        {
+            item.image_id = Some(*img);
+            item.dominant_color = *color;
+        }
+    }
+    Ok(rows.into_iter().map(|(_, item)| item).collect())
 }
 
 impl crate::History<'_> {
