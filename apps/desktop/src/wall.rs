@@ -2973,7 +2973,7 @@ impl Wall {
     }
 
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let started = Instant::now();
+        let started = crate::moves::now();
         self.frame += 1;
         self.animate_panel(started, window, cx);
         crate::waits::frame("wall");
@@ -8170,26 +8170,48 @@ mod tests {
             assert_seam("artists filters open", scale, true, true, cx);
 
             // Filter drawer mid-slide with both terms chip row and drawer body sliding.
-            wall.update(cx, |w, cx| {
-                cx.set_reduce_motion(false);
-                w.pin_panel_clock(Instant::now());
-                if w.filters_open {
-                    w.toggle_filters(cx);
+            // Step the pinned frame clock in 4 ms increments across the whole slide
+            // (overlapping 175 ms close and 230 ms terms open) so every fractional height
+            // is checked.
+            {
+                let mut t = Instant::now();
+                let clock = crate::moves::PinGuard::at(t);
+                wall.update(cx, |w, cx| {
+                    cx.set_reduce_motion(false);
+                    if w.filters_open {
+                        w.toggle_filters(cx);
+                    }
+                    w.rules = w.rules.toggle(filters::Rule::Heard(true), 0);
+                    w.top = 90.;
+                });
+                draw(&wall, &fake, 1, cx);
+                let mut saw_fractional = false;
+                for ms in (4..=232).step_by(4) {
+                    t += Duration::from_millis(4);
+                    clock.set(t);
+                    draw(&wall, &fake, 1, cx);
+                    let h = wall.read_with(cx, |w, _| w.panel_height());
+                    if h > 0. && h < 204. + 38. && h.fract().abs() > 1e-3 {
+                        saw_fractional = true;
+                    }
+                    assert_seam(
+                        &format!("artists filters sweep +{ms}ms"),
+                        scale,
+                        false,
+                        true,
+                        cx,
+                    );
                 }
-                w.rules = w.rules.toggle(filters::Rule::Heard(true), 0);
-                w.top = 90.;
-            });
-            draw(&wall, &fake, 1, cx);
-            wall.update(cx, |w, _| {
-                w.advance_panel_clock(Duration::from_millis(40));
-            });
-            draw(&wall, &fake, 1, cx);
-            let mid_h = wall.read_with(cx, |w, _| w.panel_height());
-            assert!(
-                mid_h > 0. && mid_h < 204. + 38. && mid_h.fract().abs() > 1e-3,
-                "@{scale}x: expected fractional mid-slide panel height, got {mid_h}"
-            );
-            assert_seam("artists filters mid-slide", scale, false, true, cx);
+                assert!(
+                    saw_fractional,
+                    "@{scale}x: expected fractional mid-slide panel height during sweep"
+                );
+                let settled_h = wall.read_with(cx, |w, _| w.panel_height());
+                assert!(
+                    (settled_h - 38.).abs() < 1e-3,
+                    "@{scale}x: expected settled terms height 38 after sweep, got {settled_h}"
+                );
+            }
 
             // Close filters before testing Songs with its column header strip.
             wall.update(cx, |w, cx| {

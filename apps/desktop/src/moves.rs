@@ -36,6 +36,48 @@ pub(crate) const READY_WITHIN: Duration = Duration::from_millis(250);
 /// The hop a page arrives with.
 pub(crate) const HOP: f32 = 8.;
 
+#[cfg(test)]
+thread_local! {
+    static PINNED_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time a frame is drawn at.
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = PINNED_NOW.with(std::cell::Cell::get) {
+        return at;
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+pub(crate) struct PinGuard {
+    prev: Option<Instant>,
+    _local: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl PinGuard {
+    pub(crate) fn at(at: Instant) -> Self {
+        let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(at)));
+        Self {
+            prev,
+            _local: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn set(&self, at: Instant) {
+        PINNED_NOW.with(|pinned| pinned.set(Some(at)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        PINNED_NOW.with(|pinned| pinned.set(self.prev));
+    }
+}
+
 /// How far `ms` milliseconds into a motion of `duration`, from 0 to 1.
 pub(crate) fn progress(ms: f32, duration: f32) -> f32 {
     (ms / duration).clamp(0., 1.)
@@ -109,26 +151,17 @@ pub(crate) struct Arrival {
     pub entrance: bool,
     /// With Reduce motion, the page simply shows.
     pub still: bool,
-    #[cfg(test)]
-    clock: Option<Instant>,
 }
 
 impl Arrival {
     pub(crate) fn new(hold: bool, entrance: bool, still: bool) -> Self {
         Self {
-            started: Instant::now(),
+            started: now(),
             ready: None,
             hold,
             entrance,
             still,
-            #[cfg(test)]
-            clock: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn freeze_at(&mut self, at: Instant) {
-        self.clock = Some(at);
     }
 
     /// Already settled in place, with no transition animation.
@@ -151,8 +184,6 @@ impl Arrival {
     /// The light palette needs a dark ground between the two header pictures,
     /// even when the next page is still loading. The dark palette has its wash.
     pub(crate) fn holds_ground(&self, now: Instant, dark: bool) -> bool {
-        #[cfg(test)]
-        let now = self.clock.unwrap_or(now);
         self.hold
             && !dark
             && !self.still
@@ -163,8 +194,6 @@ impl Arrival {
 
     /// An interrupted arrival leaves from its current opacity.
     pub(crate) fn outgoing(&self, now: Instant, from: f32) -> Option<f32> {
-        #[cfg(test)]
-        let now = self.clock.unwrap_or(now);
         let ms = since(self.started, now);
         (!self.still && from > 0. && ms < LEAVE_MS).then(|| from * (1. - ease_in(ms / LEAVE_MS)))
     }
@@ -172,8 +201,6 @@ impl Arrival {
     /// The page as it shows now: the whole of it (its opacity and hop),
     /// and the look of its parts.
     pub(crate) fn at(&self, now: Instant) -> (f32, f32, Look) {
-        #[cfg(test)]
-        let now = self.clock.unwrap_or(now);
         let Some(start) = self.begins().filter(|start| now >= *start) else {
             return (0., 0., Look::default());
         };
@@ -201,8 +228,6 @@ impl Arrival {
 
     /// Whether it is still moving.
     pub(crate) fn moving(&self, now: Instant) -> bool {
-        #[cfg(test)]
-        let now = self.clock.unwrap_or(now);
         match self.begins() {
             None => true,
             Some(_) if self.still => false,
@@ -408,24 +433,48 @@ mod tests {
     }
 
     #[test]
-    fn freeze_at_pins_fade_progress_regardless_of_wall_clock() {
-        let mut arrival = Arrival::new(false, false, false);
-        let start = arrival.started;
-        arrival.ready = Some(start);
-        let leaving_at = start + Duration::from_millis(30);
-        arrival.freeze_at(leaving_at);
-        let later = start + Duration::from_secs(60);
-        let out = arrival.outgoing(later, 1.);
-        assert!(out.is_some_and(|alpha| alpha > 0. && alpha < 1.), "{out:?}");
-        assert_eq!(arrival.at(later).0, 0.);
-        assert!(arrival.moving(later));
+    fn pin_guard_overrides_frame_clock_and_restores_on_drop_and_unwind() {
+        let base = Instant::now() + Duration::from_secs(60);
+        let later = base + Duration::from_millis(120);
+        let inner_at = later + Duration::from_millis(40);
+        {
+            let outer = PinGuard::at(base);
+            assert_eq!(now(), base);
+            let arrival = Arrival::new(false, false, false);
+            assert_eq!(arrival.started, base);
 
-        let arriving_at = start + Duration::from_millis(120);
-        arrival.freeze_at(arriving_at);
-        let (alpha, hop, _) = arrival.at(later);
-        assert!(alpha > 0. && alpha < 1., "{alpha}");
-        assert!(hop > 0. && hop < HOP, "{hop}");
-        assert!(arrival.outgoing(later, 1.).is_none());
-        assert!(arrival.moving(later));
+            outer.set(later);
+            assert_eq!(now(), later);
+
+            {
+                let _inner = PinGuard::at(inner_at);
+                assert_eq!(now(), inner_at);
+            }
+            assert_eq!(now(), later, "inner drop must restore outer pin");
+
+            let unwound = std::panic::catch_unwind(|| {
+                let _inner = PinGuard::at(inner_at);
+                assert_eq!(now(), inner_at);
+                std::panic::resume_unwind(Box::new("simulated panic under guard"));
+            });
+            assert!(unwound.is_err());
+            assert_eq!(
+                now(),
+                later,
+                "panic inside inner guard must restore outer pin"
+            );
+        }
+        assert!(now() < base, "outer drop must restore live clock");
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = PinGuard::at(base);
+            assert_eq!(now(), base);
+            std::panic::resume_unwind(Box::new("simulated panic under top-level guard"));
+        });
+        assert!(unwound.is_err());
+        assert!(
+            now() < base,
+            "panic inside top-level guard must restore live clock"
+        );
     }
 }
