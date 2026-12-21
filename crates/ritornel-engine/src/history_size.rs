@@ -1,5 +1,7 @@
-//! History at the size of a long Last.fm import: 250,000 plays against an
-//! invented library of 1,200 albums. It measures what a wall and a page ask
+//! History at the size of a long listening history: 250,000 plays (~50,000
+//! distinct songs, ~20,000 albums, ~10,000 artists, mostly unbound with a
+//! long tail played once or twice) against an invented library of ~12,000
+//! recordings. It measures what a wall and a page ask
 //! of history with no rollup table, the counts of every song and one
 //! artist's plays by year ("Queries" in docs/internals/history.md), History's
 //! lists of what was heard and what a change to the catalog adds, and
@@ -144,8 +146,34 @@ fn tracks(library: &LibraryStore) -> Vec<(String, String, String)> {
         .unwrap()
 }
 
-/// A play of track `pick` of `tracks` at `at_s`, or of a stranger's track
-/// when `pick` is past the end.
+/// Total distinct unbound songs in the long-tail catalog (~40,000 unbound
+/// songs across ~19,100 albums and ~9,650 artists, combining with ~10,000
+/// played library recordings to ~50,000 songs, ~20,000 albums, ~10,000 artists).
+const UNBOUND_TOP_SONGS: usize = 4_000;
+const UNBOUND_MID_SONGS: usize = 10_000;
+const UNBOUND_TAIL_SONGS: usize = 26_000;
+
+/// Maps an unbound song index `0..40_000` consistently to `(artist, album, song)`.
+fn unbound_track(song: usize) -> TrackText {
+    let (artist_id, album_id) = if song < UNBOUND_TOP_SONGS {
+        (song / 10, song / 5)
+    } else if song < UNBOUND_TOP_SONGS + UNBOUND_MID_SONGS {
+        let rel = song - UNBOUND_TOP_SONGS;
+        (400 + rel / 5, 800 + (rel * 2) / 5)
+    } else {
+        let rel = (song - UNBOUND_TOP_SONGS - UNBOUND_MID_SONGS) % UNBOUND_TAIL_SONGS;
+        let rel_artist = (rel * 7_250) / UNBOUND_TAIL_SONGS;
+        (2_400 + rel_artist, 4_800 + rel_artist * 2 + (rel % 2))
+    };
+    TrackText {
+        artist: format!("Stranger {artist_id}"),
+        album: Some(format!("Elsewhere {album_id}")),
+        title: format!("Unowned {song}"),
+    }
+}
+
+/// A play of track `pick` of `tracks` at `at_s`, or of an unbound track
+/// when `pick` is past the end (`pick - tracks.len()` selects the unbound song).
 fn record(tracks: &[(String, String, String)], pick: usize, at_s: i64, n: usize) -> ImportRecord {
     let track = match tracks.get(pick) {
         Some((artist, album, title)) => TrackText {
@@ -153,11 +181,7 @@ fn record(tracks: &[(String, String, String)], pick: usize, at_s: i64, n: usize)
             album: Some(album.clone()),
             title: title.clone(),
         },
-        None => TrackText {
-            artist: format!("Stranger {}", pick % 2_000),
-            album: Some(format!("Elsewhere {}", pick % 5_000)),
-            title: format!("Unowned {}", pick % 30_000),
-        },
+        None => unbound_track(pick - tracks.len()),
     };
     let mut key = b"size".to_vec();
     key.extend_from_slice(&at_s.to_be_bytes());
@@ -188,8 +212,9 @@ impl Mix {
 /// Imports `plays` invented plays, from 2008 to the library's present, grouped
 /// into realistic listening sessions (ordinary 3–25 play sessions, occasional
 /// 120–300 play sessions, and two 1,200-play marathon sessions at full size).
-/// Two thirds are of music the library does not have (matching a long scrobble
-/// history), the rest leaning on a few favourites as a real history does.
+/// Three quarters are of music the library does not have (with a long tail of
+/// songs played once or twice); the rest draw from the library, leaning on a
+/// few favourites.
 fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Duration {
     let tracks = tracks(library);
     let mut mix = Mix(7);
@@ -242,6 +267,7 @@ fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Durat
     let mut batch = Vec::new();
     let mut cur_s = start_s;
     let mut n = 0usize;
+    let mut tail_n = 0usize;
     for (s_idx, &len) in sessions.iter().enumerate() {
         if s_idx > 0 {
             cur_s += inter_gap_s;
@@ -251,12 +277,31 @@ fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Durat
                 cur_s += intra_steps[n];
             }
             let roll = mix.next();
-            let pick = if !roll.is_multiple_of(3) {
-                tracks.len() + usize::try_from(mix.next() % 1_000_000).unwrap()
-            } else {
+            let pick = if !roll.is_multiple_of(4) {
+                let tier = mix.next() % 100;
+                let unbound_idx = if tier < 25 {
+                    let x = (mix.next() % 10_000) as f64 / 10_000.0;
+                    (x * x * UNBOUND_TOP_SONGS as f64) as usize
+                } else if tier < 78 {
+                    let offset = if mix.next().is_multiple_of(2) {
+                        let x = (mix.next() % 10_000) as f64 / 10_000.0;
+                        (x * x * UNBOUND_MID_SONGS as f64) as usize
+                    } else {
+                        usize::try_from(mix.next() % UNBOUND_MID_SONGS as u64).unwrap()
+                    };
+                    UNBOUND_TOP_SONGS + offset
+                } else {
+                    let offset = tail_n % UNBOUND_TAIL_SONGS;
+                    tail_n += 1;
+                    UNBOUND_TOP_SONGS + UNBOUND_MID_SONGS + offset
+                };
+                tracks.len() + unbound_idx
+            } else if mix.next() % 100 < 65 {
                 // Squared, so the low end of the library is played most.
                 let x = (mix.next() % 10_000) as f64 / 10_000.0;
                 (x * x * tracks.len() as f64) as usize
+            } else {
+                usize::try_from(mix.next() % tracks.len() as u64).unwrap()
             };
             batch.push(record(&tracks, pick, cur_s, n));
             n += 1;
@@ -361,8 +406,8 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
         .unwrap();
     assert_eq!(total, by_hand);
     assert!(
-        total > 800,
-        "roughly a third of the plays are of the library: {total}"
+        total > 600,
+        "roughly a quarter of the plays are of the library: {total}"
     );
     let artist = favourite(store);
     let years = store.artist_plays_by_year(listener, artist).unwrap();
@@ -389,7 +434,7 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
 fn imported_size() {
     const PLAYS: usize = 250_000;
     let began = Instant::now();
-    let invented = library(1_200);
+    let invented = library(860);
     let store = &invented.store;
     eprintln!(
         "invented {} tracks of {} artists in {:?}",
@@ -562,6 +607,100 @@ fn imported_size() {
     read_lifetime_songs();
     let first_lifetime_songs = began_first_lifetime_songs.elapsed();
     let lifetime_songs = slowest(3, read_lifetime_songs);
+    // Desktop All-time overview: five reads (stream, month span, top 6
+    // artists/albums/songs) measured alone and concurrently on the store.
+    let top6 = ritornel_contract::HeardListParams {
+        limit: Some(6),
+        ..ritornel_contract::HeardListParams::default()
+    };
+    let month_span_params = ritornel_contract::HistorySpanParams {
+        scope: None,
+        by: ritornel_contract::SpanGranularity::Month,
+        top_kind: None,
+        top_limit: None,
+    };
+    let all_time_span_month = slowest(3, || {
+        assert!(
+            store
+                .history()
+                .history_span(listener, month_span_params.clone(), today)
+                .unwrap()
+                .buckets
+                .len()
+                > 200
+        );
+    });
+    let mut distinct_artists = 0u64;
+    let all_time_artists_6 = slowest(3, || {
+        distinct_artists = store
+            .history()
+            .heard_artists(listener, top6.clone(), today)
+            .unwrap()
+            .total;
+        assert!(distinct_artists > 0);
+    });
+    let mut distinct_albums = 0u64;
+    let all_time_albums_6 = slowest(3, || {
+        distinct_albums = store
+            .history()
+            .heard_albums(listener, top6.clone(), today)
+            .unwrap()
+            .total;
+        assert!(distinct_albums > 0);
+    });
+    let mut distinct_songs = 0u64;
+    let all_time_songs_6 = slowest(3, || {
+        distinct_songs = store
+            .history()
+            .heard_songs(listener, top6.clone(), today)
+            .unwrap()
+            .total;
+        assert!(distinct_songs > 0);
+    });
+    let five_parallel = slowest(3, || {
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                store
+                    .history()
+                    .history_stream(listener, today)
+                    .unwrap()
+                    .months
+            });
+            let t2 = s.spawn(|| {
+                store
+                    .history()
+                    .history_span(listener, month_span_params.clone(), today)
+                    .unwrap()
+                    .plays
+            });
+            let t3 = s.spawn(|| {
+                store
+                    .history()
+                    .heard_artists(listener, top6.clone(), today)
+                    .unwrap()
+                    .total
+            });
+            let t4 = s.spawn(|| {
+                store
+                    .history()
+                    .heard_albums(listener, top6.clone(), today)
+                    .unwrap()
+                    .total
+            });
+            let t5 = s.spawn(|| {
+                store
+                    .history()
+                    .heard_songs(listener, top6.clone(), today)
+                    .unwrap()
+                    .total
+            });
+            assert!(t1.join().unwrap() > 200);
+            assert!(t2.join().unwrap() > 0);
+            assert!(t3.join().unwrap() > 0);
+            assert!(t4.join().unwrap() > 0);
+            assert!(t5.join().unwrap() > 0);
+        });
+    });
     let album_songs_params = ritornel_contract::HeardListParams {
         scope: Some(ritornel_contract::HistoryScope {
             subject: Some(ritornel_contract::HistorySubject::Album {
@@ -975,13 +1114,21 @@ fn imported_size() {
                 .all(|p| p.session_start_play_id.is_none() && !p.session_start)
         );
     });
+    let five_serial_sum =
+        stream + all_time_span_month + all_time_artists_6 + all_time_albums_6 + all_time_songs_6;
     eprintln!(
-        "counts of every song ({} songs): {songs:?}\n\
+        "fixture shape: {} distinct artists, {} distinct albums, {} distinct songs\n\
+         counts of every song ({} songs): {songs:?}\n\
          one artist's plays by year ({} years): {years:?}\n\
          an artist's page ({} plays): {artist_page:?}\n\
          an album's page: {album_page:?}\n\
          Lean back's facts: {lean_back:?}\n\
          the History tab's stream: {stream:?}\n\
+         all-time overview (stream / span-month / artists-6 / albums-6 / songs-6): \
+         {stream:?} / {all_time_span_month:?} / {all_time_artists_6:?} / \
+         {all_time_albums_6:?} / {all_time_songs_6:?}\n\
+         all-time five (serial sum / 5-thread concurrent): \
+         {five_serial_sum:?} / {five_parallel:?}\n\
          the import report: {report:?}\n\
          History's artists: {artists:?}\n\
          History's albums: {albums:?}\n\
@@ -1001,6 +1148,9 @@ fn imported_size() {
          span top all-time hours (artists / songs): \
          {span_top_artists_hours_all:?} / {span_top_songs_hours_all:?}\n\
          session walk to 4,096 bound (50-play tail): {session_walk_bound:?}",
+        distinct_artists,
+        distinct_albums,
+        distinct_songs,
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
