@@ -2592,6 +2592,129 @@ fn imported_size() {
         assert!(res.buckets.len() > 300);
         assert!(!res.series.is_empty());
     });
+    let span_adj_day_all = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-12-31".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.previous_date.is_some());
+        assert!(res.next_date.is_some());
+    });
+    let span_adj_day_artist = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-12-31".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.previous_date.is_some());
+        assert!(res.next_date.is_some());
+    });
+    let span_adj_day_unbound_song = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-06-15".to_owned()),
+                        to_date: Some("2025-06-15".to_owned()),
+                        subject: Some(heavy_unbound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.previous_date.is_some() || res.next_date.is_some());
+    });
+    let span_adj_day_when = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-12-31".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        when: Some(ritornel_contract::HistoryWhen {
+                            weekdays: Some(vec![
+                                ritornel_contract::Weekday::Saturday,
+                                ritornel_contract::Weekday::Sunday,
+                            ]),
+                            from_hour: Some(18),
+                            to_hour: Some(23),
+                        }),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.previous_date.is_some());
+        assert!(res.next_date.is_some());
+    });
+    let span_adj_day_unmatched_when = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-12-31".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        when: Some(ritornel_contract::HistoryWhen {
+                            weekdays: None,
+                            from_hour: Some(4),
+                            to_hour: Some(4),
+                        }),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.previous_date.is_none() || res.next_date.is_none() || res.plays == 0);
+    });
     let five_serial_sum =
         stream + all_time_span_month + all_time_artists_6 + all_time_albums_6 + all_time_songs_6;
     eprintln!(
@@ -2658,7 +2781,10 @@ fn imported_size() {
          {month_days_span:?} / {month_day_hour_all:?} / {month_day_hour_heavy_artist:?} / \
          {month_day_hour_cohorts:?}\n\
          year span by day (plain / first_played_year cohorts): \
-         {year_days_all:?} / {year_days_cohorts:?}",
+         {year_days_all:?} / {year_days_cohorts:?}\n\
+         span adjacent dates (day all / bound artist / unbound song / when / unmatched when): \
+         {span_adj_day_all:?} / {span_adj_day_artist:?} / {span_adj_day_unbound_song:?} / \
+         {span_adj_day_when:?} / {span_adj_day_unmatched_when:?}",
         distinct_artists,
         distinct_albums,
         distinct_songs,
@@ -2951,6 +3077,26 @@ fn imported_size() {
     assert!(
         year_days_cohorts.as_millis() < 100,
         "year history.span (by day, first_played_year cohorts) too slow: {year_days_cohorts:?}"
+    );
+    assert!(
+        span_adj_day_all.as_millis() < 50,
+        "history.span adjacent dates (all-music day) too slow: {span_adj_day_all:?}"
+    );
+    assert!(
+        span_adj_day_artist.as_millis() < 50,
+        "history.span adjacent dates (bound artist day) too slow: {span_adj_day_artist:?}"
+    );
+    assert!(
+        span_adj_day_unbound_song.as_millis() < 50,
+        "history.span adjacent dates (unbound song day) too slow: {span_adj_day_unbound_song:?}"
+    );
+    assert!(
+        span_adj_day_when.as_millis() < 50,
+        "history.span adjacent dates (all-music with when) too slow: {span_adj_day_when:?}"
+    );
+    assert!(
+        span_adj_day_unmatched_when.as_millis() < 150,
+        "history.span adjacent dates (unmatched when) too slow: {span_adj_day_unmatched_when:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

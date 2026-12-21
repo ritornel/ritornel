@@ -986,6 +986,46 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             crate::history_span::ARTIST_FIRST_DATED_PLAY_SQL,
             "play_event_artist_listed",
         ),
+        (
+            "SPAN_PREV_DATE_ALL",
+            crate::history_span::SPAN_PREV_DATE_ALL,
+            "counted_date",
+        ),
+        (
+            "SPAN_NEXT_DATE_ALL",
+            crate::history_span::SPAN_NEXT_DATE_ALL,
+            "counted_date",
+        ),
+        (
+            "SPAN_PREV_DATE_ARTIST",
+            crate::history_span::SPAN_PREV_DATE_ARTIST,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_ARTIST",
+            crate::history_span::SPAN_NEXT_DATE_ARTIST,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_PREV_DATE_ALBUM",
+            crate::history_span::SPAN_PREV_DATE_ALBUM,
+            "play_event_album_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_ALBUM",
+            crate::history_span::SPAN_NEXT_DATE_ALBUM,
+            "play_event_album_listed",
+        ),
+        (
+            "SPAN_PREV_DATE_UNBOUND_SONG",
+            crate::history_span::SPAN_PREV_DATE_UNBOUND_SONG,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_UNBOUND_SONG",
+            crate::history_span::SPAN_NEXT_DATE_UNBOUND_SONG,
+            "play_event_artist_listed",
+        ),
     ];
 
     // Deliberate full scans of catalog candidate tables (no new index): verify

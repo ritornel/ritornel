@@ -5470,6 +5470,23 @@ export type HistorySpan = {
    */
   lastPlayedDate?: string,
   /**
+   * Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
+   * non-excluded, non-future play strictly before `scope.fromDate` (under
+   * the same `scope.subject` and `scope.when`). Computed only when the
+   * request gives both `scope.fromDate` and `scope.toDate`; omitted when
+   * either date bound was not given or when no earlier qualifying day
+   * exists.
+   */
+  previousDate?: string,
+  /**
+   * Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
+   * non-excluded, non-future play strictly after `scope.toDate` (under the
+   * same `scope.subject` and `scope.when`). Computed only when the request
+   * gives both `scope.fromDate` and `scope.toDate`; omitted when either
+   * date bound was not given or when no later qualifying day exists.
+   */
+  nextDate?: string,
+  /**
    * Counted plays without an eligible local date (undated, no zone, or
    * stamped after now). Zero when a date bound or `when` filter is set.
    */

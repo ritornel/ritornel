@@ -13942,3 +13942,358 @@ fn checkpoint4_history_search_differential_thousands_of_queries() {
         }
     }
 }
+
+#[test]
+fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() {
+    use crate::invent::testing::library_drawing;
+    use ritornel_contract::{HistoryWhen, SpanGranularity, Weekday};
+
+    let drawn = library_drawing(4);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+
+    // Pick 3 distinct library artists (artist A, artist B to merge into A,
+    // and artist C for other plays) along with their albums and recordings.
+    type SeedRec = (
+        i64,
+        ritornel_contract::ArtistId,
+        String,
+        ritornel_contract::ReleaseGroupId,
+        String,
+        i64,
+        ritornel_contract::RecordingId,
+        String,
+    );
+    let seeded: Vec<SeedRec> = library
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT a.id, a.public_uuid, a.display_name, \
+                        rg.public_uuid, rel.display_title, \
+                        r.id, r.public_uuid, r.display_title \
+                 FROM track t \
+                 JOIN recording r ON r.id = t.recording_id \
+                 JOIN release rel ON rel.id = t.release_id \
+                 JOIN release_group rg ON rg.id = rel.release_group_id \
+                 JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id \
+                   AND acn.position = 0 \
+                 JOIN artist a ON a.id = acn.artist_id \
+                 GROUP BY a.id \
+                 ORDER BY a.id \
+                 LIMIT 3",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                out.push((
+                    row.get(0)?,
+                    Id::from_bytes(row.get::<_, [u8; 16]>(1)?).into(),
+                    row.get(2)?,
+                    Id::from_bytes(row.get::<_, [u8; 16]>(3)?).into(),
+                    row.get(4)?,
+                    row.get(5)?,
+                    Id::from_bytes(row.get::<_, [u8; 16]>(6)?).into(),
+                    row.get(7)?,
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(seeded.len(), 3);
+    let (a_id_row, a_id, a_name, a_rg, a_alb, _a_rec_row, a_rec, a_title) = seeded[0].clone();
+    let (b_id_row, _b_id, b_name, _b_rg, b_alb, _b_rec_row, _b_rec, b_title) = seeded[1].clone();
+    let (_c_id_row, _c_id, c_name, _c_rg, c_alb, _c_rec_row, _c_rec, c_title) = seeded[2].clone();
+
+    let utc_ms = |ymd: i64, hh: i64, mm: i64| -> i64 {
+        ritornel_domain::history::start_of_day_ms(ymd, "UTC").unwrap() + hh * HOUR + mm * MINUTE
+    };
+    let today = Today {
+        date: 20260601,
+        year: 2026,
+        month: 6,
+        now_ms: utc_ms(20260601, 12, 0),
+    };
+
+    // Timeline (UTC):
+    // - 2020-05-10 (Sun 20:15): merged-predecessor artist B (multi-year gap)
+    // - 2024-12-30 (Mon 10:15): excluded-only day (artist C, marked excluded=1)
+    // - 2024-12-31 (Tue 20:15): artist C + unbound ("Misty Harbor" / "Harbor Echo" / "Foghorn")
+    // - 2025-01-02 (Thu 09:15): artist A (bound song + album) across year boundary
+    // - 2025-03-15 (Sat 21:15): artist C (weekend evening)
+    // - 2025-06-10 (Tue 10:15): unbound song "Foghorn" again
+    // - 2025-09-01 (Mon 11:15): artist C uncounted-only day (counts=0)
+    // - 2025-12-31 (Wed 22:15): artist A (end of 2025, evening)
+    // - 2026-01-03 (Sat 21:15): unbound song "Foghorn" across next year boundary (weekend evening)
+    // - 2026-06-15 (Mon 12:15): future-stamped play (after today.now_ms)
+    let ts_2020 = utc_ms(20200510, 20, 15);
+    let ts_excl = utc_ms(20241230, 10, 15);
+    let ts_2024_end = utc_ms(20241231, 20, 15);
+    let ts_2025_start = utc_ms(20250102, 9, 15);
+    let ts_zoneless = utc_ms(20250201, 12, 0);
+    let ts_2025_mar = utc_ms(20250315, 21, 15);
+    let ts_2025_jun = utc_ms(20250610, 10, 15);
+    let ts_uncounted = utc_ms(20250901, 11, 15);
+    let ts_2025_end = utc_ms(20251231, 22, 15);
+    let ts_2026_start = utc_ms(20260103, 21, 15);
+    let ts_future = utc_ms(20260615, 12, 15);
+
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch(
+                vec![
+                    scrobble(ts_2020, &b_name, Some(&b_alb), &b_title, 1),
+                    scrobble(ts_excl, &c_name, Some(&c_alb), &c_title, 2),
+                    scrobble(ts_2024_end, &c_name, Some(&c_alb), &c_title, 3),
+                    scrobble(
+                        ts_2024_end + 60_000,
+                        "Misty Harbor",
+                        Some("Harbor Echo"),
+                        "Foghorn",
+                        4,
+                    ),
+                    scrobble(ts_2025_start, &a_name, Some(&a_alb), &a_title, 5),
+                    scrobble(ts_zoneless, &c_name, Some(&c_alb), &c_title, 12),
+                    scrobble(ts_2025_mar, &c_name, Some(&c_alb), &c_title, 6),
+                    scrobble(
+                        ts_2025_jun,
+                        "Misty Harbor",
+                        Some("Harbor Echo"),
+                        "Foghorn",
+                        7,
+                    ),
+                    scrobble(ts_uncounted, &c_name, Some(&c_alb), &c_title, 8),
+                    scrobble(ts_2025_end, &a_name, Some(&a_alb), &a_title, 9),
+                    scrobble(
+                        ts_2026_start,
+                        "Misty Harbor",
+                        Some("Harbor Echo"),
+                        "Foghorn",
+                        10,
+                    ),
+                    scrobble(ts_future, &a_name, Some(&a_alb), &a_title, 11),
+                ],
+                ts_2020 - MINUTE,
+                ts_future + MINUTE,
+            ),
+            full: false,
+        })
+        .unwrap();
+
+    // Mark 2024-12-30 excluded=1, 2025-09-01 counts=0, merge artist B -> artist A
+    // via entity_successor, and clear local_date_ymd on 2025-02-01 (zoneless play).
+    library
+        .write(
+            WriteRequest {
+                method: "test.span_adj_setup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                c.execute(
+                    "UPDATE play_event SET excluded = 1 WHERE event_at_ms = ?1",
+                    [ts_excl],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0 \
+                     WHERE play_event_id IN (SELECT id FROM play_event WHERE event_at_ms = ?1)",
+                    [ts_excl],
+                )?;
+                c.execute(
+                    "UPDATE play_event SET counts = 0 WHERE event_at_ms = ?1",
+                    [ts_uncounted],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET counted = 0 \
+                     WHERE play_event_id IN (SELECT id FROM play_event WHERE event_at_ms = ?1)",
+                    [ts_uncounted],
+                )?;
+                let rev = write.rev();
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev) \
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (b_id_row, a_id_row, rev),
+                )?;
+                c.execute(
+                    "UPDATE play_event \
+                     SET local_date_ymd = NULL, local_dow = NULL, local_hour = NULL, \
+                         month_day = NULL \
+                     WHERE event_at_ms = ?1",
+                    [ts_zoneless],
+                )?;
+                c.execute(
+                    "UPDATE play_event_artist SET local_date_ymd = NULL \
+                     WHERE play_event_id IN (SELECT id FROM play_event WHERE event_at_ms = ?1)",
+                    [ts_zoneless],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let call = |from: Option<&str>,
+                to: Option<&str>,
+                subject: Option<HistorySubject>,
+                when: Option<HistoryWhen>| {
+        history
+            .history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(HistoryScope {
+                        from_date: from.map(str::to_owned),
+                        to_date: to.map(str::to_owned),
+                        subject,
+                        when,
+                    }),
+                    by: SpanGranularity::Day,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap()
+    };
+
+    // 1. Unbounded or single-bounded scopes never emit previousDate / nextDate.
+    let all_time = call(None, None, None, None);
+    assert_eq!(all_time.previous_date, None);
+    assert_eq!(all_time.next_date, None);
+    let open_end = call(Some("2025-01-01"), None, None, None);
+    assert_eq!(open_end.previous_date, None);
+    assert_eq!(open_end.next_date, None);
+    let open_start = call(None, Some("2025-12-31"), None, None);
+    assert_eq!(open_start.previous_date, None);
+    assert_eq!(open_start.next_date, None);
+
+    // 2. Across year boundaries both ways, skipping excluded-only day (2024-12-30),
+    //    uncounted-only day (2025-09-01), zoneless play (2025-02-01), and future play (2026-06-15).
+    let d_2025_01_02 = call(Some("2025-01-02"), Some("2025-01-02"), None, None);
+    assert_eq!(d_2025_01_02.previous_date.as_deref(), Some("2024-12-31"));
+    assert_eq!(d_2025_01_02.next_date.as_deref(), Some("2025-03-15"));
+
+    let d_2024_12_31 = call(Some("2024-12-31"), Some("2024-12-31"), None, None);
+    assert_eq!(d_2024_12_31.previous_date.as_deref(), Some("2020-05-10"));
+    assert_eq!(d_2024_12_31.next_date.as_deref(), Some("2025-01-02"));
+
+    let d_2025_12_31 = call(Some("2025-12-31"), Some("2025-12-31"), None, None);
+    assert_eq!(d_2025_12_31.previous_date.as_deref(), Some("2025-06-10"));
+    assert_eq!(d_2025_12_31.next_date.as_deref(), Some("2026-01-03"));
+
+    // 3. First and last days of history (future play on 2026-06-15 is ignored).
+    let first_day = call(Some("2020-05-10"), Some("2020-05-10"), None, None);
+    assert_eq!(first_day.previous_date, None);
+    assert_eq!(first_day.next_date.as_deref(), Some("2024-12-31"));
+
+    let last_day = call(Some("2026-01-03"), Some("2026-01-03"), None, None);
+    assert_eq!(last_day.previous_date.as_deref(), Some("2025-12-31"));
+    assert_eq!(last_day.next_date, None);
+
+    // 4. Empty gap landing (no plays inside 2022) still gives both adjacent dates.
+    let gap_year = call(Some("2022-01-01"), Some("2022-12-31"), None, None);
+    assert_eq!(gap_year.plays, 0);
+    assert_eq!(gap_year.previous_date.as_deref(), Some("2020-05-10"));
+    assert_eq!(gap_year.next_date.as_deref(), Some("2024-12-31"));
+
+    // 5. Same answers at Day, Month, and Year scopes when no other plays sit
+    //    inside the enclosing month/year (2025-03 has only 2025-03-15; 2025 has
+    //    2024-12-31 before and 2026-01-03 after).
+    let mar_day = call(Some("2025-03-15"), Some("2025-03-15"), None, None);
+    let mar_month = call(Some("2025-03-01"), Some("2025-03-31"), None, None);
+    assert_eq!(mar_day.previous_date, mar_month.previous_date);
+    assert_eq!(mar_day.next_date, mar_month.next_date);
+    assert_eq!(mar_month.previous_date.as_deref(), Some("2025-01-02"));
+    assert_eq!(mar_month.next_date.as_deref(), Some("2025-06-10"));
+
+    let full_2025 = call(Some("2025-01-01"), Some("2025-12-31"), None, None);
+    assert_eq!(full_2025.previous_date.as_deref(), Some("2024-12-31"));
+    assert_eq!(full_2025.next_date.as_deref(), Some("2026-01-03"));
+
+    // 6. Merged library artist A (includes predecessor B's 2020-05-10 play):
+    //    nearest days differ from all-music's (2024-12-31 / 2025-03-15).
+    let artist_a = Some(HistorySubject::artist_id(a_id));
+    let a_day = call(
+        Some("2025-01-02"),
+        Some("2025-01-02"),
+        artist_a.clone(),
+        None,
+    );
+    let a_month = call(
+        Some("2025-01-01"),
+        Some("2025-01-31"),
+        artist_a.clone(),
+        None,
+    );
+    assert_eq!(a_day.previous_date.as_deref(), Some("2020-05-10"));
+    assert_eq!(a_day.next_date.as_deref(), Some("2025-12-31"));
+    assert_eq!(a_month.previous_date, a_day.previous_date);
+    assert_eq!(a_month.next_date, a_day.next_date);
+    let a_year = call(Some("2025-01-01"), Some("2025-12-31"), artist_a, None);
+    assert_eq!(a_year.previous_date.as_deref(), Some("2020-05-10"));
+    assert_eq!(a_year.next_date, None);
+
+    // 7. Library album and bound song subjects (A's album/song played 2025-01-02 & 2025-12-31,
+    //    not 2020-05-10 which was B's different album/song).
+    let alb_subj = Some(HistorySubject::album_group(a_rg));
+    let alb_span = call(Some("2025-06-01"), Some("2025-06-30"), alb_subj, None);
+    assert_eq!(alb_span.previous_date.as_deref(), Some("2025-01-02"));
+    assert_eq!(alb_span.next_date.as_deref(), Some("2025-12-31"));
+
+    let song_subj = Some(HistorySubject::song_recording(a_rec));
+    let song_span = call(Some("2025-06-01"), Some("2025-06-30"), song_subj, None);
+    assert_eq!(song_span.previous_date.as_deref(), Some("2025-01-02"));
+    assert_eq!(song_span.next_date.as_deref(), Some("2025-12-31"));
+
+    // 8. Unbound artist, unbound album, and unbound song subjects ("Misty Harbor" / "Foghorn").
+    let ub_artist = Some(HistorySubject::artist_key("misty harbor".to_owned()));
+    let ub_album = Some(HistorySubject::album_keys(
+        "misty harbor".to_owned(),
+        "harbor echo".to_owned(),
+    ));
+    let ub_song = Some(HistorySubject::song_keys(
+        "misty harbor".to_owned(),
+        "foghorn".to_owned(),
+    ));
+    for subj in [ub_artist, ub_album, ub_song] {
+        let s = call(Some("2025-06-10"), Some("2025-06-10"), subj, None);
+        assert_eq!(s.previous_date.as_deref(), Some("2024-12-31"));
+        assert_eq!(s.next_date.as_deref(), Some("2026-01-03"));
+    }
+
+    // 9. Unknown unbound subject (ResolvedSubject::Empty) gives None/None.
+    let unknown = call(
+        Some("2025-01-01"),
+        Some("2025-12-31"),
+        Some(HistorySubject::artist_key("nobody here".to_owned())),
+        None,
+    );
+    assert_eq!(unknown.previous_date, None);
+    assert_eq!(unknown.next_date, None);
+
+    // 10. `scope.when` honoured: weekend evenings (Sat/Sun 20:00..=23:00) match only
+    //     2020-05-10 (Sun 20:15), 2025-03-15 (Sat 21:15), and 2026-01-03 (Sat 21:15).
+    let weekend_eve = Some(HistoryWhen {
+        weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
+        from_hour: Some(20),
+        to_hour: Some(23),
+    });
+    let w_mid = call(
+        Some("2025-03-15"),
+        Some("2025-03-15"),
+        None,
+        weekend_eve.clone(),
+    );
+    assert_eq!(w_mid.previous_date.as_deref(), Some("2020-05-10"));
+    assert_eq!(w_mid.next_date.as_deref(), Some("2026-01-03"));
+    // Stepping to `nextDate` with the same `when` lands on a day with plays.
+    let w_next = call(Some("2026-01-03"), Some("2026-01-03"), None, weekend_eve);
+    assert!(w_next.plays > 0);
+    assert_eq!(w_next.previous_date.as_deref(), Some("2025-03-15"));
+    assert_eq!(w_next.next_date, None);
+}

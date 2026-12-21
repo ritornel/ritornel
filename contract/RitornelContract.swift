@@ -6627,17 +6627,21 @@ public struct HistorySpan: Codable, Hashable, Sendable {
     public var firstPlayedDate: String?
     public var lastPlayedDate: String?
     public var libraryRevision: Int64
+    public var nextDate: String?
     public var plays: Int64
+    public var previousDate: String?
     public var series: [SpanSeries]
     public var undated: Int64
-    public init(about: SubjectSummary? = nil, buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
+    public init(about: SubjectSummary? = nil, buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, nextDate: String? = nil, plays: Int64, previousDate: String? = nil, series: [SpanSeries], undated: Int64) {
         self.about = about
         self.buckets = buckets
         self.days = days
         self.firstPlayedDate = firstPlayedDate
         self.lastPlayedDate = lastPlayedDate
         self.libraryRevision = libraryRevision
+        self.nextDate = nextDate
         self.plays = plays
+        self.previousDate = previousDate
         self.series = series
         self.undated = undated
     }

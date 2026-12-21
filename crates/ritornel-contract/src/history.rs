@@ -1406,6 +1406,21 @@ pub struct HistorySpan {
     /// Latest local date (`YYYY-MM-DD`) among dated plays in the span.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played_date: Option<String>,
+    /// Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
+    /// non-excluded, non-future play strictly before `scope.fromDate` (under
+    /// the same `scope.subject` and `scope.when`). Computed only when the
+    /// request gives both `scope.fromDate` and `scope.toDate`; omitted when
+    /// either date bound was not given or when no earlier qualifying day
+    /// exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_date: Option<String>,
+    /// Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
+    /// non-excluded, non-future play strictly after `scope.toDate` (under the
+    /// same `scope.subject` and `scope.when`). Computed only when the request
+    /// gives both `scope.fromDate` and `scope.toDate`; omitted when either
+    /// date bound was not given or when no later qualifying day exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_date: Option<String>,
     /// Counted plays without an eligible local date (undated, no zone, or
     /// stamped after now). Zero when a date bound or `when` filter is set.
     pub undated: u64,

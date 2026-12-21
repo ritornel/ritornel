@@ -11,7 +11,7 @@ use ritornel_contract::{
     SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
     SubjectSummary,
 };
-use ritornel_domain::history::{PlayDisposition, classify_play};
+use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_store::HistorySnapshotToken;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -26,6 +26,7 @@ use crate::history_heard::{
     span_bucket_key, span_needs_hour,
 };
 use crate::history_pages::date;
+use crate::history_plays::{cached_scrobble_title_key, when_masks};
 use crate::history_stream::{
     NO_ARTIST, RiverArtistRegistry, STREAM_PLAYS_WITH_ARTISTS_SQL, fallback_unlinked_plays,
     month_of, register_river_artists,
@@ -97,6 +98,110 @@ pub(crate) const ARTIST_FIRST_DATED_PLAY_SQL: &str = concat!(
     "ORDER BY local_date_ymd ASC ",
     "LIMIT 1"
 );
+
+macro_rules! span_adj_date_all_sql {
+    ($cmp:literal, $dir:literal) => {
+        concat!(
+            "SELECT pe.local_date_ymd AS local_date ",
+            "FROM play_event pe INDEXED BY counted_date ",
+            "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+            "AND pe.local_date_ymd IS NOT NULL AND pe.local_date_ymd ",
+            $cmp,
+            " ?2 ",
+            "AND pe.event_at_ms IS NOT NULL AND pe.event_at_ms <= ?3 ",
+            "AND (?4 = 0 OR (pe.local_dow BETWEEN 0 AND 6 AND ((1 << pe.local_dow) & ?4) != 0)) ",
+            "AND (?5 = 0 OR (pe.local_hour BETWEEN 0 AND 23 ",
+            "AND ((1 << pe.local_hour) & ?5) != 0)) ",
+            "ORDER BY pe.local_date_ymd ",
+            $dir,
+            " LIMIT 1"
+        )
+    };
+}
+
+macro_rules! span_adj_date_artist_sql {
+    ($cmp:literal, $dir:literal) => {
+        concat!(
+            "SELECT pa.local_date_ymd AS local_date ",
+            "FROM play_event_artist pa INDEXED BY play_event_artist_listed ",
+            "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
+            "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
+            "AND pa.local_date_ymd IS NOT NULL AND pa.local_date_ymd ",
+            $cmp,
+            " ?3 ",
+            "AND pa.event_at_ms IS NOT NULL AND pa.event_at_ms <= ?4 ",
+            "AND pe.counts = 1 AND pe.excluded = 0 ",
+            "AND (?5 = 0 OR (pe.local_dow BETWEEN 0 AND 6 AND ((1 << pe.local_dow) & ?5) != 0)) ",
+            "AND (?6 = 0 OR (pe.local_hour BETWEEN 0 AND 23 ",
+            "AND ((1 << pe.local_hour) & ?6) != 0)) ",
+            "ORDER BY pa.local_date_ymd ",
+            $dir,
+            " LIMIT 1"
+        )
+    };
+}
+
+macro_rules! span_adj_date_album_sql {
+    ($cmp:literal, $dir:literal) => {
+        concat!(
+            "SELECT pe.local_date_ymd AS local_date ",
+            "FROM play_event pe INDEXED BY play_event_album_listed ",
+            "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 ",
+            "AND pe.heard_album_id = ?2 ",
+            "AND pe.local_date_ymd IS NOT NULL AND pe.local_date_ymd ",
+            $cmp,
+            " ?3 ",
+            "AND pe.event_at_ms IS NOT NULL AND pe.event_at_ms <= ?4 ",
+            "AND (?5 = 0 OR (pe.local_dow BETWEEN 0 AND 6 AND ((1 << pe.local_dow) & ?5) != 0)) ",
+            "AND (?6 = 0 OR (pe.local_hour BETWEEN 0 AND 23 ",
+            "AND ((1 << pe.local_hour) & ?6) != 0)) ",
+            "ORDER BY pe.local_date_ymd ",
+            $dir,
+            " LIMIT 1"
+        )
+    };
+}
+
+macro_rules! span_adj_date_unbound_song_sql {
+    ($cmp:literal, $dir:literal) => {
+        concat!(
+            "SELECT pa.play_event_id AS pe_id, pa.local_date_ymd AS local_date, ",
+            "pe.source_item_id AS item_id ",
+            "FROM play_event_artist pa INDEXED BY play_event_artist_listed ",
+            "CROSS JOIN play_event pe ON pe.id = pa.play_event_id ",
+            "WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.heard_artist_id = ?2 ",
+            "AND pa.local_date_ymd IS NOT NULL AND pa.local_date_ymd ",
+            $cmp,
+            " ?3 ",
+            "AND pa.event_at_ms IS NOT NULL AND pa.event_at_ms <= ?4 ",
+            "AND pe.counts = 1 AND pe.excluded = 0 AND pe.recording_id IS NULL ",
+            "AND NOT EXISTS (SELECT 1 FROM play_event_artist earlier ",
+            "  WHERE earlier.play_event_id = pa.play_event_id AND earlier.id < pa.id) ",
+            "AND (?5 = 0 OR (pe.local_dow BETWEEN 0 AND 6 AND ((1 << pe.local_dow) & ?5) != 0)) ",
+            "AND (?6 = 0 OR (pe.local_hour BETWEEN 0 AND 23 ",
+            "AND ((1 << pe.local_hour) & ?6) != 0)) ",
+            "ORDER BY pa.local_date_ymd ",
+            $dir
+        )
+    };
+}
+
+/// Nearest qualifying date strictly before `fromDate` (all music, `counted_date`).
+pub(crate) const SPAN_PREV_DATE_ALL: &str = span_adj_date_all_sql!("<", "DESC");
+/// Nearest qualifying date strictly after `toDate` (all music, `counted_date`).
+pub(crate) const SPAN_NEXT_DATE_ALL: &str = span_adj_date_all_sql!(">", "ASC");
+/// Nearest qualifying date strictly before `fromDate` for one `heard_artist_id`.
+pub(crate) const SPAN_PREV_DATE_ARTIST: &str = span_adj_date_artist_sql!("<", "DESC");
+/// Nearest qualifying date strictly after `toDate` for one `heard_artist_id`.
+pub(crate) const SPAN_NEXT_DATE_ARTIST: &str = span_adj_date_artist_sql!(">", "ASC");
+/// Nearest qualifying date strictly before `fromDate` for one `heard_album_id`.
+pub(crate) const SPAN_PREV_DATE_ALBUM: &str = span_adj_date_album_sql!("<", "DESC");
+/// Nearest qualifying date strictly after `toDate` for one `heard_album_id`.
+pub(crate) const SPAN_NEXT_DATE_ALBUM: &str = span_adj_date_album_sql!(">", "ASC");
+/// Ordered candidate unbound plays strictly before `fromDate` for one primary `heard_artist_id`.
+pub(crate) const SPAN_PREV_DATE_UNBOUND_SONG: &str = span_adj_date_unbound_song_sql!("<", "DESC");
+/// Ordered candidate unbound plays strictly after `toDate` for one primary `heard_artist_id`.
+pub(crate) const SPAN_NEXT_DATE_UNBOUND_SONG: &str = span_adj_date_unbound_song_sql!(">", "ASC");
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LayerKey {
@@ -729,16 +834,23 @@ fn resolve_top_songs(
     Ok(out)
 }
 
+struct SpanFinish {
+    about: Option<SubjectSummary>,
+    scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
+    adjacent: (Option<i64>, Option<i64>),
+}
+
 fn finalize_span(
     connection: &Connection,
     listener: i64,
     acc: SpanAcc,
     (top, top_limit): (TopAcc, usize),
     by: SpanGranularity,
-    (about, scoped_album_art): (
-        Option<SubjectSummary>,
-        Option<(ImageId, Option<DominantColor>)>,
-    ),
+    SpanFinish {
+        about,
+        scoped_album_art,
+        adjacent,
+    }: SpanFinish,
     library_revision: u64,
 ) -> Result<HistorySpan, Error> {
     let mut series_album_ids = BTreeSet::new();
@@ -959,11 +1071,169 @@ fn finalize_span(
         days: total_days,
         first_played_date: acc.first.map(date),
         last_played_date: acc.last.map(date),
+        previous_date: adjacent.0.map(date),
+        next_date: adjacent.1.map(date),
         undated: acc.undated,
         buckets,
         series,
         library_revision,
     })
+}
+
+/// Finds the nearest qualifying local calendar dates strictly before
+/// `from_ymd` and strictly after `to_ymd` for the span's `resolved_subject`
+/// and `when` filter (counted, non-excluded, dated, non-future plays only).
+fn find_adjacent_dates(
+    connection: &Connection,
+    listener: i64,
+    resolved_subject: Option<&ResolvedSubject>,
+    from_ymd: i64,
+    to_ymd: i64,
+    when: Option<WhenFilter>,
+    today: Today,
+) -> Result<(Option<i64>, Option<i64>), Error> {
+    let (dow_mask, hour_mask) = when_masks(when);
+    match resolved_subject {
+        None => {
+            let prev = connection
+                .prepare_cached(SPAN_PREV_DATE_ALL)?
+                .query_row(
+                    (listener, from_ymd, today.now_ms, dow_mask, hour_mask),
+                    |r| r.get::<_, i64>("local_date"),
+                )
+                .optional()?;
+            let next = connection
+                .prepare_cached(SPAN_NEXT_DATE_ALL)?
+                .query_row((listener, to_ymd, today.now_ms, dow_mask, hour_mask), |r| {
+                    r.get::<_, i64>("local_date")
+                })
+                .optional()?;
+            Ok((prev, next))
+        }
+        Some(ResolvedSubject::Empty) => Ok((None, None)),
+        Some(ResolvedSubject::Artists(ids)) => {
+            let mut prev_stmt = connection.prepare_cached(SPAN_PREV_DATE_ARTIST)?;
+            let mut next_stmt = connection.prepare_cached(SPAN_NEXT_DATE_ARTIST)?;
+            let mut prev: Option<i64> = None;
+            let mut next: Option<i64> = None;
+            for &id in ids {
+                if let Some(d) = prev_stmt
+                    .query_row(
+                        (listener, id, from_ymd, today.now_ms, dow_mask, hour_mask),
+                        |r| r.get::<_, i64>("local_date"),
+                    )
+                    .optional()?
+                {
+                    prev = Some(prev.map_or(d, |cur| cur.max(d)));
+                }
+                if let Some(d) = next_stmt
+                    .query_row(
+                        (listener, id, to_ymd, today.now_ms, dow_mask, hour_mask),
+                        |r| r.get::<_, i64>("local_date"),
+                    )
+                    .optional()?
+                {
+                    next = Some(next.map_or(d, |cur| cur.min(d)));
+                }
+            }
+            Ok((prev, next))
+        }
+        Some(ResolvedSubject::Albums(ids)) => {
+            let mut prev_stmt = connection.prepare_cached(SPAN_PREV_DATE_ALBUM)?;
+            let mut next_stmt = connection.prepare_cached(SPAN_NEXT_DATE_ALBUM)?;
+            let mut prev: Option<i64> = None;
+            let mut next: Option<i64> = None;
+            for &id in ids {
+                if let Some(d) = prev_stmt
+                    .query_row(
+                        (listener, id, from_ymd, today.now_ms, dow_mask, hour_mask),
+                        |r| r.get::<_, i64>("local_date"),
+                    )
+                    .optional()?
+                {
+                    prev = Some(prev.map_or(d, |cur| cur.max(d)));
+                }
+                if let Some(d) = next_stmt
+                    .query_row(
+                        (listener, id, to_ymd, today.now_ms, dow_mask, hour_mask),
+                        |r| r.get::<_, i64>("local_date"),
+                    )
+                    .optional()?
+                {
+                    next = Some(next.map_or(d, |cur| cur.min(d)));
+                }
+            }
+            Ok((prev, next))
+        }
+        Some(ResolvedSubject::Recording(cid)) => {
+            let mut prev: Option<i64> = None;
+            let mut next: Option<i64> = None;
+            let all_dates = CountedFilter {
+                from: None,
+                to: None,
+                when,
+                today,
+            };
+            for_each_counted_play(
+                connection,
+                listener,
+                PlayScope::Recording(*cid),
+                all_dates,
+                |play| {
+                    if let PlayDisposition::Dated { local_date, .. } = play.disposition {
+                        if local_date < from_ymd {
+                            prev = Some(prev.map_or(local_date, |cur| cur.max(local_date)));
+                        } else if local_date > to_ymd {
+                            next = Some(next.map_or(local_date, |cur| cur.min(local_date)));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok((prev, next))
+        }
+        Some(ResolvedSubject::UnboundSong { artists, title_key }) => {
+            let mut item_cache: HashMap<i64, Option<String>> = HashMap::new();
+            let mut unbound = UnboundSongResolver::default();
+            let mut seek_dir = |sql: &str,
+                                bound: i64,
+                                is_prev: bool|
+             -> Result<Option<i64>, Error> {
+                let mut stmt = connection.prepare_cached(sql)?;
+                let mut best: Option<i64> = None;
+                for &ha_id in artists {
+                    let mut rows =
+                        stmt.query((listener, ha_id, bound, today.now_ms, dow_mask, hour_mask))?;
+                    while let Some(row) = rows.next()? {
+                        let d: i64 = row.get("local_date")?;
+                        if best.is_some_and(|b| if is_prev { d <= b } else { d >= b }) {
+                            break;
+                        }
+                        let pe_id: i64 = row.get("pe_id")?;
+                        let item_id: Option<i64> = row.get("item_id")?;
+                        let matched = if let Some(sid) = item_id
+                            && let Some(k) =
+                                cached_scrobble_title_key(connection, sid, &mut item_cache)?
+                        {
+                            k == title_key
+                        } else {
+                            unbound
+                                .title(connection, pe_id)?
+                                .is_some_and(|(_, k)| k == *title_key)
+                        };
+                        if matched {
+                            best = Some(d);
+                            break;
+                        }
+                    }
+                }
+                Ok(best)
+            };
+            let prev = seek_dir(SPAN_PREV_DATE_UNBOUND_SONG, from_ymd, true)?;
+            let next = seek_dir(SPAN_NEXT_DATE_UNBOUND_SONG, to_ymd, false)?;
+            Ok((prev, next))
+        }
+    }
 }
 
 /// Scans `STREAM_PLAYS_WITH_ARTISTS_SQL` plus `fallback_unlinked_plays` so
@@ -1540,12 +1810,27 @@ fn read_span(
             days: 0,
             first_played_date: None,
             last_played_date: None,
+            previous_date: None,
+            next_date: None,
             undated: 0,
             buckets: Vec::new(),
             series: Vec::new(),
             library_revision,
         });
     }
+
+    let adjacent = match (from, to) {
+        (Some(f), Some(t)) => find_adjacent_dates(
+            connection,
+            listener,
+            resolved_subject.as_ref(),
+            f,
+            t,
+            when,
+            today,
+        )?,
+        _ => (None, None),
+    };
 
     let mut acc = SpanAcc::default();
     let scoped_album_art = if matches!(resolved_subject, Some(ResolvedSubject::Albums(_))) {
@@ -1748,7 +2033,11 @@ fn read_span(
                 top_limit,
             ),
             by,
-            (about, scoped_album_art),
+            SpanFinish {
+                about,
+                scoped_album_art,
+                adjacent,
+            },
             library_revision,
         );
     }
@@ -2039,7 +2328,11 @@ fn read_span(
         acc,
         (top, top_limit),
         by,
-        (about, scoped_album_art),
+        SpanFinish {
+            about,
+            scoped_album_art,
+            adjacent,
+        },
         library_revision,
     )
 }

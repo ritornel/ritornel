@@ -6941,11 +6941,19 @@
               "minimum": 0,
               "type": "integer"
             },
+            "nextDate": {
+              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly after `scope.toDate` (under the same `scope.subject` and `scope.when`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no later qualifying day exists.",
+              "type": "string"
+            },
             "plays": {
               "description": "Total counted plays in the span (includes `undated` when no date bound or `when` filter is set).",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "previousDate": {
+              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly before `scope.fromDate` (under the same `scope.subject` and `scope.when`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no earlier qualifying day exists.",
+              "type": "string"
             },
             "series": {
               "description": "Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays descending for artist/album subjects, or chronologically by cohort year ascending for all-music `layers: \"first_played_year\"`. Empty when there is no subject and no `layers`, or for a song subject.",

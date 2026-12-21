@@ -851,7 +851,19 @@ fn render_span(span: &HistorySpan) -> String {
         prefix = server::facts(&about_lines);
     }
     if span.plays == 0 {
-        return format!("{prefix}No plays in this span.\n");
+        let mut adj = Vec::new();
+        if let Some(prev) = &span.previous_date {
+            adj.push(("Previous day", prev.clone()));
+        }
+        if let Some(next) = &span.next_date {
+            adj.push(("Next day", next.clone()));
+        }
+        let suffix = if adj.is_empty() {
+            String::new()
+        } else {
+            server::facts(&adj)
+        };
+        return format!("{prefix}No plays in this span.\n{suffix}");
     }
     let mut lines = vec![
         ("Plays", span.plays.to_string()),
@@ -862,6 +874,12 @@ fn render_span(span: &HistorySpan) -> String {
     }
     if let Some(last) = &span.last_played_date {
         lines.push(("Last played", last.clone()));
+    }
+    if let Some(prev) = &span.previous_date {
+        lines.push(("Previous day", prev.clone()));
+    }
+    if let Some(next) = &span.next_date {
+        lines.push(("Next day", next.clone()));
     }
     if span.undated > 0 {
         lines.push(("Undated", span.undated.to_string()));
@@ -1939,5 +1957,39 @@ mod tests {
         assert!(require_method::<HistorySessionCall>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistoryNeighbors>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistorySearch>(&v20_hub, "v20").is_ok());
+    }
+
+    #[test]
+    fn render_span_prints_previous_and_next_day() {
+        let populated = HistorySpan {
+            about: None,
+            plays: 3,
+            days: 1,
+            first_played_date: Some("2025-01-02".to_owned()),
+            last_played_date: Some("2025-01-02".to_owned()),
+            previous_date: Some("2024-12-31".to_owned()),
+            next_date: Some("2025-01-05".to_owned()),
+            undated: 0,
+            buckets: Vec::new(),
+            series: Vec::new(),
+            library_revision: 1,
+        };
+        let out = render_span(&populated);
+        assert!(out.contains("Previous day"), "{out}");
+        assert!(out.contains("2024-12-31"), "{out}");
+        assert!(out.contains("Next day"), "{out}");
+        assert!(out.contains("2025-01-05"), "{out}");
+
+        let empty = HistorySpan {
+            plays: 0,
+            days: 0,
+            first_played_date: None,
+            last_played_date: None,
+            ..populated
+        };
+        let empty_out = render_span(&empty);
+        assert!(empty_out.contains("No plays in this span."), "{empty_out}");
+        assert!(empty_out.contains("2024-12-31"), "{empty_out}");
+        assert!(empty_out.contains("2025-01-05"), "{empty_out}");
     }
 }

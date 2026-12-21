@@ -542,7 +542,7 @@ fn around_split(avail_before: usize, avail_after: usize, limit: usize) -> (usize
     (take_before, take_after)
 }
 
-fn when_masks(when: Option<WhenFilter>) -> (i64, i64) {
+pub(crate) fn when_masks(when: Option<WhenFilter>) -> (i64, i64) {
     let Some(w) = when else {
         return (0, 0);
     };
@@ -1048,7 +1048,7 @@ fn load_recording_families_batch(
 
 /// Returns a `scrobble_subject` item's normalized title key if cached or
 /// resolvable from `source_item`, caching `None` for non-scrobble items.
-fn cached_scrobble_title_key<'a>(
+pub(crate) fn cached_scrobble_title_key<'a>(
     connection: &Connection,
     sid: i64,
     item_cache: &'a mut HashMap<i64, Option<String>>,
