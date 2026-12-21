@@ -727,6 +727,12 @@ pub(crate) struct SpanArgs {
     /// Bucket granularity: year, month, day, or hour.
     #[arg(long, value_parser = ["year", "month", "day", "hour"], value_name = "by")]
     pub(crate) by: Option<String>,
+    /// Include the top subjects per bucket: artists, albums, or songs.
+    #[arg(long, value_parser = ["artists", "albums", "songs"], value_name = "kind")]
+    pub(crate) top: Option<String>,
+    /// How many top subjects per bucket (1 to 5, default 3; requires `--top`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=5), value_name = "n")]
+    pub(crate) top_limit: Option<u32>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
     #[command(flatten)]

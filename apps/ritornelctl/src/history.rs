@@ -23,7 +23,7 @@ use ritornel_client::contract::{
     HistoryPlaysContext, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
     HistoryRecentParams, HistoryScope, HistorySpan, HistorySpanParams, HistoryStream,
     HistorySubject, HistoryWhen, ListKind, ListParams, NoParams, OnThisDay, OnThisDayParams, Play,
-    PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams, SpanGranularity,
+    PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams, SpanGranularity, SpanTopKind,
     TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
@@ -766,6 +766,38 @@ fn render_span(span: &HistorySpan) -> String {
             &mut text,
             span.buckets.iter().map(|b| (b.period.clone(), b.plays)),
         );
+        if span.buckets.iter().any(|b| b.top.is_some()) {
+            text.push_str("\nTop per bucket\n");
+            for b in &span.buckets {
+                let Some(top) = b.top.as_deref() else {
+                    continue;
+                };
+                let summary: Vec<String> = top
+                    .iter()
+                    .map(|item| {
+                        let name = server::safe_text(&item.name);
+                        match &item.artist_name {
+                            Some(artist) => format!(
+                                "{name} \u{2014} {} ({})",
+                                server::safe_text(artist),
+                                item.plays
+                            ),
+                            None => format!("{name} ({})", item.plays),
+                        }
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "  {} ({}d): {}\n",
+                    b.period,
+                    b.days,
+                    if summary.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        summary.join(", ")
+                    }
+                ));
+            }
+        }
     }
     if !span.series.is_empty() {
         text.push_str("\nBreakdown\n");
@@ -1063,6 +1095,13 @@ pub(crate) fn history(
                 Some("hour") => SpanGranularity::Hour,
                 _ => SpanGranularity::Month,
             };
+            let top_kind = match args.top.as_deref() {
+                Some("artists") => Some(SpanTopKind::Artists),
+                Some("albums") => Some(SpanTopKind::Albums),
+                Some("songs") => Some(SpanTopKind::Songs),
+                _ => None,
+            };
+            let top_limit = args.top_limit;
             let found = server::ask(&args.server, env, async |client| {
                 if let Err(err) = require_method::<HistorySpanCall>(
                     client,
@@ -1074,7 +1113,12 @@ pub(crate) fn history(
                     Ok(s) => s,
                     Err(err) => return Ok(Err(err)),
                 };
-                let params = HistorySpanParams { scope, by };
+                let params = HistorySpanParams {
+                    scope,
+                    by,
+                    top_kind,
+                    top_limit,
+                };
                 client.call::<HistorySpanCall>(&params).await.map(Ok)
             })??;
             server::print(&args.server, out, &found, render_span)

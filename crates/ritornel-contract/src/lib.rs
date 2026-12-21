@@ -96,16 +96,17 @@ pub use event::{
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
-    DEFAULT_HEARD, DEFAULT_PLAY_SESSIONS, Fact, FactKind, Heard, HeardAlbum, HeardAlbums,
-    HeardArtist, HeardArtists, HeardListParams, HeardOrder, HeardSong, HeardSongs,
+    DEFAULT_HEARD, DEFAULT_PLAY_SESSIONS, DEFAULT_SPAN_TOP, Fact, FactKind, Heard, HeardAlbum,
+    HeardAlbums, HeardArtist, HeardArtists, HeardListParams, HeardOrder, HeardSong, HeardSongs,
     HistoryAlbumParams, HistoryArtistParams, HistoryExportParams, HistoryExported, HistoryOf,
     HistoryPlay, HistoryPlaySession, HistoryPlays, HistoryPlaysContext, HistoryPlaysParams,
     HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySpan,
     HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, MAX_PLAY_SESSIONS,
-    MAX_PLAYS, MAX_SESSION_EXPAND, MAX_SESSION_PLAYS, OnThisDay, OnThisDayParams, Phrase, Play,
-    PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
-    RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket, SpanGranularity,
-    SpanLayerPlays, SpanSeries, StreamLayer, Weekday, YearPlays, YearSpan,
+    MAX_PLAYS, MAX_SESSION_EXPAND, MAX_SESSION_PLAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS,
+    OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack,
+    RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket,
+    SpanGranularity, SpanLayerPlays, SpanSeries, SpanTopItem, SpanTopKind, StreamLayer, Weekday,
+    YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,

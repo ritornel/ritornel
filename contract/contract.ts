@@ -4968,6 +4968,18 @@ export type HistorySpanParams = {
    * Bucket granularity: `year`, `month`, `day`, or `hour`.
    */
   by: SpanGranularity,
+  /**
+   * Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
+   * Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by:
+   * "day"` with no `scope.subject`, both `fromDate` and `toDate` are
+   * required and must span at most 64 calendar days.
+   */
+  topKind?: SpanTopKind,
+  /**
+   * How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
+   * default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.
+   */
+  topLimit?: number,
 };
 
 /**
@@ -11110,6 +11122,12 @@ export type SpanBucket = {
    * album contribute to `plays` and are omitted from `layers`.
    */
   layers: Array<SpanLayerPlays>,
+  /**
+   * Top subjects in this bucket when `topKind` was requested (at most
+   * `topLimit`, default 3), ordered by plays descending. Omitted when
+   * `topKind` was not requested.
+   */
+  top?: Array<SpanTopItem>,
 };
 
 /**
@@ -11158,6 +11176,54 @@ export type SpanSeries = {
    */
   plays: number,
 };
+
+/**
+ * One top subject inside a [`SpanBucket`].
+ */
+export type SpanTopItem = {
+  /**
+   * Canonical History reference, accepted verbatim as `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
+   * Display name of the artist, album, or song.
+   */
+  name: string,
+  /**
+   * Display artist name for albums and songs. Omitted for artists.
+   */
+  artistName?: string,
+  /**
+   * Canonical primary-artist reference for albums and songs, when known,
+   * accepted verbatim as `scope.subject`. Omitted for artists.
+   */
+  artist?: HistorySubject,
+  /**
+   * Artwork for this item (portrait or earliest own listed record cover for
+   * artists; album cover for albums; top-played album cover in the bucket
+   * or earliest listed release cover for bound songs), when present.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * For artists with an `imageId`: `true` if `imageId` is an artist
+   * portrait, `false` if it fell back to an album cover. Omitted otherwise.
+   */
+  portrait?: boolean,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read.
+   */
+  dominantColor?: DominantColor,
+  /**
+   * Counted plays of this subject in this bucket.
+   */
+  plays: number,
+};
+
+/**
+ * Which kind of subject fills each bucket's `top` list on `history.span`.
+ */
+export type SpanTopKind = "artists" | "albums" | "songs";
 
 /**
  * One row of Spotify's extended streaming history, as Ritornel keeps it.

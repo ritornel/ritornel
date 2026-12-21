@@ -1177,6 +1177,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         SortKey,
         SourceKind,
         SpanGranularity,
+        SpanTopKind,
         StreamTier,
         SyncActionErrorCode,
         SyncActionKind,

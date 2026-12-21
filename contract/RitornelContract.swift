@@ -1466,9 +1466,13 @@ public struct HistoryScope: Codable, Hashable, Sendable {
 public struct HistorySpanParams: Codable, Hashable, Sendable {
     public var by: SpanGranularity
     public var scope: HistoryScope?
-    public init(by: SpanGranularity, scope: HistoryScope? = nil) {
+    public var topKind: SpanTopKind?
+    public var topLimit: Int64?
+    public init(by: SpanGranularity, scope: HistoryScope? = nil, topKind: SpanTopKind? = nil, topLimit: Int64? = nil) {
         self.by = by
         self.scope = scope
+        self.topKind = topKind
+        self.topLimit = topLimit
     }
 }
 
@@ -3208,6 +3212,12 @@ public enum SpanGranularity: String, Codable, Hashable, Sendable {
     case month = "month"
     case day = "day"
     case hour = "hour"
+}
+
+public enum SpanTopKind: String, Codable, Hashable, Sendable {
+    case artists = "artists"
+    case albums = "albums"
+    case songs = "songs"
 }
 
 public struct SpotifyStream: Codable, Hashable, Sendable {
@@ -8470,11 +8480,13 @@ public struct SpanBucket: Codable, Hashable, Sendable {
     public var layers: [SpanLayerPlays]
     public var period: String
     public var plays: Int64
-    public init(days: Int64, layers: [SpanLayerPlays], period: String, plays: Int64) {
+    public var top: [SpanTopItem]?
+    public init(days: Int64, layers: [SpanLayerPlays], period: String, plays: Int64, top: [SpanTopItem]? = nil) {
         self.days = days
         self.layers = layers
         self.period = period
         self.plays = plays
+        self.top = top
     }
 }
 
@@ -8498,6 +8510,27 @@ public struct SpanSeries: Codable, Hashable, Sendable {
         self.imageId = imageId
         self.name = name
         self.plays = plays
+        self.subject = subject
+    }
+}
+
+public struct SpanTopItem: Codable, Hashable, Sendable {
+    public var artist: HistorySubject?
+    public var artistName: String?
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var name: String
+    public var plays: Int64
+    public var portrait: Bool?
+    public var subject: HistorySubject
+    public init(artist: HistorySubject? = nil, artistName: String? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, portrait: Bool? = nil, subject: HistorySubject) {
+        self.artist = artist
+        self.artistName = artistName
+        self.dominantColor = dominantColor
+        self.imageId = imageId
+        self.name = name
+        self.plays = plays
+        self.portrait = portrait
         self.subject = subject
     }
 }

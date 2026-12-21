@@ -103,6 +103,8 @@ fn new_history_reads_fail_closed_while_history_rebuild_pending() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         ),
@@ -288,6 +290,8 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -313,6 +317,8 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
                     when: None,
                 }),
                 by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -339,6 +345,8 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -358,6 +366,8 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -553,6 +563,8 @@ fn history_reads_reject_invalid_dates_when_and_conflicting_play_params() {
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         );
@@ -787,6 +799,8 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -1752,6 +1766,8 @@ fn unbound_song_drilldown_matches_primary_artist_only() {
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -1847,6 +1863,8 @@ fn unbound_song_drilldown_reopens_under_namesake_library_artists() {
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2042,6 +2060,8 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
                 HistorySpanParams {
                     scope: Some(scope.clone()),
                     by: SpanGranularity::Month,
+                    top_kind: None,
+                    top_limit: None,
                 },
                 TODAY,
             )
@@ -2058,6 +2078,8 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
                             ..HistoryScope::default()
                         }),
                         by: SpanGranularity::Month,
+                        top_kind: None,
+                        top_limit: None,
                     },
                     TODAY,
                 )
@@ -2348,6 +2370,8 @@ fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_de
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2373,6 +2397,8 @@ fn history_reads_emit_artwork_stored_colors_and_played_track_subjects_without_de
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2500,6 +2526,8 @@ fn history_span_supports_year_hour_and_bucket_days() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Year,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2517,6 +2545,8 @@ fn history_span_supports_year_hour_and_bucket_days() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Month,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2534,6 +2564,8 @@ fn history_span_supports_year_hour_and_bucket_days() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -2546,6 +2578,8 @@ fn history_span_supports_year_hour_and_bucket_days() {
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Hour,
+                top_kind: None,
+                top_limit: None,
             },
             TODAY,
         )
@@ -3135,4 +3169,498 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         ),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
+    use ritornel_contract::{DominantColor, SpanTopKind};
+
+    let invented = crate::invent::testing::library(12);
+    let library = &invented.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "tester", None)
+        .unwrap();
+
+    // Pick two distinct library artists (first one with two distinct albums/tracks if available,
+    // or at least two tracks on its album).
+    let picked: Vec<(i64, String, String, String, i64, [u8; 16])> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.id, ac.display_text, rel.display_title, ta.display_title,
+                        img.id, img.public_uuid
+                 FROM track ta
+                 JOIN release rel ON rel.id = ta.release_id AND rel.listed = 1
+                 JOIN image img ON img.id = rel.display_image_id
+                 JOIN artist_credit ac ON ac.id = rel.display_artist_credit_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id = rel.display_artist_credit_id AND acn.position = 0
+                 JOIN artist a ON a.id = acn.artist_id
+                 GROUP BY a.id
+                 ORDER BY a.id
+                 LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(picked.len(), 2);
+    let (a1_row, artist1_name, album1_name, song1_name, img1_row, img1_uuid) = &picked[0];
+    let (_a2_row, artist2_name, album2_name, song2_name, img2_row, img2_uuid) = &picked[1];
+    let (a1_id, i1_id, i2_id) = (*a1_row, *img1_row, *img2_row);
+
+    let portrait_uuid = [0xCD_u8; 16];
+    let packed_portrait_color: i64 = (190 << 8) | 70;
+    let packed_cover1_color: i64 = (30 << 8) | 85;
+    library
+        .write(
+            WriteRequest {
+                method: "test.seed_span_top_art",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            move |write| {
+                let c = write.connection();
+                c.execute(
+                    "UPDATE image SET dominant_color = ?1 WHERE id = ?2",
+                    (packed_cover1_color, i1_id),
+                )?;
+                c.execute(
+                    "UPDATE image SET dominant_color = NULL WHERE id = ?1",
+                    [i2_id],
+                )?;
+                c.execute(
+                    "INSERT INTO image
+                       (public_uuid, content_hash, dominant_color, mime_type, size_bytes, rev)
+                     VALUES (?1, randomblob(32), ?2, 'image/jpeg', 128, 1)",
+                    (&portrait_uuid[..], packed_portrait_color),
+                )?;
+                let portrait_img_id = c.last_insert_rowid();
+                let folder_id: i64 =
+                    c.query_row("SELECT id FROM source LIMIT 1", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO artist_image
+                       (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+                     VALUES (?1, 'portrait', ?2, ?3, 'p.jpg', 'name', 1)",
+                    (a1_id, portrait_img_id, folder_id),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let y2025_m3 = ritornel_domain::history::start_of_day_ms(20250310, "UTC").unwrap() + 9 * HOUR;
+    let y2025_m9 = ritornel_domain::history::start_of_day_ms(20250915, "UTC").unwrap() + 21 * HOUR;
+    let y2026_aug1 = ritornel_domain::history::start_of_day_ms(20260801, "UTC").unwrap() + 9 * HOUR;
+    let y2026_aug2 =
+        ritornel_domain::history::start_of_day_ms(20260802, "UTC").unwrap() + 14 * HOUR;
+    let mut seq = 1u64;
+    let mut records = Vec::new();
+    let mut push = |at_ms: i64, artist: &str, album: &str, title: &str| {
+        records.push(scrobble(at_ms, artist, Some(album), title, seq));
+        seq += 1;
+    };
+
+    // 2025: artist1 (3 plays across 2 albums), artist2 (2), Unowned A (1), Unowned B (1).
+    push(y2025_m3, artist1_name, album1_name, song1_name);
+    push(y2025_m3 + 5 * MINUTE, artist1_name, album1_name, song1_name);
+    push(y2025_m9, artist1_name, "Bonus EP", "Rare B-Side");
+    push(y2025_m9 + 5 * MINUTE, artist2_name, album2_name, song2_name);
+    push(
+        y2025_m9 + 10 * MINUTE,
+        artist2_name,
+        album2_name,
+        song2_name,
+    );
+    push(y2025_m9 + 15 * MINUTE, "Unowned A", "Tape A", "Drift A");
+    push(y2025_m9 + 20 * MINUTE, "Unowned B", "Tape B", "Drift B");
+
+    // 2026-08: aug 1 has artist2 (2), artist1 (1); aug 2 has artist1 (2 on album1, 1 on Bonus EP).
+    push(y2026_aug1, artist2_name, album2_name, song2_name);
+    push(
+        y2026_aug1 + 5 * MINUTE,
+        artist2_name,
+        album2_name,
+        song2_name,
+    );
+    push(
+        y2026_aug1 + 10 * MINUTE,
+        artist1_name,
+        album1_name,
+        song1_name,
+    );
+    push(y2026_aug2, artist1_name, album1_name, song1_name);
+    push(
+        y2026_aug2 + 5 * MINUTE,
+        artist1_name,
+        album1_name,
+        song1_name,
+    );
+    push(
+        y2026_aug2 + 10 * MINUTE,
+        artist1_name,
+        "Bonus EP",
+        "Rare B-Side",
+    );
+
+    // Add 65 distinct days for unbound artist "SixtyFive" in 2024 to test the 64-bucket cap.
+    let y2024_start =
+        ritornel_domain::history::start_of_day_ms(20240101, "UTC").unwrap() + 8 * HOUR;
+    for d in 0..65i64 {
+        push(y2024_start + d * DAY, "SixtyFive", "Long Run", "Step");
+    }
+
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: y2024_start - DAY,
+                    to_ms: NOW,
+                },
+                cursor: "{}".to_owned(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    let mut subjects_to_roundtrip: Vec<HistorySubject> = Vec::new();
+
+    // 0. Without topKind, bucket.top is None.
+    let plain = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Year,
+                top_kind: None,
+                top_limit: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(plain.buckets.iter().all(|b| b.top.is_none()));
+
+    // 1. Top 3 artists per year over all time (default topLimit = 3).
+    let by_year = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Year,
+                top_kind: Some(SpanTopKind::Artists),
+                top_limit: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    let b2025 = by_year.buckets.iter().find(|b| b.period == "2025").unwrap();
+    let top2025 = b2025.top.as_ref().unwrap();
+    assert_eq!(top2025.len(), 3);
+    assert_eq!(top2025[0].name, *artist1_name);
+    assert_eq!(top2025[0].plays, 3);
+    assert_eq!(
+        top2025[0].image_id,
+        Some(Id::from_bytes(portrait_uuid).into())
+    );
+    assert_eq!(top2025[0].portrait, Some(true));
+    assert_eq!(
+        top2025[0].dominant_color,
+        Some(DominantColor {
+            hue: 190,
+            saturation: 70,
+        })
+    );
+    assert!(top2025[0].artist_name.is_none() && top2025[0].artist.is_none());
+    assert_eq!(top2025[1].name, *artist2_name);
+    assert_eq!(top2025[1].plays, 2);
+    assert_eq!(top2025[1].image_id, Some(Id::from_bytes(*img2_uuid).into()));
+    assert_eq!(top2025[1].portrait, Some(false));
+    assert_eq!(top2025[1].dominant_color, None);
+    assert_eq!(top2025[2].name, "Unowned A");
+    assert_eq!(top2025[2].plays, 1);
+    assert_eq!(top2025[2].image_id, None);
+    assert_eq!(top2025[2].portrait, None);
+    let artist1_subject = top2025[0].subject.clone();
+    subjects_to_roundtrip.extend(top2025.iter().map(|i| i.subject.clone()));
+
+    // 2. Top 3 artists per month in 2025.
+    let by_month = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    from_date: Some("2025-01-01".into()),
+                    to_date: Some("2025-12-31".into()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Month,
+                top_kind: Some(SpanTopKind::Artists),
+                top_limit: Some(3),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(by_month.buckets.len(), 2);
+    assert_eq!(by_month.buckets[0].period, "2025-03");
+    assert_eq!(by_month.buckets[0].top.as_ref().unwrap().len(), 1);
+    assert_eq!(by_month.buckets[1].period, "2025-09");
+    assert_eq!(by_month.buckets[1].top.as_ref().unwrap().len(), 3);
+
+    // 3. Top 3 artists per day in 2026-08.
+    let by_day = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    from_date: Some("2026-08-01".into()),
+                    to_date: Some("2026-08-31".into()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Day,
+                top_kind: Some(SpanTopKind::Artists),
+                top_limit: Some(3),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(by_day.buckets.len(), 2);
+    assert_eq!(by_day.buckets[0].period, "2026-08-01");
+    assert_eq!(
+        by_day.buckets[0].top.as_ref().unwrap()[0].name,
+        *artist2_name
+    );
+    assert_eq!(by_day.buckets[1].period, "2026-08-02");
+    assert_eq!(
+        by_day.buckets[1].top.as_ref().unwrap()[0].name,
+        *artist1_name
+    );
+
+    // 4. Top 3 albums per year for artist1 (preserves series/layers + cover/stored color).
+    let artist_albums = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: Some(artist1_subject.clone()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Year,
+                top_kind: Some(SpanTopKind::Albums),
+                top_limit: Some(3),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(!artist_albums.series.is_empty());
+    let alb_top_2025 = artist_albums
+        .buckets
+        .iter()
+        .find(|b| b.period == "2025")
+        .unwrap()
+        .top
+        .as_ref()
+        .unwrap();
+    assert_eq!(alb_top_2025.len(), 2);
+    assert_eq!(alb_top_2025[0].name, *album1_name);
+    assert_eq!(alb_top_2025[0].plays, 2);
+    assert_eq!(
+        alb_top_2025[0].image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+    assert_eq!(alb_top_2025[0].portrait, None);
+    assert_eq!(
+        alb_top_2025[0].dominant_color,
+        Some(DominantColor {
+            hue: 30,
+            saturation: 85,
+        })
+    );
+    assert_eq!(
+        alb_top_2025[0].artist_name.as_deref(),
+        Some(artist1_name.as_str())
+    );
+    assert!(alb_top_2025[0].artist.is_some());
+    let album1_subject = alb_top_2025[0].subject.clone();
+    subjects_to_roundtrip.extend(alb_top_2025.iter().map(|i| i.subject.clone()));
+
+    // 5a. Top 3 songs per month for album1 (preserves song series/layers + cover art).
+    let album_songs = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: Some(album1_subject),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Month,
+                top_kind: Some(SpanTopKind::Songs),
+                top_limit: Some(3),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(!album_songs.series.is_empty());
+    let top_s_m3 = album_songs.buckets[0].top.as_ref().unwrap();
+    assert_eq!(top_s_m3.len(), 1);
+    assert_eq!(top_s_m3[0].name, *song1_name);
+    assert_eq!(top_s_m3[0].plays, 2);
+    assert_eq!(
+        top_s_m3[0].image_id,
+        Some(Id::from_bytes(*img1_uuid).into())
+    );
+    assert_eq!(top_s_m3[0].portrait, None);
+    subjects_to_roundtrip.push(top_s_m3[0].subject.clone());
+
+    // 5b. Top 3 songs per day in 2026-08 for artist1 (mix of bound + unbound songs).
+    let artist_day_songs = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    from_date: Some("2026-08-01".into()),
+                    to_date: Some("2026-08-31".into()),
+                    subject: Some(artist1_subject),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Day,
+                top_kind: Some(SpanTopKind::Songs),
+                top_limit: Some(3),
+            },
+            TODAY,
+        )
+        .unwrap();
+    let aug2_top = artist_day_songs
+        .buckets
+        .iter()
+        .find(|b| b.period == "2026-08-02")
+        .unwrap()
+        .top
+        .as_ref()
+        .unwrap();
+    assert_eq!(aug2_top.len(), 2);
+    assert_eq!(aug2_top[0].name, *song1_name);
+    assert_eq!(aug2_top[0].plays, 2);
+    assert_eq!(aug2_top[1].name, "Rare B-Side");
+    assert_eq!(aug2_top[1].plays, 1);
+    subjects_to_roundtrip.extend(aug2_top.iter().map(|i| i.subject.clone()));
+
+    // 6. Hour granularity with topKind (all time, artists and songs).
+    let hour_artists = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Hour,
+                top_kind: Some(SpanTopKind::Artists),
+                top_limit: Some(2),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(hour_artists.buckets.iter().all(|b| b.top.is_some()));
+    let hour_songs = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Hour,
+                top_kind: Some(SpanTopKind::Songs),
+                top_limit: Some(2),
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(hour_songs.buckets.iter().all(|b| b.top.is_some()));
+
+    // 7. Every emitted `SpanTopItem.subject` round-trips verbatim as `scope.subject`.
+    for subject in subjects_to_roundtrip {
+        let round = history
+            .history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(HistoryScope {
+                        subject: Some(subject.clone()),
+                        ..HistoryScope::default()
+                    }),
+                    by: SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                TODAY,
+            )
+            .unwrap();
+        assert!(round.plays > 0, "empty round-trip for {subject:?}");
+    }
+
+    // 8. Guards: topLimit without topKind, out-of-range topLimit, day+topKind without
+    //    subject/bounded <=64 days, and >64 active buckets with a subject.
+    for bad in [
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Year,
+            top_kind: None,
+            top_limit: Some(3),
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Year,
+            top_kind: Some(SpanTopKind::Artists),
+            top_limit: Some(0),
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Year,
+            top_kind: Some(SpanTopKind::Artists),
+            top_limit: Some(6),
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Day,
+            top_kind: Some(SpanTopKind::Artists),
+            top_limit: Some(3),
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                to_date: Some("2026-03-10".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Day,
+            top_kind: Some(SpanTopKind::Artists),
+            top_limit: Some(3),
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                subject: Some(HistorySubject::artist_key("sixtyfive".into())),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Day,
+            top_kind: Some(SpanTopKind::Songs),
+            top_limit: Some(3),
+        },
+    ] {
+        assert!(
+            matches!(
+                history.history_span(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "expected Invalid for {bad:?}"
+        );
+    }
 }

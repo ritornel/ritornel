@@ -106,8 +106,9 @@ max_rpcs = 119
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
 # Contract v20: +16 for History span, songs, plays, time-of-week, subject, and stream artist refs;
-# +2 for whole-session context on history.plays (HistoryPlaysContext, HistoryPlaySession).
-max_wire_types = 520
+# +2 for whole-session context on history.plays (HistoryPlaysContext, HistoryPlaySession);
+# +2 for per-bucket top subjects on history.span (SpanTopKind, SpanTopItem).
+max_wire_types = 522
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -218,8 +219,9 @@ shipped = true
 # Contract v20 page-scoped artwork/stored-colour queries, PlayedTrack subjects, and batched hydrate_plays raise it to 17,672;
 # span year/hour buckets, per-bucket listening days, sessionStartPlayId walks, and first-ever marks raise it to 18,287;
 # HistorySnapshotToken guards on device_plays and device_play_counts raise it to 18,289;
-# whole-session expansion, clipping, session-boundary paging, and single-session open on history.plays raise it to 18,938.
-max_loc = 18938
+# whole-session expansion, clipping, session-boundary paging, and single-session open on history.plays raise it to 18,938;
+# per-bucket top subjects (artists, albums, songs) and shared song-play streaming on history.span raise it to 19,773.
+max_loc = 19773
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

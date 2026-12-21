@@ -587,6 +587,8 @@ fn imported_size() {
                     ritornel_contract::HistorySpanParams {
                         scope: None,
                         by: ritornel_contract::SpanGranularity::Day,
+                        top_kind: None,
+                        top_limit: None,
                     },
                     today,
                 )
@@ -689,6 +691,8 @@ fn imported_size() {
                     ritornel_contract::HistorySpanParams {
                         scope: None,
                         by: ritornel_contract::SpanGranularity::Hour,
+                        top_kind: None,
+                        top_limit: None,
                     },
                     today,
                 )
@@ -697,6 +701,103 @@ fn imported_size() {
                 .len()
                 <= 24
         );
+    });
+    let span_top_artists_years_all = slowest(3, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: None,
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.buckets.is_empty());
+        assert!(res.buckets.iter().all(|b| b.top.is_some()));
+    });
+    let span_top_artists_months_year = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-01-01".into()),
+                        to_date: Some("2025-12-31".into()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Month,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(res.buckets.len(), 12);
+    });
+    let span_top_artists_days_month = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2026-08-01".into()),
+                        to_date: Some("2026-08-31".into()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.buckets.is_empty());
+    });
+    let span_top_albums_years_artist = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Albums),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.buckets.is_empty());
+    });
+    let span_top_songs_days_artist = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2026-08-01".into()),
+                        to_date: Some("2026-08-31".into()),
+                        subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Day,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
+                    top_limit: Some(3),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.buckets.iter().all(|b| b.top.is_some()));
     });
     eprintln!(
         "counts of every song ({} songs): {songs:?}\n\
@@ -715,7 +816,11 @@ fn imported_size() {
          lifetime weekend artists: {lifetime_weekend_artists:?}\n\
          lifetime per-day / per-hour span: {lifetime_days_span:?} / {lifetime_hours_span:?}\n\
          plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
-         whole-session pages (heavy artist / rare song): {artist_sessions:?} / {rare_song_sessions:?}",
+         whole-session (heavy artist / rare song): {artist_sessions:?} / {rare_song_sessions:?}\n\
+         span top artists (years / 1y months / 1m days): {span_top_artists_years_all:?} / \
+         {span_top_artists_months_year:?} / {span_top_artists_days_month:?}\n\
+         span top heavy artist (albums years / songs 1m days): \
+         {span_top_albums_years_artist:?} / {span_top_songs_days_artist:?}",
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
@@ -775,6 +880,26 @@ fn imported_size() {
     assert!(
         lifetime_hours_span.as_millis() < 500,
         "lifetime per-hour span too slow: {lifetime_hours_span:?}"
+    );
+    assert!(
+        span_top_artists_years_all.as_millis() < 350,
+        "span top artists by year (all time) too slow: {span_top_artists_years_all:?}"
+    );
+    assert!(
+        span_top_artists_months_year.as_millis() < 150,
+        "span top artists by month (1 year) too slow: {span_top_artists_months_year:?}"
+    );
+    assert!(
+        span_top_artists_days_month.as_millis() < 50,
+        "span top artists by day (1 month) too slow: {span_top_artists_days_month:?}"
+    );
+    assert!(
+        span_top_albums_years_artist.as_millis() < 50,
+        "span top albums by year (heavy artist) too slow: {span_top_albums_years_artist:?}"
+    );
+    assert!(
+        span_top_songs_days_artist.as_millis() < 50,
+        "span top songs by day (heavy artist, 1 month) too slow: {span_top_songs_days_artist:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

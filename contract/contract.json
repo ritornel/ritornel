@@ -14199,6 +14199,13 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "top": {
+              "description": "Top subjects in this bucket when `topKind` was requested (at most `topLimit`, default 3), ordered by plays descending. Omitted when `topKind` was not requested.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SpanTopItem"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -14253,6 +14260,53 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference, accepted verbatim as `scope.subject`."
+            }
+          },
+          "required": [
+            "subject",
+            "name",
+            "plays"
+          ],
+          "type": "object"
+        },
+        "SpanTopItem": {
+          "description": "One top subject inside a [`SpanBucket`].",
+          "properties": {
+            "artist": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical primary-artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists."
+            },
+            "artistName": {
+              "description": "Display artist name for albums and songs. Omitted for artists.",
+              "type": "string"
+            },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+            },
+            "imageId": {
+              "description": "Artwork for this item (portrait or earliest own listed record cover for artists; album cover for albums; top-played album cover in the bucket or earliest listed release cover for bound songs), when present.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "name": {
+              "description": "Display name of the artist, album, or song.",
+              "type": "string"
+            },
+            "plays": {
+              "description": "Counted plays of this subject in this bucket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "portrait": {
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it fell back to an album cover. Omitted otherwise.",
+              "type": "boolean"
             },
             "subject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
@@ -18312,6 +18366,26 @@
                 }
               ],
               "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
+            },
+            "topKind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SpanTopKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional per-bucket top subjects (`artists`, `albums`, or `songs`). Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by: \"day\"` with no `scope.subject`, both `fromDate` and `toDate` are required and must span at most 64 calendar days."
+            },
+            "topLimit": {
+              "description": "How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`], default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -22462,6 +22536,26 @@
             {
               "const": "hour",
               "description": "One bucket per local hour of day (`00`..`23`), evaluated in each play's own zone.",
+              "type": "string"
+            }
+          ]
+        },
+        "SpanTopKind": {
+          "description": "Which kind of subject fills each bucket's `top` list on `history.span`.",
+          "oneOf": [
+            {
+              "const": "artists",
+              "description": "Top artists in each bucket.",
+              "type": "string"
+            },
+            {
+              "const": "albums",
+              "description": "Top albums in each bucket.",
+              "type": "string"
+            },
+            {
+              "const": "songs",
+              "description": "Top songs in each bucket.",
               "type": "string"
             }
           ]

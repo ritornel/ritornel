@@ -1005,6 +1005,28 @@ pub enum SpanGranularity {
     Hour,
 }
 
+/// Default number of top subjects returned per bucket when `topKind` is set on
+/// `history.span`.
+pub const DEFAULT_SPAN_TOP: u32 = 3;
+/// Maximum number of top subjects returned per bucket on `history.span`.
+pub const MAX_SPAN_TOP: u32 = 5;
+/// Maximum number of buckets allowed when `topKind` is requested on
+/// `history.span`.
+pub const MAX_SPAN_TOP_BUCKETS: u32 = 64;
+
+/// Which kind of subject fills each bucket's `top` list on `history.span`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SpanTopKind {
+    /// Top artists in each bucket.
+    Artists,
+    /// Top albums in each bucket.
+    Albums,
+    /// Top songs in each bucket.
+    Songs,
+}
+
 /// The params of `history.span`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1017,6 +1039,54 @@ pub struct HistorySpanParams {
     pub scope: Option<HistoryScope>,
     /// Bucket granularity: `year`, `month`, `day`, or `hour`.
     pub by: SpanGranularity,
+    /// Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
+    /// Guarded to at most [`MAX_SPAN_TOP_BUCKETS`] (64) buckets; for `by:
+    /// "day"` with no `scope.subject`, both `fromDate` and `toDate` are
+    /// required and must span at most 64 calendar days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_kind: Option<SpanTopKind>,
+    /// How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
+    /// default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_limit: Option<u32>,
+}
+
+/// One top subject inside a [`SpanBucket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SpanTopItem {
+    /// Canonical History reference, accepted verbatim as `scope.subject`.
+    pub subject: HistorySubject,
+    /// Display name of the artist, album, or song.
+    pub name: String,
+    /// Display artist name for albums and songs. Omitted for artists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_name: Option<String>,
+    /// Canonical primary-artist reference for albums and songs, when known,
+    /// accepted verbatim as `scope.subject`. Omitted for artists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist: Option<HistorySubject>,
+    /// Artwork for this item (portrait or earliest own listed record cover for
+    /// artists; album cover for albums; top-played album cover in the bucket
+    /// or earliest listed release cover for bound songs), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// For artists with an `imageId`: `true` if `imageId` is an artist
+    /// portrait, `false` if it fell back to an album cover. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub portrait: Option<bool>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
+    /// Counted plays of this subject in this bucket.
+    pub plays: u64,
 }
 
 /// One sub-series of a subject's [`HistorySpan`]: a record of an artist, or a
@@ -1070,6 +1140,12 @@ pub struct SpanBucket {
     /// album subject (empty otherwise). For an artist subject, plays with no
     /// album contribute to `plays` and are omitted from `layers`.
     pub layers: Vec<SpanLayerPlays>,
+    /// Top subjects in this bucket when `topKind` was requested (at most
+    /// `topLimit`, default 3), ordered by plays descending. Omitted when
+    /// `topKind` was not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub top: Option<Vec<SpanTopItem>>,
 }
 
 /// The result of `history.span`.
