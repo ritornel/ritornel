@@ -3,16 +3,28 @@
 //! queries. See `ritornel_contract`'s `pages` module, and `library.search`,
 //! which is stateless as well.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ritornel_contract::{
     AlbumGetParams, AlbumPage, ArtistGetParams, ArtistPage, DominantColor, ErrorCode, Id,
     MAX_SEARCH_RESULTS, RpcError, SearchParams, SearchResults,
 };
 use ritornel_engine::LibraryStore;
+use ritornel_engine::covers::{CachedColor, ColorOutcome};
+use tokio::sync::watch as tokio_watch;
 use tracing::debug;
 
 use super::{Core, Stores};
+
+/// How many missing-colour pictures are fetched and committed per background
+/// colour-fill batch.
+const COLOR_FILL_BATCH: usize = 16;
+
+/// Brief pause between decoded batches so large backfills leave breathing room
+/// for disk I/O and interactive writes.
+const COLOR_FILL_BATCH_GAP: Duration = Duration::from_millis(10);
 
 fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
@@ -118,5 +130,172 @@ impl Core {
                 self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
             Ok(page)
         })
+    }
+
+    /// Low-priority background pass that fills `image.dominant_color` for
+    /// pictures stored without one: runs once after startup and again after
+    /// each scan or portrait import, pausing during scans and exiting cleanly
+    /// on shutdown.
+    pub(crate) async fn run_color_fill(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_signal();
+        let mut skip = HashSet::new();
+        loop {
+            if self.is_stopping() {
+                return;
+            }
+            if self.fill_color_pass(&mut shutdown, &mut skip).await {
+                self.color_fill_passes.send_modify(|passes| *passes += 1);
+            }
+            if self.is_stopping() {
+                return;
+            }
+            tokio::select! {
+                _ = self.color_fill_wake.notified() => {}
+                _ = shutdown.changed() => return,
+            }
+        }
+    }
+
+    /// Runs one cursor-ordered sweep over live images lacking a stored colour.
+    /// Returns `true` when the sweep reached the end without being interrupted
+    /// by shutdown or an active scan.
+    async fn fill_color_pass(
+        self: &Arc<Self>,
+        shutdown: &mut tokio_watch::Receiver<bool>,
+        skip: &mut HashSet<Id>,
+    ) -> bool {
+        let mut after_id = 0_i64;
+        loop {
+            if self.is_stopping() || self.is_scanning() {
+                return false;
+            }
+            let page = {
+                let core = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    let Some(rows) = core.with_library(|_, lib| {
+                        lib.images_without_color(after_id, COLOR_FILL_BATCH)
+                    }) else {
+                        return Ok(None);
+                    };
+                    let rows = rows?;
+                    let mut last_id = after_id;
+                    let mut from_cache = Vec::new();
+                    let mut cached_skip = Vec::new();
+                    let mut to_measure = Vec::new();
+                    let count = rows.len();
+                    for (row_id, art) in rows {
+                        last_id = row_id;
+                        match core.covers.cached_color_state(art) {
+                            Some(CachedColor::Color(color)) => from_cache.push((art, color)),
+                            Some(CachedColor::None | CachedColor::Failed) => cached_skip.push(art),
+                            None => to_measure.push(art),
+                        }
+                    }
+                    Ok::<_, ritornel_engine::Error>(Some((
+                        count,
+                        last_id,
+                        from_cache,
+                        cached_skip,
+                        to_measure,
+                    )))
+                })
+                .await
+            };
+            let (count, last_id, mut to_store, cached_skip, to_measure) = match page {
+                Ok(Ok(Some(page))) => page,
+                Ok(Ok(None)) => return true,
+                Ok(Err(error)) => {
+                    debug!(%error, "could not list images without colour");
+                    return false;
+                }
+                Err(_) => return false,
+            };
+            if count == 0 {
+                return true;
+            }
+            after_id = last_id;
+            skip.extend(cached_skip);
+            let full_page = count == COLOR_FILL_BATCH;
+            let mut decoded_any = false;
+
+            for art in to_measure {
+                if self.is_stopping() || self.is_scanning() {
+                    return false;
+                }
+                if skip.contains(&art) {
+                    continue;
+                }
+                let (send, done) = tokio::sync::oneshot::channel();
+                let worker = Arc::clone(self);
+                let Some(cancel) = self.cover_pool.submit_backfill_color(art, move || {
+                    let outcome = worker.with_library(|server, library| {
+                        worker.covers.measure_color(library, server, art)
+                    });
+                    let _ = send.send(outcome);
+                }) else {
+                    if self.is_stopping() {
+                        return false;
+                    }
+                    continue;
+                };
+                let outcome = tokio::select! {
+                    result = done => {
+                        drop(cancel);
+                        result
+                    }
+                    _ = shutdown.changed() => {
+                        drop(cancel);
+                        return false;
+                    }
+                };
+                match outcome {
+                    Ok(Some(Ok(ColorOutcome::AlreadyStored(_)))) => {}
+                    Ok(Some(Ok(ColorOutcome::Measured(color)))) => {
+                        decoded_any = true;
+                        to_store.push((art, color));
+                    }
+                    Ok(Some(Ok(ColorOutcome::None | ColorOutcome::Failed))) => {
+                        decoded_any = true;
+                        skip.insert(art);
+                    }
+                    Ok(Some(Ok(ColorOutcome::NotFound))) => {}
+                    Ok(Some(Err(error))) => {
+                        debug!(%art, %error, "could not measure image colour");
+                    }
+                    Ok(None) => return false,
+                    Err(_) => {
+                        if self.is_stopping() {
+                            return false;
+                        }
+                        let covers = self.covers.clone();
+                        let _ = tokio::task::spawn_blocking(move || covers.mark_color_failed(art))
+                            .await;
+                        skip.insert(art);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+
+            if !to_store.is_empty() {
+                if self.is_stopping() {
+                    return false;
+                }
+                let core = Arc::clone(self);
+                let stored = tokio::task::spawn_blocking(move || {
+                    core.with_library(|_, library| library.remember_image_colors(to_store))
+                })
+                .await;
+                if let Ok(Some(Err(error))) = stored {
+                    debug!(%error, "could not store filled image colours");
+                }
+            }
+
+            if full_page && decoded_any && !self.is_stopping() && !self.is_scanning() {
+                tokio::select! {
+                    _ = tokio::time::sleep(COLOR_FILL_BATCH_GAP) => {}
+                    _ = shutdown.changed() => return false,
+                }
+            }
+        }
     }
 }

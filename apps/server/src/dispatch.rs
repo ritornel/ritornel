@@ -155,6 +155,24 @@ pub(crate) enum Received {
     Refused,
 }
 
+/// Keeps [`Core::active_scans`] elevated while a scan job runs, waking the
+/// background colour-fill pass once the last active scan ends.
+pub(crate) struct ScanGuard<'a>(&'a Core);
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .0
+            .active_scans
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+            && !self.0.is_stopping()
+        {
+            self.0.wake_color_fill();
+        }
+    }
+}
+
 /// Whether a call may run beside a session's ordered calls once the session
 /// has greeted: calls that wait on a device, the disk or the network and would
 /// otherwise stall other screens or playback on the same socket.
@@ -439,6 +457,12 @@ pub(crate) struct Core {
     covers: ritornel_engine::covers::Covers,
     /// The threads that make covers.
     cover_pool: CoverPool,
+    /// Wakes the background colour-fill pass after scans and portrait imports.
+    color_fill_wake: Arc<tokio::sync::Notify>,
+    /// Incremented after each completed background colour-fill sweep.
+    color_fill_passes: tokio_watch::Sender<u64>,
+    /// Number of scans currently running; the colour-fill pass yields while > 0.
+    active_scans: std::sync::atomic::AtomicUsize,
     /// Orders a job's state check and publication against other publishers.
     job_events: Mutex<()>,
     /// This server's own player, on a server with an audio output.
@@ -608,6 +632,9 @@ impl Core {
             media_tokens: MediaTokens::default(),
             covers,
             cover_pool: CoverPool::start(COVER_THREADS),
+            color_fill_wake: Arc::new(tokio::sync::Notify::new()),
+            color_fill_passes: tokio_watch::Sender::new(0),
+            active_scans: std::sync::atomic::AtomicUsize::new(0),
             job_events: Mutex::default(),
             local_credential,
             signer: Arc::new(signer),
@@ -668,6 +695,30 @@ impl Core {
         });
         core.with_stores(|stores| core.follow_stored_awake(stores));
         Ok(core)
+    }
+
+    /// Wakes the background pass that fills missing picture dominant colours.
+    pub(crate) fn wake_color_fill(&self) {
+        self.color_fill_wake.notify_one();
+    }
+
+    /// Whether a scan job is currently running.
+    pub(crate) fn is_scanning(&self) -> bool {
+        self.active_scans.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Marks a scan in progress until the returned guard drops, which wakes
+    /// the background colour-fill pass once no scan remains active.
+    pub(crate) fn enter_scan(&self) -> ScanGuard<'_> {
+        self.active_scans
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ScanGuard(self)
+    }
+
+    /// Subscribes to completed background colour-fill pass counts (for tests).
+    #[cfg(test)]
+    pub(crate) fn color_fill_passes(&self) -> tokio_watch::Receiver<u64> {
+        self.color_fill_passes.subscribe()
     }
 
     /// Signals background server loops and media followers to wind down cleanly.
@@ -2916,6 +2967,7 @@ impl Core {
         })?;
         if started_new {
             self.start_discovery();
+            self.wake_color_fill();
         }
         Ok(created)
     }

@@ -267,6 +267,7 @@ impl Core {
         });
         let ok = match imported {
             Some(Ok(Some(counts))) => {
+                self.wake_color_fill();
                 info!(
                     folder = %folder.name,
                     %trigger,

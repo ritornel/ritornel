@@ -531,30 +531,19 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     let calla = artist(&client, "Calla Brandt").await;
-    // No cover of the picture has been made: the call does not wait for
-    // the picture to be read and decoded to answer.
+    // An invented library stores its cover colours eagerly, so the very first
+    // read of the artist's page already carries the colour.
     let first = client
         .call::<ArtistsGet>(&ArtistGetParams {
             artist_id: calla.artist_id,
         })
         .await
         .unwrap();
-    assert_eq!(
-        (first.artist.clone(), first.dominant_color),
-        (calla.clone(), None)
-    );
-    let page = coloured_artist(&client, calla.artist_id.into()).await;
-    assert_eq!(page.artist, calla);
-    let art = page.artist.image_id.unwrap();
-    let color = page.dominant_color.expect("a painted cover has a colour");
+    assert_eq!(first.artist, calla);
+    let color = first
+        .dominant_color
+        .expect("an invented cover already has its colour stored");
     assert!(color.hue < 360 && color.saturation <= 100);
-    // Kept with the covers, and the same when asked again.
-    let kept = running
-        .scratch
-        .data_dir()
-        .join("cache/covers")
-        .join(format!("{}.color", Id::from(art)));
-    assert!(kept.exists(), "{}", kept.display());
     let again = client
         .call::<ArtistsGet>(&ArtistGetParams {
             artist_id: calla.artist_id,

@@ -105,6 +105,13 @@ struct Job {
     work: Box<dyn FnOnce() + Send>,
 }
 
+/// One low-priority background colour-fill job, waiting for a thread.
+struct BackfillJob {
+    id: u64,
+    art: Id,
+    work: Box<dyn FnOnce() + Send>,
+}
+
 /// The most colours that wait to be worked out. What is asked for past it
 /// is not queued: the next read of its page asks again.
 const COLORS_WAITING: usize = 64;
@@ -117,6 +124,9 @@ struct Queue {
     /// The colours to work out, oldest first, each by the picture it is of.
     /// No one waits for one, so one is taken only when no request waits.
     colors: VecDeque<(Id, Box<dyn FnOnce() + Send>)>,
+    /// One low-priority background colour fill item, taken only when neither a
+    /// cover request nor an on-demand page colour waits.
+    backfill: Option<BackfillJob>,
     /// The colour a thread is working out. There is one at a time, which
     /// leaves the other threads to requests.
     coloring: Option<Id>,
@@ -124,9 +134,10 @@ struct Queue {
 }
 
 impl Queue {
-    /// Takes the next work: the newest request that is still wanted, or
-    /// else the oldest colour, unless one is being worked out. Those
-    /// cancelled have already been removed.
+    /// Takes the next work: the newest request that is still wanted, or else
+    /// the oldest on-demand colour, or else the background colour fill, unless
+    /// a colour is already being worked out. Cancelled items have already been
+    /// removed.
     fn take(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
         if let Some(job) = self.waiting.pop() {
             return Some(job.work);
@@ -134,9 +145,13 @@ impl Queue {
         if self.coloring.is_some() {
             return None;
         }
-        let (art, work) = self.colors.pop_front()?;
-        self.coloring = Some(art);
-        Some(work)
+        if let Some((art, work)) = self.colors.pop_front() {
+            self.coloring = Some(art);
+            return Some(work);
+        }
+        let job = self.backfill.take()?;
+        self.coloring = Some(job.art);
+        Some(job.work)
     }
 }
 
@@ -157,6 +172,7 @@ impl Shared {
         // A closure can own another request guard. Drop it outside the queue lock.
         let _waiting = std::mem::take(&mut queue.waiting);
         let _colors = std::mem::take(&mut queue.colors);
+        let _backfill = queue.backfill.take();
         drop(queue);
         self.ready.notify_all();
     }
@@ -186,6 +202,23 @@ impl Drop for CancelOnDrop {
         let mut queue = self.shared.lock();
         if let Some(index) = queue.waiting.iter().position(|job| job.id == self.id) {
             let job = queue.waiting.remove(index);
+            drop(queue);
+            drop(job);
+        }
+    }
+}
+
+/// Removes a queued background colour fill if it has not started yet.
+pub(crate) struct CancelBackfillOnDrop {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for CancelBackfillOnDrop {
+    fn drop(&mut self) {
+        let mut queue = self.shared.lock();
+        if queue.backfill.as_ref().is_some_and(|job| job.id == self.id) {
+            let job = queue.backfill.take();
             drop(queue);
             drop(job);
         }
@@ -243,6 +276,37 @@ impl CoverPool {
         queue.colors.push_back((art, Box::new(work)));
         drop(queue);
         self.shared.ready.notify_one();
+    }
+
+    /// Queues `work` for the background colour-fill pass at the lowest
+    /// priority: taken only when no cover render request and no on-demand
+    /// colour waits, and at most one colour runs at a time. Returns `None` if
+    /// the pool is stopping or an on-demand colour for `art` is already
+    /// running or queued.
+    pub(crate) fn submit_backfill_color(
+        &self,
+        art: Id,
+        work: impl FnOnce() + Send + 'static,
+    ) -> Option<CancelBackfillOnDrop> {
+        let mut queue = self.shared.lock();
+        let asked = queue.coloring == Some(art) || queue.colors.iter().any(|(has, _)| *has == art);
+        if asked || queue.stopping {
+            return None;
+        }
+        let id = queue.next_id;
+        queue.next_id = id.wrapping_add(1);
+        let replaced = queue.backfill.replace(BackfillJob {
+            id,
+            art,
+            work: Box::new(work),
+        });
+        drop(queue);
+        drop(replaced);
+        self.shared.ready.notify_one();
+        Some(CancelBackfillOnDrop {
+            shared: Arc::clone(&self.shared),
+            id,
+        })
     }
 
     /// Stops taking work, drops what is waiting, and waits for what is in
@@ -451,5 +515,53 @@ mod tests {
         assert!(shared.lock().colors.is_empty());
         pool.submit_color(Id::from_bytes([9; 16]), || ());
         assert!(shared.lock().colors.is_empty(), "a stopped pool takes none");
+    }
+
+    #[test]
+    fn backfill_runs_after_requests_and_page_colours_and_cancels_on_drop() {
+        let wait = Duration::from_secs(60);
+        let pool = CoverPool::start(1);
+        let art = |byte: u8| Id::from_bytes([byte; 16]);
+        let (done, order) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let (took, taken) = mpsc::channel();
+        let _busy = pool.submit(move || {
+            took.send(()).unwrap();
+            let _ = held.recv();
+        });
+        taken.recv_timeout(wait).unwrap();
+
+        // Queue a backfill item, a page colour, and a cover render request.
+        let bf = done.clone();
+        let _keep = pool
+            .submit_backfill_color(art(1), move || bf.send("backfill").unwrap())
+            .expect("queued");
+        let page = done.clone();
+        pool.submit_color(art(2), move || page.send("page").unwrap());
+        let req = done.clone();
+        let _req = pool.submit(move || req.send("request").unwrap());
+        // Submitting backfill for an art already queued as a page colour is skipped.
+        assert!(pool.submit_backfill_color(art(2), || ()).is_none());
+
+        release.send(()).unwrap();
+        let ran: Vec<_> = (0..3).map(|_| order.recv_timeout(wait).unwrap()).collect();
+        assert_eq!(ran, ["request", "page", "backfill"]);
+
+        // Dropping the cancel guard before the backfill starts drops the work.
+        let (release2, held2) = mpsc::channel::<()>();
+        let (took2, taken2) = mpsc::channel();
+        let _busy2 = pool.submit(move || {
+            took2.send(()).unwrap();
+            let _ = held2.recv();
+        });
+        taken2.recv_timeout(wait).unwrap();
+        let cancelled = pool
+            .submit_backfill_color(art(3), move || done.send("dropped").unwrap())
+            .expect("queued");
+        drop(cancelled);
+        assert!(pool.shared.lock().backfill.is_none());
+        release2.send(()).unwrap();
+        pool.stop();
+        assert!(order.try_recv().is_err());
     }
 }

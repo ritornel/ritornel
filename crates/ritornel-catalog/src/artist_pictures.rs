@@ -157,6 +157,7 @@ struct Found {
     /// Relative to the folder.
     path: String,
     hash: Vec<u8>,
+    color: Option<ritornel_contract::DominantColor>,
     mime: &'static str,
     size: Option<(u32, u32)>,
     bytes: i64,
@@ -502,7 +503,20 @@ impl Catalog {
         R: FnOnce(&ImagesImported, i64) -> String + Send + 'static,
     {
         let (folder, walked) = (folder.0.as_path(), folder.1);
-        let artists = self.read(artists)?;
+        let (artists, existing_colored) = self.read(|connection| {
+            let artists = artists(connection)?;
+            let mut stmt = connection
+                .prepare("SELECT content_hash FROM image WHERE dominant_color IS NOT NULL")?;
+            let mut rows = stmt.query([])?;
+            let mut colored = HashSet::new();
+            while let Some(row) = rows.next()? {
+                let hash: Vec<u8> = row.get("content_hash")?;
+                colored.insert(hash);
+            }
+            Ok((artists, colored))
+        })?;
+        let mut measured_colors: HashMap<Vec<u8>, Option<ritornel_contract::DominantColor>> =
+            HashMap::new();
         // Names with no ID that map to the same folder (including case-folding
         // collisions on case-insensitive filesystems): a portrait there is only
         // an artist's whose name its manifest gives unambiguously.
@@ -571,10 +585,21 @@ impl Catalog {
                     } else {
                         counts.by_name += 1;
                     }
+                    let hash = blake3::hash(&read.bytes).as_bytes().to_vec();
+                    let color = if existing_colored.contains(&hash) {
+                        None
+                    } else if let Some(&cached) = measured_colors.get(&hash) {
+                        cached
+                    } else {
+                        let measured = crate::covers::color_of_bytes(&read.bytes).ok().flatten();
+                        measured_colors.insert(hash.clone(), measured);
+                        measured
+                    };
                     found.push(Found {
                         artist: artist.id,
                         by_mbid,
-                        hash: blake3::hash(&read.bytes).as_bytes().to_vec(),
+                        hash,
+                        color,
                         mime,
                         size: image_size(&read.bytes),
                         bytes: i64::try_from(read.bytes.len()).unwrap_or(i64::MAX),
@@ -740,6 +765,7 @@ impl Catalog {
 /// The `picture` row of a portrait's bytes, made if the library has none.
 fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Result<i64, Error> {
     let connection = write.connection();
+    let packed = portrait.color.map(crate::covers::pack_color);
     if let Some(row) = connection
         .query_row(
             "SELECT id FROM image WHERE content_hash = ?1",
@@ -748,14 +774,23 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
         )
         .optional()?
     {
+        if let Some(color) = packed {
+            connection.execute(
+                "UPDATE image SET dominant_color = ?2, rev = ?3
+                 WHERE id = ?1 AND dominant_color IS NULL",
+                (row, color, write.rev()),
+            )?;
+        }
         return Ok(row);
     }
     connection.execute(
-        "INSERT INTO image (public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO image
+           (public_uuid, content_hash, dominant_color, mime_type, width, height, size_bytes, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         (
             write.new_id()?.as_bytes(),
             &portrait.hash,
+            packed,
             portrait.mime,
             portrait.size.map(|(width, _)| width),
             portrait.size.map(|(_, height)| height),

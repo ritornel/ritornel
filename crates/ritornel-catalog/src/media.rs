@@ -2,12 +2,14 @@
 pub use ritornel_audio::audio_end;
 test_helper! { use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE}; }
 use ritornel_audio::{failed, io_failed, picture, probe};
+use ritornel_contract::DominantColor;
 use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, ReadError};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
 
 /// The file names, without their extension, of a folder's own image.
@@ -137,20 +139,47 @@ pub(crate) enum FolderImageRead {
 /// it, as [`read_under`](crate::walk::read_under) reads it. One larger than
 /// [`MAX_PICTURE_BYTES`] is [`FolderImageRead::Absent`], as a picture that
 /// large in a file is, and no more of it than that is read.
+#[cfg(test)]
 pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> FolderImageRead {
-    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES)
+    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, None)
 }
 
-/// [`read_folder_image`], with `cap` as the largest image kept.
-fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImageRead {
+/// Reads a folder's own image at `rel` under `root` up to [`MAX_PICTURE_BYTES`],
+/// recording its dominant colour in `colors` the first time a hash is seen.
+pub(crate) fn read_folder_image_with_color(
+    root: &Path,
+    rel: &str,
+    mtime_ms: i64,
+    colors: &mut HashMap<String, Option<DominantColor>>,
+) -> FolderImageRead {
+    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, Some(colors))
+}
+
+/// [`read_folder_image_with_color`], with `cap` as the largest image kept.
+fn folder_image(
+    root: &Path,
+    rel: &str,
+    mtime_ms: i64,
+    cap: usize,
+    colors: Option<&mut HashMap<String, Option<DominantColor>>>,
+) -> FolderImageRead {
     let name = crate::walk::file_name(rel);
     match crate::walk::read_under(root, rel, cap as u64) {
         Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
-        Ok(bytes) => FolderImageRead::Read(FolderImage {
-            name: name.to_owned(),
-            mtime_ms,
-            picture: picture(&bytes, None, None, None),
-        }),
+        Ok(bytes) => {
+            let pic = picture(&bytes, None, None, None);
+            if let Some(colors) = colors
+                && !colors.contains_key(&pic.hash)
+            {
+                let color = crate::covers::color_of_bytes(&bytes).ok().flatten();
+                colors.insert(pic.hash.clone(), color);
+            }
+            FolderImageRead::Read(FolderImage {
+                name: name.to_owned(),
+                mtime_ms,
+                picture: pic,
+            })
+        }
         Err(error)
             if crate::platform::entry_missing(&error)
                 || crate::platform::met_a_link(&error)
@@ -172,7 +201,12 @@ fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImag
 /// file is opened once, and the tags and the hash are both read from that
 /// open file, so a file replaced while it is read cannot give one revision
 /// the tags of one file and the audio of another.
-fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadError> {
+fn read_audio(
+    root: &Path,
+    rel: &str,
+    payload: &mut Payload,
+    colors: Option<&Mutex<HashMap<String, Option<DominantColor>>>>,
+) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
         .extension()
@@ -188,7 +222,20 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     let file = Arc::new(file);
     let mut format = probe(Box::new(Bounded::of(&file, total)), &hint)?;
     payload.container = Some(format.format_info().short_name.to_owned());
-    (payload.tags, payload.pictures) = ritornel_audio::metadata(format.as_mut());
+    (payload.tags, payload.pictures) =
+        ritornel_audio::metadata_with_visuals(format.as_mut(), &mut |hash, bytes| {
+            let Some(colors) = colors else {
+                return;
+            };
+            let already_seen = colors.lock().ok().is_some_and(|map| map.contains_key(hash));
+            if already_seen {
+                return;
+            }
+            let color = crate::covers::color_of_bytes(bytes).ok().flatten();
+            if let Ok(mut map) = colors.lock() {
+                map.entry(hash.to_owned()).or_insert(color);
+            }
+        });
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
     // file, so a tag stored after the last frame is hidden from them.
@@ -214,41 +261,67 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     }
 }
 
-test_helper! {
-    /// Reads one file under a root and returns its payload. A file that cannot
-    /// be read as audio still has a payload, with the error in it; one read in
-    /// part has both the error and the hash of what was read. `size` and
-    /// `mtime_ms` are the walk's, and stand only if the file cannot be opened.
-    fn read_file(
-        root: &Path,
-        rel_path: &str,
-        size: u64,
-        mtime_ms: i64,
-        folder_images: Vec<FolderImage>,
-    ) -> Payload {
-        let mut payload = Payload {
-            v: PAYLOAD_VERSION,
-            path: rel_path.to_owned(),
-            size,
-            mtime_ms,
-            container: None,
-            audio: None,
-            tags: Vec::new(),
-            pictures: Vec::new(),
-            folder_images,
-            error: None,
-        };
-        payload.error = caught(&mut payload, |payload| read_audio(root, rel_path, payload)).err();
-        if payload
-            .error
-            .as_ref()
-            .is_some_and(|error| error.kind == UNAVAILABLE)
-        {
-            // What was read before the system said no is not the file's audio.
-            payload.audio = None;
-        }
-        payload
+/// Reads one file under a root and returns its payload. A file that cannot be
+/// read as audio still has a payload, with the error in it; one read in part
+/// has both the error and the hash of what was read. `size` and `mtime_ms` are
+/// the walk's, and stand only if the file cannot be opened.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn read_file(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+) -> Payload {
+    read_file_inner(root, rel_path, size, mtime_ms, folder_images, None)
+}
+
+/// Reads one file under a root and returns its payload, recording dominant
+/// colours of unseen embedded pictures in `colors` keyed by hex BLAKE3 hash.
+pub(crate) fn read_file_with_colors(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+    colors: &Mutex<HashMap<String, Option<DominantColor>>>,
+) -> Payload {
+    read_file_inner(root, rel_path, size, mtime_ms, folder_images, Some(colors))
+}
+
+fn read_file_inner(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+    colors: Option<&Mutex<HashMap<String, Option<DominantColor>>>>,
+) -> Payload {
+    let mut payload = Payload {
+        v: PAYLOAD_VERSION,
+        path: rel_path.to_owned(),
+        size,
+        mtime_ms,
+        container: None,
+        audio: None,
+        tags: Vec::new(),
+        pictures: Vec::new(),
+        folder_images,
+        error: None,
+    };
+    payload.error = caught(&mut payload, |payload| {
+        read_audio(root, rel_path, payload, colors)
+    })
+    .err();
+    if payload
+        .error
+        .as_ref()
+        .is_some_and(|error| error.kind == UNAVAILABLE)
+    {
+        // What was read before the system said no is not the file's audio.
+        payload.audio = None;
     }
+    payload
 }
 
 /// Runs `read` on `payload`, and takes a panic in it, as a decoder may
@@ -318,7 +391,9 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
-        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16) else {
+        let mut colors = HashMap::new();
+        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&mut colors))
+        else {
             panic!("at the cap, it is kept");
         };
         assert_eq!((kept.name.as_str(), kept.mtime_ms), ("cover.png", 5));
@@ -328,7 +403,7 @@ mod tests {
             blake3::hash(&[7; 16]).to_hex().to_string()
         );
         assert_eq!(
-            folder_image(root, "cover.png", 5, 15),
+            folder_image(root, "cover.png", 5, 15, None),
             FolderImageRead::Absent
         );
         // The cap a scan reads with is the one embedded pictures have.

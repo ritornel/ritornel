@@ -566,6 +566,7 @@ impl Core {
                 };
                 library.import_artist_pictures(request, &name, &folder, receipt)
             })?;
+        self.wake_color_fill();
         stored_result(ImagesImport::NAME, &written)
     }
 

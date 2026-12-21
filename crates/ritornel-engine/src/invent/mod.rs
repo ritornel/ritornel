@@ -515,6 +515,7 @@ struct Painted {
     hash: [u8; 32],
     side: u32,
     bytes: u64,
+    color: Option<ritornel_contract::DominantColor>,
 }
 
 /// Paints the covers of these records and writes each to its folder, on
@@ -535,6 +536,8 @@ fn paint(
                         continue;
                     };
                     let jpeg = art::cover(seed, side).map_err(InventError)?;
+                    let color = crate::covers::color_of_bytes(&jpeg)
+                        .map_err(|error| InventError(error.to_string()))?;
                     let folder = root.join(dir);
                     std::fs::create_dir_all(&folder)?;
                     std::fs::write(folder.join("cover.jpg"), &jpeg)?;
@@ -542,6 +545,7 @@ fn paint(
                         hash: *blake3::hash(&jpeg).as_bytes(),
                         side,
                         bytes: jpeg.len() as u64,
+                        color,
                     });
                 }
                 Ok(())
@@ -705,6 +709,7 @@ impl Rows {
             key,
             public_id,
             painted.hash,
+            painted.color.map(crate::covers::pack_color),
             painted.side,
             i64::try_from(painted.bytes).unwrap_or(i64::MAX),
             write.rev(),
@@ -1151,9 +1156,12 @@ impl<'a> Statements<'a> {
             artist_credit: connection.prepare("INSERT INTO artist_credit (id, display_text, rev) VALUES (?1, ?2, ?3)")?,
             artist_credit_name: connection.prepare("INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
                  VALUES (?1, 0, ?2, ?3, ?4)")?,
-            picture: connection.prepare("INSERT INTO image
-              (id, public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
-                 VALUES (?1, ?2, ?3, 'image/jpeg', ?4, ?4, ?5, ?6)")?,
+            picture: connection.prepare(
+                "INSERT INTO image
+                   (id, public_uuid, content_hash, dominant_color, mime_type, width, height,
+                    size_bytes, rev)
+                 VALUES (?1, ?2, ?3, ?4, 'image/jpeg', ?5, ?5, ?6, ?7)",
+            )?,
             release_group: connection.prepare(
                 "INSERT INTO release_group
                    (id, public_uuid, display_release_id, display_primary_type,
@@ -1615,6 +1623,8 @@ impl Churn {
         };
         let side = u32::try_from(self.rng.between(600, 1400)).unwrap_or(800);
         let jpeg = art::cover(seed, side).map_err(InventError)?;
+        let color =
+            crate::covers::color_of_bytes(&jpeg).map_err(|error| InventError(error.to_string()))?;
         let dir = format!("churn/covers/{release}-{}", self.made);
         self.made += 1;
         std::fs::create_dir_all(self.root.join(&dir))?;
@@ -1623,6 +1633,7 @@ impl Churn {
             hash: *blake3::hash(&jpeg).as_bytes(),
             side,
             bytes: jpeg.len() as u64,
+            color,
         };
         let path = format!("{dir}/1-01 Cover.flac");
         let scoped =

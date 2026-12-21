@@ -303,6 +303,7 @@ fn scan_with(
     mut before_commit: impl FnMut(&ScanRun),
 ) {
     let (row, job_id) = (job.id, job.public_id);
+    let _scanning = core.enter_scan();
     info!(job_id = %job_id, kind = %job.kind, step = job.step, "a job is claimed");
     let finish = |state: JobState, failure: Option<String>| {
         let finished = core.with_stores(|stores| stores.server().finish_job(row, state, failure));
