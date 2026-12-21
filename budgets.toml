@@ -191,7 +191,8 @@ shipped = true
 # Artist filters, navigation and list alignment add 47 desktop lines.
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
-max_loc = 47550
+# History tab rebuild step 1 (all-time and year levels, shared Library header, accent-shaded river, music and time lists on contract v20) raises apps/desktop to 48,756 lines.
+max_loc = 48756
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

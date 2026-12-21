@@ -8,7 +8,7 @@ use gpui::{
 };
 use ritornel_ui::InteractiveExt as _;
 
-pub(super) fn tint() -> gpui::Rgba {
+pub(crate) fn tint() -> gpui::Rgba {
     theme::mix(
         theme::bg(),
         theme::acc(),
@@ -16,8 +16,41 @@ pub(super) fn tint() -> gpui::Rgba {
     )
 }
 
-pub(super) fn tinted_text() -> gpui::Rgba {
+pub(crate) fn tinted_text() -> gpui::Rgba {
     theme::mix(theme::acc(), theme::ink(), 0.28)
+}
+
+/// Height of the chip row beneath a place header.
+pub(crate) const TERMS: f32 = 38.;
+/// Height of one chip in the terms row.
+pub(crate) const CHIP_HEIGHT: f32 = 28.;
+/// Horizontal gap between chips in the terms row.
+pub(crate) const CHIP_GAP: f32 = 7.;
+
+/// Shared chip row beneath the header title (Library active filters and History controls).
+pub(crate) fn terms_row(edge: f32) -> gpui::Div {
+    div()
+        .h(px(TERMS))
+        .px(px(edge))
+        .flex()
+        .gap(px(CHIP_GAP))
+        .items_center()
+}
+
+/// Shared tinted remove button inside an active header chip.
+pub(crate) fn term_remove(
+    id: impl Into<gpui::ElementId>,
+    aria: impl Into<gpui::SharedString>,
+    tooltip: &'static str,
+) -> crate::button::IconButton {
+    crate::button::icon_button(id, "close", aria)
+        .tooltip(tooltip)
+        .variant(crate::button::IconVariant::Subtle)
+        .dimensions(22., 24.)
+        .icon_size(11.)
+        .radius(theme::radius::SM)
+        .icon_color(tinted_text())
+        .hover_bg(theme::fill2())
 }
 
 /// First row at rest, and the strip that remains above the scrolling rows.
@@ -68,6 +101,8 @@ pub(crate) struct Header {
     pub title: &'static str,
     pub enabled: bool,
     pub count: Option<String>,
+    /// Facts shown beside the title that stay visible when the header folds (History).
+    pub facts: Option<AnyElement>,
     pub order: Option<&'static str>,
     pub filter: Option<(usize, bool)>,
     pub panel: Option<AnyElement>,
@@ -76,6 +111,11 @@ pub(crate) struct Header {
 }
 
 impl Header {
+    /// Renders a header with no Library menus (used by History).
+    pub(crate) fn render_plain(self, rail: f32, top: f32) -> AnyElement {
+        self.render(rail, top, |menu, label| menu.button(label, None))
+    }
+
     pub(crate) fn render(
         self,
         rail: f32,
@@ -110,6 +150,15 @@ impl Header {
                 heading.into_any_element()
             }))
             .child(div().flex_1())
+            .when_some(self.facts, |bar, facts| {
+                bar.child(
+                    div()
+                        .debug_selector(|| "history-facts".into())
+                        .min_w_0()
+                        .ml(px(16.))
+                        .child(facts),
+                )
+            })
             .when_some(self.count.filter(|_| count_opacity > 0.), |bar, count| {
                 bar.child(
                     div()

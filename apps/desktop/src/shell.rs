@@ -27,7 +27,7 @@ use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back, Find, Forward, LeanBack, ToggleUpNext};
 use crate::frost;
-use crate::history::HistoryPage;
+use crate::history::{HistoryEvent, HistoryPage, HistoryVisit, HistoryWhat, HistoryWhen};
 use crate::link::Link;
 use crate::moves::{self, Arrival, Phase};
 use crate::notices::Notices;
@@ -121,8 +121,9 @@ pub(crate) enum Page {
         from_wall: bool,
         events: Option<Subscription>,
     },
-    /// History: the picture of your listening life.
-    History(Entity<HistoryPage>),
+    /// History: one entity per main window; visits carry `{what, when}`,
+    /// sort, expansion, and scroll.
+    History(HistoryVisit),
     /// The devices, and the page of the one chosen.
     Devices(Entity<DevicesPage>),
     /// A tab whose page is not built yet.
@@ -260,7 +261,8 @@ impl Place for Page {
             ) => visit.same_view(other) && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(_), Self::History(_)) | (Self::Devices(_), Self::Devices(_)) => true,
+            (Self::History(a), Self::History(b)) => a.what == b.what && a.when == b.when,
+            (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
         }
@@ -279,12 +281,12 @@ enum Shown {
 }
 
 impl Shown {
-    fn of(page: &Page) -> Self {
+    fn of(page: &Page, history: &Entity<HistoryPage>) -> Self {
         match page {
             Page::Library { .. } => Self::Wall,
             Page::Album { album, .. } => Self::Album(album.clone()),
             Page::Artist { artist, .. } => Self::Artist(artist.clone()),
-            Page::History(history) => Self::History(history.clone()),
+            Page::History(_) => Self::History(history.clone()),
             Page::Devices(devices) => Self::Devices(devices.clone()),
             Page::NotBuilt(tab) => Self::NotBuilt(*tab),
         }
@@ -383,6 +385,7 @@ struct Tint {
 pub(crate) struct Shell {
     link: Entity<Link>,
     pub wall: Entity<Wall>,
+    history: Entity<HistoryPage>,
     pub player: Entity<Player>,
     /// What the window says for a moment, over the player bar.
     notices: Entity<Notices>,
@@ -401,6 +404,7 @@ pub(crate) struct Shell {
     collections: std::collections::HashMap<WallKind, Rc<Visit>>,
     _choice: Subscription,
     _song: Subscription,
+    _history: Subscription,
     /// Launch, loading, update, and satellite-hub waiting state for the wall.
     launch: crate::launch::Stage,
     /// Whether the pointer is on the title bar's connection, which then
@@ -580,6 +584,8 @@ impl Shell {
                 shell.open_artist(event.artist, event.name.clone(), window, cx);
             },
         );
+        let history = cx.new(|cx| HistoryPage::new_dormant(&link, cx));
+        let from_history = cx.subscribe_in(&history, window, Self::on_history);
         let followed = cx.observe(&link, |_, _, cx| cx.notify());
         // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
@@ -647,8 +653,10 @@ impl Shell {
                 }
                 if let Page::Library { visit, .. } = saved.pages.current() {
                     wall.update(cx, |wall, cx| wall.restore(visit, cx));
+                } else if let Page::History(visit) = saved.pages.current() {
+                    history.update(cx, |history, cx| history.restore(visit, cx));
                 }
-                let current = Shown::of(saved.pages.current());
+                let current = Shown::of(saved.pages.current(), &history);
                 current.seen(true, cx);
                 if current.bannered()
                     && let Some((key, image)) = current.wash(cx)
@@ -681,6 +689,7 @@ impl Shell {
         Self {
             link,
             wall,
+            history,
             player,
             notices,
             places,
@@ -693,6 +702,7 @@ impl Shell {
             collections,
             _choice: choice,
             _song: song,
+            _history: from_history,
             launch: crate::launch::Stage::new(initially_ready, connected, initial_collection),
             connection_hovered: false,
             connection_bounds: Rc::default(),
@@ -860,7 +870,9 @@ impl Shell {
                 Page::Artist { artist, .. } if at_root => {
                     scroll(&artist.read(cx).scroll.clone(), cx)
                 }
-                Page::History(history) if at_root => scroll(&history.read(cx).scroll.clone(), cx),
+                Page::History(_) if at_root => {
+                    self.history.update(cx, |history, cx| history.key(keys, cx))
+                }
                 _ => false,
             };
             if handled {
@@ -1031,10 +1043,7 @@ impl Shell {
     /// The History page open, if it is.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn history_page(&self) -> Option<Entity<HistoryPage>> {
-        match self.pages.current() {
-            Page::History(history) => Some(history.clone()),
-            _ => None,
-        }
+        matches!(self.pages.current(), Page::History(_)).then(|| self.history.clone())
     }
 
     /// Whether Up next's card is open and moves the page over: with room
@@ -1057,7 +1066,7 @@ impl Shell {
 
     /// The page open now, as drawn.
     fn shown(&self) -> Shown {
-        Shown::of(self.pages.current())
+        Shown::of(self.pages.current(), &self.history)
     }
 
     fn dismiss_chrome(&mut self, cx: &mut Context<Self>) {
@@ -1081,7 +1090,7 @@ impl Shell {
         if let Shown::Devices(devices) = &left {
             self.left_devices = Some(devices.clone());
         }
-        for page in self.pages.distant().map(Shown::of) {
+        for page in self.pages.distant().map(|p| Shown::of(p, &self.history)) {
             match page {
                 Shown::Album(album) => album.update(cx, |album, cx| album.trim_behind(cx)),
                 Shown::Artist(artist) => artist.update(cx, |artist, cx| artist.trim_behind(cx)),
@@ -1090,11 +1099,14 @@ impl Shell {
         }
         let hold = left.bannered() && now.bannered() && left_top < 8. && now.top(cx) < 8. && !still;
         let entrance = matches!(now, Shown::Artist(_)) && !hold;
-        let same_wall = matches!((&left, &now), (Shown::Wall, Shown::Wall));
-        let arrival = Arrival::new(hold, entrance, still || same_wall);
+        let same_surface = matches!(
+            (&left, &now),
+            (Shown::Wall, Shown::Wall) | (Shown::History(_), Shown::History(_))
+        );
+        let arrival = Arrival::new(hold, entrance, still || same_surface);
         let opacity = self.arrival.at(arrival.started).0;
-        // Two visits draw through the same wall. Never render it twice.
-        self.leaving = (!still && !same_wall && opacity > 0.).then_some((left, opacity));
+        // Two visits draw through the same wall or History entity. Never render it twice.
+        self.leaving = (!still && !same_surface && opacity > 0.).then_some((left, opacity));
         self.arrival = arrival;
         // Leaving a page that borrowed its colour for one that has none,
         // the colour ebbs away as the page leaves.
@@ -1159,14 +1171,20 @@ impl Shell {
     }
 
     fn save_library_visit(&mut self, cx: &mut gpui::App) {
-        if let Page::Library { visit, detour } = self.pages.current_mut() {
-            *visit = self.wall.update(cx, |wall, cx| wall.leave(cx));
-            if !*detour {
-                self.collections.insert(visit.kind, visit.clone());
-                if self.library.same_view(visit) {
-                    self.library = visit.clone();
+        match self.pages.current_mut() {
+            Page::Library { visit, detour } => {
+                *visit = self.wall.update(cx, |wall, cx| wall.leave(cx));
+                if !*detour {
+                    self.collections.insert(visit.kind, visit.clone());
+                    if self.library.same_view(visit) {
+                        self.library = visit.clone();
+                    }
                 }
             }
+            Page::History(visit) => {
+                *visit = self.history.read(cx).visit(cx);
+            }
+            _ => {}
         }
     }
 
@@ -1179,7 +1197,7 @@ impl Shell {
     /// app-lifetime storage as the main window closes.
     fn park_navigation(&mut self, cx: &mut gpui::App) {
         self.save_library_visit(cx);
-        Shown::of(self.pages.current()).seen(false, cx);
+        Shown::of(self.pages.current(), &self.history).seen(false, cx);
         for page in self.pages.iter_mut() {
             page.detach_events();
         }
@@ -1200,7 +1218,8 @@ impl Shell {
     fn reset_navigation(&mut self, cx: &mut Context<Self>) {
         self.dismiss_chrome(cx);
         self.release_carry(cx);
-        Shown::of(self.pages.current()).seen(false, cx);
+        Shown::of(self.pages.current(), &self.history).seen(false, cx);
+        self.history.update(cx, |history, cx| history.reset(cx));
         self.leaving = None;
         self.tints.clear();
         self.ebbing = None;
@@ -1233,7 +1252,7 @@ impl Shell {
         }
         self.dismiss_chrome(cx);
         self.release_carry(cx);
-        Shown::of(self.pages.current()).seen(false, cx);
+        Shown::of(self.pages.current(), &self.history).seen(false, cx);
         self.leaving = None;
         let fallback = self.library.clone();
         self.pages.prune(
@@ -1256,22 +1275,73 @@ impl Shell {
     }
 
     fn restore_wall(&self, cx: &mut Context<Self>) {
-        if let Page::Library { visit, .. } = self.pages.current() {
-            self.wall.update(cx, |wall, cx| wall.restore(visit, cx));
+        match self.pages.current() {
+            Page::Library { visit, .. } => {
+                self.wall.update(cx, |wall, cx| wall.restore(visit, cx));
+            }
+            Page::History(visit) => {
+                self.history
+                    .update(cx, |history, cx| history.restore(visit, cx));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_history(
+        &mut self,
+        _history: &Entity<HistoryPage>,
+        event: &HistoryEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            HistoryEvent::Sync(updated) => {
+                if let Page::History(visit) = self.pages.current_mut() {
+                    *visit = updated.clone();
+                }
+                cx.notify();
+            }
+            HistoryEvent::Visit { next, prev } => {
+                if let Page::History(visit) = self.pages.current_mut() {
+                    if visit.what == next.what && visit.when == next.when {
+                        return;
+                    }
+                    *visit = prev.clone();
+                }
+                self.finish_carry(cx);
+                let left = self.shown();
+                self.pages.go(Page::History(next.clone()));
+                self.moved(left, prev.top, cx);
+            }
+            HistoryEvent::OpenArtist(artist, name) => {
+                self.open_artist(*artist, name.clone(), window, cx);
+            }
+            HistoryEvent::OpenAlbum(tile) => {
+                let row = Arc::new(TileRow::of_album(tile.clone()));
+                self.open_album(row, None, None, window, cx);
+            }
         }
     }
 
     fn is_on_tab(&self, tab: Tab) -> bool {
         match (tab, self.pages.current()) {
             (Tab::Library, Page::Library { detour: false, .. })
-            | (Tab::History, Page::History(_))
+            | (
+                Tab::History,
+                Page::History(HistoryVisit {
+                    what: HistoryWhat::All,
+                    when: HistoryWhen::AllTime,
+                    ..
+                }),
+            )
             | (Tab::Devices, Page::Devices(_)) => true,
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         }
     }
 
-    /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
+    /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing,
+    /// except History inside a year view returns to all time.
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.is_on_tab(tab) {
             return;
@@ -1281,10 +1351,7 @@ impl Shell {
                 visit: self.library.clone(),
                 detour: false,
             },
-            Tab::History => {
-                let link = self.link.clone();
-                Page::History(cx.new(|cx| HistoryPage::new(&link, cx)))
-            }
+            Tab::History => Page::History(HistoryVisit::default()),
             Tab::Devices => {
                 let devices = self.devices.clone();
                 let home = self.focus.clone();
@@ -1923,7 +1990,10 @@ impl Shell {
             Page::Library { .. } => format!("the {} wall", self.wall.read(cx).kind.name()),
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
-            Page::History(_) => "History".to_owned(),
+            Page::History(visit) => match visit.when {
+                HistoryWhen::AllTime => "History".to_owned(),
+                HistoryWhen::Year(year) => format!("History ({year})"),
+            },
             Page::Devices(_) => "Devices".to_owned(),
             Page::NotBuilt(tab) => format!("{} (not built)", tab.label()),
         };
@@ -1949,6 +2019,11 @@ impl Shell {
 
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.travel(Previous, window, cx);
+    }
+
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.travel(Next, window, cx);
     }
 
     fn travel(
@@ -2916,7 +2991,7 @@ impl Render for Shell {
                         self.pages.can_move(Previous),
                         self.pages.can_move(Next),
                         self.pages.current().tab(),
-                        Shown::of(self.pages.current()).bannered(),
+                        self.shown().bannered(),
                         server,
                         unconnected,
                         self.search.clone().into_any_element(),
@@ -4944,6 +5019,66 @@ mod scrub_isolation_tests {
             )),
             "tab click switched to Playlists"
         );
+    }
+
+    #[gpui::test]
+    fn history_visits_preserve_when_sort_expansion_and_scroll(cx: &mut gpui::TestAppContext) {
+        use crate::history::{ExpandedLists, HistorySort};
+
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        let history = shell.read_with(cx, |s, _| s.history.clone());
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        let visit = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| match s.pages.current() {
+                Page::History(v) => Some(v.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(visit(cx), Some(HistoryVisit::default()));
+
+        // Drive real HistoryPage transitions so shell visits and page state stay in sync.
+        history.update(cx, |h, cx| {
+            h.set_sort(HistorySort::MostDays, cx);
+            h.toggle_expand(crate::history::ListKind::Artists, cx);
+            h.set_pending_top(240.);
+            h.choose_when(HistoryWhen::Year(2013), cx);
+        });
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
+        assert_eq!(visit(cx).map(|v| v.sort), Some(HistorySort::MostDays));
+        assert_eq!(
+            visit(cx).map(|v| v.expanded),
+            Some(ExpandedLists::default())
+        );
+
+        history.update(cx, |h, cx| {
+            h.set_pending_top(90.);
+            h.choose_when(HistoryWhen::Year(2014), cx);
+        });
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
+
+        // Clicking History tab from a year navigates to All time.
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
+
+        // Back retraces 2014 -> 2013 (scroll 90) -> All time (sort, expansion, scroll 240).
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
+        assert_eq!(visit(cx).map(|v| v.top), Some(90.));
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
+        assert_eq!(visit(cx).map(|v| v.sort), Some(HistorySort::MostDays));
+        assert_eq!(
+            visit(cx).map(|v| v.expanded.artists),
+            Some(true),
+            "expansion must survive Back"
+        );
+        assert_eq!(visit(cx).map(|v| v.top), Some(240.));
+
+        // Forward moves back into 2013.
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
     }
 }
 

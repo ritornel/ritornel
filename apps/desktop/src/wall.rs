@@ -3818,6 +3818,7 @@ impl Wall {
                     self.count()
                 }
             }),
+            facts: None,
             order: populated.then_some(self.order.label),
             filter: (self.available()
                 && (self.kind != WallKind::Artists || self.listening_supported())
