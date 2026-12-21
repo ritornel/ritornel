@@ -2309,3 +2309,179 @@ fn songs_preserves_namesake_artist_identity_and_malformed_subject_fallback() {
         );
     }
 }
+
+#[test]
+fn scrobble_subject_title_extractor_matches_serde_json_across_edge_cases() {
+    let cases = [
+        r#"["Stranger 1","Elsewhere 2","Unowned 3"]"#,
+        r#"["A","B","Plain Title (Live)"]"#,
+        r#"["A","B","He said \"hello\""]"#,
+        r#"["A","B","Back\\slash"]"#,
+        r#"["A","B","Éclair Brûlée"]"#,
+        r#"["A", "B", "Spaced JSON"]"#,
+        r#"["A","",""]"#,
+        r#"["A",null,"Null Album"]"#,
+        r#"not-json"#,
+        r#"["only-two","elements"]"#,
+    ];
+    for raw in cases {
+        let fast = super::extract_scrobble_subject_title(raw).map(std::borrow::Cow::into_owned);
+        let serde = serde_json::from_str::<super::SubjectTitle<'_>>(raw)
+            .ok()
+            .map(|super::SubjectTitle(_, _, t)| t.into_owned());
+        assert_eq!(fast, serde, "mismatch for {raw:?}");
+    }
+}
+
+#[test]
+fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_and_merges() {
+    let rig = rig();
+    rig.record(&["Moss Arcade"], "Night Drives", &["Low Tide"]);
+    rig.record(&["Calla Brandt"], "Glasshouse", &["First Light"]);
+    // Bound play + namesake unbound scrobbles across overlapping and distinct
+    // days so both artist and album merge two `heard_*` rows (exercises
+    // `needs_days`), plus tied unbound artists/albums/songs.
+    let mut records = vec![
+        scrobble(5, "Moss Arcade", "Night Drives", "Low Tide"),
+        scrobble(5, "Moss Arcade", "Night Drives", "Unowned Cut"),
+        scrobble(4, "Moss Arcade", "Night Drives", "Unowned Cut"),
+        scrobble(3, "Moss Arcade", "Night Drives", "unowned cut"),
+        scrobble(4, "Calla Brandt", "Glasshouse", "First Light"),
+        scrobble(2, "Calla Brandt", "Glasshouse", "First Light"),
+        scrobble(5, "Vesper Bell", "Still Water", "Drift"),
+        scrobble(4, "Vesper Bell", "Still Water", "Drift"),
+        scrobble(5, "Alder Finch", "Still Water", "Drift"),
+        scrobble(4, "Alder Finch", "Still Water", "Drift"),
+        scrobble(2, "Alder Finch", "Other Side", "Drift"),
+    ];
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.played_at_ms += (idx as i64) * 60_000;
+        rec.source_key = format!("all-time-parity-{idx}").into_bytes();
+    }
+    rig.ingest(records);
+
+    let wide = ritornel_contract::HistoryScope {
+        from_date: Some("2020-01-01".to_owned()),
+        to_date: Some("2030-01-01".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    };
+    let orders = [
+        ritornel_contract::HeardOrder::Plays,
+        ritornel_contract::HeardOrder::Days,
+        ritornel_contract::HeardOrder::First,
+        ritornel_contract::HeardOrder::Last,
+    ];
+    for order in orders {
+        for limit in [1, 2, 3, 6] {
+            for offset in [0, 1, 2] {
+                let all_params = HeardListParams {
+                    scope: None,
+                    order: Some(order),
+                    offset: Some(offset),
+                    limit: Some(limit),
+                };
+                let dated_params = HeardListParams {
+                    scope: Some(wide.clone()),
+                    order: Some(order),
+                    offset: Some(offset),
+                    limit: Some(limit),
+                };
+                assert_eq!(
+                    rig.history()
+                        .heard_artists(rig.listener, all_params.clone(), rig.today())
+                        .unwrap(),
+                    rig.history()
+                        .heard_artists(rig.listener, dated_params.clone(), rig.today())
+                        .unwrap(),
+                    "artists mismatch order={order:?} offset={offset} limit={limit}"
+                );
+                assert_eq!(
+                    rig.history()
+                        .heard_albums(rig.listener, all_params.clone(), rig.today())
+                        .unwrap(),
+                    rig.history()
+                        .heard_albums(rig.listener, dated_params.clone(), rig.today())
+                        .unwrap(),
+                    "albums mismatch order={order:?} offset={offset} limit={limit}"
+                );
+                assert_eq!(
+                    rig.history()
+                        .heard_songs(rig.listener, all_params, rig.today())
+                        .unwrap(),
+                    rig.history()
+                        .heard_songs(rig.listener, dated_params, rig.today())
+                        .unwrap(),
+                    "songs mismatch order={order:?} offset={offset} limit={limit}"
+                );
+            }
+        }
+    }
+    // Check all-time span fast paths against wide-range span across all
+    // granularities and `topKind: Artists`.
+    for by in [
+        ritornel_contract::SpanGranularity::Year,
+        ritornel_contract::SpanGranularity::Month,
+        ritornel_contract::SpanGranularity::Day,
+        ritornel_contract::SpanGranularity::Hour,
+    ] {
+        let all = rig
+            .history()
+            .history_span(
+                rig.listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: None,
+                    by,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                rig.today(),
+            )
+            .unwrap();
+        let dated = rig
+            .history()
+            .history_span(
+                rig.listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(wide.clone()),
+                    by,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                rig.today(),
+            )
+            .unwrap();
+        assert_eq!(all, dated, "span mismatch by={by:?}");
+    }
+    for by in [
+        ritornel_contract::SpanGranularity::Year,
+        ritornel_contract::SpanGranularity::Hour,
+    ] {
+        let all = rig
+            .history()
+            .history_span(
+                rig.listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: None,
+                    by,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                rig.today(),
+            )
+            .unwrap();
+        let dated = rig
+            .history()
+            .history_span(
+                rig.listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(wide.clone()),
+                    by,
+                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
+                    top_limit: Some(3),
+                },
+                rig.today(),
+            )
+            .unwrap();
+        assert_eq!(all, dated, "span top artists mismatch by={by:?}");
+    }
+}

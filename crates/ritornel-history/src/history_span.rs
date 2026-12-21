@@ -3,7 +3,7 @@
 //! scoped to an artist, album, or song and optionally carrying each bucket's
 //! top subjects.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use ritornel_contract::{
     DEFAULT_SPAN_TOP, DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId,
@@ -15,16 +15,44 @@ use ritornel_store::HistorySnapshotToken;
 use rusqlite::Connection;
 
 use crate::history_heard::{
-    ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, PLAY_ARTISTS_LOOKUP, PlayScope,
-    ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject, SmallCounts, SmallDays, SongInterner,
-    SongPlaySink, Tally, UnboundSongPlay, UnboundSongResolver, best_spelling, build_song_albums,
-    canonical_recording, for_each_counted_play, for_each_song_play, hydrate_album_art_and_artists,
-    load_artist_images, load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers,
-    parse_date_range, parse_when, resolve_heard_albums_index, resolve_heard_albums_meta,
-    resolve_subject, revision,
+    ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, FastHashMap, FastHashSet,
+    PLAY_ARTISTS_LOOKUP, PlayScope, ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject,
+    SmallCounts, SongInterner, SongPlaySink, UnboundSongPlay, UnboundSongResolver, best_spelling,
+    build_song_albums, canonical_recording, for_each_counted_play, for_each_song_play,
+    hydrate_album_art_and_artists, load_artist_images, load_bound_songs_meta, load_heard_artists,
+    load_recording_fallback_covers, parse_date_range, parse_when, resolve_heard_albums_index,
+    resolve_heard_albums_meta, resolve_subject, revision,
 };
 use crate::history_pages::date;
 use crate::{Error, Id, Today};
+
+/// Lightweight all-time scan for `history.span` (`scope: None`, no `topKind`,
+/// `by != hour`), seeking `play_event_counted` and reading only date and instant.
+pub(crate) const SPAN_ALL_PLAYS_SQL: &str = concat!(
+    "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
+);
+
+/// Variant of [`SPAN_ALL_PLAYS_SQL`] including `pe.local_hour` for `by: "hour"`.
+pub(crate) const SPAN_ALL_PLAYS_HOUR_SQL: &str = concat!(
+    "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_hour AS local_hour ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
+);
+
+/// Single-pass all-time scan for `history.span` with `by: "hour"` and
+/// `topKind: "artists"`, seeking `play_event_counted` and joining
+/// `play_event_artist` via its covering unique index so rows for the same
+/// `pe.id` arrive together.
+pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
+    "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.local_hour AS local_hour, pa.heard_artist_id AS ha_id ",
+    "FROM play_event pe INDEXED BY play_event_counted ",
+    "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
+    "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LayerKey {
@@ -41,21 +69,95 @@ enum SeriesId {
     UnboundSong(String, String),
 }
 
-#[derive(Default)]
+/// Distinct-day tracker specialised by [`SpanGranularity`]: zero heap
+/// allocations for `Day`, `Month`, and `Year` buckets.
+enum BucketDays {
+    Day,
+    Month(u32),
+    Year([u32; 12]),
+    Hour(FastHashSet<i32>),
+}
+
+impl BucketDays {
+    #[inline]
+    fn new(by: SpanGranularity) -> Self {
+        match by {
+            SpanGranularity::Day => Self::Day,
+            SpanGranularity::Month => Self::Month(0),
+            SpanGranularity::Year => Self::Year([0; 12]),
+            SpanGranularity::Hour => Self::Hour(FastHashSet::default()),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, local_date: i64) {
+        match self {
+            Self::Day => {}
+            Self::Month(mask) => {
+                let day = (local_date % 100).saturating_sub(1);
+                if (0..31).contains(&day) {
+                    *mask |= 1_u32 << day;
+                }
+            }
+            Self::Year(months) => {
+                let month = ((local_date / 100) % 100).saturating_sub(1);
+                let day = (local_date % 100).saturating_sub(1);
+                if let Ok(m_idx) = usize::try_from(month)
+                    && let Some(mask) = months.get_mut(m_idx)
+                    && (0..31).contains(&day)
+                {
+                    *mask |= 1_u32 << day;
+                }
+            }
+            Self::Hour(set) => {
+                set.insert(i32::try_from(local_date).unwrap_or(0));
+            }
+        }
+    }
+
+    fn count(&self) -> u64 {
+        match self {
+            Self::Day => 1,
+            Self::Month(mask) => u64::from(mask.count_ones()),
+            Self::Year(months) => months.iter().map(|m| u64::from(m.count_ones())).sum(),
+            Self::Hour(set) => set.len() as u64,
+        }
+    }
+}
+
 struct BucketAcc {
     plays: u64,
-    days: SmallDays,
+    days: BucketDays,
     layers: HashMap<LayerKey, u64>,
+}
+
+impl BucketAcc {
+    #[inline]
+    fn new(by: SpanGranularity) -> Self {
+        Self {
+            plays: 0,
+            days: BucketDays::new(by),
+            layers: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct SpanAcc {
-    tally: Tally,
+    plays: u64,
+    first: Option<i64>,
+    last: Option<i64>,
+    /// Populated only for `SpanGranularity::Hour`, where calendar days can
+    /// overlap across hour buckets or have `local_hour IS NULL`. For `Year`,
+    /// `Month`, and `Day`, buckets partition dated plays cleanly so total days
+    /// is the exact sum of bucket days with zero `HashSet` work.
+    hour_days: FastHashSet<i32>,
     undated: u64,
-    buckets: BTreeMap<i64, BucketAcc>,
+    buckets: FastHashMap<i64, BucketAcc>,
     unbound_titles: HashMap<(String, String), HashMap<String, u64>>,
 }
 
+#[inline]
 fn bucket_key(local_date: i64, local_hour: Option<i64>, by: SpanGranularity) -> Option<i64> {
     match by {
         SpanGranularity::Year => Some(local_date / 10_000),
@@ -86,6 +188,7 @@ fn inclusive_calendar_months(from: i64, to: i64) -> i64 {
 }
 
 impl SpanAcc {
+    #[inline]
     fn add(
         &mut self,
         disposition: PlayDisposition,
@@ -96,14 +199,27 @@ impl SpanAcc {
         match disposition {
             PlayDisposition::Uncounted => None,
             PlayDisposition::Undated => {
-                self.tally.add_undated();
+                self.plays += 1;
                 self.undated += 1;
                 None
             }
             PlayDisposition::Dated { local_date, .. } => {
-                self.tally.add_dated(local_date);
+                self.plays += 1;
+                if self.first.is_none() || self.first.is_some_and(|f| local_date < f) {
+                    self.first = Some(local_date);
+                }
+                if self.last.is_none() || self.last.is_some_and(|l| local_date > l) {
+                    self.last = Some(local_date);
+                }
+                if by == SpanGranularity::Hour {
+                    self.hour_days
+                        .insert(i32::try_from(local_date).unwrap_or(0));
+                }
                 let key = bucket_key(local_date, local_hour, by)?;
-                let bucket = self.buckets.entry(key).or_default();
+                let bucket = self
+                    .buckets
+                    .entry(key)
+                    .or_insert_with(|| BucketAcc::new(by));
                 bucket.plays += 1;
                 bucket.days.insert(local_date);
                 if let Some(layer) = layer {
@@ -131,17 +247,17 @@ struct BucketUnboundSong {
 
 #[derive(Default)]
 struct BucketSongs {
-    bound: HashMap<i64, BucketBoundSong>,
-    unbound: HashMap<(usize, usize), BucketUnboundSong>,
+    bound: FastHashMap<i64, BucketBoundSong>,
+    unbound: FastHashMap<(usize, usize), BucketUnboundSong>,
 }
 
 enum TopAcc {
     None,
-    Artists(HashMap<i64, HashMap<i64, u64>>),
-    Albums(HashMap<i64, HashMap<i64, u64>>),
+    Artists(FastHashMap<i64, FastHashMap<i64, u64>>),
+    Albums(FastHashMap<i64, FastHashMap<i64, u64>>),
     Songs {
         interner: Box<SongInterner>,
-        buckets: HashMap<i64, BucketSongs>,
+        buckets: FastHashMap<i64, BucketSongs>,
     },
 }
 
@@ -157,12 +273,13 @@ fn format_period(key: i64, by: SpanGranularity) -> String {
 fn tally_play_artists(
     connection: &Connection,
     play_id: i64,
-    bucket: &mut HashMap<i64, u64>,
+    bucket: &mut FastHashMap<i64, u64>,
 ) -> Result<(), Error> {
     let mut stmt = connection.prepare_cached(PLAY_ARTISTS_LOOKUP)?;
+    let c_row = stmt.column_index("artist_row")?;
     let mut rows = stmt.query([play_id])?;
     while let Some(row) = rows.next()? {
-        let ha_id: i64 = row.get("artist_row")?;
+        let ha_id: i64 = row.get(c_row)?;
         *bucket.entry(ha_id).or_default() += 1;
     }
     Ok(())
@@ -171,7 +288,7 @@ fn tally_play_artists(
 fn resolve_top_artists(
     connection: &Connection,
     bucket_keys: &[i64],
-    counts: HashMap<i64, HashMap<i64, u64>>,
+    counts: FastHashMap<i64, FastHashMap<i64, u64>>,
     top_limit: usize,
 ) -> Result<HashMap<i64, Vec<SpanTopItem>>, Error> {
     let heard = load_heard_artists(connection)?;
@@ -265,7 +382,7 @@ fn resolve_top_albums(
     connection: &Connection,
     listener: i64,
     bucket_keys: &[i64],
-    counts: &HashMap<i64, HashMap<i64, u64>>,
+    counts: &FastHashMap<i64, FastHashMap<i64, u64>>,
     album_index: &HashMap<i64, ResolvedAlbum>,
     top_limit: usize,
 ) -> Result<HashMap<i64, Vec<SpanTopItem>>, Error> {
@@ -375,7 +492,7 @@ fn resolve_top_songs(
     connection: &Connection,
     bucket_keys: &[i64],
     interner: SongInterner,
-    mut buckets: HashMap<i64, BucketSongs>,
+    mut buckets: FastHashMap<i64, BucketSongs>,
     scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
     top_limit: usize,
 ) -> Result<HashMap<i64, Vec<SpanTopItem>>, Error> {
@@ -629,7 +746,8 @@ fn finalize_span(
         HashMap::new()
     };
 
-    let bucket_keys: Vec<i64> = acc.buckets.keys().copied().collect();
+    let mut bucket_keys: Vec<i64> = acc.buckets.keys().copied().collect();
+    bucket_keys.sort_unstable();
     let mut top_by_bucket: Option<HashMap<i64, Vec<SpanTopItem>>> = match top {
         TopAcc::None => None,
         TopAcc::Artists(counts) => Some(resolve_top_artists(
@@ -657,8 +775,12 @@ fn finalize_span(
     };
 
     let mut totals: HashMap<SeriesId, SpanSeries> = HashMap::new();
-    let mut merged_buckets = Vec::with_capacity(acc.buckets.len());
-    for (period_key, bucket) in &acc.buckets {
+    let mut merged_buckets = Vec::with_capacity(bucket_keys.len());
+    let mut total_bucket_days = 0u64;
+    for period_key in &bucket_keys {
+        let Some(bucket) = acc.buckets.get(period_key) else {
+            continue;
+        };
         let mut merged: HashMap<SeriesId, u64> = HashMap::new();
         for (layer, &count) in &bucket.layers {
             let Some((sid, template)) = (match layer {
@@ -710,7 +832,9 @@ fn finalize_span(
             *merged.entry(sid.clone()).or_default() += count;
             totals.entry(sid).or_insert(template).plays += count;
         }
-        merged_buckets.push((*period_key, bucket.plays, bucket.days.len() as u64, merged));
+        let bucket_days = bucket.days.count();
+        total_bucket_days += bucket_days;
+        merged_buckets.push((*period_key, bucket.plays, bucket_days, merged));
     }
 
     let mut ranked: Vec<(SeriesId, SpanSeries)> = totals.into_iter().collect();
@@ -753,11 +877,16 @@ fn finalize_span(
         })
         .collect();
 
+    let total_days = if by == SpanGranularity::Hour {
+        acc.hour_days.len() as u64
+    } else {
+        total_bucket_days
+    };
     Ok(HistorySpan {
-        plays: acc.tally.plays,
-        days: acc.tally.days.len() as u64,
-        first_played_date: acc.tally.first.map(date),
-        last_played_date: acc.tally.last.map(date),
+        plays: acc.plays,
+        days: total_days,
+        first_played_date: acc.first.map(date),
+        last_played_date: acc.last.map(date),
         undated: acc.undated,
         buckets,
         series,
@@ -875,7 +1004,7 @@ fn read_span(
         }
         struct SpanSongsSink<const NEED_HOUR: bool> {
             acc: SpanAcc,
-            buckets: HashMap<i64, BucketSongs>,
+            buckets: FastHashMap<i64, BucketSongs>,
             unbound_layer_hits: Vec<UnboundLayerHit>,
             by: SpanGranularity,
             is_artist_subject: bool,
@@ -970,7 +1099,7 @@ fn read_span(
         let (mut acc, buckets, unbound_layer_hits) = if by == SpanGranularity::Hour {
             let mut sink = SpanSongsSink::<true> {
                 acc,
-                buckets: HashMap::new(),
+                buckets: FastHashMap::default(),
                 unbound_layer_hits: Vec::new(),
                 by,
                 is_artist_subject,
@@ -988,7 +1117,7 @@ fn read_span(
         } else {
             let mut sink = SpanSongsSink::<false> {
                 acc,
-                buckets: HashMap::new(),
+                buckets: FastHashMap::default(),
                 unbound_layer_hits: Vec::new(),
                 by,
                 is_artist_subject,
@@ -1051,22 +1180,45 @@ fn read_span(
         );
     }
 
-    let mut top_artists: HashMap<i64, HashMap<i64, u64>> = HashMap::new();
-    let mut top_albums: HashMap<i64, HashMap<i64, u64>> = HashMap::new();
+    let mut top_artists: FastHashMap<i64, FastHashMap<i64, u64>> = FastHashMap::default();
+    let mut top_albums: FastHashMap<i64, FastHashMap<i64, u64>> = FastHashMap::default();
     let want_top_artists = params.top_kind == Some(SpanTopKind::Artists);
     let want_top_albums = params.top_kind == Some(SpanTopKind::Albums);
 
     match resolved_subject.as_ref() {
         None => {
-            for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
-                let key = acc.add(play.disposition, play.local_hour, by, None);
-                if want_top_albums && let (Some(key), Some(aid)) = (key, play.heard_album_id) {
-                    *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
+            if !filter.dated_only()
+                && !want_top_albums
+                && (!want_top_artists || by != SpanGranularity::Hour)
+            {
+                let need_hour = by == SpanGranularity::Hour;
+                let sql = if need_hour {
+                    SPAN_ALL_PLAYS_HOUR_SQL
+                } else {
+                    SPAN_ALL_PLAYS_SQL
+                };
+                let mut stmt = connection.prepare_cached(sql)?;
+                let c_date = stmt.column_index("local_date")?;
+                let c_at = stmt.column_index("at_ms")?;
+                let c_hour = if need_hour {
+                    Some(stmt.column_index("local_hour")?)
+                } else {
+                    None
+                };
+                let mut rows = stmt.query([listener])?;
+                while let Some(row) = rows.next()? {
+                    let disposition =
+                        classify_play(true, false, row.get(c_at)?, row.get(c_date)?, today.now_ms);
+                    let hour = match c_hour {
+                        Some(c) => row.get(c)?,
+                        None => None,
+                    };
+                    let _ = acc.add(disposition, hour, by, None);
                 }
-                Ok(())
-            })?;
-            if want_top_artists {
-                if !filter.dated_only() && by != SpanGranularity::Hour {
+                if want_top_artists {
+                    // Covering-index scan on `play_event_artist_listed` avoids
+                    // per-play `play_event_artist` B-tree lookups when hour is
+                    // not needed.
                     let mut stmt = connection.prepare_cached(ARTIST_TALLIES_ALL)?;
                     let c_key = stmt.column_index("key_id")?;
                     let c_date = stmt.column_index("local_date")?;
@@ -1091,16 +1243,63 @@ fn read_span(
                                 .or_default() += 1;
                         }
                     }
-                } else {
+                }
+            } else if !filter.dated_only() && want_top_artists {
+                let mut stmt = connection.prepare_cached(SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL)?;
+                let c_pe = stmt.column_index("pe_id")?;
+                let c_date = stmt.column_index("local_date")?;
+                let c_at = stmt.column_index("at_ms")?;
+                let c_hour = stmt.column_index("local_hour")?;
+                let c_ha = stmt.column_index("ha_id")?;
+                let mut rows = stmt.query([listener])?;
+                let mut cur_pe = i64::MIN;
+                let mut cur_key: Option<i64> = None;
+                while let Some(row) = rows.next()? {
+                    let pe_id: i64 = row.get(c_pe)?;
+                    if pe_id != cur_pe {
+                        cur_pe = pe_id;
+                        let disposition = classify_play(
+                            true,
+                            false,
+                            row.get(c_at)?,
+                            row.get(c_date)?,
+                            today.now_ms,
+                        );
+                        let hour: Option<i64> = row.get(c_hour)?;
+                        cur_key = acc.add(disposition, hour, by, None);
+                    }
+                    if let (Some(key), Some(ha_id)) = (cur_key, row.get::<_, Option<i64>>(c_ha)?) {
+                        *top_artists
+                            .entry(key)
+                            .or_default()
+                            .entry(ha_id)
+                            .or_default() += 1;
+                    }
+                }
+            } else {
+                for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
+                    let key = acc.add(play.disposition, play.local_hour, by, None);
+                    if want_top_albums && let (Some(key), Some(aid)) = (key, play.heard_album_id) {
+                        *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
+                    }
+                    Ok(())
+                })?;
+                if want_top_artists {
                     let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
                     let mut stmt = connection.prepare_cached(DATED_ARTISTS_RANGE)?;
                     let c_key = stmt.column_index("key_id")?;
+                    let c_date = stmt.column_index("local_date")?;
+                    let c_at = stmt.column_index("at_ms")?;
+                    let c_dow = stmt.column_index("local_dow")?;
                     let c_hour = stmt.column_index("local_hour")?;
                     let mut rows = stmt.query((listener, lo, hi))?;
+                    let need_when = filter.when.is_some();
                     while let Some(row) = rows.next()? {
+                        let hour: Option<i64> = row.get(c_hour)?;
+                        let dow: Option<i64> = if need_when { row.get(c_dow)? } else { None };
                         if let Some(PlayDisposition::Dated { local_date, .. }) =
-                            filter.classify_row(row)?
-                            && let Some(key) = bucket_key(local_date, row.get(c_hour)?, by)
+                            filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, hour)
+                            && let Some(key) = bucket_key(local_date, hour, by)
                         {
                             let ha_id: i64 = row.get(c_key)?;
                             *top_artists

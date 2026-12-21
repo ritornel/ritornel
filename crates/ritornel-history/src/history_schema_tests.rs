@@ -587,14 +587,39 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "sqlite_autoindex_play_event_artist_1",
         ),
         (
-            "STREAM_PLAYS_SQL",
-            crate::history_stream::STREAM_PLAYS_SQL,
-            "counted_date",
+            "STREAM_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_stream::STREAM_PLAYS_WITH_ARTISTS_SQL,
+            "play_event_counted",
         ),
         (
-            "STREAM_ARTISTS_SQL",
-            crate::history_stream::STREAM_ARTISTS_SQL,
+            "SONGS_BOUND_PAGE_DETAIL",
+            crate::history_heard::SONGS_BOUND_PAGE_DETAIL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ARTIST_DETAIL",
+            crate::history_heard::SONGS_UNBOUND_ARTIST_DETAIL,
             "play_event_artist_listed",
+        ),
+        (
+            "SCROBBLE_SUBJECTS_BY_IDS",
+            crate::history_heard::SCROBBLE_SUBJECTS_BY_IDS,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SPAN_ALL_PLAYS_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_SQL,
+            "play_event_counted",
+        ),
+        (
+            "SPAN_ALL_PLAYS_HOUR_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_HOUR_SQL,
+            "play_event_counted",
+        ),
+        (
+            "SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL,
+            "play_event_counted",
         ),
         (
             "UNBOUND_CAPTURE_PLAYS_SQL",

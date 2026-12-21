@@ -228,8 +228,10 @@ shipped = true
 # distance-aware 4,096-play sessionStartPlayId invariance and start verification raise it to 20,313;
 # primary-artist-only firstArtistPlay, obs_title unbound songSubject, and page-scoped first marks raise it to 20,380;
 # dedicated history.sessions and history.session reads (per-match windows, gap counts, O(limit) session paging,
-# batched subject matching), request-only 64-bucket span guard, and lean lifetime song scan raise it to 21,143.
-max_loc = 21143
+# batched subject matching), request-only 64-bucket span guard, and lean lifetime song scan raise it to 21,143;
+# all-time History read optimizations (single-pass play_event_counted stream and span reads, index-ordered
+# artists/albums top-K streaming, and two-pass page-only songs hydration) raise it to 22,767.
+max_loc = 22767
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

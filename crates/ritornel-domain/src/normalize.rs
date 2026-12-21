@@ -116,9 +116,89 @@ pub fn words_key(text: &str) -> String {
     normalize_with(text, false)
 }
 
+/// ASCII subset of [`parts_words`].
+#[inline]
+fn ascii_parts_words(b: u8) -> bool {
+    matches!(
+        b,
+        b'-' | b'/'
+            | b'\\'
+            | b'|'
+            | b'+'
+            | b','
+            | b';'
+            | b':'
+            | b'_'
+            | b'~'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+    )
+}
+
+/// Fast single-pass ASCII implementation of [`normalize_with`] for plain ASCII
+/// strings with no NUL bytes, no ASCII symbol characters (`+ < = > $`), and at
+/// least one ASCII alphanumeric. Returns `None` to fall back to the full
+/// Unicode path on any other input.
+fn normalize_ascii_fast(text: &str) -> Option<String> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut has_alnum = false;
+    for &b in bytes {
+        if (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            || matches!(b, b'+' | b'<' | b'=' | b'>' | b'$')
+        {
+            return None;
+        }
+        if b.is_ascii_alphanumeric() {
+            has_alnum = true;
+        }
+    }
+    if !has_alnum {
+        return None;
+    }
+    let mut key = String::with_capacity(bytes.len());
+    let mut in_word = false;
+    let mut need_space = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            if need_space {
+                key.push(' ');
+                need_space = false;
+            }
+            key.push(char::from(b.to_ascii_lowercase()));
+            in_word = true;
+        } else if b == b'&' {
+            if !key.is_empty() {
+                key.push(' ');
+            }
+            key.push_str("and");
+            in_word = false;
+            need_space = true;
+        } else if (b.is_ascii_whitespace() || ascii_parts_words(b)) && in_word {
+            need_space = true;
+            in_word = false;
+        }
+    }
+    Some(key)
+}
+
 /// [`normalize`], keeping the symbols at either end or not, as version 2
 /// did not.
 fn normalize_with(text: &str, edges: bool) -> String {
+    if let Some(fast) = normalize_ascii_fast(text) {
+        return fast;
+    }
+    normalize_with_unicode(text, edges)
+}
+
+/// Full Unicode path for [`normalize_with`].
+fn normalize_with_unicode(text: &str, edges: bool) -> String {
     // Lower case can leave a letter and a mark that compose: composed
     // again, and the dot that a capital dotted I leaves on its small i
     // taken off, as Turkish reads it.
@@ -295,6 +375,9 @@ pub(crate) fn core_with_fullwidth(text: &str, fullwidth: bool) -> String {
 /// `и`, and `が` is not `か`. It is a switch of the resolver's policy,
 /// applied to candidate text only, and never to a stored name.
 pub fn fold_accents(key: &str) -> String {
+    if key.is_ascii() {
+        return key.to_owned();
+    }
     let latin = |c: char| {
         c.is_ascii_alphabetic()
             || ('\u{00c0}'..='\u{024f}').contains(&c)
@@ -688,5 +771,73 @@ mod tests {
         assert_eq!(difference("abc", ""), 1.0);
         assert!((difference("kitten", "sitting") - 3.0 / 7.0).abs() < 1e-9);
         assert_eq!(difference("abc", "xyz"), 1.0);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_normalizer() {
+        let samples = [
+            "Unowned 12345",
+            "  The  Quiet\tHarbour ",
+            "Don't Stop!",
+            "M.I.R.A.",
+            "Song - Part 2",
+            "AC/DC",
+            "Mira & Vale",
+            "Mira&Vale",
+            "&Mira",
+            "Mira&",
+            "a'&b",
+            "a & & b",
+            "a &'",
+            "'&a",
+            "a  !  b",
+            "Night Drives (Remastered 2011) [Live]",
+            "(Night Drives)!",
+            "*Night Drives*",
+            "Night Drives...",
+            "a_b:c;d,e~f|g\\h/i(j)[k]{l}",
+            "!!!",
+            "&&",
+            "Night Drives +",
+            "a\x0bb",
+            "a\x0cb",
+            "a\0b",
+            "Ne$ta",
+            "a<b=c>d",
+        ];
+        for s in samples {
+            assert_eq!(
+                normalize_with(s, true),
+                normalize_with_unicode(s, true),
+                "edges=true mismatch for {s:?}"
+            );
+            assert_eq!(
+                normalize_with(s, false),
+                normalize_with_unicode(s, false),
+                "edges=false mismatch for {s:?}"
+            );
+        }
+        // Exhaustive check across every single ASCII byte paired with letters
+        // so no punctuation or whitespace classification can drift.
+        for b in 0u8..=127 {
+            let c = char::from(b);
+            for s in [
+                format!("a{c}b"),
+                format!("{c}ab"),
+                format!("ab{c}"),
+                format!("a {c} b"),
+            ] {
+                assert_eq!(
+                    normalize_with(&s, true),
+                    normalize_with_unicode(&s, true),
+                    "byte 0x{b:02x} edges=true mismatch for {s:?}"
+                );
+                assert_eq!(
+                    normalize_with(&s, false),
+                    normalize_with_unicode(&s, false),
+                    "byte 0x{b:02x} edges=false mismatch for {s:?}"
+                );
+            }
+        }
     }
 }
