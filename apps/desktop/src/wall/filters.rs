@@ -369,22 +369,6 @@ impl Wall {
         self.panel.body.value
     }
 
-    #[cfg(test)]
-    pub(crate) fn pin_panel_clock(&mut self, at: Instant) {
-        self.panel.terms.pin_clock(at);
-        self.panel.body.pin_clock(at);
-        self.panel.scroll_start.pin_clock(at);
-        self.panel.veil.pin_clock(at);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance_panel_clock(&mut self, by: Duration) {
-        self.panel.terms.advance_clock(by);
-        self.panel.body.advance_clock(by);
-        self.panel.scroll_start.advance_clock(by);
-        self.panel.veil.advance_clock(by);
-    }
-
     /// Clears and drops the inline filter search field, discarding any active
     /// OS IME composition session before the field disappears.
     pub(crate) fn close_filter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

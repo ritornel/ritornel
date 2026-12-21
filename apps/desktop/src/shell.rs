@@ -2401,7 +2401,7 @@ impl Render for Shell {
             window.focus(&self.focus, cx);
         }
         theme::flush_soft(window, cx);
-        let now = Instant::now();
+        let now = moves::now();
         let size_now = window.viewport_size();
         let (width, height) = (f32::from(size_now.width), f32::from(size_now.height));
         self.width = width;
@@ -6092,6 +6092,9 @@ pub(crate) mod reopen_tests {
             cx.notify();
         });
 
+        let mut t = Instant::now() + Duration::from_secs(1);
+        let clock = crate::moves::PinGuard::at(t);
+
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
             shell.update(cx, |s, cx| {
@@ -6099,7 +6102,6 @@ pub(crate) mod reopen_tests {
                 s.leaving = None;
                 cx.notify();
             });
-            wall.update(cx, |w, _| w.pin_panel_clock(Instant::now()));
 
             // Verify rest and fractional mid-collapse seams before entering fades.
             let mut rest_bg = None;
@@ -6152,14 +6154,12 @@ pub(crate) mod reopen_tests {
                         window.refresh();
                         window.draw(cx).clear(cx);
                     });
-                    wall.update(cx, |w, _| {
-                        w.advance_panel_clock(Duration::from_millis(40));
-                    });
+                    t += Duration::from_millis(40);
+                    clock.set(t);
                 } else if mode == "filters-open" {
                     // Advance past the 230 ms open slide so the drawer settles at 204 pt.
-                    wall.update(cx, |w, _| {
-                        w.advance_panel_clock(Duration::from_millis(240));
-                    });
+                    t += Duration::from_millis(240);
+                    clock.set(t);
                 }
                 wall.update(cx, |w, cx| {
                     w.top = 90.;
@@ -6192,14 +6192,13 @@ pub(crate) mod reopen_tests {
                 // Leaving Library (fading out to History) at a pinned 30 ms into LEAVE_MS.
                 let (leaving_opacity, incoming_opacity) = shell.update(cx, |s, cx| {
                     s.go(Tab::History, cx);
-                    let t0 = s.arrival.started;
-                    let at = t0 + Duration::from_millis(30);
+                    let started = t - Duration::from_millis(30);
                     s.arrival.still = false;
-                    s.arrival.ready = Some(t0);
-                    s.arrival.freeze_at(at);
+                    s.arrival.started = started;
+                    s.arrival.ready = Some(started);
                     s.leaving = Some((Shown::Wall, 1.));
                     cx.notify();
-                    (s.arrival.outgoing(at, 1.), s.arrival.at(at).0)
+                    (s.arrival.outgoing(t, 1.), s.arrival.at(t).0)
                 });
                 let leaving_opacity = leaving_opacity.unwrap_or_else(|| {
                     unreachable!("{mode} leaving @{scale}x: leaving fade already ended at 30 ms")
@@ -6229,14 +6228,13 @@ pub(crate) mod reopen_tests {
                 // Arriving back on Library (from History) at a pinned 50 ms into ARRIVE_MS.
                 let arriving_opacity = shell.update(cx, |s, cx| {
                     s.go(Tab::Library, cx);
-                    let t0 = s.arrival.started;
-                    let at = t0 + Duration::from_millis(120);
+                    let started = t - Duration::from_millis(120);
                     s.arrival.still = false;
-                    s.arrival.ready = Some(t0);
-                    s.arrival.freeze_at(at);
+                    s.arrival.started = started;
+                    s.arrival.ready = Some(started);
                     s.leaving = None;
                     cx.notify();
-                    s.arrival.at(at).0
+                    s.arrival.at(t).0
                 });
                 assert!(
                     arriving_opacity > 0. && arriving_opacity < 1.,
@@ -6259,9 +6257,8 @@ pub(crate) mod reopen_tests {
                 window.refresh();
                 window.draw(cx).clear(cx);
             });
-            wall.update(cx, |w, _| {
-                w.advance_panel_clock(Duration::from_millis(190));
-            });
+            t += Duration::from_millis(190);
+            clock.set(t);
             cx.update(|window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
@@ -6310,6 +6307,8 @@ pub(crate) mod reopen_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         let scroll = artist.read_with(cx, |a, _| a.scroll.clone());
+        let t = Instant::now() + Duration::from_secs(1);
+        let _clock = crate::moves::PinGuard::at(t);
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
             cx.simulate_scale_factor_change(scale);
             shell.update(cx, |s, cx| {
@@ -6371,14 +6370,13 @@ pub(crate) mod reopen_tests {
             // Leaving Artist page at a pinned 30 ms into LEAVE_MS.
             let (leaving_opacity, incoming_opacity) = shell.update(cx, |s, cx| {
                 s.go(Tab::History, cx);
-                let t0 = s.arrival.started;
-                let at = t0 + Duration::from_millis(30);
+                let started = t - Duration::from_millis(30);
                 s.arrival.still = false;
-                s.arrival.ready = Some(t0);
-                s.arrival.freeze_at(at);
+                s.arrival.started = started;
+                s.arrival.ready = Some(started);
                 s.leaving = Some((Shown::Artist(artist.clone()), 1.));
                 cx.notify();
-                (s.arrival.outgoing(at, 1.), s.arrival.at(at).0)
+                (s.arrival.outgoing(t, 1.), s.arrival.at(t).0)
             });
             let leaving_opacity = leaving_opacity.unwrap_or_else(|| {
                 unreachable!("artist leaving @{scale}x: leaving fade already ended at 30 ms")
@@ -6409,14 +6407,13 @@ pub(crate) mod reopen_tests {
             let arriving_opacity = cx.update(|window, cx| {
                 shell.update(cx, |s, cx| {
                     s.back(window, cx);
-                    let t0 = s.arrival.started;
-                    let at = t0 + Duration::from_millis(120);
+                    let started = t - Duration::from_millis(120);
                     s.arrival.still = false;
-                    s.arrival.ready = Some(t0);
-                    s.arrival.freeze_at(at);
+                    s.arrival.started = started;
+                    s.arrival.ready = Some(started);
                     s.leaving = None;
                     cx.notify();
-                    s.arrival.at(at).0
+                    s.arrival.at(t).0
                 })
             });
             assert!(
