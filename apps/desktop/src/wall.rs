@@ -2955,6 +2955,59 @@ pub(crate) fn gutter(width: f32) -> f32 {
     ((width - 2000.) / 2.).round().max(40.)
 }
 
+#[cfg(not(test))]
+fn observe_clip<E>(_: &'static str, element: E) -> E {
+    element
+}
+
+#[cfg(test)]
+fn observe_clip<E: ParentElement>(kind: &'static str, element: E) -> E {
+    element.child(
+        canvas(
+            move |bounds, window, _| {
+                tests::record_clip(
+                    kind,
+                    bounds,
+                    window.content_mask().bounds.intersect(&bounds),
+                );
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+#[cfg(not(test))]
+fn observe_clip_any(_: &'static str, element: AnyElement) -> AnyElement {
+    element
+}
+
+#[cfg(test)]
+fn observe_clip_any(kind: &'static str, element: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(element)
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    tests::record_clip(
+                        kind,
+                        bounds,
+                        window.content_mask().bounds.intersect(&bounds),
+                    );
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 impl Render for Wall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_wall(window, cx)
@@ -2973,6 +3026,8 @@ impl Wall {
     }
 
     fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        tests::clear_clips();
         let started = Instant::now();
         self.frame += 1;
         self.animate_panel(started, window, cx);
@@ -3207,46 +3262,52 @@ impl Wall {
                             .min(group_top + group.height - 48.);
                         let color = theme::mix(theme::faint(), theme::ink(), ink);
                         children.push(
-                            div()
-                                .id(SharedString::from(format!("letter-{}", group.start)))
-                                .rounded(px(6.))
-                                .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
-                                .tab_index(1)
-                                .tab_stop(self.open && y >= strip)
-                                .absolute()
-                                .left(px(gutter))
-                                .top(px(y))
-                                .cursor_pointer()
-                                .active(theme::pressed)
-                                .on_click(cx.listener(move |wall, _, window, cx| {
-                                    let origin = wall
-                                        .origin
-                                        .get()
-                                        .map_or_else(gpui::Point::default, |b| b.origin);
-                                    let bounds = Bounds::new(
-                                        gpui::point(origin.x + px(gutter), origin.y + px(y)),
-                                        gpui::size(px(40.), px(48.)),
-                                    );
-                                    wall.open_index(
-                                        ritornel_ui::OverlayAnchor::Bounds {
-                                            bounds,
-                                            placement: ritornel_ui::AnchorPlacement::BelowStart,
-                                            gap: 6.,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .font_family(DISPLAY_FONT)
-                                .child(crate::tracked::tracked(
-                                    label,
-                                    40.,
-                                    48.,
-                                    FontWeight::MEDIUM,
-                                    color,
-                                    -0.02,
-                                ))
-                                .into_any_element(),
+                            observe_clip(
+                                "letter",
+                                div()
+                                    .id(SharedString::from(format!("letter-{}", group.start)))
+                                    .rounded(px(6.))
+                                    .keyboard_button(
+                                        format!("Jump to {label}"),
+                                        theme::focus_ring(),
+                                    )
+                                    .tab_index(1)
+                                    .tab_stop(self.open && y >= strip)
+                                    .absolute()
+                                    .left(px(gutter))
+                                    .top(px(y))
+                                    .cursor_pointer()
+                                    .active(theme::pressed)
+                                    .on_click(cx.listener(move |wall, _, window, cx| {
+                                        let origin = wall
+                                            .origin
+                                            .get()
+                                            .map_or_else(gpui::Point::default, |b| b.origin);
+                                        let bounds = Bounds::new(
+                                            gpui::point(origin.x + px(gutter), origin.y + px(y)),
+                                            gpui::size(px(40.), px(48.)),
+                                        );
+                                        wall.open_index(
+                                            ritornel_ui::OverlayAnchor::Bounds {
+                                                bounds,
+                                                placement: ritornel_ui::AnchorPlacement::BelowStart,
+                                                gap: 6.,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .font_family(DISPLAY_FONT)
+                                    .child(crate::tracked::tracked(
+                                        label,
+                                        40.,
+                                        48.,
+                                        FontWeight::MEDIUM,
+                                        color,
+                                        -0.02,
+                                    )),
+                            )
+                            .into_any_element(),
                         );
                     }
                     Shape::Headed => {
@@ -3321,13 +3382,16 @@ impl Wall {
                     if self.kind == WallKind::Songs {
                         if visible {
                             match self.entry(index) {
-                                Some(Row::Song(song)) => children.push(self.song_row(
-                                    song,
-                                    index,
-                                    layout.width,
-                                    y,
-                                    marked.as_ref(),
-                                    cx,
+                                Some(Row::Song(song)) => children.push(observe_clip_any(
+                                    "song",
+                                    self.song_row(
+                                        song,
+                                        index,
+                                        layout.width,
+                                        y,
+                                        marked.as_ref(),
+                                        cx,
+                                    ),
                                 )),
                                 _ => children.push(
                                     div()
@@ -3453,7 +3517,16 @@ impl Wall {
         if let Some(veil) = self.result_transition() {
             children.push(veil);
         }
-        children.push(self.header(width, rail, top, cx));
+        // Only the part below the header can paint or answer input.
+        let mask = (header_height(top.max(self.scroll_start())) + self.panel_height() + 1.).ceil();
+        let scrolled = div()
+            .absolute()
+            .inset_0()
+            .top(px(mask))
+            .overflow_hidden()
+            .child(div().absolute().inset_0().top(px(-mask)).children(children))
+            .into_any_element();
+        let mut children = vec![scrolled, self.header(width, rail, top, cx)];
         if let Some(lozenge) = self.lozenge(viewport, rail) {
             children.push(lozenge);
         }
@@ -8030,5 +8103,102 @@ mod tests {
             1,
             "Wall::leave while composing must discard the OS IME session even without &Window"
         );
+    }
+
+    type RecordedClip = (&'static str, Bounds<Pixels>, Bounds<Pixels>);
+
+    thread_local! {
+        static CLIPS: std::cell::RefCell<Vec<RecordedClip>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn clear_clips() {
+        CLIPS.with_borrow_mut(Vec::clear);
+    }
+
+    pub(super) fn record_clip(kind: &'static str, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
+        CLIPS.with_borrow_mut(|clips| clips.push((kind, bounds, clip)));
+    }
+
+    #[gpui::test]
+    fn scrolled_songs_and_section_letters_clip_below_pinned_header(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+
+        // 1. Artists with sticky section letters scrolled so group 0's letter climbs behind header.
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        wall.update(cx, |w, _| {
+            w.letters = true;
+            w.sections = vec![("A".into(), 0), ("B".into(), 6)];
+            w.layout = None;
+        });
+        draw(&wall, &fake, 1, cx);
+        let top_for_letter = wall.read_with(cx, |w, _| {
+            let group = w
+                .layout
+                .as_ref()
+                .and_then(|l| l.groups.first())
+                .unwrap_or_else(|| unreachable!("expected letter group"));
+            // Place group bottom 24 pt below the header so the 48 pt letter extends behind it.
+            HEADER + group.top + group.height - STRIP - 24.
+        });
+        wall.update(cx, |w, _| w.top = top_for_letter);
+        draw(&wall, &fake, 1, cx);
+        let row = cx
+            .debug_bounds("library-header-row")
+            .unwrap_or_else(|| unreachable!("header row drawn"));
+        let header_bottom = row.bottom() + px(wall.read_with(cx, |w, _| w.panel_height()) + 1.);
+        let letters: Vec<_> = CLIPS.with_borrow(|clips| {
+            clips
+                .iter()
+                .filter(|(kind, _, _)| *kind == "letter")
+                .copied()
+                .collect()
+        });
+        assert!(
+            letters
+                .iter()
+                .any(|(_, bounds, _)| bounds.top() < header_bottom),
+            "expected a section letter behind header {header_bottom:?}"
+        );
+        for (_, _, clip) in letters {
+            assert!(
+                clip.size.height <= px(0.) || clip.top() >= header_bottom,
+                "section letter painted inside pinned header: \
+                 clip={clip:?}, header={header_bottom:?}"
+            );
+        }
+
+        // 2. Songs scrolled so a rendered song row sits behind the header + column strip.
+        wall.update(cx, |w, cx| w.collection(WallKind::Songs, cx));
+        until(&wall, &fake, cx, |w| {
+            w.open && w.kind == WallKind::Songs && read(w) > 0
+        });
+        wall.update(cx, |w, _| w.top = 200.);
+        draw(&wall, &fake, 1, cx);
+        let row = cx
+            .debug_bounds("library-header-row")
+            .unwrap_or_else(|| unreachable!("songs header row drawn"));
+        let header_bottom = row.bottom() + px(wall.read_with(cx, |w, _| w.panel_height()) + 1.);
+        let songs: Vec<_> = CLIPS.with_borrow(|clips| {
+            clips
+                .iter()
+                .filter(|(kind, _, _)| *kind == "song")
+                .copied()
+                .collect()
+        });
+        assert!(!songs.is_empty(), "expected painted song rows");
+        assert!(
+            ["song-0", "song-1", "song-2", "song-3", "song-4", "song-5"]
+                .into_iter()
+                .any(|id| cx.debug_bounds(id).is_some_and(|b| b.top() < header_bottom)),
+            "expected a song row positioned behind the pinned header"
+        );
+        for (_, _, clip) in songs {
+            assert!(
+                clip.size.height <= px(0.) || clip.top() >= header_bottom,
+                "song row painted inside pinned header: clip={clip:?}, header={header_bottom:?}"
+            );
+        }
     }
 }
