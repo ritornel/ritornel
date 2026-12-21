@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Rgba, SpringConfig, SpringState, point, px};
-use ritornel_contract::{DominantColor, HistoryScope, HistorySpan, HistorySubject, SpanSeries};
+use ritornel_contract::{DominantColor, HistoryScope, HistorySpan, SpanSeries};
 
 use crate::theme;
 
@@ -21,8 +21,19 @@ pub(crate) const SHORT_MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Full weekday names (Sunday = 0) for day labels and tooltips.
+pub(crate) const FULL_WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
 /// Full month names for captions and the Months list.
-pub(crate) const FULL_MONTHS: [&str; 12] = [
+const FULL_MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -36,6 +47,56 @@ pub(crate) const FULL_MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
+
+/// Valid calendar month (`1..=12`), preventing out-of-range indexing by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Month(u8);
+
+impl Month {
+    /// Constructs a month from a 1-based number (`1..=12`).
+    pub(crate) fn new(month: u32) -> Option<Self> {
+        (1..=12).contains(&month).then_some(Self(month as u8))
+    }
+
+    /// Constructs a month from a 0-based index (`0..12`).
+    pub(crate) fn from_index(index: usize) -> Option<Self> {
+        (index < 12).then_some(Self(index as u8 + 1))
+    }
+
+    /// All twelve calendar months in order (January through December).
+    pub(crate) fn all() -> [Self; 12] {
+        std::array::from_fn(|i| Self(i as u8 + 1))
+    }
+
+    /// One-based month number (`1..=12`).
+    pub(crate) fn number(self) -> u32 {
+        u32::from(self.0)
+    }
+
+    /// Zero-based month index (`0..12`).
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.0 - 1)
+    }
+
+    pub(crate) fn full_name(self) -> &'static str {
+        FULL_MONTHS.get(self.index()).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn short_name(self) -> &'static str {
+        SHORT_MONTHS.get(self.index()).copied().unwrap_or_default()
+    }
+
+    /// Number of calendar days in `(year, self)`.
+    pub(crate) fn days_in(self, year: i32) -> usize {
+        match self.0 {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            _ => 30,
+        }
+    }
+}
 
 /// How much of the plot height the stream fills at its tallest point.
 const FILL: f32 = 0.92;
@@ -890,13 +951,12 @@ pub(crate) struct CalendarStream {
     pub month_totals: Vec<u64>,
     /// Yearly play totals aligned to `first_year ..= last_year`.
     pub year_totals: Vec<u64>,
-    /// Sorted cohort years (`SpanSeries.cohort_year`) matching `flow` bands.
-    #[cfg(test)]
-    pub cohort_years: Vec<i32>,
     /// Legend metadata for multi-layer subject streams (empty for all music or single-layer).
     pub layers: Vec<SubjectLayer>,
     /// Exact monthly play counts per layer for multi-layer artist sparklines.
     pub layer_months: Vec<Vec<u64>>,
+    /// Sorted cohort years (`SpanSeries.cohort_year`) matching `flow` bands on all-music streams.
+    pub cohort_years: Vec<i32>,
     /// Precomputed river geometry.
     pub flow: Arc<Flow>,
 }
@@ -980,10 +1040,9 @@ impl CalendarStream {
             span_label: format_month_index_span(start, end),
             month_totals,
             year_totals,
-            #[cfg(test)]
-            cohort_years,
             layers: Vec::new(),
             layer_months: Vec::new(),
+            cohort_years,
             flow,
         })
     }
@@ -1097,10 +1156,9 @@ impl CalendarStream {
             span_label: format_month_index_span(start, end),
             month_totals,
             year_totals,
-            #[cfg(test)]
-            cohort_years: Vec::new(),
             layers,
             layer_months,
+            cohort_years: Vec::new(),
             flow,
         })
     }
@@ -1212,14 +1270,34 @@ pub(crate) fn group_span_years(span: &HistorySpan) -> Vec<YearRow> {
 /// One non-empty month in a year's Months list, aggregated from `history.span(..., by: Day)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MonthRow {
-    /// Zero-based month index (`0..12`).
-    pub month: usize,
+    pub month: Month,
     pub plays: u64,
     pub days: u64,
     /// Daily play counts for each day of this month (`28..=31` bins).
     pub daily: Vec<u64>,
     /// Optional per-layer daily counts aligned to the artist river's palette.
     pub daily_layers: Vec<Vec<u64>>,
+}
+
+/// One non-empty day in a month's Days list or waveform, parsed from
+/// `history.span(..., by: DayHour)` or `history.span(..., by: Day)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DayRow {
+    /// One-based day of month (`1..=31`).
+    pub day: u32,
+    pub plays: u64,
+    pub first_played_at_ms: Option<i64>,
+    pub first_utc_offset_minutes: Option<i32>,
+    pub last_played_at_ms: Option<i64>,
+    pub last_utc_offset_minutes: Option<i32>,
+    /// True when hourly buckets (`YYYY-MM-DDTHH`) populated `hours`.
+    pub has_hours: bool,
+    /// Hourly play counts (`0..=23`) for `by: DayHour` spans.
+    pub hours: [u64; 24],
+    /// Per-hour per-layer counts aligned to the active river or cohort palette.
+    pub hour_layers: Vec<Vec<u64>>,
+    /// Optional per-layer daily totals aligned to the active river or cohort palette.
+    pub layers: Vec<u64>,
 }
 
 /// Builds inclusive `YYYY-01-01 ..= YYYY-12-31` scope for a calendar year.
@@ -1232,30 +1310,184 @@ pub(crate) fn year_scope(year: i32) -> HistoryScope {
     }
 }
 
-/// Builds a [`HistoryScope`] combining an optional year and an optional subject.
-/// Returns `None` when both are absent.
-pub(crate) fn scope_of(
-    subject: Option<&HistorySubject>,
-    year: Option<i32>,
-) -> Option<HistoryScope> {
-    let mut scope = year.map(year_scope).unwrap_or_default();
-    scope.subject = subject.cloned();
-    (!scope.is_empty()).then_some(scope)
+/// Builds inclusive `YYYY-MM-01 ..= YYYY-MM-DD` scope for a calendar month.
+pub(crate) fn month_scope(year: i32, month: Month) -> HistoryScope {
+    let m = month.number();
+    let last = month.days_in(year);
+    HistoryScope {
+        from_date: Some(format!("{year:04}-{m:02}-01")),
+        to_date: Some(format!("{year:04}-{m:02}-{last:02}")),
+        time_of_week: None,
+        subject: None,
+    }
 }
 
-/// Number of calendar days in `(year, month)` where `month` is `1..=12`.
-pub(crate) fn days_in_month(year: i32, month: u32) -> usize {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                29
-            } else {
-                28
-            }
+/// Calendar day-of-week (`0 = Sunday .. 6 = Saturday`) for proleptic Gregorian
+/// `(year, month, day)`.
+pub(crate) fn weekday_of(year: i32, month: Month, day: u32) -> usize {
+    let m = i64::from(month.number());
+    let y = i64::from(year) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days + 4).rem_euclid(7) as usize
+}
+
+/// Computes local `(hour, minute)` for an instant using the server-recorded
+/// historical `utc_offset_minutes` when present, falling back to the system
+/// time zone.
+pub(crate) fn local_hour_minute(
+    played_at_ms: i64,
+    utc_offset_minutes: Option<i32>,
+) -> Option<(u32, u32)> {
+    if let Some(offset_min) = utc_offset_minutes {
+        let local_secs = played_at_ms.div_euclid(1000) + i64::from(offset_min) * 60;
+        let day_mins = (local_secs.rem_euclid(86_400) / 60) as u32;
+        return Some((day_mins / 60, day_mins % 60));
+    }
+    let ts = jiff::Timestamp::from_millisecond(played_at_ms).ok()?;
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    Some((
+        u32::from(zoned.hour() as u8),
+        u32::from(zoned.minute() as u8),
+    ))
+}
+
+/// Formats a local wall-clock time as `"2:13 pm"` (12-hour) or `"14:13"` (24-hour).
+pub(crate) fn format_local_time(
+    played_at_ms: i64,
+    utc_offset_minutes: Option<i32>,
+    hour12: bool,
+) -> Option<String> {
+    let (h, m) = local_hour_minute(played_at_ms, utc_offset_minutes)?;
+    if hour12 {
+        let h12 = (h + 11) % 12 + 1;
+        let suffix = if h < 12 { "am" } else { "pm" };
+        Some(format!("{h12}:{m:02} {suffix}"))
+    } else {
+        Some(format!("{h}:{m:02}"))
+    }
+}
+
+/// Formats a day's first–last play span (`"9:12 am – 11:04 pm"` or `"9:12 am"`),
+/// using each play's recorded UTC offset when available.
+pub(crate) fn format_day_time_range(
+    first_ms: Option<i64>,
+    first_utc_offset_minutes: Option<i32>,
+    last_ms: Option<i64>,
+    last_utc_offset_minutes: Option<i32>,
+    hour12: bool,
+) -> String {
+    let Some(first) =
+        first_ms.and_then(|ms| format_local_time(ms, first_utc_offset_minutes, hour12))
+    else {
+        return String::new();
+    };
+    match last_ms.and_then(|ms| format_local_time(ms, last_utc_offset_minutes, hour12)) {
+        Some(last) if last != first => format!("{first} – {last}"),
+        _ => first,
+    }
+}
+
+pub(crate) fn parse_ymd(period: &str) -> Option<(i32, Month, u32)> {
+    let mut parts = period.split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = Month::new(parts.next()?.parse::<u32>().ok()?)?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    (d >= 1).then_some((y, m, d))
+}
+
+fn parse_ymd_hour(period: &str) -> Option<(i32, Month, u32, Option<usize>)> {
+    if let Some((date, hour)) = period.split_once('T') {
+        let (y, m, d) = parse_ymd(date)?;
+        let h = hour.parse::<usize>().ok()?;
+        (h < 24).then_some((y, m, d, Some(h)))
+    } else {
+        let (y, m, d) = parse_ymd(period)?;
+        Some((y, m, d, None))
+    }
+}
+
+fn series_layer_map(
+    span: &HistorySpan,
+    river_layers: &[SubjectLayer],
+) -> (Vec<Option<usize>>, Option<usize>) {
+    if river_layers.len() <= 1 {
+        return (Vec::new(), None);
+    }
+    let other_idx = river_layers.iter().position(|l| l.series.is_none());
+    let map = span
+        .series
+        .iter()
+        .map(|s| {
+            s.subject
+                .as_ref()
+                .and_then(|sub| {
+                    river_layers.iter().position(|rl| {
+                        rl.series.as_ref().and_then(|rs| rs.subject.as_ref()) == Some(sub)
+                    })
+                })
+                .or(other_idx)
+        })
+        .collect();
+    (map, other_idx)
+}
+
+fn sorted_span_cohorts(span: &HistorySpan) -> Vec<i32> {
+    let mut years: Vec<i32> = span.series.iter().filter_map(|s| s.cohort_year).collect();
+    years.sort_unstable();
+    years.dedup();
+    years
+}
+
+/// Number of distinct artist-first-played cohort years present in `span.series`.
+pub(crate) fn cohort_count(span: &HistorySpan) -> usize {
+    sorted_span_cohorts(span).len()
+}
+
+fn cohort_layer_map(span: &HistorySpan, cohort_years: &[i32]) -> (Vec<Option<usize>>, usize) {
+    if !span.series.iter().any(|s| s.cohort_year.is_some()) {
+        return (Vec::new(), 0);
+    }
+    let fallback;
+    let years: &[i32] = if cohort_years.is_empty() {
+        fallback = sorted_span_cohorts(span);
+        &fallback
+    } else {
+        cohort_years
+    };
+    let map = span
+        .series
+        .iter()
+        .map(|s| {
+            s.cohort_year
+                .and_then(|y| years.iter().position(|&cy| cy == y))
+        })
+        .collect();
+    (map, years.len())
+}
+
+fn accumulate_bucket_layers(
+    bucket: &ritornel_contract::SpanBucket,
+    series_to_layer: &[Option<usize>],
+    other_idx: Option<usize>,
+    bins: &mut [u64],
+) {
+    let mut accounted = 0u64;
+    for lp in &bucket.layers {
+        if let Some(Some(target)) = series_to_layer.get(lp.series as usize)
+            && let Some(cell) = bins.get_mut(*target)
+        {
+            *cell += lp.plays;
+            accounted += lp.plays;
         }
-        _ => 30,
+    }
+    if let Some(oi) = other_idx
+        && let Some(cell) = bins.get_mut(oi)
+    {
+        *cell += bucket.plays.saturating_sub(accounted);
     }
 }
 
@@ -1268,30 +1500,13 @@ pub(crate) fn group_year_months_layered(
     river_layers: &[SubjectLayer],
 ) -> Vec<MonthRow> {
     let split = river_layers.len() > 1;
-    let other_idx = river_layers.iter().position(|l| l.series.is_none());
-    let series_to_layer: Vec<Option<usize>> = if split {
-        span.series
-            .iter()
-            .map(|s| {
-                s.subject
-                    .as_ref()
-                    .and_then(|sub| {
-                        river_layers.iter().position(|rl| {
-                            rl.series.as_ref().and_then(|rs| rs.subject.as_ref()) == Some(sub)
-                        })
-                    })
-                    .or(other_idx)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut rows: Vec<MonthRow> = (0..12)
-        .map(|m| {
-            let days = days_in_month(year, (m + 1) as u32);
+    let (series_to_layer, other_idx) = series_layer_map(span, river_layers);
+    let mut rows: Vec<MonthRow> = Month::all()
+        .into_iter()
+        .map(|month| {
+            let days = month.days_in(year);
             MonthRow {
-                month: m,
+                month,
                 plays: 0,
                 days: 0,
                 daily: vec![0; days],
@@ -1304,41 +1519,133 @@ pub(crate) fn group_year_months_layered(
         })
         .collect();
     for bucket in &span.buckets {
-        let mut parts = bucket.period.split('-');
-        let Some(y) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+        let Some((y, m, d)) = parse_ymd(&bucket.period) else {
             continue;
         };
-        let Some(m) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
-            continue;
-        };
-        let Some(d) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
-            continue;
-        };
-        if y != year || !(1..=12).contains(&m) || d == 0 {
+        if y != year {
             continue;
         }
-        if let Some(row) = rows.get_mut(m - 1)
-            && let Some(slot) = row.daily.get_mut(d - 1)
+        if let Some(row) = rows.get_mut(m.index())
+            && let Some(slot) = row.daily.get_mut(d as usize - 1)
         {
             *slot += bucket.plays;
             row.plays += bucket.plays;
             if bucket.plays > 0 {
                 row.days += 1;
             }
-            if split && let Some(day_bins) = row.daily_layers.get_mut(d - 1) {
-                let mut accounted = 0u64;
-                for lp in &bucket.layers {
-                    if let Some(Some(target)) = series_to_layer.get(lp.series as usize)
-                        && let Some(cell) = day_bins.get_mut(*target)
-                    {
-                        *cell += lp.plays;
-                        accounted += lp.plays;
+            if split && let Some(day_bins) = row.daily_layers.get_mut(d as usize - 1) {
+                accumulate_bucket_layers(bucket, &series_to_layer, other_idx, day_bins);
+            }
+        }
+    }
+    rows.into_iter().filter(|row| row.plays > 0).collect()
+}
+
+/// Extracts daily play counts for all 12 months of `year` from a year's `by: Day` span.
+pub(crate) fn year_daily_counts(year: i32, span: &HistorySpan) -> [Vec<u64>; 12] {
+    let mut out = Month::all().map(|m| vec![0u64; m.days_in(year)]);
+    for bucket in &span.buckets {
+        if let Some((y, m, d)) = parse_ymd(&bucket.period)
+            && y == year
+            && let Some(month_days) = out.get_mut(m.index())
+            && let Some(slot) = month_days.get_mut(d as usize - 1)
+        {
+            *slot += bucket.plays;
+        }
+    }
+    out
+}
+
+/// Groups daily or hourly (`YYYY-MM-DDTHH`) buckets for `(year, month)` into
+/// oldest-first non-empty [`DayRow`]s, mapping artist series layers onto
+/// `river_layers` or all-music cohort layers strictly by `SpanSeries.cohort_year`.
+pub(crate) fn group_month_days_layered(
+    year: i32,
+    month: Month,
+    span: &HistorySpan,
+    river_layers: &[SubjectLayer],
+    cohort_years: &[i32],
+) -> Vec<DayRow> {
+    let dim = month.days_in(year);
+    let (series_to_layer, other_idx, layer_count) = if river_layers.len() > 1 {
+        let (map, other) = series_layer_map(span, river_layers);
+        (map, other, river_layers.len())
+    } else {
+        let (map, count) = cohort_layer_map(span, cohort_years);
+        (map, None, count)
+    };
+    let split = layer_count > 1;
+    let mut rows: Vec<DayRow> = (1..=dim)
+        .map(|d| DayRow {
+            day: d as u32,
+            plays: 0,
+            first_played_at_ms: None,
+            first_utc_offset_minutes: None,
+            last_played_at_ms: None,
+            last_utc_offset_minutes: None,
+            has_hours: false,
+            hours: [0; 24],
+            hour_layers: if split {
+                vec![vec![0; layer_count]; 24]
+            } else {
+                Vec::new()
+            },
+            layers: if split {
+                vec![0; layer_count]
+            } else {
+                Vec::new()
+            },
+        })
+        .collect();
+    for bucket in &span.buckets {
+        let Some((y, m, d, hour)) = parse_ymd_hour(&bucket.period) else {
+            continue;
+        };
+        if y != year || m != month {
+            continue;
+        }
+        if let Some(row) = rows.get_mut(d as usize - 1) {
+            row.plays += bucket.plays;
+            if let Some(first) = bucket.first_played_at_ms {
+                let take = match row.first_played_at_ms {
+                    None => true,
+                    Some(cur) if first < cur => true,
+                    Some(cur) if first == cur => {
+                        row.first_utc_offset_minutes.is_none()
+                            && bucket.first_utc_offset_minutes.is_some()
                     }
+                    Some(_) => false,
+                };
+                if take {
+                    row.first_played_at_ms = Some(first);
+                    row.first_utc_offset_minutes = bucket.first_utc_offset_minutes;
                 }
-                if let Some(oi) = other_idx
-                    && let Some(cell) = day_bins.get_mut(oi)
-                {
-                    *cell += bucket.plays.saturating_sub(accounted);
+            }
+            if let Some(last) = bucket.last_played_at_ms {
+                let take = match row.last_played_at_ms {
+                    None => true,
+                    Some(cur) if last > cur => true,
+                    Some(cur) if last == cur => {
+                        row.last_utc_offset_minutes.is_none()
+                            && bucket.last_utc_offset_minutes.is_some()
+                    }
+                    Some(_) => false,
+                };
+                if take {
+                    row.last_played_at_ms = Some(last);
+                    row.last_utc_offset_minutes = bucket.last_utc_offset_minutes;
+                }
+            }
+            if split {
+                accumulate_bucket_layers(bucket, &series_to_layer, other_idx, &mut row.layers);
+            }
+            if let Some(h) = hour {
+                row.has_hours = true;
+                if let Some(slot) = row.hours.get_mut(h) {
+                    *slot += bucket.plays;
+                }
+                if split && let Some(bins) = row.hour_layers.get_mut(h) {
+                    accumulate_bucket_layers(bucket, &series_to_layer, other_idx, bins);
                 }
             }
         }
@@ -1389,7 +1696,7 @@ fn format_month_index_span(start: i32, end: i32) -> String {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
-    use ritornel_contract::{SpanBucket, SpanLayerPlays, SpanSeries};
+    use ritornel_contract::{HistorySubject, SpanBucket, SpanLayerPlays, SpanSeries};
 
     use super::*;
 
@@ -1712,13 +2019,13 @@ mod tests {
         };
         let months = group_year_months_layered(2024, &span, &[]);
         assert_eq!(months.len(), 2);
-        assert_eq!(months[0].month, 1);
+        assert_eq!(months[0].month, Month::new(2).unwrap());
         assert_eq!(months[0].plays, 13);
         assert_eq!(months[0].days, 2);
         assert_eq!(months[0].daily.len(), 29);
         assert_eq!(months[0].daily[0], 5);
         assert_eq!(months[0].daily[28], 8);
-        assert_eq!(months[1].month, 10);
+        assert_eq!(months[1].month, Month::new(11).unwrap());
         assert_eq!(months[1].plays, 12);
         assert_eq!(months[1].days, 1);
         assert_eq!(months[1].daily.len(), 30);
@@ -2064,9 +2371,337 @@ mod tests {
         };
         let months = group_year_months_layered(2024, &daily, &river_layers);
         assert_eq!(months.len(), 1);
-        assert_eq!(months[0].month, 3);
+        assert_eq!(months[0].month, Month::new(4).unwrap());
         assert_eq!(months[0].daily[2], 9);
         // al1 -> layer 0 (5); al2 (unlisted in river) + remaining 1 -> other layer 1 (4)
         assert_eq!(months[0].daily_layers[2], vec![5, 4]);
+    }
+
+    #[test]
+    fn month_scope_weekday_active_months_and_layered_days_cover_leap_and_gaps() {
+        use ritornel_contract::{HistorySubject, SpanLayerPlays};
+
+        use crate::history::HistoryWhen;
+
+        let m = |n: u32| Month::new(n).unwrap();
+        assert!(Month::new(0).is_none());
+        assert!(Month::new(13).is_none());
+        assert!(Month::from_index(12).is_none());
+        assert!(HistoryWhen::month(2024, 0).is_none());
+        assert!(HistoryWhen::month(2024, 13).is_none());
+        assert!(HistoryWhen::parse_scripted("2024-00").is_none());
+        assert!(HistoryWhen::parse_scripted("2024-13").is_none());
+        assert_eq!(
+            HistoryWhen::parse_scripted("2024-02"),
+            Some(HistoryWhen::Month(2024, m(2)))
+        );
+
+        // Known dates: 1970-01-01 Thu(4), 2000-02-29 Tue(2), 2023-02-28 Tue(2),
+        // 2024-02-29 Thu(4), 2026-12-21 Mon(1).
+        assert_eq!(weekday_of(1970, m(1), 1), 4);
+        assert_eq!(weekday_of(2000, m(2), 29), 2);
+        assert_eq!(weekday_of(2023, m(2), 28), 2);
+        assert_eq!(weekday_of(2024, m(2), 29), 4);
+        assert_eq!(weekday_of(2026, m(12), 21), 1);
+
+        let leap_feb = HistoryWhen::Month(2024, m(2)).scope(None).unwrap();
+        assert_eq!(leap_feb.from_date.as_deref(), Some("2024-02-01"));
+        assert_eq!(leap_feb.to_date.as_deref(), Some("2024-02-29"));
+        let plain_feb = HistoryWhen::Month(2023, m(2)).scope(None).unwrap();
+        assert_eq!(plain_feb.from_date.as_deref(), Some("2023-02-01"));
+        assert_eq!(plain_feb.to_date.as_deref(), Some("2023-02-28"));
+        let nov = HistoryWhen::Month(2024, m(11)).scope(None).unwrap();
+        assert_eq!(nov.from_date.as_deref(), Some("2024-11-01"));
+        assert_eq!(nov.to_date.as_deref(), Some("2024-11-30"));
+
+        // Layered day grouping on leap Feb 2024 + year_daily_counts sizing.
+        let al1 = HistorySubject::Album {
+            album: None,
+            artist_key: Some("a".into()),
+            key: Some("al-1".into()),
+        };
+        let river_layers = vec![
+            SubjectLayer {
+                series: Some(SpanSeries {
+                    subject: Some(al1.clone()),
+                    name: "Al 1".into(),
+                    cohort_year: None,
+                    plays: 6,
+                    image_id: None,
+                    dominant_color: None,
+                }),
+            },
+            SubjectLayer { series: None },
+        ];
+        let span = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 11,
+            days: 2,
+            first_played_date: None,
+            last_played_date: None,
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![
+                SpanBucket {
+                    period: "2024-02-29".into(),
+                    plays: 7,
+                    days: 1,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: vec![SpanLayerPlays {
+                        series: 0,
+                        plays: 5,
+                    }],
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2024-02-04".into(),
+                    plays: 4,
+                    days: 1,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: Vec::new(),
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2024-03-01".into(),
+                    plays: 9,
+                    days: 1,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: Vec::new(),
+                    top: None,
+                },
+            ],
+            series: vec![SpanSeries {
+                subject: Some(al1),
+                name: "Al 1".into(),
+                cohort_year: None,
+                plays: 5,
+                image_id: None,
+                dominant_color: None,
+            }],
+            library_revision: 1,
+        };
+        let days = group_month_days_layered(2024, m(2), &span, &river_layers, &[]);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].day, 4);
+        assert_eq!(days[0].plays, 4);
+        assert_eq!(days[1].day, 29);
+        assert_eq!(days[1].plays, 7);
+        assert_eq!(days[1].layers, vec![5, 2]);
+
+        let yd = year_daily_counts(2024, &span);
+        assert_eq!(yd.len(), 12);
+        assert_eq!(yd[1].len(), 29);
+        assert_eq!(yd[1][28], 7);
+        assert_eq!(yd[2][0], 9);
+    }
+
+    #[test]
+    fn day_hour_grouping_uses_cohort_year_and_aggregates_time_range() {
+        use ritornel_contract::SpanLayerPlays;
+
+        let span = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 9,
+            days: 1,
+            first_played_date: Some("2024-03-04".into()),
+            last_played_date: Some("2024-03-04".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![
+                SpanBucket {
+                    period: "2024-03-04T09".into(),
+                    plays: 4,
+                    days: 1,
+                    first_played_at_ms: Some(1_709_543_520_000),
+                    first_utc_offset_minutes: Some(0),
+                    last_played_at_ms: Some(1_709_544_420_000),
+                    last_utc_offset_minutes: Some(0),
+                    layers: vec![
+                        SpanLayerPlays {
+                            series: 0,
+                            plays: 3,
+                        },
+                        SpanLayerPlays {
+                            series: 1,
+                            plays: 1,
+                        },
+                    ],
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2024-03-04T21".into(),
+                    plays: 5,
+                    days: 1,
+                    first_played_at_ms: Some(1_709_586_720_000),
+                    first_utc_offset_minutes: Some(0),
+                    last_played_at_ms: Some(1_709_589_000_000),
+                    last_utc_offset_minutes: Some(0),
+                    layers: vec![SpanLayerPlays {
+                        series: 1,
+                        plays: 5,
+                    }],
+                    top: None,
+                },
+            ],
+            // Deliberately misleading `name` proves cohort_year (never name) aligns bands.
+            series: vec![
+                SpanSeries {
+                    subject: None,
+                    name: "2024".into(),
+                    cohort_year: Some(2016),
+                    plays: 3,
+                    image_id: None,
+                    dominant_color: None,
+                },
+                SpanSeries {
+                    subject: None,
+                    name: "2016".into(),
+                    cohort_year: Some(2024),
+                    plays: 6,
+                    image_id: None,
+                    dominant_color: None,
+                },
+            ],
+            library_revision: 1,
+        };
+        let days =
+            group_month_days_layered(2024, Month::new(3).unwrap(), &span, &[], &[2016, 2024]);
+        assert_eq!(days.len(), 1);
+        let d = &days[0];
+        assert_eq!(d.day, 4);
+        assert_eq!(d.plays, 9);
+        assert!(d.has_hours);
+        assert_eq!(d.first_played_at_ms, Some(1_709_543_520_000));
+        assert_eq!(d.last_played_at_ms, Some(1_709_589_000_000));
+        assert_eq!(d.hours[9], 4);
+        assert_eq!(d.hours[21], 5);
+        assert_eq!(d.layers, vec![3, 6]);
+        assert_eq!(d.hour_layers[9], vec![3, 1]);
+        assert_eq!(d.hour_layers[21], vec![0, 5]);
+        assert_eq!(
+            format_local_time(1_709_543_520_000, Some(0), false).as_deref(),
+            Some("9:12")
+        );
+        assert_eq!(
+            format_local_time(1_709_589_000_000, Some(0), true).as_deref(),
+            Some("9:50 pm")
+        );
+    }
+
+    #[test]
+    fn bucket_utc_offsets_format_first_and_last_times_in_each_plays_recorded_zone() {
+        // 2024-03-10T14:15:00Z = 09:15 in UTC-5 (-300);
+        // 2024-03-10T21:40:00Z = 22:40 in UTC+1 (+60).
+        let first_utc = 1_710_080_100_000_i64;
+        let last_utc = 1_710_106_800_000_i64;
+
+        // Direct formatting uses each play's recorded zone regardless of host timezone.
+        assert_eq!(
+            format_day_time_range(Some(first_utc), Some(-300), Some(last_utc), Some(60), true),
+            "9:15 am – 10:40 pm"
+        );
+        assert_eq!(
+            format_day_time_range(Some(first_utc), Some(-300), Some(last_utc), Some(60), false),
+            "9:15 – 22:40"
+        );
+
+        // Single daily bucket with mixed first/last offsets preserves both offsets.
+        let daily_span = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 2,
+            days: 1,
+            first_played_date: Some("2024-03-10".into()),
+            last_played_date: Some("2024-03-10".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![SpanBucket {
+                period: "2024-03-10".into(),
+                plays: 2,
+                days: 1,
+                first_played_at_ms: Some(first_utc),
+                first_utc_offset_minutes: Some(-300),
+                last_played_at_ms: Some(last_utc),
+                last_utc_offset_minutes: Some(60),
+                layers: Vec::new(),
+                top: None,
+            }],
+            series: Vec::new(),
+            library_revision: 1,
+        };
+        let daily_rows =
+            group_month_days_layered(2024, Month::new(3).unwrap(), &daily_span, &[], &[]);
+        assert_eq!(daily_rows.len(), 1);
+        assert_eq!(daily_rows[0].first_utc_offset_minutes, Some(-300));
+        assert_eq!(daily_rows[0].last_utc_offset_minutes, Some(60));
+        assert_eq!(
+            format_day_time_range(
+                daily_rows[0].first_played_at_ms,
+                daily_rows[0].first_utc_offset_minutes,
+                daily_rows[0].last_played_at_ms,
+                daily_rows[0].last_utc_offset_minutes,
+                true,
+            ),
+            "9:15 am – 10:40 pm"
+        );
+
+        // Hourly buckets across the same day pair the earliest play's offset (-300)
+        // and the latest play's offset (+60), even when arriving out of order.
+        let hourly_span = HistorySpan {
+            buckets: vec![
+                SpanBucket {
+                    period: "2024-03-10T22".into(),
+                    plays: 1,
+                    days: 1,
+                    first_played_at_ms: Some(last_utc),
+                    first_utc_offset_minutes: Some(60),
+                    last_played_at_ms: Some(last_utc),
+                    last_utc_offset_minutes: Some(60),
+                    layers: Vec::new(),
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2024-03-10T09".into(),
+                    plays: 1,
+                    days: 1,
+                    first_played_at_ms: Some(first_utc),
+                    first_utc_offset_minutes: Some(-300),
+                    last_played_at_ms: Some(first_utc),
+                    last_utc_offset_minutes: Some(-300),
+                    layers: Vec::new(),
+                    top: None,
+                },
+            ],
+            ..daily_span
+        };
+        let hourly_rows =
+            group_month_days_layered(2024, Month::new(3).unwrap(), &hourly_span, &[], &[]);
+        assert_eq!(hourly_rows.len(), 1);
+        assert_eq!(hourly_rows[0].first_utc_offset_minutes, Some(-300));
+        assert_eq!(hourly_rows[0].last_utc_offset_minutes, Some(60));
+        assert_eq!(
+            format_day_time_range(
+                hourly_rows[0].first_played_at_ms,
+                hourly_rows[0].first_utc_offset_minutes,
+                hourly_rows[0].last_played_at_ms,
+                hourly_rows[0].last_utc_offset_minutes,
+                true,
+            ),
+            "9:15 am – 10:40 pm"
+        );
     }
 }

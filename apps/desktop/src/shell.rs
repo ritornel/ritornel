@@ -27,7 +27,9 @@ use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back, Find, Forward, LeanBack, ToggleUpNext};
 use crate::frost;
-use crate::history::{HistoryEvent, HistoryPage, HistoryVisit, HistoryWhen};
+#[cfg(test)]
+use crate::history::HistoryWhen;
+use crate::history::{HistoryEvent, HistoryPage, HistoryVisit};
 use crate::link::Link;
 use crate::moves::{self, Arrival, Phase};
 use crate::notices::Notices;
@@ -2011,10 +2013,7 @@ impl Shell {
             Page::Library { .. } => format!("the {} wall", self.wall.read(cx).kind.name()),
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
-            Page::History(visit) => match visit.when {
-                HistoryWhen::AllTime => "History".to_owned(),
-                HistoryWhen::Year(year) => format!("History ({year})"),
-            },
+            Page::History(visit) => visit.when.trace_label(),
             Page::Devices(_) => "Devices".to_owned(),
             Page::NotBuilt(tab) => format!("{} (not built)", tab.label()),
         };
@@ -5077,14 +5076,26 @@ mod scrub_isolation_tests {
         });
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
 
-        // Clicking History tab from a year navigates to All time and keeps the current sort.
+        let Some(nov_2014) = crate::history::HistoryWhen::month(2014, 11) else {
+            unreachable!("valid month");
+        };
+        history.update(cx, |h, cx| {
+            h.set_pending_top(45.);
+            h.choose_when(nov_2014, cx);
+        });
+        assert_eq!(visit(cx).map(|v| v.when), Some(nov_2014));
+
+        // Clicking History tab from a month navigates to All time and keeps the current sort.
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
         assert_eq!(visit(cx).map(|v| v.sort), Some(HistorySort::MostDays));
 
-        // Back retraces 2014 -> 2013 (scroll 90) -> All time (sort, expansion, scroll 240).
+        // Back retraces 2014-11 -> 2014 (scroll 45) -> 2013 (scroll 90) -> All time.
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(nov_2014));
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
+        assert_eq!(visit(cx).map(|v| v.top), Some(45.));
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
         assert_eq!(visit(cx).map(|v| v.top), Some(90.));
@@ -5098,9 +5109,13 @@ mod scrub_isolation_tests {
         );
         assert_eq!(visit(cx).map(|v| v.top), Some(240.));
 
-        // Forward moves back into 2013.
+        // Forward moves back into 2013 -> 2014 -> 2014-11.
         shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2013)));
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(nov_2014));
     }
 
     #[gpui::test]

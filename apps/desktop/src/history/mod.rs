@@ -24,15 +24,16 @@ use gpui::{
 use ritornel_contract::methods::{HistoryAlbums, HistoryArtists, HistorySongs, HistorySpanCall};
 use ritornel_contract::{
     DominantColor, Event, HeardAlbum, HeardArtist, HeardListParams, HeardOrder, HeardSong,
-    HistorySpan, HistorySpanParams, HistorySubject, ImageId, LibraryChange, ServerRole,
-    SpanGranularity, SpanLayers, SpanSeries, SubjectSummary,
+    HistoryScope, HistorySpan, HistorySpanParams, HistorySubject, ImageId, LibraryChange,
+    ServerRole, SpanGranularity, SpanLayers, SpanSeries, SubjectSummary,
 };
 use ritornel_ui::{ScrollState, ScrollView};
 
 use self::finder::MusicFinder;
-use self::flow::{CalendarStream, Feel, RiverPalette, Spring, scope_of};
+pub(crate) use self::flow::Month;
+use self::flow::{CalendarStream, Feel, RiverPalette, Spring};
 use self::river::{RiverCache, RiverHover, river, river_cache};
-use self::views::{NARROW_CHIPS, TERMS_TWO_ROWS};
+use self::views::{MonthStripCtx, NARROW_CHIPS, TERMS_TWO_ROWS};
 use crate::covers::ImageCache;
 use crate::library_header::{COLLAPSE, Header, STRIP, TERMS, header_height};
 use crate::link::{Link, LinkEvent};
@@ -315,15 +316,106 @@ pub(crate) enum HistoryWhen {
     #[default]
     AllTime,
     Year(i32),
+    Month(i32, Month),
 }
 
 impl HistoryWhen {
+    #[cfg(any(feature = "dev-tools", test))]
+    pub(crate) fn month(year: i32, month: u32) -> Option<Self> {
+        Month::new(month).map(|m| Self::Month(year, m))
+    }
+
+    /// Parses a scripted time token (`YYYY` or `YYYY-MM`), refusing out-of-range months.
+    #[cfg(any(feature = "dev-tools", test))]
+    pub(crate) fn parse_scripted(token: &str) -> Option<Self> {
+        if let Some((y, m)) = token.split_once('-') {
+            let year = y.parse::<i32>().ok()?;
+            let month = m.parse::<u32>().ok()?;
+            Self::month(year, month)
+        } else {
+            token.parse::<i32>().ok().map(Self::Year)
+        }
+    }
+
     pub(crate) fn year(self) -> Option<i32> {
         match self {
             Self::AllTime => None,
-            Self::Year(y) => Some(y),
+            Self::Year(y) | Self::Month(y, _) => Some(y),
         }
     }
+
+    /// Next wider time level (`Month -> Year -> AllTime`), or `None` at `AllTime`.
+    pub(crate) fn wider(self) -> Option<Self> {
+        match self {
+            Self::AllTime => None,
+            Self::Year(_) => Some(Self::AllTime),
+            Self::Month(year, _) => Some(Self::Year(year)),
+        }
+    }
+
+    /// Bucket granularity requested from `history.span` for this time level.
+    pub(crate) fn span_granularity(self) -> SpanGranularity {
+        match self {
+            Self::AllTime => SpanGranularity::Year,
+            Self::Year(_) => SpanGranularity::Day,
+            Self::Month(_, _) => SpanGranularity::DayHour,
+        }
+    }
+
+    /// Wire scope combining an optional subject with this time period's date bounds.
+    /// Returns `None` when viewing all music across all time.
+    pub(crate) fn scope(self, subject: Option<&HistorySubject>) -> Option<HistoryScope> {
+        let mut scope = match self {
+            Self::AllTime => HistoryScope::default(),
+            Self::Year(year) => flow::year_scope(year),
+            Self::Month(year, month) => flow::month_scope(year, month),
+        };
+        scope.subject = subject.cloned();
+        (!scope.is_empty()).then_some(scope)
+    }
+
+    /// Human-readable period label (`None` at `AllTime`, `"2024"`, `"March 2024"`).
+    pub(crate) fn period_name(self) -> Option<String> {
+        match self {
+            Self::AllTime => None,
+            Self::Year(year) => Some(year.to_string()),
+            Self::Month(year, month) => Some(format!("{} {year}", month.full_name())),
+        }
+    }
+
+    /// Short navigation trace label for Shell history logs.
+    pub(crate) fn trace_label(self) -> String {
+        match self {
+            Self::AllTime => "History".to_owned(),
+            Self::Year(year) => format!("History ({year})"),
+            Self::Month(year, month) => format!("History ({year:04}-{:02})", month.number()),
+        }
+    }
+
+    /// Section heading and lowercase error noun for the finer time list below this level.
+    pub(crate) fn finer_unit(self) -> FinerUnit {
+        match self {
+            Self::AllTime => FinerUnit {
+                heading: "Years",
+                noun: "years",
+            },
+            Self::Year(_) => FinerUnit {
+                heading: "Months",
+                noun: "months",
+            },
+            Self::Month(_, _) => FinerUnit {
+                heading: "Days",
+                noun: "days",
+            },
+        }
+    }
+}
+
+/// Section heading and lowercase error noun for the finer time list below a level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FinerUnit {
+    pub heading: &'static str,
+    pub noun: &'static str,
 }
 
 /// Shared sort order across the music lists on History.
@@ -815,6 +907,55 @@ impl<K: PartialEq> RiverFeed<K> {
     }
 }
 
+fn find_cached_span<K: PartialEq, V: Clone>(cache: &[(K, V, u64)], key: &K) -> Option<V> {
+    cache
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == key)
+        .map(|(_, value, _)| value.clone())
+}
+
+fn find_fresh_cached_span<K: PartialEq, V: Clone>(
+    cache: &[(K, V, u64)],
+    key: &K,
+    generation: u64,
+) -> Option<V> {
+    cache
+        .iter()
+        .rev()
+        .find(|(k, _, g)| k == key && *g == generation)
+        .map(|(_, value, _)| value.clone())
+}
+
+fn store_cached_span<K: PartialEq, V>(
+    cache: &mut Vec<(K, V, u64)>,
+    key: K,
+    value: V,
+    generation: u64,
+    cap: usize,
+) {
+    cache.retain(|(k, _, _)| k != &key);
+    cache.push((key, value, generation));
+    if cache.len() > cap {
+        cache.remove(0);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct YearKey {
+    subject: Option<HistorySubject>,
+    year: i32,
+}
+
+impl YearKey {
+    fn of(what: &HistoryWhat, year: i32) -> Self {
+        Self {
+            subject: what.subject().cloned(),
+            year,
+        }
+    }
+}
+
 pub(crate) struct HistoryPage {
     net: Option<Arc<Net>>,
     hub_too_old: bool,
@@ -826,6 +967,10 @@ pub(crate) struct HistoryPage {
     subject_spans: Vec<(HistorySubject, Arc<HistorySpan>, u64)>,
     subject_calendar: Option<SubjectCalendar>,
     subject_river: RiverFeed<HistorySubject>,
+    /// Daily spans keyed by `(what, year)` so Month views always scale the
+    /// waveform strip to the parent year's busiest day regardless of route.
+    year_spans: Vec<(YearKey, Arc<HistorySpan>, u64)>,
+    year_river: RiverFeed<YearKey>,
     view: Option<Arc<ViewSnapshot>>,
     cache: Vec<Arc<ViewSnapshot>>,
     expand_failed: ExpandedLists,
@@ -842,6 +987,7 @@ pub(crate) struct HistoryPage {
     pub(super) when: HistoryWhen,
     pub(super) sort: HistorySort,
     pub(super) expanded: ExpandedLists,
+    pub(super) hour12: bool,
     widen_on_empty: bool,
     finder: MusicFinder,
     column: Spring,
@@ -879,6 +1025,7 @@ impl HistoryPage {
                     page.warm = None;
                     page.all_river.cancel();
                     page.subject_river.cancel();
+                    page.year_river.cancel();
                     page.span_epoch = page.span_epoch.wrapping_add(1);
                     page.view_epoch = page.view_epoch.wrapping_add(1);
                     page.reading_span = None;
@@ -935,6 +1082,8 @@ impl HistoryPage {
             subject_spans: Vec::new(),
             subject_calendar: None,
             subject_river: RiverFeed::default(),
+            year_spans: Vec::new(),
+            year_river: RiverFeed::default(),
             view: None,
             cache: Vec::new(),
             expand_failed: ExpandedLists::default(),
@@ -951,6 +1100,7 @@ impl HistoryPage {
             when: HistoryWhen::AllTime,
             sort: HistorySort::MostPlayed,
             expanded: ExpandedLists::default(),
+            hour12: crate::away::clock().style.hour12,
             widen_on_empty: false,
             finder: MusicFinder::default(),
             column: Spring::settled(0.),
@@ -1004,9 +1154,11 @@ impl HistoryPage {
             self.thumbs.reset_retries();
         } else {
             self.subject_spans.clear();
+            self.year_spans.clear();
             self.thumbs.reset_session();
         }
         self.subject_river.cancel();
+        self.year_river.cancel();
         self.quiet = None;
         self.warm = None;
         self.invalidate_view_reads();
@@ -1051,6 +1203,7 @@ impl HistoryPage {
         if self.hub_too_old {
             self.stream = None;
             self.all_river.reset();
+            self.year_river.reset();
             if self.when != HistoryWhen::AllTime || self.what != HistoryWhat::All {
                 self.what = HistoryWhat::All;
                 self.when = HistoryWhen::AllTime;
@@ -1086,6 +1239,12 @@ impl HistoryPage {
                 {
                     self.load_subject_stream(sub, cx);
                 }
+                if let Some(key) = self.current_year_key()
+                    && self.year_river.problem_for(&key).is_some()
+                    && !self.year_river.is_reading_key(&key)
+                {
+                    self.load_year_span(key, cx);
+                }
             }
         }
     }
@@ -1108,10 +1267,21 @@ impl HistoryPage {
             }
     }
 
-    fn reading_any_view(&self) -> bool {
+    fn reading_current_year_span(&self) -> bool {
+        matches!(self.when, HistoryWhen::Year(_))
+            && self
+                .current_year_key()
+                .is_some_and(|key| self.year_river.is_reading_key(&key))
+    }
+
+    fn reading_current_span(&self) -> bool {
         self.reading_span.is_some()
             || self.reading_current_all_time_river()
-            || self.reading_lists.any_running()
+            || self.reading_current_year_span()
+    }
+
+    fn reading_any_view(&self) -> bool {
+        self.reading_current_span() || self.reading_lists.any_running()
     }
 
     fn span_problem(&self) -> Option<&Problem> {
@@ -1172,6 +1342,12 @@ impl HistoryPage {
                 {
                     self.retry_span(cx);
                 }
+                if !self.hub_too_old
+                    && matches!(self.when, HistoryWhen::Month(_, _))
+                    && self.year_span_problem().is_some()
+                {
+                    self.retry_year_span(cx);
+                }
             }
             ProblemSource::SubjectStream => {
                 if !self.hub_too_old {
@@ -1180,6 +1356,11 @@ impl HistoryPage {
                     }
                     if self.when != HistoryWhen::AllTime && self.span_problem().is_some() {
                         self.retry_span(cx);
+                    }
+                    if matches!(self.when, HistoryWhen::Month(_, _))
+                        && self.year_span_problem().is_some()
+                    {
+                        self.retry_year_span(cx);
                     }
                 }
             }
@@ -1202,13 +1383,29 @@ impl HistoryPage {
             cx.notify();
             return;
         }
+        if let HistoryWhen::Year(year) = self.when {
+            self.load_year_span(YearKey::of(&self.what, year), cx);
+            cx.notify();
+            return;
+        }
         self.set_span_retrying(true);
         if self.when == HistoryWhen::AllTime {
             self.load_stream(cx);
         } else {
             self.load_span(cx);
+            self.sync_year_span(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn retry_year_span(&mut self, cx: &mut Context<Self>) {
+        if self.hub_too_old {
+            return;
+        }
+        if let Some(key) = self.current_year_key() {
+            self.load_year_span(key, cx);
+            cx.notify();
+        }
     }
 
     /// Snapshots the current History visit state (including live scroll position).
@@ -1233,6 +1430,8 @@ impl HistoryPage {
         self.subject_spans.clear();
         self.subject_calendar = None;
         self.subject_river.reset();
+        self.year_spans.clear();
+        self.year_river.reset();
         self.view = None;
         self.cache.clear();
         self.expand_failed = ExpandedLists::default();
@@ -1316,8 +1515,9 @@ impl HistoryPage {
     }
 
     /// Changes *what* music is shown while keeping *when* unchanged. When
-    /// `widen_if_empty` is true (choosing from inline search), an empty year
-    /// widens automatically to All time once the span confirms zero plays.
+    /// `widen_if_empty` is true (choosing from inline search), an empty period
+    /// widens one step at a time (`Month` -> `Year` -> `AllTime`) once each
+    /// span confirms zero plays.
     pub(super) fn choose_what(
         &mut self,
         next_what: HistoryWhat,
@@ -1337,14 +1537,7 @@ impl HistoryPage {
         self.what = next_what;
         self.apply_cached_about();
         self.widen_on_empty = widen_if_empty && self.when != HistoryWhen::AllTime;
-        if self.widen_on_empty
-            && let Some(cached) = self.find_cached(&self.what, self.when, self.sort)
-        {
-            self.widen_on_empty = false;
-            if cached.span_ready().is_some_and(|s| s.plays == 0) {
-                self.when = HistoryWhen::AllTime;
-            }
-        }
+        self.widen_cached();
         self.expanded = ExpandedLists::default();
         self.pending_scroll = None;
         self.scroll.update(cx, |s, _| s.shift(-s.top()));
@@ -1483,10 +1676,40 @@ impl HistoryPage {
         cx.notify();
     }
 
-    fn step_target(&self, dir: i32) -> Option<i32> {
-        let HistoryWhen::Year(_) = self.when else {
-            return None;
-        };
+    fn cached_span_plays(
+        &self,
+        what: &HistoryWhat,
+        when: HistoryWhen,
+        sort: HistorySort,
+    ) -> Option<u64> {
+        self.find_cached(what, when, sort)
+            .and_then(|v| v.span_ready().map(|s| s.plays))
+            .or_else(|| match when {
+                HistoryWhen::Year(year) => self.find_fresh_year_span(what, year).map(|s| s.plays),
+                HistoryWhen::AllTime | HistoryWhen::Month(_, _) => None,
+            })
+    }
+
+    /// Widens `self.when` one step at a time while cached spans confirm zero plays.
+    fn widen_cached(&mut self) {
+        while self.widen_on_empty {
+            let Some(plays) = self.cached_span_plays(&self.what, self.when, self.sort) else {
+                break;
+            };
+            if plays == 0
+                && let Some(wider) = self.when.wider()
+            {
+                self.when = wider;
+                if self.when == HistoryWhen::AllTime {
+                    self.widen_on_empty = false;
+                }
+            } else {
+                self.widen_on_empty = false;
+            }
+        }
+    }
+
+    pub(super) fn step_target(&self, dir: i32) -> Option<HistoryWhen> {
         let span = self
             .view
             .as_deref()
@@ -1499,12 +1722,17 @@ impl HistoryPage {
         } else {
             return None;
         };
-        ymd.get(..4)?.parse().ok()
+        let (year, month, _) = flow::parse_ymd(ymd)?;
+        match self.when {
+            HistoryWhen::AllTime => None,
+            HistoryWhen::Year(_) => Some(HistoryWhen::Year(year)),
+            HistoryWhen::Month(_, _) => Some(HistoryWhen::Month(year, month)),
+        }
     }
 
     pub(super) fn step_when(&mut self, dir: i32, cx: &mut Context<Self>) {
         if let Some(target) = self.step_target(dir) {
-            self.choose_when(HistoryWhen::Year(target), cx);
+            self.choose_when(target, cx);
         }
     }
 
@@ -1635,9 +1863,10 @@ impl HistoryPage {
         started
     }
 
-    /// Reconciles all active reads (subject river + view) with the current state.
+    /// Reconciles all active reads (subject river, year span, view) with the current state.
     fn resync(&mut self, cx: &mut Context<Self>) {
         self.sync_subject_stream(cx);
+        self.sync_year_span(cx);
         self.sync_view(cx);
     }
 
@@ -1707,27 +1936,21 @@ impl HistoryPage {
     }
 
     fn find_subject_span(&self, subject: &HistorySubject) -> Option<Arc<HistorySpan>> {
-        self.subject_spans
-            .iter()
-            .rev()
-            .find(|(s, _, _)| s == subject)
-            .map(|(_, span, _)| Arc::clone(span))
+        find_cached_span(&self.subject_spans, subject)
     }
 
     fn find_fresh_subject_span(&self, subject: &HistorySubject) -> Option<Arc<HistorySpan>> {
-        self.subject_spans
-            .iter()
-            .rev()
-            .find(|(s, _, generation)| s == subject && *generation == self.reload_gen)
-            .map(|(_, span, _)| Arc::clone(span))
+        find_fresh_cached_span(&self.subject_spans, subject, self.reload_gen)
     }
 
     fn store_subject_span(&mut self, subject: HistorySubject, span: Arc<HistorySpan>) {
-        self.subject_spans.retain(|(s, _, _)| s != &subject);
-        self.subject_spans.push((subject, span, self.reload_gen));
-        if self.subject_spans.len() > MAX_CACHED_VIEWS {
-            self.subject_spans.remove(0);
-        }
+        store_cached_span(
+            &mut self.subject_spans,
+            subject,
+            span,
+            self.reload_gen,
+            MAX_CACHED_VIEWS,
+        );
     }
 
     fn rebuild_subject_calendar(&mut self) {
@@ -1800,7 +2023,7 @@ impl HistoryPage {
             cx.notify();
         }
         let params = HistorySpanParams {
-            scope: scope_of(Some(&subject), None),
+            scope: HistoryWhen::AllTime.scope(Some(&subject)),
             by: SpanGranularity::Month,
             top: None,
             layers: matches!(subject, HistorySubject::Artist { .. }).then_some(SpanLayers::Albums),
@@ -1878,6 +2101,163 @@ impl HistoryPage {
         cx.notify();
     }
 
+    fn current_year_key(&self) -> Option<YearKey> {
+        self.when.year().map(|year| YearKey::of(&self.what, year))
+    }
+
+    fn find_year_span(&self, what: &HistoryWhat, year: i32) -> Option<Arc<HistorySpan>> {
+        find_cached_span(&self.year_spans, &YearKey::of(what, year))
+    }
+
+    fn find_fresh_year_span(&self, what: &HistoryWhat, year: i32) -> Option<Arc<HistorySpan>> {
+        find_fresh_cached_span(&self.year_spans, &YearKey::of(what, year), self.reload_gen)
+    }
+
+    fn store_year_span(&mut self, key: YearKey, span: Arc<HistorySpan>) {
+        store_cached_span(
+            &mut self.year_spans,
+            key,
+            span,
+            self.reload_gen,
+            MAX_CACHED_VIEWS,
+        );
+    }
+
+    fn year_span_problem(&self) -> Option<&Problem> {
+        let key = self.current_year_key()?;
+        self.year_river.problem_for(&key)
+    }
+
+    /// Keeps the parent year's daily span ready while viewing a Month so the
+    /// waveform strip scales identically regardless of route. Adopts an in-flight
+    /// read across months of the same year and caches by `(what, year)`.
+    fn sync_year_span(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current_year_key() else {
+            self.year_river.reset();
+            return;
+        };
+        if self.hub_too_old || self.unheld || self.freshness.is_stale() {
+            self.year_river.cancel();
+            return;
+        }
+        if self.find_fresh_year_span(&self.what, key.year).is_some() {
+            self.year_river.cancel();
+            self.year_river.clear_problem(&key);
+            return;
+        }
+        if self.year_river.is_reading_key(&key) {
+            return;
+        }
+        self.load_year_span(key, cx);
+    }
+
+    fn load_year_span(&mut self, key: YearKey, cx: &mut Context<Self>) {
+        if self.hub_too_old {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let (epoch, notified) = self.year_river.begin(&key);
+        if matches!(self.when, HistoryWhen::Year(_))
+            && self.current_year_key().as_ref() == Some(&key)
+        {
+            self.set_span_retrying(true);
+        }
+        if notified {
+            cx.notify();
+        }
+        let params = HistorySpanParams {
+            scope: HistoryWhen::Year(key.year).scope(key.subject.as_ref()),
+            by: SpanGranularity::Day,
+            top: None,
+            layers: matches!(key.subject, Some(HistorySubject::Artist { .. }))
+                .then_some(SpanLayers::Albums),
+        };
+        let client = Arc::clone(&net.client);
+        let read = net
+            .rt()
+            .spawn(async move { client.call::<HistorySpanCall>(&params).await });
+        let read_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let answer = flatten_rpc(read.await);
+            let _ = this.update(cx, |page, cx| {
+                page.finish_year_span(epoch, key, answer, cx);
+            });
+        });
+        self.year_river.start(read_key, task);
+    }
+
+    fn finish_year_span(
+        &mut self,
+        epoch: u64,
+        key: YearKey,
+        answer: Result<HistorySpan, RpcFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.year_river.finish(epoch) {
+            return;
+        }
+        match answer {
+            Ok(span) => {
+                self.revision = self.revision.max(span.library_revision);
+                self.store_year_span(key.clone(), Arc::new(span.clone()));
+                self.year_river.clear_problem(&key);
+                if self.current_year_key().as_ref() == Some(&key) {
+                    if let (Some(sub), Some(about)) = (self.what.subject().cloned(), &span.about) {
+                        self.apply_about(&sub, about);
+                    }
+                    if matches!(self.when, HistoryWhen::Year(_)) {
+                        if self.widen_on_empty
+                            && self.what.subject().is_some()
+                            && span.plays == 0
+                            && let Some(wider) = self.when.wider()
+                        {
+                            self.when = wider;
+                            self.widen_on_empty = false;
+                            self.aim_river(self.when);
+                            cx.emit(HistoryEvent::Sync(self.visit(cx)));
+                            self.resync(cx);
+                            cx.notify();
+                            return;
+                        }
+                        self.widen_on_empty = false;
+                        let req = self.current_scope();
+                        let mut next = self.editable_view(&req);
+                        next.span = Slot::Ready(span);
+                        let next = Arc::new(next);
+                        self.unheld = false;
+                        self.store_cached(Arc::clone(&next));
+                        self.view = Some(next);
+                        if !self.reading_any_view() {
+                            self.promote_pending_scroll(cx);
+                        }
+                    }
+                }
+            }
+            Err(RpcFailure::NoLibrary) => self.handle_no_library(),
+            Err(RpcFailure::NotFound) => {
+                if self.current_year_key().as_ref() == Some(&key) {
+                    let dead = self.what.clone();
+                    self.handle_subject_not_found(&dead);
+                }
+            }
+            Err(RpcFailure::Other(detail)) => {
+                if self.current_year_key().as_ref() == Some(&key) {
+                    let now = crate::away::now_ms();
+                    let problem = self.year_river.fail(key, detail, now);
+                    if matches!(self.when, HistoryWhen::Year(_)) {
+                        self.widen_on_empty = false;
+                        self.pending_scroll = None;
+                        let req = self.current_scope();
+                        let mut next = self.editable_view(&req);
+                        next.span = Slot::Failed(SpanError::Problem(problem));
+                        self.view = Some(Arc::new(next));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn aim_river(&mut self, when: HistoryWhen) {
         let now = Instant::now();
         let still = crate::platform::reduce_motion();
@@ -1892,6 +2272,14 @@ impl HistoryPage {
                     self.open.aim(1., still, now);
                 } else {
                     self.open.aim(0., still, now);
+                }
+            }
+            HistoryWhen::Month(year, _) => {
+                if let Some(idx) = self.calendar().and_then(|cal| cal.year_index(year)) {
+                    self.column.snap(idx as f32);
+                    self.open.snap(1.);
+                } else {
+                    self.open.snap(0.);
                 }
             }
             HistoryWhen::AllTime => {
@@ -1937,15 +2325,17 @@ impl HistoryPage {
             return;
         }
         // Drop pre-reload cached snapshots and in-flight reads directly on
-        // reload; keep `self.view`, `self.subject_spans`, and
-        // `self.subject_calendar` visible until refreshed parts arrive.
+        // reload; keep `self.view`, `self.subject_spans`, `self.year_spans`,
+        // and `self.subject_calendar` visible until refreshed parts arrive.
         self.unheld = false;
         self.reload_gen = self.reload_gen.wrapping_add(1);
         self.cache.clear();
         self.subject_river.cancel();
+        self.year_river.cancel();
         self.invalidate_view_reads();
         self.load_stream(cx);
         self.sync_subject_stream(cx);
+        self.sync_year_span(cx);
         self.sync_view_with(true, cx);
     }
 
@@ -1993,6 +2383,7 @@ impl HistoryPage {
                             && page.when != HistoryWhen::AllTime
                         {
                             page.when = HistoryWhen::AllTime;
+                            page.year_river.reset();
                             cx.emit(HistoryEvent::Sync(page.visit(cx)));
                             page.sync_view(cx);
                         } else if page.what == HistoryWhat::All
@@ -2047,6 +2438,8 @@ impl HistoryPage {
         self.subject_spans.clear();
         self.subject_calendar = None;
         self.subject_river.reset();
+        self.year_spans.clear();
+        self.year_river.reset();
         self.view = None;
         self.cache.clear();
         self.unheld = true;
@@ -2062,8 +2455,11 @@ impl HistoryPage {
         self.pending_scroll = None;
         self.invalidate_view_reads();
         self.subject_river.reset();
+        self.year_river.reset();
         if let Some(sub) = what.subject() {
             self.subject_spans.retain(|(s, _, _)| s != sub);
+            self.year_spans
+                .retain(|(k, _, _)| k.subject.as_ref() != Some(sub));
         }
         self.subject_calendar = None;
         let mut snap = ViewSnapshot::loading(what.clone(), self.when, self.sort);
@@ -2075,20 +2471,31 @@ impl HistoryPage {
         if self.hub_too_old || self.net.is_none() {
             return;
         }
-        let owned_by_river = self.when == HistoryWhen::AllTime;
-        let subject_all_time = owned_by_river
-            .then(|| self.what.subject().cloned())
-            .flatten();
-        let fresh_subject_span = (!refresh_span)
+        let all_time = self.when == HistoryWhen::AllTime;
+        let subject_all_time = all_time.then(|| self.what.subject().cloned()).flatten();
+        let year_key = match self.when {
+            HistoryWhen::Year(year) => Some(YearKey::of(&self.what, year)),
+            HistoryWhen::AllTime | HistoryWhen::Month(_, _) => None,
+        };
+        let owned_by_river = all_time || year_key.is_some();
+        let fresh_river_span = (!refresh_span)
             .then(|| {
-                subject_all_time
-                    .as_ref()
-                    .and_then(|s| self.find_fresh_subject_span(s))
+                if let Some(sub) = subject_all_time.as_ref() {
+                    self.find_fresh_subject_span(sub)
+                } else if let Some(key) = year_key.as_ref() {
+                    self.find_fresh_year_span(&self.what, key.year)
+                } else {
+                    None
+                }
             })
             .flatten();
-        let display_subject_span = subject_all_time
-            .as_ref()
-            .and_then(|s| self.find_subject_span(s));
+        let display_river_span = if let Some(sub) = subject_all_time.as_ref() {
+            self.find_subject_span(sub)
+        } else if let Some(key) = year_key.as_ref() {
+            self.find_year_span(&self.what, key.year)
+        } else {
+            None
+        };
         let span_in_flight =
             !owned_by_river && !refresh_span && self.reading_span_for(&self.what, self.when);
         let same_scope_span = if owned_by_river || refresh_span {
@@ -2122,9 +2529,9 @@ impl HistoryPage {
         } else {
             ViewSnapshot::loading(self.what.clone(), self.when, self.sort)
         };
-        if let Some(span) = &display_subject_span {
+        if let Some(span) = &display_river_span {
             next.span = Slot::Ready((**span).clone());
-        } else if owned_by_river && subject_all_time.is_none() {
+        } else if all_time && subject_all_time.is_none() {
             if !refresh_span {
                 if let Some(stream) = &self.stream {
                     next.span = Slot::Ready(stream.span.clone());
@@ -2142,16 +2549,21 @@ impl HistoryPage {
             && (refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight));
         let next = Arc::new(next);
         self.view = Some(Arc::clone(&next));
-        if owned_by_river {
+        if all_time {
             self.invalidate_span_read();
             if let Some(sub) = subject_all_time {
-                if fresh_subject_span.is_none() && !self.subject_river.is_reading_key(&sub) {
+                if fresh_river_span.is_none() && !self.subject_river.is_reading_key(&sub) {
                     self.load_subject_stream(sub, cx);
                 }
             } else if (refresh_span || (!next.span.is_ready() && !self.all_river.has_problem()))
                 && !self.all_river.is_reading()
             {
                 self.load_stream(cx);
+            }
+        } else if let Some(key) = year_key {
+            self.invalidate_span_read();
+            if fresh_river_span.is_none() && !self.year_river.is_reading_key(&key) {
+                self.load_year_span(key, cx);
             }
         } else if need_span {
             self.load_span(cx);
@@ -2184,18 +2596,18 @@ impl HistoryPage {
         let epoch = self.span_epoch;
         let what = self.what.clone();
         let when = self.when;
+        let layers = match what.subject() {
+            None if matches!(when, HistoryWhen::AllTime | HistoryWhen::Month(_, _)) => {
+                Some(SpanLayers::ArtistFirstPlayedYear)
+            }
+            Some(HistorySubject::Artist { .. }) => Some(SpanLayers::Albums),
+            _ => None,
+        };
         let params = HistorySpanParams {
-            scope: scope_of(what.subject(), when.year()),
-            by: match when {
-                HistoryWhen::AllTime => SpanGranularity::Month,
-                HistoryWhen::Year(_) => SpanGranularity::Day,
-            },
+            scope: when.scope(what.subject()),
+            by: when.span_granularity(),
             top: None,
-            layers: match what.subject() {
-                None if when == HistoryWhen::AllTime => Some(SpanLayers::ArtistFirstPlayedYear),
-                Some(HistorySubject::Artist { .. }) => Some(SpanLayers::Albums),
-                _ => None,
-            },
+            layers,
         };
         let client = Arc::clone(&net.client);
         let read = net
@@ -2241,12 +2653,16 @@ impl HistoryPage {
                 }
                 if self.widen_on_empty
                     && req.what.subject().is_some()
-                    && req.when != HistoryWhen::AllTime
                     && span.plays == 0
+                    && let Some(wider) = req.when.wider()
                 {
-                    self.widen_on_empty = false;
-                    self.when = HistoryWhen::AllTime;
-                    self.aim_river(HistoryWhen::AllTime);
+                    self.when = wider;
+                    if self.when == HistoryWhen::AllTime {
+                        self.widen_on_empty = false;
+                    } else {
+                        self.widen_cached();
+                    }
+                    self.aim_river(self.when);
                     cx.emit(HistoryEvent::Sync(self.visit(cx)));
                     self.resync(cx);
                     cx.notify();
@@ -2290,7 +2706,7 @@ impl HistoryPage {
             order: Some(req.sort.heard_order()),
             limit: Some(limit),
             offset: None,
-            scope: scope_of(req.what.subject(), req.when.year()),
+            scope: req.when.scope(req.what.subject()),
             filter: None,
             series_by: None,
         };
@@ -2492,6 +2908,11 @@ impl HistoryPage {
                     self.choose_legend_series(&s, cx);
                 }
             }
+            ["crumb", "year"] => {
+                if let HistoryWhen::Month(year, _) = self.when {
+                    self.choose_when(HistoryWhen::Year(year), cx);
+                }
+            }
             ["crumb", "artist"] => {
                 if let Some(crumb) = self.what.chosen().and_then(|c| c.artist.clone()) {
                     self.choose_crumb(&crumb, cx);
@@ -2517,9 +2938,9 @@ impl HistoryPage {
                     .script_search(self.net.clone(), query, window, cx);
                 cx.notify();
             }
-            [year] => {
-                if let Ok(y) = year.parse::<i32>() {
-                    self.choose_when(HistoryWhen::Year(y), cx);
+            [when] => {
+                if let Some(parsed) = HistoryWhen::parse_scripted(when) {
+                    self.choose_when(parsed, cx);
                 }
             }
             _ => {}
@@ -2612,13 +3033,14 @@ impl Render for HistoryPage {
             .as_deref()
             .filter(|v| v.what == self.what && v.when == self.when)
             .and_then(ViewSnapshot::span_ready);
-        let loading_span = self.reading_span.is_some() || self.reading_current_all_time_river();
         let facts = if self.hub_too_old {
             None
         } else if let Some(span) = matching_span {
             (has_data || is_subject || self.when != HistoryWhen::AllTime)
                 .then(|| views::render_facts(&self.what, self.when, span, cal.as_ref(), width))
-        } else if loading_span && (has_data || is_subject || self.when != HistoryWhen::AllTime) {
+        } else if self.reading_current_span()
+            && (has_data || is_subject || self.when != HistoryWhen::AllTime)
+        {
             Some(views::render_pending_facts(width))
         } else {
             None
@@ -2629,14 +3051,11 @@ impl Render for HistoryPage {
         let panel = if show_panel {
             let narrow = width < NARROW_CHIPS;
             let finder_chip = self.finder.render_chip(is_subject, narrow, window, cx);
-            let can_step = (
-                self.step_target(-1).is_some(),
-                self.step_target(1).is_some(),
-            );
+            let step_targets = (self.step_target(-1), self.step_target(1));
             Some(views::render_chips_panel(
                 &self.what,
                 self.when,
-                can_step,
+                step_targets,
                 (finder_chip, finder_open),
                 &mut self.thumbs,
                 (width, gutter),
@@ -2741,7 +3160,12 @@ impl Render for HistoryPage {
         } else {
             let palette = match &self.what {
                 HistoryWhat::All => {
-                    let band_count = cal.as_ref().map_or(1, |c| c.flow.bands().max(1));
+                    let band_count = cal
+                        .as_ref()
+                        .map(|c| c.flow.bands())
+                        .or_else(|| matching_span.map(flow::cohort_count))
+                        .unwrap_or(1)
+                        .max(1);
                     RiverPalette::from_accent(theme::acc(), theme::bg(), band_count, theme::dark())
                 }
                 HistoryWhat::Subject(chosen) => {
@@ -2756,7 +3180,43 @@ impl Render for HistoryPage {
                 }
             };
 
-            if let Some(cal_arc) = &cal {
+            if let HistoryWhen::Month(year, month) = self.when {
+                let gone = view.as_deref().is_some_and(|v| {
+                    v.what == self.what
+                        && v.when == self.when
+                        && matches!(v.span, Slot::Failed(SpanError::NotFound))
+                });
+                if !self.hub_too_old && !gone {
+                    if let (Some(span), Some(year_span)) =
+                        (matching_span, self.find_year_span(&self.what, year))
+                    {
+                        let river_layers = cal.as_ref().map_or(&[][..], |c| c.layers.as_slice());
+                        let cohort_years =
+                            cal.as_ref().map_or(&[][..], |c| c.cohort_years.as_slice());
+                        body = body.child(views::render_month_strip(
+                            MonthStripCtx {
+                                year,
+                                month,
+                                span,
+                                year_span: &year_span,
+                                river_layers,
+                                cohort_years,
+                                palette: &palette,
+                                width,
+                                content,
+                                gutter,
+                            },
+                            cx,
+                        ));
+                    } else if let Some(problem) = self.year_span_problem()
+                        && !self.has_active_stream_problem()
+                    {
+                        body = body.child(views::render_month_strip_failed(problem, gutter, cx));
+                    } else if self.span_problem().is_none() && !self.has_active_stream_problem() {
+                        body = body.child(views::render_month_strip_placeholder(gutter));
+                    }
+                }
+            } else if let Some(cal_arc) = &cal {
                 let mut river_el = river("history-river", Arc::clone(cal_arc), palette.clone())
                     .open(col_val, open_val, self.when.year())
                     .hover(self.hover)
@@ -2766,8 +3226,8 @@ impl Render for HistoryPage {
                         page.set_hover(*hover, cx);
                     }));
                 if !self.hub_too_old {
-                    river_el = river_el.on_pick(cx.listener(|page, year: &i32, _, cx| {
-                        page.choose_when(HistoryWhen::Year(*year), cx);
+                    river_el = river_el.on_pick(cx.listener(|page, when: &HistoryWhen, _, cx| {
+                        page.choose_when(*when, cx);
                     }));
                 }
                 let legend = views::render_river_legend(&self.what, cal_arc, &palette, cx);
@@ -2862,20 +3322,22 @@ impl Render for HistoryPage {
                 .child(body)
                 .child(div().h(px(72.)).flex_none()),
         )
+        .wrap_content(move |content| {
+            div()
+                .debug_selector(|| "history-scrolled".into())
+                .absolute()
+                .top(px(mask))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .overflow_hidden()
+                .child(div().mt(px(-mask)).child(content))
+                .into_any_element()
+        })
         .wheel_reader(crate::elastic::wheel)
         .aria_label("History")
         .top_inset(current_header_h)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
-        .wrap_content(move |area| {
-            div()
-                .debug_selector(|| "history-scrolled".into())
-                .absolute()
-                .inset_0()
-                .top(px(mask))
-                .overflow_hidden()
-                .child(div().absolute().inset_0().top(px(-mask)).child(area))
-                .into_any_element()
-        })
         .overlay(overlay)
     }
 }
@@ -2921,7 +3383,10 @@ mod tests {
 
     fn is_idle(page: &Entity<HistoryPage>, cx: &gpui::TestAppContext) -> bool {
         page.read_with(cx, |p, _| {
-            !p.all_river.is_reading() && !p.subject_river.is_reading() && !p.reading_any_view()
+            !p.all_river.is_reading()
+                && !p.subject_river.is_reading()
+                && !p.year_river.is_reading()
+                && !p.reading_any_view()
         })
     }
 
@@ -3075,10 +3540,31 @@ mod tests {
                 .get("scope")
                 .and_then(|s| s.get("subject"))
                 .is_some_and(|s| !s.is_null());
+            let span_shape = match (
+                params
+                    .get("scope")
+                    .and_then(|s| s.get("fromDate"))
+                    .and_then(Value::as_str),
+                params
+                    .get("scope")
+                    .and_then(|s| s.get("toDate"))
+                    .and_then(Value::as_str),
+            ) {
+                (Some(from), Some(to)) if from.ends_with("-01-01") && to.ends_with("-12-31") => {
+                    Some("year")
+                }
+                (Some(_), Some(_)) => Some("month"),
+                _ => None,
+            };
             return match tag {
                 "all-month" => by == Some("month") && !has_subject,
                 "sub-month" => by == Some("month") && has_subject,
-                other => by == Some(other),
+                other => by.is_some_and(|b| {
+                    other == b
+                        || span_shape.is_some_and(|shape| {
+                            other.strip_prefix(b).and_then(|s| s.strip_prefix(':')) == Some(shape)
+                        })
+                }),
             };
         }
         false
@@ -8905,7 +9391,7 @@ mod tests {
             albums: vec![ritornel_contract::SongAlbum {
                 subject: comp_sub,
                 artist_subject: None,
-                artist_name: Some("Various Artists".into()),
+                artist_name: None,
                 name: "Various Mix".into(),
                 image_id: None,
                 dominant_color: None,
@@ -8956,7 +9442,7 @@ mod tests {
         assert_ne!(guest_album_artist.subject, artist_sub);
         assert_eq!(
             guest_album_artist.name, "Host Artist",
-            "guest track's album crumb carries SongAlbum.artistName immediately"
+            "SongAlbum.artistName supplies the album artist's display name immediately"
         );
     }
 
@@ -9196,6 +9682,10 @@ mod tests {
         });
     }
 
+    fn ym(year: i32, month: u32) -> HistoryWhen {
+        HistoryWhen::month(year, month).unwrap()
+    }
+
     #[gpui::test]
     fn subject_metadata_reload_updates_chip_picture_and_color_in_place(
         cx: &mut gpui::TestAppContext,
@@ -9312,35 +9802,1655 @@ mod tests {
     }
 
     #[gpui::test]
-    fn year_steppers_use_span_adjacent_dates_even_without_stream(cx: &mut gpui::TestAppContext) {
+    fn month_opens_with_daily_span_leap_february_cache_and_stepping_across_gaps(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.executor().allow_parking();
-        let mut y2018 = span_json(
-            25,
-            8,
-            1,
-            serde_json::json!([{"period": "2018-03-10", "plays": 25, "days": 1, "layers": []}]),
+        let empty_lists_replies = || {
+            vec![
+                reply(
+                    "history.artists",
+                    serde_json::json!({ "artists": [], "total": 0, "libraryRevision": 1 }),
+                ),
+                reply(
+                    "history.albums",
+                    serde_json::json!({ "albums": [], "total": 0, "libraryRevision": 1 }),
+                ),
+                reply(
+                    "history.songs",
+                    serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+                ),
+            ]
+        };
+        let mut replies = vec![reply("history.span:all-month", two_year_gap_span_json(1))];
+        replies.extend(empty_lists_replies());
+        // 2016-03, 2018-03, 2024-02 (leap), 2023-02 (non-leap):
+        for (plays, days, period, prev, next) in [
+            (10, 4, "2016-03-04", None, Some("2018-03-10")),
+            (25, 7, "2018-03-10", Some("2016-03-04"), None),
+            (8, 2, "2024-02-29", None, None),
+            (6, 2, "2023-02-28", None, None),
+        ] {
+            let bucket = serde_json::json!([{
+                "period": period, "plays": plays, "days": 1, "layers": []
+            }]);
+            let mut month_span = span_json(plays, days, 1, bucket.clone());
+            if let Some(p) = prev {
+                month_span["previousDate"] = serde_json::json!(p);
+            }
+            if let Some(n) = next {
+                month_span["nextDate"] = serde_json::json!(n);
+            }
+            replies.push(reply("history.span:day_hour:month", month_span));
+            replies.push(reply(
+                "history.span:day:year",
+                span_json(plays, days, 1, bucket),
+            ));
+            replies.extend(empty_lists_replies());
+        }
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // Open first active month 2016-03.
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.step_target(-1), None, "disabled at first active month");
+            assert_eq!(
+                p.step_target(1),
+                Some(ym(2018, 3)),
+                "steps across silent 2017 and year boundary"
+            );
+            assert!(
+                p.find_cached(&HistoryWhat::All, ym(2016, 3), p.sort)
+                    .is_some()
+            );
+        });
+
+        // Step forward -> 2018-03 (last active month).
+        page.update(cx, |p, cx| p.step_when(1, cx));
+        wait_for(cx, "2018-03 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2018, 3));
+            assert_eq!(p.step_target(1), None, "disabled at last active month");
+            assert_eq!(p.step_target(-1), Some(ym(2016, 3)));
+        });
+
+        // Step back -> hits both view cache and year_spans cache for 2016-03 without extra RPCs.
+        let before_cached = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.step_when(-1, cx));
+        assert_eq!(asked.lock().unwrap().len(), before_cached);
+        assert_eq!(page.read_with(cx, |p, _| p.when), ym(2016, 3));
+
+        // Leap vs non-leap February send exact end-of-month bounds.
+        page.update(cx, |p, cx| p.choose_when(ym(2024, 2), cx));
+        wait_for(cx, "2024-02 loaded", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(ym(2023, 2), cx));
+        wait_for(cx, "2023-02 loaded", |cx| is_idle(&page, cx));
+
+        let calls = asked.lock().unwrap();
+        let spans: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "history.span")
+            .map(|(_, p)| p)
+            .collect();
+        assert!(spans.iter().any(|p| p["by"] == "day_hour"
+            && p["layers"] == "artist_first_played_year"
+            && p["scope"]["fromDate"] == "2016-03-01"
+            && p["scope"]["toDate"] == "2016-03-31"));
+        assert!(spans.iter().any(|p| p["by"] == "day_hour"
+            && p["layers"] == "artist_first_played_year"
+            && p["scope"]["fromDate"] == "2024-02-01"
+            && p["scope"]["toDate"] == "2024-02-29"));
+        assert!(spans.iter().any(|p| p["by"] == "day_hour"
+            && p["layers"] == "artist_first_played_year"
+            && p["scope"]["fromDate"] == "2023-02-01"
+            && p["scope"]["toDate"] == "2023-02-28"));
+    }
+
+    #[gpui::test]
+    fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_span, gate_span) = oneshot::channel();
+        let (rel_year, gate_year) = oneshot::channel();
+        let (rel_artists, gate_artists) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 2016-03 gated:
+            GatedReply {
+                method: "history.span:day_hour:month",
+                outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
+                gate: Some(gate_span),
+            },
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
+                gate: Some(gate_year),
+            },
+            GatedReply {
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(2, 2, 1)),
+                gate: Some(gate_artists),
+            },
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 2018-03 immediate:
+            reply(
+                "history.span:day_hour:month",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03 gated reads received", |_| {
+            let calls = asked.lock().unwrap();
+            calls
+                .iter()
+                .any(|(m, p)| m == "history.span" && p["scope"]["fromDate"] == "2016-03-01")
+                && calls
+                    .iter()
+                    .any(|(m, p)| m == "history.span" && p["scope"]["fromDate"] == "2016-01-01")
+                && calls
+                    .iter()
+                    .any(|(m, p)| m == "history.artists" && p["scope"]["fromDate"] == "2016-03-01")
+        });
+
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "2018-03 loaded", |cx| is_idle(&page, cx));
+
+        // Release stale 2016-03 and 2016-year replies after 2018-03 settled.
+        let _ = rel_span.send(());
+        let _ = rel_year.send(());
+        let _ = rel_artists.send(());
+        cx.run_until_parked();
+
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2018, 3));
+            assert_eq!(
+                p.view
+                    .as_deref()
+                    .and_then(|v| v.span_ready())
+                    .map(|s| s.plays),
+                Some(25)
+            );
+            assert!(
+                p.find_cached(&HistoryWhat::All, ym(2016, 3), p.sort)
+                    .is_none(),
+                "stale month answers must never enter cache"
+            );
+            assert!(
+                p.find_year_span(&HistoryWhat::All, 2016).is_none(),
+                "stale parent-year span must never enter year_spans cache"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn month_with_subject_adopts_lifetime_span_and_widens_step_by_step_from_finder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x84));
+        let song_in_year = song_what("Moss", 0x10);
+        let song_all_time = song_what("Fern", 0x11);
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let (rel_song_year_month, gate_song_year_month) = oneshot::channel();
+        let (rel_song_all_year, gate_song_all_year) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open 2018-03 for All music:
+            reply(
+                "history.span:day_hour:month",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Choose Artist at 2018-03 (non-finder): lifetime span has 2016-03 & 2018-03;
+            // 2018-03 daily span has 0 plays (kept when not widened):
+            reply(
+                "history.span:month",
+                serde_json::json!({
+                    "plays": 12, "days": 4, "undated": 0, "todayDate": "2026-12-20",
+                    "buckets": [
+                        { "period": "2016-03", "plays": 5, "days": 2, "layers": [] },
+                        { "period": "2018-03", "plays": 7, "days": 2, "layers": [] }
+                    ],
+                    "series": [], "libraryRevision": 1
+                }),
+            ),
+            reply("history.span:day_hour:month", {
+                let mut v = empty_span_json();
+                v["previousDate"] = serde_json::json!("2016-03-04");
+                v
+            }),
+            reply(
+                "history.span:day:year",
+                span_json(7, 2, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Step to 2016-03 for Artist -> lifetime span reused, daily month + year + lists read:
+            reply(
+                "history.span:day_hour:month",
+                span_json(5, 2, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(5, 2, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Finder pick of song_in_year at 2018-11: year span lands first (4 plays), then
+            // month (0 plays) widens Month -> Year(2018) reusing cached year span:
+            reply("history.span:month", month_span_json(4, 2, "2018-03", 1)),
+            reply(
+                "history.span:day:year",
+                span_json(4, 2, 1, serde_json::json!([])),
+            ),
+            GatedReply {
+                method: "history.span:day_hour:month",
+                outcome: Ok(empty_span_json()),
+                gate: Some(gate_song_year_month),
+            },
+            // Finder pick of song_all_time at 2016-11: year_river gated while month (0 plays)
+            // widens to Year(2016) -> adopts gated year_river (0 plays) -> widens to AllTime(9):
+            reply("history.span:month", month_span_json(9, 3, "2018-03", 1)),
+            reply("history.span:day_hour:month", empty_span_json()),
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(empty_span_json()),
+                gate: Some(gate_song_all_year),
+            },
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "2018-03 all", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist 2018-03", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2018, 3));
+            assert_eq!(p.step_target(-1), Some(ym(2016, 3)));
+            assert_eq!(p.step_target(1), None);
+        });
+
+        let artist_sub = serde_json::to_value(artist.subject().unwrap()).unwrap();
+        let before_step = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == artist_sub
+            })
+            .count();
+        assert_eq!(before_step, 1);
+
+        // Step artist back to 2016-03: lifetime span reused!
+        page.update(cx, |p, cx| p.step_when(-1, cx));
+        wait_for(cx, "artist 2016-03", |cx| is_idle(&page, cx));
+        let after_step = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == artist_sub
+            })
+            .count();
+        assert_eq!(after_step, 1, "stepping months must reuse lifetime span");
+
+        // Finder pick at 2018-11 widens ONE step (Month -> Year) and stops when Year has plays.
+        page.update(cx, |p, _| p.when = ym(2018, 11));
+        page.update(cx, |p, cx| p.choose_what(song_in_year.clone(), true, cx));
+        wait_for(cx, "song_in_year 2018 year_span settled", |cx| {
+            page.read_with(cx, |p, _| p.find_year_span(&song_in_year, 2018).is_some())
+        });
+        let _ = rel_song_year_month.send(());
+        wait_for(cx, "widened to 2018", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2018));
+
+        // Finder pick at 2016-11 widens Month -> Year (adopting gated year_river) -> AllTime.
+        page.update(cx, |p, _| p.when = ym(2016, 11));
+        page.update(cx, |p, cx| p.choose_what(song_all_time.clone(), true, cx));
+        wait_for(cx, "widened to Year(2016) adopting year_river", |cx| {
+            page.read_with(cx, |p, _| {
+                p.when == HistoryWhen::Year(2016) && p.year_river.is_reading()
+            })
+        });
+        let _ = rel_song_all_year.send(());
+        wait_for(cx, "widened to AllTime", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
+    }
+
+    #[gpui::test]
+    fn month_renders_strip_and_non_clickable_days_while_months_and_closed_slots_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        // 2016 has active March and November, silent January.
+        let all_2016 = serde_json::json!({
+            "plays": 24,
+            "days": 4,
+            "undated": 0,
+            "todayDate": "2016-12-31",
+            "series": [{ "name": "2016", "cohortYear": 2016, "plays": 24 }],
+            "buckets": [
+                {
+                    "period": "2016-03", "plays": 10, "days": 2,
+                    "layers": [{ "series": 0, "plays": 10 }],
+                },
+                {
+                    "period": "2016-11", "plays": 14, "days": 2,
+                    "layers": [{ "series": 0, "plays": 14 }],
+                },
+            ],
+            "libraryRevision": 1,
+        });
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", all_2016),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Year(2016) daily span with March + November buckets:
+            reply(
+                "history.span:day:year",
+                span_json(
+                    24,
+                    3,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-03-04", "plays": 6, "days": 1, "layers": [] },
+                        { "period": "2016-03-19", "plays": 4, "days": 1, "layers": [] },
+                        { "period": "2016-11-08", "plays": 14, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Month(2016, 3) daily span (parent year span already cached from Year(2016)):
+            reply(
+                "history.span:day_hour:month",
+                span_json(
+                    10,
+                    2,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-03-04", "plays": 6, "days": 1, "layers": [] },
+                        { "period": "2016-03-19", "plays": 4, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Month(2016, 11) daily span (parent year span still cached):
+            reply(
+                "history.span:day_hour:month",
+                span_json(
+                    14,
+                    1,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-11-08", "plays": 14, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // Open Year(2016) and click the March row in the Months list.
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "year 2016", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+        let mar_row = cx.debug_bounds("history-month-2016-03").unwrap();
+        cx.simulate_click(mar_row.center(), gpui::Modifiers::none());
+        wait_for(cx, "month 2016-03", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), ym(2016, 3));
+        assert!(cx.refresh().is_ok());
+
+        let open_strip = cx.debug_bounds("history-month-open-strip").unwrap();
+        let day_cell_4 = cx.debug_bounds("history-strip-day-4").unwrap();
+        let day_row_4 = cx.debug_bounds("history-day-2016-03-04").unwrap();
+        let day_row_19 = cx.debug_bounds("history-day-2016-03-19").unwrap();
+        let year_crumb = cx.debug_bounds("history-time-year-crumb").unwrap();
+        let nov_slot = cx.debug_bounds("history-strip-month-2016-11").unwrap();
+        let jan_slot = cx.debug_bounds("history-strip-month-2016-01").unwrap();
+        assert!(cx.debug_bounds("history-month-strip").is_some());
+
+        // Focus-order check: walk the entire keyboard focus cycle and verify
+        // focus rings visit clickable controls (year crumb, active closed month)
+        // and NEVER land on any strip day cell, silent month, or Days row.
+        let ring = gpui::Hsla::from(theme::focus_ring());
+        let mut saw_year_crumb = false;
+        let mut saw_nov_slot = false;
+        let mut unique_stops = Vec::new();
+        cx.simulate_keystrokes("tab");
+        for _ in 0..20 {
+            let (focused, scale, ring_boxes) = cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+                let boxes: Vec<Bounds<gpui::ScaledPixels>> = window
+                    .rendered_scene()
+                    .shadows
+                    .iter()
+                    .filter(|s| s.color == ring)
+                    .map(|s| s.bounds)
+                    .collect();
+                (window.focused(cx), window.scale_factor(), boxes)
+            });
+            if let Some(f) = focused
+                && !unique_stops.contains(&f)
+            {
+                unique_stops.push(f);
+            }
+            for b in ring_boxes {
+                let c = b.center();
+                if year_crumb.scale(scale).contains(&c) {
+                    saw_year_crumb = true;
+                }
+                if nov_slot.scale(scale).contains(&c) {
+                    saw_nov_slot = true;
+                }
+                assert!(
+                    !open_strip.scale(scale).contains(&c) && !day_cell_4.scale(scale).contains(&c),
+                    "strip day cells must not enter focus order (ring at {b:?})"
+                );
+                assert!(
+                    !day_row_4.scale(scale).contains(&c) && !day_row_19.scale(scale).contains(&c),
+                    "Days rows must not enter focus order (ring at {b:?})"
+                );
+                assert!(
+                    !jan_slot.scale(scale).contains(&c),
+                    "silent closed month must not enter focus order (ring at {b:?})"
+                );
+            }
+        }
+        assert!(saw_year_crumb, "Tab must reach the year crumb button");
+        assert!(saw_nov_slot, "Tab must reach active closed month November");
+        assert!(
+            unique_stops.len() <= 8,
+            "focus ring must contain only the real interactive controls (got {})",
+            unique_stops.len()
         );
-        y2018["previousDate"] = serde_json::json!("2016-11-04");
-        y2018["nextDate"] = serde_json::json!("2020-02-19");
-        let mut y2016 = span_json(
+
+        // Clicking a Day row must NOT change `when` (non-clickable in Step 3).
+        cx.simulate_click(day_row_4.center(), gpui::Modifiers::none());
+        assert_eq!(page.read_with(cx, |p, _| p.when), ym(2016, 3));
+
+        // Clicking silent closed month Jan (0 plays) must NOT change `when`.
+        cx.simulate_click(jan_slot.center(), gpui::Modifiers::none());
+        assert_eq!(page.read_with(cx, |p, _| p.when), ym(2016, 3));
+
+        // Clicking active closed month Nov opens Month(2016, 11).
+        cx.simulate_click(nov_slot.center(), gpui::Modifiers::none());
+        wait_for(cx, "month 2016-11", |cx| is_idle(&page, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), ym(2016, 11));
+        assert!(cx.refresh().is_ok());
+
+        // Narrow width (< 960) hides closed months and keeps opened month strip cleanly.
+        cx.simulate_window_resize(cx.window_handle(), size(px(500.), px(800.)));
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("history-month-open-strip").is_some());
+        assert!(cx.debug_bounds("history-strip-month-2016-03").is_none());
+
+        // Clicking year crumb in time chip returns to Year(2016) (cached).
+        let crumb = cx.debug_bounds("history-time-year-crumb").unwrap();
+        cx.simulate_click(crumb.center(), gpui::Modifiers::none());
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
+    }
+
+    #[gpui::test]
+    fn older_hub_drops_month_to_all_time_and_rejects_opening_month(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (net, _) = gated_hub(
+            Vec::new(),
+            Some(descriptor_with_contract(ServerRole::Hub, 19, None)),
+        );
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let synced = Rc::new(std::cell::RefCell::new(Vec::<HistoryWhen>::new()));
+        let synced_out = Rc::clone(&synced);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&page, move |_, event, _| {
+                if let HistoryEvent::Sync(v) = event {
+                    synced_out.borrow_mut().push(v.when);
+                }
+            })
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "v19 stream", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
+
+        let visit = HistoryVisit {
+            what: HistoryWhat::All,
+            when: ym(2016, 3),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 0.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
+        assert_eq!(synced.borrow().as_slice(), &[HistoryWhen::AllTime]);
+    }
+
+    #[gpui::test]
+    fn month_visit_restores_scroll_and_recovers_on_reconnect(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let (net1, _) = gated_hub(
+            vec![
+                reply("history.span:all-month", two_year_gap_span_json(1)),
+                reply(
+                    "history.span:day_hour:month",
+                    span_json(10, 4, 1, serde_json::json!([])),
+                ),
+                reply(
+                    "history.span:day:year",
+                    span_json(10, 4, 1, serde_json::json!([])),
+                ),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+            ],
+            None,
+        );
+        let (net2, _) = gated_hub(
+            vec![
+                reply("history.span:all-month", two_year_gap_span_json(2)),
+                reply(
+                    "history.span:day_hour:month",
+                    span_json(15, 5, 2, serde_json::json!([])),
+                ),
+                reply(
+                    "history.span:day:year",
+                    span_json(15, 5, 2, serde_json::json!([])),
+                ),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+            ],
+            None,
+        );
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let visit = HistoryVisit {
+            what: HistoryWhat::All,
+            when: ym(2016, 3),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 180.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net1))));
+        wait_for(cx, "restored month loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2016, 3));
+            assert!(matches!(
+                p.pending_scroll,
+                Some(PendingScroll::ReadyToApply { target, .. }) if (target - 180.).abs() < 0.5
+            ));
+            assert_eq!(
+                p.view
+                    .as_deref()
+                    .and_then(|v| v.span_ready())
+                    .map(|s| s.plays),
+                Some(10)
+            );
+        });
+
+        // Disconnect and reconnect reloads Month(2016, 3) cleanly.
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net2))));
+        wait_for(cx, "reconnected month loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, ym(2016, 3));
+            assert_eq!(
+                p.view
+                    .as_deref()
+                    .and_then(|v| v.span_ready())
+                    .map(|s| s.plays),
+                Some(15)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn month_strip_geometry_is_route_independent_adopts_year_span_and_isolates_year_and_subject(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let artist = artist_what("Alder", Some(0x88));
+
+        // 2016 All: March peak is 10, November peak is 40 (so year max_day_plays = 40).
+        let span_2016_mar = span_json(
             10,
+            1,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }
+            ]),
+        );
+        let span_2016_nov = span_json(
+            40,
+            1,
+            1,
+            serde_json::json!([
+                { "period": "2016-11-08", "plays": 40, "days": 1, "layers": [] }
+            ]),
+        );
+        let span_2016_year = span_json(
+            50,
+            2,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] },
+                { "period": "2016-11-08", "plays": 40, "days": 1, "layers": [] }
+            ]),
+        );
+        // 2018 All: March peak is 5, June peak is 20 (distinct year max = 20, NOT 40).
+        let span_2018_mar = span_json(
+            5,
+            1,
+            1,
+            serde_json::json!([
+                { "period": "2018-03-02", "plays": 5, "days": 1, "layers": [] }
+            ]),
+        );
+        let span_2018_year = span_json(
+            25,
+            2,
+            1,
+            serde_json::json!([
+                { "period": "2018-03-02", "plays": 5, "days": 1, "layers": [] },
+                { "period": "2018-06-12", "plays": 20, "days": 1, "layers": [] }
+            ]),
+        );
+        // 2016 Artist: March peak is 3, September peak is 15 (distinct subject max = 15, NOT 40).
+        let span_artist_2016_mar = span_json(
+            3,
+            1,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 3, "days": 1, "layers": [] }
+            ]),
+        );
+        let span_artist_2016_year = span_json(
+            18,
+            2,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 3, "days": 1, "layers": [] },
+                { "period": "2016-09-09", "plays": 15, "days": 1, "layers": [] }
+            ]),
+        );
+
+        let geometry_of = |page: &Entity<HistoryPage>, cx: &gpui::TestAppContext| {
+            page.read_with(cx, |p, _| {
+                let HistoryWhen::Month(year, month) = p.when else {
+                    unreachable!("expected Month, got {:?}", p.when);
+                };
+                let span = p.view.as_deref().unwrap().span_ready().unwrap();
+                let year_span = p.find_year_span(&p.what, year).unwrap();
+                let layers = p.calendar().map_or(&[][..], |c| c.layers.as_slice());
+                let cohorts = p.calendar().map_or(&[][..], |c| c.cohort_years.as_slice());
+                views::month_strip_geometry(year, month, span, &year_span, layers, cohorts)
+            })
+        };
+
+        // Route A: arrive at Month(2016, 3) DIRECTLY from AllTime.
+        let (rel_direct_year, gate_direct_year) = oneshot::channel();
+        let (net_direct, asked_direct) = gated_hub(
+            vec![
+                reply("history.span:all-month", two_year_gap_span_json(1)),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Direct 2016-03 (year span gated to also test in-flight adoption on step):
+                reply("history.span:day_hour:month", span_2016_mar.clone()),
+                GatedReply {
+                    method: "history.span:day:year",
+                    outcome: Ok(span_2016_year.clone()),
+                    gate: Some(gate_direct_year),
+                },
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Step to 2016-11 while 2016 year span is still in flight -> adopts it.
+                reply("history.span:day_hour:month", span_2016_nov.clone()),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Change year to 2018-03 -> must fetch 2018's year span, never reuse 2016's!
+                reply("history.span:day_hour:month", span_2018_mar.clone()),
+                reply("history.span:day:year", span_2018_year.clone()),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Back to cached 2016-03, then switch subject -> fetches Artist's 2016 year span.
+                reply("history.span:month", month_span_json(18, 2, "2016-03", 1)),
+                reply("history.span:day_hour:month", span_artist_2016_mar.clone()),
+                reply("history.span:day:year", span_artist_2016_year.clone()),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+            ],
+            None,
+        );
+        let link_direct = cx.update(crate::link::unlinked);
+        let page_direct = gpui::AppContext::new(cx, |cx| shown_page(&link_direct, cx));
+        link_direct.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(net_direct)))
+        });
+        wait_for(cx, "direct initial", |cx| is_idle(&page_direct, cx));
+
+        // Open 2016-03 directly; while year_river is in flight, step to 2016-11 to adopt it.
+        page_direct.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(
+            cx,
+            "direct 2016-03 month ready while year in flight",
+            |cx| {
+                page_direct.read_with(cx, |p, _| {
+                    !p.reading_any_view() && p.year_river.is_reading()
+                })
+            },
+        );
+        page_direct.update(cx, |p, cx| p.choose_when(ym(2016, 11), cx));
+        wait_for(
+            cx,
+            "2016-11 month ready while adopted year still in flight",
+            |cx| {
+                page_direct.read_with(cx, |p, _| {
+                    !p.reading_any_view() && p.year_river.is_reading()
+                })
+            },
+        );
+        let _ = rel_direct_year.send(());
+        wait_for(cx, "adopted 2016 year span landed", |cx| {
+            is_idle(&page_direct, cx)
+        });
+
+        let year_2016_calls = asked_direct
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span"
+                    && p["by"] == "day"
+                    && p["scope"]["fromDate"] == "2016-01-01"
+                    && p["scope"]["toDate"] == "2016-12-31"
+                    && p["scope"].get("subject").is_none()
+            })
+            .count();
+        assert_eq!(
+            year_2016_calls, 1,
+            "stepping 2016-03 -> 2016-11 must adopt in-flight year span and issue no second read"
+        );
+
+        // Return to 2016-03 (cached!) -> still 1 year span read total, geometry scaled to 40.
+        let before_step_back = asked_direct.lock().unwrap().len();
+        page_direct.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        assert_eq!(
+            asked_direct.lock().unwrap().len(),
+            before_step_back,
+            "returning to cached 2016-03 must reuse cached year span and issue 0 RPCs"
+        );
+        let direct_geom = geometry_of(&page_direct, cx);
+        assert_eq!(direct_geom.max_day_plays, 40.0);
+
+        // Route B: fresh page arrives at Month(2016, 3) THROUGH Year(2016).
+        let (net_via_year, asked_via_year) = gated_hub(
+            vec![
+                reply("history.span:all-month", two_year_gap_span_json(1)),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Year(2016):
+                reply("history.span:day:year", span_2016_year),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+                // Month(2016, 3) reuses Year(2016)'s span (no second year read):
+                reply("history.span:day_hour:month", span_2016_mar),
+                reply("history.artists", empty("artists")),
+                reply("history.albums", empty("albums")),
+                reply("history.songs", empty("songs")),
+            ],
+            None,
+        );
+        let link_via_year = cx.update(crate::link::unlinked);
+        let page_via_year = gpui::AppContext::new(cx, |cx| shown_page(&link_via_year, cx));
+        link_via_year.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(net_via_year)))
+        });
+        wait_for(cx, "via_year initial", |cx| is_idle(&page_via_year, cx));
+        page_via_year.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "via_year 2016", |cx| is_idle(&page_via_year, cx));
+        page_via_year.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "via_year 2016-03", |cx| is_idle(&page_via_year, cx));
+
+        let via_year_geom = geometry_of(&page_via_year, cx);
+        assert_eq!(
+            direct_geom, via_year_geom,
+            "strip geometry for (All, 2016-03) must match directly vs via Year(2016)"
+        );
+        let via_year_calls = asked_via_year
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span"
+                    && p["by"] == "day"
+                    && p["scope"]["fromDate"] == "2016-01-01"
+                    && p["scope"]["toDate"] == "2016-12-31"
+            })
+            .count();
+        assert_eq!(
+            via_year_calls, 1,
+            "entering Month(2016, 3) from Year(2016) must reuse Year(2016)'s daily span"
+        );
+
+        // Year isolation: changing year to 2018-03 uses 2018's span (max 20), NOT 2016's (max 40).
+        page_direct.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "direct 2018-03", |cx| is_idle(&page_direct, cx));
+        let geom_2018 = geometry_of(&page_direct, cx);
+        assert_eq!(
+            geom_2018.max_day_plays, 20.0,
+            "2018-03 must scale to 2018's peak day (20), never 2016's (40)"
+        );
+        assert_eq!(geom_2018.year_months[5][11].0, 20);
+        assert_eq!(geom_2018.year_months[10][7].0, 0);
+
+        // Subject isolation: switching to Artist at 2016-03 uses Artist's span (15), not All's.
+        page_direct.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        page_direct.update(cx, |p, cx| p.choose_what(artist, false, cx));
+        wait_for(cx, "artist 2016-03", |cx| is_idle(&page_direct, cx));
+        let geom_artist_2016 = geometry_of(&page_direct, cx);
+        assert_eq!(
+            geom_artist_2016.max_day_plays, 15.0,
+            "Artist 2016-03 must scale to Artist's 2016 peak day (15), never All's (40)"
+        );
+        assert_eq!(geom_artist_2016.year_months[8][8].0, 15);
+        assert_eq!(geom_artist_2016.year_months[10][7].0, 0);
+    }
+
+    #[gpui::test]
+    fn opening_two_months_in_same_year_shows_each_months_own_data(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 2016-03: 10 plays
+            reply(
+                "history.span:day_hour:month",
+                span_json(
+                    10,
+                    2,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(
+                    52,
+                    4,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] },
+                        { "period": "2016-06-15", "plays": 42, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 2016-06: 42 plays (same year, parent year span already cached -> 0 second year read!)
+            reply(
+                "history.span:day_hour:month",
+                span_json(
+                    42,
+                    3,
+                    1,
+                    serde_json::json!([
+                        { "period": "2016-06-15", "plays": 42, "days": 1, "layers": [] }
+                    ]),
+                ),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_deref()
+                .unwrap()
+                .span_ready()
+                .unwrap()
+                .plays),
+            10
+        );
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 6), cx));
+        wait_for(cx, "2016-06", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_deref()
+                .unwrap()
+                .span_ready()
+                .unwrap()
+                .plays),
+            42,
+            "second month of same year must show its own data, not the first month's"
+        );
+
+        // Switching back and forth hits distinct cache entries with 0 RPCs:
+        let before = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_deref()
+                .unwrap()
+                .span_ready()
+                .unwrap()
+                .plays),
+            10
+        );
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 6), cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_deref()
+                .unwrap()
+                .span_ready()
+                .unwrap()
+                .plays),
+            42
+        );
+        assert_eq!(asked.lock().unwrap().len(), before);
+    }
+
+    #[gpui::test]
+    fn cached_widen_from_month_stops_at_non_empty_year(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x89));
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Populate cache for (Artist, Year(2018)) with 12 plays:
+            reply("history.span:month", month_span_json(12, 4, "2018-06", 1)),
+            reply(
+                "history.span:day:year",
+                span_json(12, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Populate cache for (Artist, Month(2018, 3)) with 0 plays:
+            reply("history.span:day_hour:month", empty_span_json()),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Visit (All, Month(2018, 3)):
+            reply(
+                "history.span:day_hour:month",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // Cache (Artist, Year(2018)) = 12 plays and (Artist, Month(2018, 3)) = 0 plays.
+        page.update(cx, |p, _| p.when = HistoryWhen::Year(2018));
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist year 2018 cached", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "artist 2018-03 cached empty", |cx| is_idle(&page, cx));
+
+        // Switch back to All at Month(2018, 3), then pick Artist via finder (widen_if_empty: true).
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        wait_for(cx, "all 2018-03 loaded", |cx| is_idle(&page, cx));
+
+        let before = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), true, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(
+                p.when,
+                HistoryWhen::Year(2018),
+                "cached widen from empty Month must stop at non-empty Year, not jump to AllTime"
+            );
+            assert_eq!(p.view.as_deref().unwrap().span_ready().unwrap().plays, 12);
+        });
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            before,
+            "cached widen must hit Year(2018) cache without extra RPCs"
+        );
+    }
+
+    #[gpui::test]
+    fn month_snaps_river_springs_and_year_crumb_keeps_them_snapped(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open 2018-03 directly from AllTime:
+            reply(
+                "history.span:day_hour:month",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.span:day:year",
+                span_json(25, 7, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Return to Year(2018) via year crumb (reuses cached year span, reads lists):
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // 2018 is year index 2 in two_year_gap_span_json (2016=0, 2017=1, 2018=2).
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        page.read_with(cx, |p, _| {
+            assert!(
+                p.column.arrived() && p.open.arrived(),
+                "opening a month must snap river springs immediately rather than aiming"
+            );
+            assert!((p.column.value() - 2.0).abs() < 1e-5);
+            assert!((p.open.value() - 1.0).abs() < 1e-5);
+        });
+
+        wait_for(cx, "2018-03 loaded", |cx| is_idle(&page, cx));
+        assert!(cx.refresh().is_ok());
+
+        // Returning to Year(2018) via the year crumb finds the river already snapped open on 2018.
+        let crumb = cx.debug_bounds("history-time-year-crumb").unwrap();
+        cx.simulate_click(crumb.center(), gpui::Modifiers::none());
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(
+                p.column.arrived() && p.open.arrived(),
+                "returning via year crumb must find river springs already arrived on 2018"
+            );
+            assert!((p.column.value() - 2.0).abs() < 1e-5);
+            assert!((p.open.value() - 1.0).abs() < 1e-5);
+        });
+    }
+
+    #[gpui::test]
+    fn month_to_year_mid_load_adopts_year_span_with_single_read(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016_mar = span_json(
+            12,
+            2,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] }]),
+        );
+        let span_2016_year = span_json(
+            52,
             4,
             1,
-            serde_json::json!([{"period": "2016-11-04", "plays": 10, "days": 1, "layers": []}]),
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] },
+                { "period": "2016-11-10", "plays": 40, "days": 1, "layers": [] }
+            ]),
         );
-        y2016["nextDate"] = serde_json::json!("2018-03-10");
+        let (rel_year, gate_year) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open 2016-03 while 2016 year span is gated:
+            reply("history.span:day_hour:month", span_2016_mar),
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(span_2016_year),
+                gate: Some(gate_year),
+            },
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Click year crumb to Year(2016) mid-load -> adopts year_river, reads only lists:
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
 
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "month ready while year span in flight", |cx| {
+            page.read_with(cx, |p, _| {
+                !p.reading_any_view() && p.year_river.is_reading()
+            })
+        });
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        assert!(
+            page.read_with(cx, |p, _| p.year_river.is_reading()),
+            "moving Month(2016, 3) -> Year(2016) must adopt in-flight year_river without resetting"
+        );
+        let _ = rel_year.send(());
+        wait_for(cx, "year view settled", |cx| is_idle(&page, cx));
+
+        let year_span_reads = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span"
+                    && p["by"] == "day"
+                    && p["scope"]["fromDate"] == "2016-01-01"
+                    && p["scope"]["toDate"] == "2016-12-31"
+            })
+            .count();
+        assert_eq!(
+            year_span_reads, 1,
+            "Month -> Year mid-load must send exactly one year daily span read"
+        );
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_deref().unwrap().span_ready().unwrap().plays, 52);
+            assert!(
+                p.find_cached(&HistoryWhat::All, HistoryWhen::Year(2016), p.sort)
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn year_to_month_mid_load_adopts_year_span_with_single_read(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016_year = span_json(
+            52,
+            4,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] },
+                { "period": "2016-11-10", "plays": 40, "days": 1, "layers": [] }
+            ]),
+        );
+        let span_2016_mar = span_json(
+            12,
+            2,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] }]),
+        );
+        let (rel_year, gate_year) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open Year(2016) with year span gated:
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(span_2016_year),
+                gate: Some(gate_year),
+            },
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Move to Month(2016, 3) mid-load -> adopts year_river, reads only month span + lists:
+            reply("history.span:day_hour:month", span_2016_mar),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "year lists ready while year span in flight", |cx| {
+            page.read_with(cx, |p, _| {
+                !p.reading_lists.any_running() && p.year_river.is_reading()
+            })
+        });
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(
+            cx,
+            "month view ready while adopted year still in flight",
+            |cx| {
+                page.read_with(cx, |p, _| {
+                    !p.reading_any_view() && p.year_river.is_reading()
+                })
+            },
+        );
+        let _ = rel_year.send(());
+        wait_for(cx, "month settled with adopted year span", |cx| {
+            is_idle(&page, cx)
+        });
+
+        let year_span_reads = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span"
+                    && p["by"] == "day"
+                    && p["scope"]["fromDate"] == "2016-01-01"
+                    && p["scope"]["toDate"] == "2016-12-31"
+            })
+            .count();
+        assert_eq!(
+            year_span_reads, 1,
+            "Year -> Month mid-load must send exactly one year daily span read"
+        );
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.find_year_span(&HistoryWhat::All, 2016).unwrap().plays, 52);
+            assert_eq!(p.view.as_deref().unwrap().span_ready().unwrap().plays, 12);
+        });
+    }
+
+    #[gpui::test]
+    fn stepping_to_another_years_month_mid_load_replaces_in_flight_year_span(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016_mar = span_json(
+            10,
+            1,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }]),
+        );
+        let span_2016_year = span_json(
+            10,
+            1,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }]),
+        );
+        let span_2018_mar = span_json(
+            25,
+            1,
+            1,
+            serde_json::json!([{ "period": "2018-03-12", "plays": 25, "days": 1, "layers": [] }]),
+        );
+        let span_2018_year = span_json(
+            25,
+            1,
+            1,
+            serde_json::json!([{ "period": "2018-03-12", "plays": 25, "days": 1, "layers": [] }]),
+        );
+        let (rel_2016, gate_2016) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open 2016-03 with 2016 year span held open:
+            reply("history.span:day_hour:month", span_2016_mar),
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(span_2016_year),
+                gate: Some(gate_2016),
+            },
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Step to 2018-03 while 2016 year span is still in flight -> must load 2018!
+            reply("history.span:day_hour:month", span_2018_mar),
+            reply("history.span:day:year", span_2018_year),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03 ready while 2016 year span in flight", |cx| {
+            page.read_with(cx, |p, _| {
+                !p.reading_any_view() && p.year_river.is_reading()
+            })
+        });
+
+        // Step across the gap to 2018-03 while 2016 is still loading:
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "2018-03 and 2018 year span settled", |cx| {
+            is_idle(&page, cx)
+        });
+        let _ = rel_2016.send(());
+        cx.run_until_parked();
+
+        page.read_with(cx, |p, _| {
+            assert_eq!(
+                p.find_year_span(&HistoryWhat::All, 2018).unwrap().plays,
+                25,
+                "stepping to another year mid-load must fetch the new year, not sit on placeholder"
+            );
+            assert!(
+                p.find_year_span(&HistoryWhat::All, 2016).is_none(),
+                "cancelled 2016 year span must not enter cache after stepping to 2018"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn year_view_reuses_cached_year_span_without_rereading(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016_mar = span_json(
+            12,
+            2,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] }]),
+        );
+        let span_2016_year = span_json(
+            48,
+            5,
+            1,
+            serde_json::json!([
+                { "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] },
+                { "period": "2016-11-08", "plays": 36, "days": 1, "layers": [] }
+            ]),
+        );
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Direct to Month(2016, 3) populates year_spans[(All, 2016)]:
+            reply("history.span:day_hour:month", span_2016_mar),
+            reply("history.span:day:year", span_2016_year),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open Year(2016) for the first time -> must reuse cached year span (only lists read):
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03 settled", |cx| is_idle(&page, cx));
+        let span_calls_before = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "history.span")
+            .count();
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "Year(2016) settled", |cx| is_idle(&page, cx));
+        let span_calls_after = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "history.span")
+            .count();
+
+        assert_eq!(
+            span_calls_after, span_calls_before,
+            "Year view must reuse the cached parent-year span without issuing history.span"
+        );
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_deref().unwrap().span_ready().unwrap().plays, 48);
+        });
+    }
+
+    #[gpui::test]
+    fn failed_year_span_retries_when_page_shown_again(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let span_2016_mar = span_json(
+            12,
+            2,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] }]),
+        );
+        let span_2016_year = span_json(
+            48,
+            5,
+            1,
+            serde_json::json!([{ "period": "2016-03-04", "plays": 12, "days": 1, "layers": [] }]),
+        );
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Month(2016, 3): month span succeeds, year span fails.
+            reply("history.span:day_hour:month", span_2016_mar),
+            err_reply("history.span:day:year", ErrorCode::Internal, "transient"),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // On seen(true), the failed year span retries and succeeds:
+            reply("history.span:day:year", span_2016_year),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "2016-03 settled with failed year span", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert!(p.year_span_problem().is_some());
+            assert!(p.find_year_span(&HistoryWhat::All, 2016).is_none());
+        });
+
+        page.update(cx, |p, cx| p.seen(false, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+        wait_for(cx, "year span retried on seen(true)", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert!(p.year_span_problem().is_none());
+            assert_eq!(p.find_year_span(&HistoryWhat::All, 2016).unwrap().plays, 48);
+        });
+    }
+
+    #[gpui::test]
+    fn not_found_drops_that_subjects_year_spans_without_dropping_others(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let artist_sub = HistorySubject::artist_id(Id::from_bytes([0xc1; 16]).into());
+        let artist_what = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            artist_sub,
+            "Alder".into(),
+            None,
+            None,
+        )));
+        let day_bucket = |d: &str, n: u64| {
+            span_json(
+                n,
+                1,
+                1,
+                serde_json::json!([{ "period": d, "plays": n, "days": 1, "layers": [] }]),
+            )
+        };
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Cache All-music 2016 year span:
+            reply("history.span:day_hour:month", day_bucket("2016-03-04", 10)),
+            reply("history.span:day:year", day_bucket("2016-03-04", 40)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Cache Artist 2016 year span:
+            reply("history.span:month", month_span_json(15, 3, "2016-03", 1)),
+            reply("history.span:day_hour:month", day_bucket("2016-03-04", 5)),
+            reply("history.span:day:year", day_bucket("2016-03-04", 15)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Step Artist to 2018-03 where Artist has been removed -> NotFound!
+            err_reply(
+                "history.span:day_hour:month",
+                ErrorCode::NotFound,
+                "removed",
+            ),
+            err_reply("history.span:day:year", ErrorCode::NotFound, "removed"),
+            err_reply("history.albums", ErrorCode::NotFound, "removed"),
+            err_reply("history.songs", ErrorCode::NotFound, "removed"),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
+        wait_for(cx, "all 2016-03 settled", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_what(artist_what.clone(), false, cx));
+        wait_for(cx, "artist 2016-03 settled", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert!(p.find_year_span(&HistoryWhat::All, 2016).is_some());
+            assert!(p.find_year_span(&artist_what, 2016).is_some());
+        });
+
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "artist 2018-03 NotFound settled", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert!(
+                p.find_year_span(&artist_what, 2016).is_none(),
+                "NotFound must drop that subject's cached year spans"
+            );
+            assert!(
+                p.find_year_span(&HistoryWhat::All, 2016).is_some(),
+                "NotFound must leave other subjects' cached year spans intact"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn year_steppers_use_span_adjacent_dates_even_without_stream(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let mut y2018 = span_json(25, 8, 1, serde_json::json!([]));
+        y2018["previousDate"] = serde_json::json!("2016-03-04");
+        let mut y2016 = span_json(10, 4, 1, serde_json::json!([]));
+        y2016["nextDate"] = serde_json::json!("2018-03-10");
         let mut replies = vec![err_reply(
-            "history.span:month",
+            "history.span:all-month",
             ErrorCode::Internal,
             "stream down",
         )];
         replies.extend(empty_list_replies());
-        // Open 2018 without any loaded river:
-        replies.push(reply("history.span:day", y2018));
+        replies.push(reply("history.span:day:year", y2018));
         replies.extend(empty_list_replies());
-        // Step earlier to 2016 using span.previousDate:
-        replies.push(reply("history.span:day", y2016));
+        replies.push(reply("history.span:day:year", y2016));
         replies.extend(empty_list_replies());
 
         let (net, _) = gated_hub(replies, None);
@@ -9348,18 +11458,131 @@ mod tests {
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
-        assert!(page.read_with(cx, |p, _| p.stream.is_none()));
 
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
         wait_for(cx, "2018 settled", |cx| is_idle(&page, cx));
-        assert_eq!(page.read_with(cx, |p, _| p.step_target(-1)), Some(2016));
-        assert_eq!(page.read_with(cx, |p, _| p.step_target(1)), Some(2020));
+        page.read_with(cx, |p, _| {
+            assert!(p.stream.is_none());
+            assert_eq!(p.step_target(-1), Some(HistoryWhen::Year(2016)));
+            assert_eq!(p.step_target(1), None);
+        });
 
         page.update(cx, |p, cx| p.step_when(-1, cx));
         wait_for(cx, "2016 settled", |cx| is_idle(&page, cx));
         assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
         assert_eq!(page.read_with(cx, |p, _| p.step_target(-1)), None);
-        assert_eq!(page.read_with(cx, |p, _| p.step_target(1)), Some(2018));
+        assert_eq!(
+            page.read_with(cx, |p, _| p.step_target(1)),
+            Some(HistoryWhen::Year(2018))
+        );
+    }
+
+    #[gpui::test]
+    fn month_steppers_use_span_adjacent_dates_and_day_hour_layers(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x89));
+        let mut mar = span_json(
+            9,
+            1,
+            1,
+            serde_json::json!([
+                {
+                    "period": "2018-03-04T09",
+                    "plays": 4,
+                    "days": 1,
+                    "firstPlayedAtMs": 1_520_154_000_000_i64,
+                    "lastPlayedAtMs": 1_520_156_000_000_i64,
+                    "layers": [{ "series": 0, "plays": 4 }]
+                },
+                {
+                    "period": "2018-03-04T20",
+                    "plays": 5,
+                    "days": 1,
+                    "firstPlayedAtMs": 1_520_193_600_000_i64,
+                    "lastPlayedAtMs": 1_520_195_400_000_i64,
+                    "layers": [{ "series": 1, "plays": 5 }]
+                }
+            ]),
+        );
+        mar["previousDate"] = serde_json::json!("2016-11-20");
+        mar["nextDate"] = serde_json::json!("2019-02-03");
+        mar["series"] = serde_json::json!([
+            { "name": "2016", "cohortYear": 2016, "plays": 4 },
+            { "name": "2018", "cohortYear": 2018, "plays": 5 }
+        ]);
+        let mut replies = vec![err_reply(
+            "history.span:all-month",
+            ErrorCode::Internal,
+            "stream down",
+        )];
+        replies.extend(empty_list_replies());
+        // All-music 2018-03:
+        replies.push(reply("history.span:day_hour:month", mar));
+        replies.push(reply(
+            "history.span:day:year",
+            span_json(9, 1, 1, serde_json::json!([])),
+        ));
+        replies.extend(empty_list_replies());
+        // Artist at 2018-03: sends explicit `layers: "albums"` (never `artist_first_played_year`):
+        replies.push(reply(
+            "history.span:sub-month",
+            month_span_json(9, 1, "2018-03", 1),
+        ));
+        replies.push(reply(
+            "history.span:day_hour:month",
+            span_json(4, 1, 1, serde_json::json!([])),
+        ));
+        replies.push(reply(
+            "history.span:day:year",
+            span_json(4, 1, 1, serde_json::json!([])),
+        ));
+        replies.push(reply(
+            "history.albums",
+            serde_json::json!({ "albums": [], "total": 0, "libraryRevision": 1 }),
+        ));
+        replies.push(reply(
+            "history.songs",
+            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+        ));
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let (page, cx) = cx.add_window_view(|_, cx| shown_page(&link, cx));
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
+        wait_for(cx, "2018-03 settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("history-day-2018-03-04").is_some());
+        page.read_with(cx, |p, _| {
+            assert!(p.stream.is_none());
+            assert_eq!(p.step_target(-1), Some(ym(2016, 11)));
+            assert_eq!(p.step_target(1), Some(ym(2019, 2)));
+        });
+
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist 2018-03 settled", |cx| is_idle(&page, cx));
+
+        let calls = asked.lock().unwrap();
+        let all_month = calls
+            .iter()
+            .find(|(m, p)| {
+                m == "history.span" && p["by"] == "day_hour" && p["scope"].get("subject").is_none()
+            })
+            .unwrap();
+        assert_eq!(all_month.1["layers"], "artist_first_played_year");
+        let sub_month = calls
+            .iter()
+            .find(|(m, p)| {
+                m == "history.span" && p["by"] == "day_hour" && p["scope"].get("subject").is_some()
+            })
+            .unwrap();
+        assert_eq!(
+            sub_month.1["layers"], "albums",
+            "artist Month read must request explicit layers: albums"
+        );
     }
 
     #[gpui::test]
@@ -9518,10 +11741,11 @@ mod tests {
         let before_year = asked.lock().unwrap().len();
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
         wait_for(cx, "2018 span in flight", |cx| {
-            page.read_with(cx, |p, _| p.reading_span.is_some())
-                && asked.lock().unwrap()[before_year..]
-                    .iter()
-                    .any(|(m, _)| m == "history.span")
+            page.read_with(cx, |p, _| {
+                p.reading_span.is_some() || p.year_river.is_reading()
+            }) && asked.lock().unwrap()[before_year..]
+                .iter()
+                .any(|(m, _)| m == "history.span")
         });
         page.update(cx, |p, cx| p.set_sort(HistorySort::MostPlayed, cx));
         let _ = rel_year_span.send(());
@@ -9678,6 +11902,182 @@ mod tests {
                 .map(|s| s.plays)),
             Some(15),
             "fresh subject span must replace stale data in place on arrival"
+        );
+    }
+
+    #[gpui::test]
+    fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_reload_year, gate_reload_year) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let day_bucket = |plays: u64, rev: u64| {
+            span_json(
+                plays,
+                1,
+                rev,
+                serde_json::json!([{
+                    "period": "2018-03-04",
+                    "plays": plays,
+                    "days": 1,
+                    "layers": []
+                }]),
+            )
+        };
+        let replies = vec![
+            // Initial AllTime:
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open Month(2018, 3): year span (12 plays) + month day_hour span + lists:
+            reply("history.span:day:year", day_bucket(12, 1)),
+            reply("history.span:day_hour:month", day_bucket(12, 1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Reload (load_all): year span is gated; old strip MUST remain populated:
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            GatedReply {
+                method: "history.span:day:year",
+                outcome: Ok(day_bucket(18, 2)),
+                gate: Some(gate_reload_year),
+            },
+            reply("history.span:day_hour:month", day_bucket(18, 2)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+
+        let march = HistoryWhen::Month(2018, Month::new(3).unwrap());
+        page.update(cx, |p, cx| p.choose_when(march, cx));
+        wait_for(cx, "march settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .find_year_span(&HistoryWhat::All, 2018)
+                .map(|s| s.plays)),
+            Some(12)
+        );
+
+        page.update(cx, |p, cx| p.load_all(cx));
+        // While year span reload is in flight, the cached year span stays available for the strip:
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .find_year_span(&HistoryWhat::All, 2018)
+                .map(|s| s.plays)),
+            Some(12),
+            "reload must keep parent-year strip data visible until refreshed"
+        );
+
+        let _ = rel_reload_year.send(());
+        wait_for(cx, "reload settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .find_year_span(&HistoryWhat::All, 2018)
+                .map(|s| s.plays)),
+            Some(18),
+            "refreshed parent-year span must replace stale entry in place"
+        );
+    }
+
+    #[gpui::test]
+    fn changing_sort_at_month_reuses_visible_day_hour_span_and_adopts_inflight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (rel_apr_span, gate_apr_span) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            // Initial AllTime:
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Open Month(2018, 3): year span + day_hour span succeed, songs fails (uncached):
+            reply("history.span", span_json(14, 3, 1, serde_json::json!([]))),
+            reply("history.span", span_json(14, 3, 1, serde_json::json!([]))),
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            err_reply("history.songs", ErrorCode::Internal, "songs down"),
+            // Switch sort at Month(2018, 3) -> 0 new history.span calls!
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Step to Month(2018, 4): year span cached, day_hour span gated in flight:
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(span_json(21, 5, 1, serde_json::json!([]))),
+                gate: Some(gate_apr_span),
+            },
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Switch sort while April's day_hour span is in flight -> adopts it (0 extra spans):
+            reply("history.artists", empty("artists")),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+
+        let march = HistoryWhen::Month(2018, Month::new(3).unwrap());
+        page.update(cx, |p, cx| p.choose_when(march, cx));
+        wait_for(cx, "march settled with failed songs", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(page.read_with(cx, |p, _| {
+            p.find_cached(&HistoryWhat::All, march, HistorySort::MostPlayed)
+                .is_none()
+        }));
+
+        let before_sort = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostDays, cx));
+        wait_for(cx, "march MostDays settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            asked.lock().unwrap()[before_sort..]
+                .iter()
+                .filter(|(m, _)| m == "history.span")
+                .count(),
+            0,
+            "switching sort at Month must reuse visible day_hour span even when uncached"
+        );
+
+        let april = HistoryWhen::Month(2018, Month::new(4).unwrap());
+        let before_apr = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_when(april, cx));
+        wait_for(cx, "april day_hour span in flight", |cx| {
+            page.read_with(cx, |p, _| p.reading_span.is_some())
+                && asked.lock().unwrap()[before_apr..]
+                    .iter()
+                    .any(|(m, _)| m == "history.span")
+        });
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostPlayed, cx));
+        let _ = rel_apr_span.send(());
+        wait_for(cx, "april adopted span settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            asked.lock().unwrap()[before_apr..]
+                .iter()
+                .filter(|(m, _)| m == "history.span")
+                .count(),
+            1,
+            "switching sort mid-load at Month must adopt in-flight day_hour span"
+        );
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_ref()
+                .and_then(|v| v.span_ready())
+                .map(|s| s.plays)),
+            Some(21)
         );
     }
 }

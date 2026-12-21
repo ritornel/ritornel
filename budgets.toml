@@ -91,7 +91,11 @@
 # via history.search with totals/"more" and SongAlbum.artistName; SubjectSummary
 # about updates; subject river, legend, split bars, non-blanking reload_gen
 # subject spans, and keyed subject loading) raises it to 220,505.
-max_shipped_loc = 220505
+# desktop History step 3 (month level, non-blanking reload_gen parent-year daily
+# waveform strip, day_hour + artist_first_played_year day rows with recorded-zone
+# first–last time and 24-hour layer-split charts, and span adjacent-date month
+# steppers) raises it to 221,690.
+max_shipped_loc = 221690
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -194,8 +198,8 @@ shipped = true
 # History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,886 lines.
 # History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,883 lines.
 # History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,883 lines;
-# step 2 (choosing artist, album, or song; music chip with clickable breadcrumbs and inline history finder via history.search with totals/"more", SubjectSummary about, and SongAlbum.artistSubject/artistName; cover-coloured subject river with album legend and split time bars; non-blanking reload_gen subject spans, subject list layouts, empty/removed-subject states, and (what, when, sort)-keyed loading) raises it to 52,353 lines.
-max_loc = 52353
+# step 2 (choosing artist, album, or song; music chip with clickable breadcrumbs and inline history finder via history.search with totals/"more", SubjectSummary about, and SongAlbum.artistSubject/artistName; cover-coloured subject river with album legend and split time bars; non-blanking reload_gen subject spans, subject list layouts, empty/removed-subject states, and (what, when, sort)-keyed loading) raises it to 53,538 lines.
+max_loc = 53538
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

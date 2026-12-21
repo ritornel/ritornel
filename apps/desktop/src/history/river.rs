@@ -16,9 +16,10 @@ use gpui::{
     Pixels, Point, Rgba, Style, Styled, Window, div, fill, point, px, relative, size,
 };
 
+use super::HistoryWhen;
 use super::flow::{
-    CalendarStream, Poured, RiverPalette, SHORT_MONTHS, Seam, Shape, Spread, lerp, mix_rgba, ramp,
-    short_count,
+    CalendarStream, Month, Poured, RiverPalette, SHORT_MONTHS, Seam, Shape, Spread, lerp, mix_rgba,
+    ramp, short_count,
 };
 use crate::library_header::DISPLAY_FONT;
 use crate::theme;
@@ -45,7 +46,7 @@ pub(crate) struct RiverHover {
     pub month: Option<usize>,
 }
 
-type OnPick = Rc<dyn Fn(&i32, &mut Window, &mut App)>;
+type OnPick = Rc<dyn Fn(&HistoryWhen, &mut Window, &mut App)>;
 type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
 
 /// Shared per-page cache of poured river geometry and built paths so hover and
@@ -75,7 +76,7 @@ struct AxisSpec {
     tracking: f32,
     opacity: f32,
     tone: AxisTone,
-    hover_year: Option<usize>,
+    hover_target: Option<RiverHover>,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +171,10 @@ impl River {
         self
     }
 
-    pub(crate) fn on_pick(mut self, f: impl Fn(&i32, &mut Window, &mut App) + 'static) -> Self {
+    pub(crate) fn on_pick(
+        mut self,
+        f: impl Fn(&HistoryWhen, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_pick = Some(Rc::new(f));
         self
     }
@@ -202,15 +206,22 @@ impl River {
         }
     }
 
-    fn pickable_year(
+    fn pickable_when(
         calendar: &CalendarStream,
         selected: Option<i32>,
+        open: f32,
         spread: &Spread,
         x: f32,
-    ) -> Option<i32> {
+    ) -> Option<HistoryWhen> {
         let col = spread.column_at(x);
         let year = calendar.year_at(col)?;
-        (calendar.year_plays(year) > 0 && selected != Some(year)).then_some(year)
+        if selected == Some(year) && open > 0.5 {
+            let month = spread.step_in_column(col, x)?;
+            return (calendar.month_plays(year, month) > 0)
+                .then(|| Month::from_index(month).map(|m| HistoryWhen::Month(year, m)))
+                .flatten();
+        }
+        (calendar.year_plays(year) > 0 && selected != Some(year)).then_some(HistoryWhen::Year(year))
     }
 
     fn room() -> f32 {
@@ -309,7 +320,7 @@ impl River {
                         tracking: f32,
                         opacity: f32,
                         tone: AxisTone,
-                        hover_year: Option<usize>| {
+                        hover_target: Option<RiverHover>| {
             let (size, line) = if count {
                 (COUNT_SIZE, COUNT_LINE)
             } else {
@@ -327,7 +338,7 @@ impl River {
                 tracking,
                 opacity,
                 tone,
-                hover_year,
+                hover_target,
             }
         };
 
@@ -351,7 +362,7 @@ impl River {
                     tracking: -0.01,
                     opacity: strength,
                     tone: AxisTone::Ink,
-                    hover_year: None,
+                    hover_target: None,
                 });
                 for (m, &short_name) in SHORT_MONTHS.iter().take(per).enumerate() {
                     let step = (at * per + m) as f32;
@@ -375,7 +386,10 @@ impl River {
                         0.,
                         strength,
                         tone,
-                        None,
+                        (plays > 0).then_some(RiverHover {
+                            year_idx: at,
+                            month: Some(m),
+                        }),
                     ));
                     if plays > 0 && cw >= 390. {
                         out.push(centered(
@@ -416,7 +430,10 @@ impl River {
                 -0.01,
                 1.,
                 tone,
-                (plays > 0).then_some(at),
+                (plays > 0).then_some(RiverHover {
+                    year_idx: at,
+                    month: None,
+                }),
             ));
             if plays > 0 && cw >= 30. {
                 let count = if cw >= 48. {
@@ -441,11 +458,11 @@ impl River {
 
     fn place_axis(&self, specs: &[AxisSpec]) -> Vec<Placed> {
         let (ink, dim, faint) = (theme::ink(), theme::dim(), theme::faint());
-        let hover_idx = self.hover.filter(|h| h.month.is_none()).map(|h| h.year_idx);
+        let hover = self.hover_clickable().then_some(self.hover).flatten();
         specs
             .iter()
             .map(|spec| {
-                let hovered = spec.hover_year.is_some() && spec.hover_year == hover_idx;
+                let hovered = spec.hover_target.is_some() && spec.hover_target == hover;
                 let weight = if hovered {
                     FontWeight::MEDIUM
                 } else {
@@ -542,13 +559,16 @@ impl River {
         let Some(hover) = self.hover else {
             return false;
         };
-        if hover.month.is_some() {
-            return false;
-        }
         let Some(year) = self.calendar.year_at(hover.year_idx) else {
             return false;
         };
-        self.calendar.year_plays(year) > 0 && self.selected_year != Some(year)
+        if let Some(month) = hover.month {
+            self.selected_year == Some(year)
+                && self.open > 0.5
+                && self.calendar.month_plays(year, month) > 0
+        } else {
+            self.calendar.year_plays(year) > 0 && self.selected_year != Some(year)
+        }
     }
 }
 
@@ -740,14 +760,9 @@ impl Element for River {
         );
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // Subtle hover highlight on clickable years only (months do not open yet, so keep
-            // only their readout pill without a clickable fill).
-            if self.on_pick.is_some()
+            if self.hover_clickable()
                 && let Some(hover) = self.hover
                 && hover.month.is_none()
-                && self.calendar.year_at(hover.year_idx).is_some_and(|y| {
-                    self.calendar.year_plays(y) > 0 && self.selected_year != Some(y)
-                })
             {
                 let (a, b) = laid.spread.column(hover.year_idx as f32);
                 let rect = Bounds::new(
@@ -782,6 +797,18 @@ impl Element for River {
                         for (path, color) in laid.painted.column.drain(..) {
                             window.paint_path(path, color);
                         }
+                        if self.hover_clickable()
+                            && let Some(hover) = self.hover
+                            && let Some(month) = hover.month
+                        {
+                            let step = (hover.year_idx * self.calendar.flow.per() + month) as f32;
+                            let (a, b) = (laid.spread.x(step), laid.spread.x(step + 1.));
+                            let rect = Bounds::new(
+                                origin + point(px(a), px(0.)),
+                                size(px((b - a).max(1.)), px(RIVER_HEIGHT + 40.)),
+                            );
+                            window.paint_quad(fill(rect, theme::fill()));
+                        }
                     },
                 );
                 let frame = gpui::quad(
@@ -814,14 +841,15 @@ impl Element for River {
             let (hitbox, spread) = (laid.hitbox.clone(), laid.spread);
             let calendar = Arc::clone(&self.calendar);
             let selected = self.selected_year;
+            let open = self.open;
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
                     && hitbox.is_hovered(window)
                 {
                     let x = f32::from(event.position.x - hitbox.bounds.left());
-                    if let Some(year) = Self::pickable_year(&calendar, selected, &spread, x) {
-                        on_pick(&year, window, cx);
+                    if let Some(when) = Self::pickable_when(&calendar, selected, open, &spread, x) {
+                        on_pick(&when, window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -885,20 +913,23 @@ mod tests {
             });
         }
         for m in 1..=12_u32 {
-            buckets.push(SpanBucket {
-                period: format!("2016-{m:02}"),
-                plays: 30,
-                days: 1,
-                first_played_at_ms: None,
-                first_utc_offset_minutes: None,
-                last_played_at_ms: None,
-                last_utc_offset_minutes: None,
-                layers: vec![SpanLayerPlays {
-                    series: 0,
+            // Leave May 2016 (m == 5) silent so we can verify 0-play months are unclickable.
+            if m != 5 {
+                buckets.push(SpanBucket {
+                    period: format!("2016-{m:02}"),
                     plays: 30,
-                }],
-                top: None,
-            });
+                    days: 1,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: vec![SpanLayerPlays {
+                        series: 0,
+                        plays: 30,
+                    }],
+                    top: None,
+                });
+            }
         }
         Arc::new(
             CalendarStream::from_all_music_span(&HistorySpan {
@@ -927,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn river_never_opens_zero_play_year_and_month_hover_is_not_clickable() {
+    fn river_opens_active_years_and_months_and_blocks_zero_play_periods() {
         let cal = gap_calendar();
         let spread = cal.flow.spread(&Shape {
             width: 900.,
@@ -939,24 +970,39 @@ mod tests {
         let (a15, b15) = spread.column(1.);
         let (a16, b16) = spread.column(2.);
         assert_eq!(
-            River::pickable_year(&cal, None, &spread, (a14 + b14) / 2.),
-            Some(2014)
+            River::pickable_when(&cal, None, 0., &spread, (a14 + b14) / 2.),
+            Some(HistoryWhen::Year(2014))
         );
         assert_eq!(
-            River::pickable_year(&cal, None, &spread, (a15 + b15) / 2.),
+            River::pickable_when(&cal, None, 0., &spread, (a15 + b15) / 2.),
             None
         );
         assert_eq!(
-            River::pickable_year(&cal, None, &spread, (a16 + b16) / 2.),
-            Some(2016)
+            River::pickable_when(&cal, None, 0., &spread, (a16 + b16) / 2.),
+            Some(HistoryWhen::Year(2016))
+        );
+
+        let open_spread = cal.flow.spread(&Shape {
+            width: 900.,
+            height: RIVER_HEIGHT,
+            column: 2.,
+            open: 1.,
+        });
+        // Active month (April 2016, index 3) inside open 2016 is pickable;
+        // silent May (index 4) is not.
+        let apr_mid = (open_spread.x(27.) + open_spread.x(28.)) / 2.;
+        let may_mid = (open_spread.x(28.) + open_spread.x(29.)) / 2.;
+        assert_eq!(
+            River::pickable_when(&cal, Some(2016), 1., &open_spread, apr_mid),
+            HistoryWhen::month(2016, 4)
         );
         assert_eq!(
-            River::pickable_year(&cal, Some(2016), &spread, (a16 + b16) / 2.),
+            River::pickable_when(&cal, Some(2016), 1., &open_spread, may_mid),
             None
         );
 
         let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
-        let base = river("r", Arc::clone(&cal), palette)
+        let base = river("r", Arc::clone(&cal), palette.clone())
             .on_pick(|_, _, _| {})
             .open(2., 1., Some(2016));
         assert!(
@@ -967,20 +1013,29 @@ mod tests {
                 }))
                 .hover_clickable()
         );
-        let base2 = river(
-            "r2",
-            Arc::clone(&cal),
-            RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true),
-        )
-        .on_pick(|_, _, _| {})
-        .open(2., 1., Some(2016));
+        let base2 = river("r2", Arc::clone(&cal), palette.clone())
+            .on_pick(|_, _, _| {})
+            .open(2., 1., Some(2016));
         assert!(
             !base2
                 .hover(Some(RiverHover {
                     year_idx: 2,
                     month: Some(4)
                 }))
-                .hover_clickable()
+                .hover_clickable(),
+            "zero-play month in open year must not appear clickable"
+        );
+        let base3 = river("r3", Arc::clone(&cal), palette)
+            .on_pick(|_, _, _| {})
+            .open(2., 1., Some(2016));
+        assert!(
+            base3
+                .hover(Some(RiverHover {
+                    year_idx: 2,
+                    month: Some(3)
+                }))
+                .hover_clickable(),
+            "active month in open year must be clickable"
         );
     }
 
@@ -1075,7 +1130,7 @@ mod tests {
     fn river_click_on_silent_year_does_not_open(cx: &mut TestAppContext) {
         struct Host {
             cal: Arc<CalendarStream>,
-            picked: Rc<Cell<Option<i32>>>,
+            picked: Rc<Cell<Option<HistoryWhen>>>,
         }
         impl Render for Host {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -1083,7 +1138,7 @@ mod tests {
                 let picked = Rc::clone(&self.picked);
                 div().w(px(900.)).child(
                     river("test-river-click", Arc::clone(&self.cal), palette)
-                        .on_pick(move |year, _, _| picked.set(Some(*year))),
+                        .on_pick(move |when, _, _| picked.set(Some(*when))),
                 )
             }
         }
@@ -1108,6 +1163,60 @@ mod tests {
             MouseButton::Left,
             gpui::Modifiers::none(),
         );
-        assert_eq!(picked.get(), Some(2016));
+        assert_eq!(picked.get(), Some(HistoryWhen::Year(2016)));
+    }
+
+    #[gpui::test]
+    fn river_click_inside_opened_year_opens_active_month_and_ignores_silent_month(
+        cx: &mut TestAppContext,
+    ) {
+        struct Host {
+            cal: Arc<CalendarStream>,
+            picked: Rc<Cell<Option<HistoryWhen>>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
+                let picked = Rc::clone(&self.picked);
+                div().w(px(900.)).child(
+                    river("test-river-month-click", Arc::clone(&self.cal), palette)
+                        .open(2., 1., Some(2016))
+                        .on_pick(move |when, _, _| picked.set(Some(*when))),
+                )
+            }
+        }
+
+        let cal = gap_calendar(); // 2016 has plays in Apr (idx 3) and Nov (idx 10), silent in Feb
+        let spread = cal.flow.spread(&Shape {
+            width: 900.,
+            height: RIVER_HEIGHT,
+            column: 2.,
+            open: 1.,
+        });
+        let picked = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Host {
+            cal: Arc::clone(&cal),
+            picked: Rc::clone(&picked),
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
+        assert!(cx.refresh().is_ok());
+
+        // Silent May (2016, step 28) must not trigger pick.
+        let may_x = f32::midpoint(spread.x(28.), spread.x(29.));
+        cx.simulate_mouse_down(
+            point(px(may_x), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), None);
+
+        // Active Apr (2016, step 27) must pick Month(2016, 4).
+        let apr_x = f32::midpoint(spread.x(27.), spread.x(28.));
+        cx.simulate_mouse_down(
+            point(px(apr_x), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), HistoryWhen::month(2016, 4));
     }
 }

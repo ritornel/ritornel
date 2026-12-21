@@ -5,16 +5,17 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, linear_color_stop, linear_gradient, px,
+    AnyElement, Bounds, Context, Corners, Div, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, size,
 };
 use ritornel_contract::{HeardAlbum, HeardArtist, HeardSong, HistorySpan, Id};
 use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{
-    CalendarStream, FULL_MONTHS, MonthRow, RiverPalette, SubjectLayer, format_date_span,
-    group_span_years, group_year_months_layered,
+    CalendarStream, DayRow, FULL_WEEKDAYS, Month, MonthRow, RiverPalette, SubjectLayer,
+    format_date_span, format_day_time_range, group_month_days_layered, group_span_years,
+    group_year_months_layered, weekday_of, year_daily_counts,
 };
 use super::{
     COLLAPSED_LIMIT, ChosenMusic, EXPANDED_LIMIT, HistoryPage, HistorySort, HistoryWhat,
@@ -44,6 +45,13 @@ const THREE_COLS: f32 = 1273.;
 const TWO_COLS: f32 = 834.;
 /// Minimum content width for 2-column time rows.
 const TIME_TWO_COLS: f32 = 1300.;
+/// Minimum page width at which the month waveform shows the year's 11 closed
+/// months beside the open month.
+const ROOMY_DAYS: f32 = 960.;
+/// Height of the waveform bar plot inside `#days`.
+const WAVE_HEIGHT: f32 = 58.;
+/// Total height of one month or day slot inside `#days`.
+const DAY_SLOT_HEIGHT: f32 = 78.;
 
 /// Quiet pending facts shown beside `History` while a newly chosen time is loading.
 pub(super) fn render_pending_facts(width: f32) -> AnyElement {
@@ -108,9 +116,9 @@ pub(super) fn render_facts(
         .text_color(theme::dim());
 
     if span.plays == 0 {
-        let empty = match when {
-            HistoryWhen::AllTime => "No plays".to_owned(),
-            HistoryWhen::Year(year) => format!("No plays in {year}"),
+        let empty = match when.period_name() {
+            None => "No plays".to_owned(),
+            Some(period) => format!("No plays in {period}"),
         };
         return base.child(empty).into_any_element();
     }
@@ -149,7 +157,7 @@ pub(super) fn render_facts(
 pub(super) fn render_chips_panel(
     what: &HistoryWhat,
     when: HistoryWhen,
-    can_step: (bool, bool),
+    step_targets: (Option<HistoryWhen>, Option<HistoryWhen>),
     finder: (AnyElement, bool),
     thumbs: &mut ImageCache,
     layout: (f32, f32),
@@ -157,7 +165,7 @@ pub(super) fn render_chips_panel(
 ) -> AnyElement {
     let (finder_chip, finder_open) = finder;
     let (width, edge) = layout;
-    let time_chip = render_time_chip(when, can_step, cx);
+    let time_chip = render_time_chip(when, step_targets, cx);
     let hide_pic = width < 600.;
     let music_chip = if finder_open {
         None
@@ -210,9 +218,60 @@ pub(super) fn render_chips_panel(
 
 fn render_time_chip(
     when: HistoryWhen,
-    can_step: (bool, bool),
+    (earlier, later): (Option<HistoryWhen>, Option<HistoryWhen>),
     cx: &Context<HistoryPage>,
 ) -> AnyElement {
+    let step_btn = |id: &'static str, glyph: &'static str, label: &'static str, dir: i32| {
+        let enabled = if dir < 0 {
+            earlier.is_some()
+        } else {
+            later.is_some()
+        };
+        crate::button::icon_button(id, glyph, label)
+            .tooltip(label)
+            .variant(crate::button::IconVariant::Subtle)
+            .dimensions(22., 24.)
+            .icon_size(13.)
+            .radius(theme::radius::SM)
+            .icon_color(tinted_text())
+            .hover_bg(theme::fill2())
+            .disabled(!enabled)
+            .on_click(cx.listener(move |page, _, _, cx| page.step_when(dir, cx)))
+    };
+    let active_shell = |id: &'static str, sel: &'static str| {
+        div()
+            .id(id)
+            .debug_selector(move || sel.to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(CHIP_HEIGHT))
+            .pl(px(5.))
+            .pr(px(2.))
+            .rounded(px(7.))
+            .bg(tint())
+            .text_color(tinted_text())
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(step_btn("history-step-earlier", "back", "Earlier", -1))
+                    .child(step_btn("history-step-later", "forward", "Later", 1)),
+            )
+    };
+    let clear_btn = || {
+        term_remove("history-time-clear", "All time", "All time").on_click(cx.listener(
+            |page, _, _, cx| {
+                page.choose_when(HistoryWhen::AllTime, cx);
+            },
+        ))
+    };
+
     match when {
         HistoryWhen::AllTime => div()
             .id("history-time-all")
@@ -232,58 +291,36 @@ fn render_time_chip(
             .child(icon("calendar", 13., theme::dim()))
             .child("All time")
             .into_any_element(),
-        HistoryWhen::Year(year) => {
-            let (can_earlier, can_later) = can_step;
-            let step_btn =
-                |id: &'static str, glyph: &'static str, label: &'static str, dir: i32| {
-                    let enabled = if dir < 0 { can_earlier } else { can_later };
-                    crate::button::icon_button(id, glyph, label)
-                        .tooltip(label)
-                        .variant(crate::button::IconVariant::Subtle)
-                        .dimensions(22., 24.)
-                        .icon_size(13.)
-                        .radius(theme::radius::SM)
-                        .icon_color(tinted_text())
-                        .hover_bg(theme::fill2())
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |page, _, _, cx| page.step_when(dir, cx)))
-                };
-            div()
-                .id("history-time-year")
-                .debug_selector(|| "history-time-year".into())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .h(px(CHIP_HEIGHT))
-                .pl(px(5.))
-                .pr(px(2.))
-                .rounded(px(7.))
-                .bg(tint())
-                .text_color(tinted_text())
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap()
+        HistoryWhen::Year(year) => active_shell("history-time-year", "history-time-year")
+            .child(
+                div()
+                    .font_features(crate::bar::tabular())
+                    .child(year.to_string()),
+            )
+            .child(clear_btn())
+            .into_any_element(),
+        HistoryWhen::Month(year, month) => {
+            let year_label = year.to_string();
+            active_shell("history-time-month", "history-time-month")
                 .child(
                     div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .child(step_btn("history-step-earlier", "back", "Earlier", -1))
-                        .child(step_btn("history-step-later", "forward", "Later", 1)),
-                )
-                .child(
-                    div()
+                        .id("history-time-year-crumb")
+                        .debug_selector(|| "history-time-year-crumb".into())
+                        .keyboard_button(year_label.clone(), theme::focus_ring())
+                        .tooltip(move |_, cx| {
+                            ritornel_ui::button::tooltip_view(year.to_string(), cx)
+                        })
                         .font_features(crate::bar::tabular())
-                        .child(year.to_string()),
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.choose_when(HistoryWhen::Year(year), cx);
+                        }))
+                        .child(year_label),
                 )
-                .child(
-                    term_remove("history-time-clear", "All time", "All time").on_click(
-                        cx.listener(|page, _, _, cx| {
-                            page.choose_when(HistoryWhen::AllTime, cx);
-                        }),
-                    ),
-                )
+                .child(div().flex_none().opacity(0.65).child("›"))
+                .child(month.full_name())
+                .child(clear_btn())
                 .into_any_element()
         }
     }
@@ -383,6 +420,375 @@ fn render_music_chip(
             )),
         )
         .into_any_element()
+}
+
+/// Inputs for the month-level daily waveform strip (`#days`).
+pub(super) struct MonthStripCtx<'a> {
+    pub year: i32,
+    pub month: Month,
+    pub span: &'a HistorySpan,
+    pub year_span: &'a HistorySpan,
+    pub river_layers: &'a [SubjectLayer],
+    pub cohort_years: &'a [i32],
+    pub palette: &'a RiverPalette,
+    pub width: f32,
+    pub content: f32,
+    pub gutter: f32,
+}
+
+/// Pure daily bar heights for `#days`, scaled strictly to the parent year's
+/// busiest day so strip geometry depends only on `(what, when)`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MonthStripGeometry {
+    pub max_day_plays: f32,
+    pub open_days: Vec<(u64, Vec<u64>, Option<f32>)>,
+    pub year_months: [Vec<(u64, Option<f32>)>; 12],
+}
+
+pub(super) fn month_strip_geometry(
+    year: i32,
+    month: Month,
+    span: &HistorySpan,
+    year_span: &HistorySpan,
+    river_layers: &[SubjectLayer],
+    cohort_years: &[i32],
+) -> MonthStripGeometry {
+    let dim = month.days_in(year);
+    let mut raw_open: Vec<(u64, Vec<u64>)> = vec![(0, Vec::new()); dim];
+    for row in group_month_days_layered(year, month, span, river_layers, cohort_years) {
+        if let Some(slot) = raw_open.get_mut(row.day as usize - 1) {
+            *slot = (row.plays, row.layers);
+        }
+    }
+    let year_daily = year_daily_counts(year, year_span);
+
+    let mut max_day_plays = 1.0f32;
+    for (plays, _) in &raw_open {
+        max_day_plays = max_day_plays.max(*plays as f32);
+    }
+    for month_days in &year_daily {
+        for &plays in month_days {
+            max_day_plays = max_day_plays.max(plays as f32);
+        }
+    }
+    let bar_h = |plays: u64| {
+        (plays > 0).then(|| ((plays as f32 / max_day_plays).sqrt() * (WAVE_HEIGHT - 4.)).max(3.))
+    };
+    let open_days = raw_open
+        .into_iter()
+        .map(|(plays, layers)| (plays, layers, bar_h(plays)))
+        .collect();
+    let year_months = year_daily.map(|days| days.into_iter().map(|p| (p, bar_h(p))).collect());
+    MonthStripGeometry {
+        max_day_plays,
+        open_days,
+        year_months,
+    }
+}
+
+/// Quiet fixed-height placeholder shown while a month's daily or parent-year span is loading.
+pub(super) fn render_month_strip_placeholder(gutter: f32) -> Div {
+    div().px(px(gutter)).pt(px(16.)).child(
+        div()
+            .debug_selector(|| "history-month-strip-placeholder".into())
+            .w_full()
+            .h(px(DAY_SLOT_HEIGHT + 12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::line())
+            .bg(theme::fill()),
+    )
+}
+
+/// Quiet error notice shown in place of `#days` if the parent-year daily span could not be read.
+pub(super) fn render_month_strip_failed(
+    problem: &crate::problem::Problem,
+    gutter: f32,
+    cx: &Context<HistoryPage>,
+) -> Div {
+    div().px(px(gutter)).pt(px(16.)).child(
+        div()
+            .debug_selector(|| "history-month-strip-notice".into())
+            .child(problem.notice(
+                "Could not load the year's daily activity.",
+                cx.listener(|page, _, _, cx| page.retry_year_span(cx)),
+            )),
+    )
+}
+
+struct DayCellStyle {
+    bar_w: f32,
+    bar_radius: f32,
+    label_size: f32,
+    hide_label: bool,
+}
+
+fn strip_day_cell(
+    date: (i32, Month, u32),
+    plays: u64,
+    layers: &[u64],
+    bar_h: Option<f32>,
+    style: DayCellStyle,
+    palette: &RiverPalette,
+) -> Stateful<Div> {
+    let (year, month, day) = date;
+    let weekday = weekday_of(year, month, day);
+    let weekend = weekday == 0 || weekday == 6;
+    let day_name = FULL_WEEKDAYS.get(weekday).copied().unwrap_or_default();
+    let detail = if plays > 0 {
+        plural(plays, "play")
+    } else {
+        "No plays".to_owned()
+    };
+    let tip = format!("{day_name} {day} · {detail}");
+    let bar = bar_h.map(|h| {
+        let has_split = layers.len() > 1 && layers.iter().any(|&v| v > 0);
+        if has_split {
+            let sum: u64 = layers.iter().sum();
+            let segs = layers
+                .iter()
+                .enumerate()
+                .filter(|&(_, &q)| q > 0)
+                .map(|(k, &q)| {
+                    let color = palette.bands.get(k).copied().unwrap_or(palette.chart);
+                    let seg_h = (h * q as f32 / sum.max(1) as f32).max(1.);
+                    div().w_full().h(px(seg_h)).bg(color)
+                });
+            div()
+                .w(px(style.bar_w))
+                .h(px(h))
+                .rounded(px(style.bar_radius))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(segs)
+        } else {
+            div()
+                .w(px(style.bar_w))
+                .h(px(h))
+                .rounded(px(style.bar_radius))
+                .bg(palette.chart)
+        }
+    });
+    let label_color = if weekend {
+        theme::faint()
+    } else {
+        theme::dim()
+    };
+    let sel = format!("history-strip-day-{day}");
+    let mut cell = div()
+        .id(("history-strip-day", day as usize))
+        .debug_selector(move || sel.clone())
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .tooltip(move |_, cx| ritornel_ui::button::tooltip_view(&tip, cx))
+        .child(
+            div()
+                .w_full()
+                .h(px(WAVE_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(bar),
+        )
+        .child(
+            div()
+                .h(px(DAY_SLOT_HEIGHT - WAVE_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(style.label_size))
+                .font_features(crate::bar::tabular())
+                .text_color(label_color)
+                .when(style.hide_label, |el| el.opacity(0.))
+                .child(day.to_string()),
+        );
+    if plays == 0 {
+        cell = cell.opacity(0.55);
+    }
+    cell
+}
+
+/// Renders the month-level daily waveform strip: at wide widths (`>= 960pt`) the
+/// year's eleven closed months sit beside the opened month's daily bars; on
+/// narrower widths only the opened month's daily bars are shown.
+///
+/// All bars scale to the parent year's busiest day. Closed months with plays
+/// open that month on click; zero-play months and opened-month day slots are
+/// non-interactive in this step.
+pub(super) fn render_month_strip(ctx: MonthStripCtx<'_>, cx: &Context<HistoryPage>) -> Div {
+    let geom = month_strip_geometry(
+        ctx.year,
+        ctx.month,
+        ctx.span,
+        ctx.year_span,
+        ctx.river_layers,
+        ctx.cohort_years,
+    );
+    let dim = geom.open_days.len();
+    let roomy = ctx.width >= ROOMY_DAYS;
+    let narrow_chips = ctx.width < NARROW_CHIPS;
+    let compact_days = ctx.width < 600.;
+    let pad_x = if narrow_chips { 2. } else { 6. };
+    let inner_w = (ctx.content - 2. * pad_x).max(160.);
+    let open_w = if roomy {
+        (inner_w - 22.) * (dim as f32 / (dim as f32 + 11. * 1.6))
+    } else {
+        inner_w
+    };
+    let day_gap = if compact_days { 0. } else { 2. };
+    let day_w = ((open_w - 6. - day_gap * dim.saturating_sub(1) as f32) / dim as f32).max(4.);
+    let bar_w = (day_w - 4.).clamp(2., 16.);
+    let bar_radius = (bar_w / 2.).min(3.);
+    let label_size = if compact_days { 10. } else { 12. };
+
+    let mut row = div().w_full().flex().items_center().gap(px(2.));
+
+    for target_month in Month::all() {
+        let j = target_month.index();
+        if target_month == ctx.month {
+            let mut open_box = div()
+                .debug_selector(|| "history-month-open-strip".into())
+                .flex()
+                .items_stretch()
+                .gap(px(day_gap))
+                .flex_grow(dim as f32)
+                .flex_basis(px(0.))
+                .min_w_0()
+                .h(px(DAY_SLOT_HEIGHT))
+                .px(px(3.))
+                .rounded(px(6.))
+                .bg(theme::fill());
+
+            for (idx, (plays, layers, bar_h)) in geom.open_days.iter().enumerate() {
+                let day = idx as u32 + 1;
+                let style = DayCellStyle {
+                    bar_w,
+                    bar_radius,
+                    label_size,
+                    hide_label: narrow_chips && day.is_multiple_of(2),
+                };
+                open_box = open_box.child(strip_day_cell(
+                    (ctx.year, ctx.month, day),
+                    *plays,
+                    layers,
+                    *bar_h,
+                    style,
+                    ctx.palette,
+                ));
+            }
+            row = row.child(open_box);
+        } else if roomy {
+            let closed_days = geom.year_months.get(j).cloned().unwrap_or_default();
+            let plays: u64 = closed_days.iter().map(|(p, _)| *p).sum();
+            let detail = if plays > 0 {
+                plural(plays, "play")
+            } else {
+                "No plays".to_owned()
+            };
+            let tip = format!("{} {} · {detail}", target_month.full_name(), ctx.year);
+            let ink = Rgba {
+                a: 0.5,
+                ..ctx.palette.chart
+            };
+            let wave = canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<_>, (), window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let mid = f32::from(bounds.origin.y) + WAVE_HEIGHT / 2.;
+                    let count = closed_days.len().max(1) as f32;
+                    let slot = w / count;
+                    let bw = (slot - 0.6).max(1.);
+                    let rad = (bw / 2.).min(1.);
+                    for (d, &(_, bar_h)) in closed_days.iter().enumerate() {
+                        let Some(h) = bar_h else {
+                            continue;
+                        };
+                        let rect = Bounds::new(
+                            point(bounds.origin.x + px(d as f32 * slot), px(mid - h / 2.)),
+                            size(px(bw), px(h)),
+                        );
+                        window.paint_quad(fill(rect, ink).corner_radii(Corners::all(px(rad))));
+                    }
+                },
+            )
+            .w_full()
+            .h(px(WAVE_HEIGHT));
+
+            let year = ctx.year;
+            let sel = format!("history-strip-month-{year}-{:02}", target_month.number());
+            let mut slot = div()
+                .id(("history-strip-month", j))
+                .debug_selector(move || sel.clone())
+                .flex_grow(1.6)
+                .flex_basis(px(0.))
+                .min_w_0()
+                .h(px(DAY_SLOT_HEIGHT))
+                .rounded(px(5.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(wave)
+                .child(
+                    div()
+                        .h(px(DAY_SLOT_HEIGHT - WAVE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .font_features(crate::bar::tabular())
+                        .text_color(theme::dim())
+                        .child(target_month.short_name()),
+                );
+            if plays > 0 {
+                let label = tip.clone();
+                slot = slot
+                    .keyboard_button(label, theme::focus_ring())
+                    .tooltip(move |_, cx| ritornel_ui::button::tooltip_view(&tip, cx))
+                    .cursor_pointer()
+                    .hover(theme::hovered)
+                    .active(theme::pressed)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose_when(HistoryWhen::Month(year, target_month), cx);
+                    }));
+            } else {
+                slot = slot
+                    .opacity(0.55)
+                    .tooltip(move |_, cx| ritornel_ui::button::tooltip_view(&tip, cx));
+            }
+            row = row.child(slot);
+        }
+    }
+
+    div().px(px(ctx.gutter)).pt(px(16.)).child(
+        div()
+            .id("history-month-strip")
+            .debug_selector(|| "history-month-strip".into())
+            .role(gpui::Role::Region)
+            .aria_label("Daily listening waveform")
+            .relative()
+            .w_full()
+            .px(px(pad_x))
+            .pt(px(6.))
+            .pb(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(pad_x))
+                    .right(px(pad_x))
+                    .top(px(6. + WAVE_HEIGHT / 2.))
+                    .h(px(1.))
+                    .bg(theme::line()),
+            )
+            .child(row),
+    )
 }
 
 /// Colour ramp key beneath the all-music river, or clickable album legend beneath
@@ -604,7 +1010,10 @@ pub(super) fn render_body(
         (Slot::Ready(span), true) => match page.when {
             HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
             HistoryWhen::Year(year) => {
-                render_months_section(year, span, river_layers, palette, content)
+                render_months_section(year, span, river_layers, palette, content, cx)
+            }
+            HistoryWhen::Month(year, month) => {
+                render_days_section(year, month, span, calendar, palette, content, page.hour12)
             }
         },
         (Slot::Failed(SpanError::Problem(problem)), true) => {
@@ -625,16 +1034,16 @@ pub(super) fn render_body(
 }
 
 fn empty_period_message(what: &HistoryWhat, when: HistoryWhen) -> String {
-    match (what, when) {
-        (HistoryWhat::All, HistoryWhen::AllTime) => "Nothing was played.".to_owned(),
-        (HistoryWhat::All, HistoryWhen::Year(year)) => format!("Nothing was played in {year}."),
-        (HistoryWhat::Subject(chosen), HistoryWhen::AllTime) => match chosen.kind() {
+    match (what, when.period_name()) {
+        (HistoryWhat::All, None) => "Nothing was played.".to_owned(),
+        (HistoryWhat::All, Some(period)) => format!("Nothing was played in {period}."),
+        (HistoryWhat::Subject(chosen), None) => match chosen.kind() {
             WhatKind::Artist => format!("Nothing by {} has been played.", chosen.name),
             _ => format!("No plays of {}.", chosen.name),
         },
-        (HistoryWhat::Subject(chosen), HistoryWhen::Year(year)) => match chosen.kind() {
-            WhatKind::Artist => format!("Nothing by {} was played in {year}.", chosen.name),
-            _ => format!("No plays of {} in {year}.", chosen.name),
+        (HistoryWhat::Subject(chosen), Some(period)) => match chosen.kind() {
+            WhatKind::Artist => format!("Nothing by {} was played in {period}.", chosen.name),
+            _ => format!("No plays of {} in {period}.", chosen.name),
         },
     }
 }
@@ -893,6 +1302,16 @@ pub(super) fn time_placeholder_rows(when: HistoryWhen, calendar: Option<&Calenda
             })
             .filter(|&n| n > 0)
             .unwrap_or(12),
+        HistoryWhen::Month(year, month) => calendar
+            .map(|c| c.month_plays(year, month.index()))
+            .map(|plays| {
+                if plays == 0 {
+                    0
+                } else {
+                    (plays as usize).min(month.days_in(year)).min(8)
+                }
+            })
+            .unwrap_or(6),
     }
 }
 
@@ -936,10 +1355,7 @@ fn render_time_placeholders(
     calendar: Option<&Arc<CalendarStream>>,
     content: f32,
 ) -> Div {
-    let title = match when {
-        HistoryWhen::AllTime => "Years",
-        HistoryWhen::Year(_) => "Months",
-    };
+    let unit = when.finer_unit();
     let count = time_placeholder_rows(when, calendar.map(Arc::as_ref));
     let rows: Vec<Div> = (0..count)
         .map(|_| placeholder_row(None, 54., 72., 42.))
@@ -953,7 +1369,7 @@ fn render_time_placeholders(
         .debug_selector(|| "history-placeholder-times".into())
         .flex()
         .flex_col()
-        .child(list_heading(title, None, None, None))
+        .child(list_heading(unit.heading, None, None, None))
         .child(body)
 }
 
@@ -962,15 +1378,13 @@ fn render_time_failed(
     problem: &crate::problem::Problem,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let (title, what) = match when {
-        HistoryWhen::AllTime => ("Years", "Could not load years."),
-        HistoryWhen::Year(_) => ("Months", "Could not load months."),
-    };
+    let unit = when.finer_unit();
+    let what = format!("Could not load {}.", unit.noun);
     div()
         .debug_selector(|| "history-span-notice".into())
         .flex()
         .flex_col()
-        .child(list_heading(title, None, None, None))
+        .child(list_heading(unit.heading, None, None, None))
         .child(
             div()
                 .mt(px(8.))
@@ -1336,6 +1750,7 @@ fn render_months_section(
     river_layers: &[SubjectLayer],
     palette: &RiverPalette,
     content: f32,
+    cx: &Context<HistoryPage>,
 ) -> Option<Div> {
     let months: Vec<MonthRow> = group_year_months_layered(year, span, river_layers);
     if months.is_empty() {
@@ -1350,12 +1765,12 @@ fn render_months_section(
     let rows: Vec<Div> = months
         .iter()
         .map(|m| {
-            let label = FULL_MONTHS.get(m.month).copied().unwrap_or_default();
+            let label = m.month.full_name();
+            let month = m.month;
             let split = (!m.daily_layers.is_empty()).then_some(m.daily_layers.as_slice());
-            // Month rows are informational in this step and must not look clickable.
-            lined_row(time_row(
-                ("history-month", m.month),
-                None,
+            let row = time_row(
+                ("history-month", month.index()),
+                Some(format!("history-month-{year}-{:02}", month.number())),
                 label.to_owned(),
                 plural(m.days, "day"),
                 &m.daily,
@@ -1363,8 +1778,13 @@ fn render_months_section(
                 m.plays,
                 palette,
                 col_w,
-                false,
-            ))
+                true,
+            )
+            .keyboard_button(format!("Open {label} {year}"), theme::focus_ring())
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.choose_when(HistoryWhen::Month(year, month), cx);
+            }));
+            lined_row(row)
         })
         .collect();
 
@@ -1379,6 +1799,88 @@ fn render_months_section(
             .flex()
             .flex_col()
             .child(list_heading("Months", Some(count), None, None))
+            .child(body),
+    )
+}
+
+fn day_row(
+    year: i32,
+    month: Month,
+    entry: &DayRow,
+    palette: &RiverPalette,
+    col_w: f32,
+    hour12: bool,
+) -> Stateful<Div> {
+    let weekday = FULL_WEEKDAYS
+        .get(weekday_of(year, month, entry.day))
+        .copied()
+        .unwrap_or_default();
+    let subtitle = format_day_time_range(
+        entry.first_played_at_ms,
+        entry.first_utc_offset_minutes,
+        entry.last_played_at_ms,
+        entry.last_utc_offset_minutes,
+        hour12,
+    );
+    let bars: &[u64] = if entry.has_hours { &entry.hours } else { &[] };
+    let split =
+        (entry.has_hours && !entry.hour_layers.is_empty()).then_some(entry.hour_layers.as_slice());
+    // Day rows are informational in this step and must not look clickable.
+    time_row(
+        ("history-day", entry.day as usize),
+        Some(format!(
+            "history-day-{year}-{:02}-{:02}",
+            month.number(),
+            entry.day
+        )),
+        format!("{weekday} {}", entry.day),
+        subtitle,
+        bars,
+        split,
+        entry.plays,
+        palette,
+        col_w,
+        false,
+    )
+}
+
+fn render_days_section(
+    year: i32,
+    month: Month,
+    span: &HistorySpan,
+    calendar: Option<&Arc<CalendarStream>>,
+    palette: &RiverPalette,
+    content: f32,
+    hour12: bool,
+) -> Option<Div> {
+    let river_layers = calendar.map_or(&[][..], |c| c.layers.as_slice());
+    let cohort_years = calendar.map_or(&[][..], |c| c.cohort_years.as_slice());
+    let days: Vec<DayRow> = group_month_days_layered(year, month, span, river_layers, cohort_years);
+    if days.is_empty() {
+        return None;
+    }
+    let two_cols = content >= TIME_TWO_COLS;
+    let col_w = if two_cols {
+        (content - COL_GAP) / 2.
+    } else {
+        content
+    };
+    let rows: Vec<Div> = days
+        .iter()
+        .map(|entry| lined_row(day_row(year, month, entry, palette, col_w, hour12)))
+        .collect();
+
+    let count = rows.len() as u64;
+    let body = if two_cols && rows.len() > 1 {
+        two_column_flow(rows)
+    } else {
+        div().flex().flex_col().children(rows)
+    };
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(list_heading("Days", Some(count), None, None))
             .child(body),
     )
 }
@@ -1481,7 +1983,7 @@ fn time_row(
     clickable: bool,
 ) -> Stateful<Div> {
     let row_h = WallStyle::List.row_height();
-    let show_spark = col_width >= 380.;
+    let show_spark = col_width >= 380. && !bars.is_empty();
     let label_w = if col_width < 600. { 120. } else { 150. };
     let spark_w = (col_width * 0.28).clamp(86., 190.);
     div()
@@ -1514,14 +2016,19 @@ fn time_row(
                         .text_color(theme::ink())
                         .child(label),
                 )
-                .child(
-                    div()
-                        .text_size(px(theme::text::LABEL))
-                        .line_height(px(17.))
-                        .font_features(crate::bar::tabular())
-                        .text_color(theme::dim())
-                        .child(days_label),
-                ),
+                .when(!days_label.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(theme::text::LABEL))
+                            .line_height(px(17.))
+                            .font_features(crate::bar::tabular())
+                            .text_color(theme::dim())
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(days_label),
+                    )
+                }),
         )
         .child(div().flex_1().min_w_0())
         .when(show_spark, |row| {
@@ -1740,6 +2247,7 @@ pub(super) fn small_pic(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1841,5 +2349,179 @@ mod tests {
                 .map(|c| time_placeholder_rows(HistoryWhen::Year(2020), Some(c))),
             Some(2)
         );
+        let feb_2020 = HistoryWhen::month(2020, 2).unwrap();
+        let jan_2020 = HistoryWhen::month(2020, 1).unwrap();
+        let nov_2020 = HistoryWhen::month(2020, 11).unwrap();
+        assert_eq!(time_placeholder_rows(feb_2020, None), 6);
+        assert_eq!(
+            cal.as_ref()
+                .map(|c| time_placeholder_rows(feb_2020, Some(c))),
+            Some(5)
+        );
+        assert_eq!(
+            cal.as_ref()
+                .map(|c| time_placeholder_rows(jan_2020, Some(c))),
+            Some(0)
+        );
+        assert_eq!(
+            empty_period_message(&HistoryWhat::All, nov_2020),
+            "Nothing was played in November 2020."
+        );
+    }
+
+    #[gpui::test]
+    fn day_row_and_strip_day_cell_have_no_cursor_hover_or_press_styles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{CursorStyle, Modifiers, MouseButton, Render, VisualContext as _, Window};
+
+        struct Probe;
+
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
+                let march = Month::new(3).unwrap();
+                let entry = DayRow {
+                    day: 4,
+                    plays: 10,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    has_hours: false,
+                    hours: [0; 24],
+                    hour_layers: Vec::new(),
+                    layers: Vec::new(),
+                };
+                let mut clickable_el = time_row(
+                    ("history-month", 2usize),
+                    None,
+                    "March".into(),
+                    "4 days".into(),
+                    &[10],
+                    None,
+                    10,
+                    &palette,
+                    600.,
+                    true,
+                );
+                let mut day_el = day_row(2016, march, &entry, &palette, 600., false);
+                let mut strip_el = strip_day_cell(
+                    (2016, march, 4),
+                    10,
+                    &[],
+                    Some(30.),
+                    DayCellStyle {
+                        bar_w: 10.,
+                        bar_radius: 3.,
+                        label_size: 12.,
+                        hide_label: false,
+                    },
+                    &palette,
+                );
+                assert_eq!(
+                    clickable_el.interactivity().base_style.mouse_cursor,
+                    Some(CursorStyle::PointingHand)
+                );
+                assert_eq!(day_el.interactivity().base_style.mouse_cursor, None);
+                assert_eq!(strip_el.interactivity().base_style.mouse_cursor, None);
+
+                div()
+                    .w(px(640.))
+                    .h(px(320.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .debug_selector(|| "probe-clickable".into())
+                            .child(clickable_el),
+                    )
+                    .child(div().debug_selector(|| "probe-day".into()).child(day_el))
+                    .child(
+                        div()
+                            .debug_selector(|| "probe-strip".into())
+                            .w(px(40.))
+                            .h(px(DAY_SLOT_HEIGHT))
+                            .child(strip_el),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Probe);
+        cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(320.)));
+        assert!(cx.refresh().is_ok());
+
+        let click_box = cx.debug_bounds("probe-clickable").unwrap();
+        let day_box = cx.debug_bounds("probe-day").unwrap();
+        let strip_box = cx.debug_bounds("probe-strip").unwrap();
+
+        let quads_in = |cx: &mut gpui::VisualTestContext, region: Bounds<gpui::Pixels>| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scaled = region.scale(window.scale_factor());
+                window
+                    .rendered_scene()
+                    .quads
+                    .iter()
+                    .filter(|q| scaled.contains(&q.bounds.center()))
+                    .map(|q| (q.bounds, q.background))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // Control: clickable row paints a hover background and changes colour on press.
+        cx.simulate_mouse_move(point(px(600.), px(300.)), None, Modifiers::none());
+        let click_idle = quads_in(cx, click_box);
+        let day_idle = quads_in(cx, day_box);
+        let strip_idle = quads_in(cx, strip_box);
+
+        cx.simulate_mouse_move(click_box.center(), None, Modifiers::none());
+        let click_hover = quads_in(cx, click_box);
+        assert_ne!(
+            click_hover, click_idle,
+            "control: clickable row must paint hover style"
+        );
+        cx.simulate_mouse_down(click_box.center(), MouseButton::Left, Modifiers::none());
+        let click_press = quads_in(cx, click_box);
+        assert_ne!(
+            click_press, click_hover,
+            "control: clickable row must paint press style"
+        );
+        cx.simulate_mouse_up(click_box.center(), MouseButton::Left, Modifiers::none());
+
+        // Days row: hover and press must produce identical painted quads to idle.
+        cx.simulate_mouse_move(day_box.center(), None, Modifiers::none());
+        assert_eq!(
+            quads_in(cx, day_box),
+            day_idle,
+            "Days row must not paint hover style"
+        );
+        cx.simulate_mouse_down(day_box.center(), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            quads_in(cx, day_box),
+            day_idle,
+            "Days row must not paint press style"
+        );
+        cx.simulate_mouse_up(day_box.center(), MouseButton::Left, Modifiers::none());
+
+        // Strip day cell: hover and press must produce identical painted quads to idle.
+        cx.simulate_mouse_move(strip_box.center(), None, Modifiers::none());
+        assert_eq!(
+            quads_in(cx, strip_box),
+            strip_idle,
+            "strip day cell must not paint hover style"
+        );
+        cx.simulate_mouse_down(strip_box.center(), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            quads_in(cx, strip_box),
+            strip_idle,
+            "strip day cell must not paint press style"
+        );
+        cx.simulate_mouse_up(strip_box.center(), MouseButton::Left, Modifiers::none());
     }
 }
