@@ -60,7 +60,8 @@ use ritornel_contract::{
     ArtistId, CAME_BACK_GAP_DAYS, DEFAULT_HEARD, DominantColor, GONE_QUIET_DAYS, Heard, HeardAlbum,
     HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder, HeardSong,
     HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS, MAX_SERIES_LIMIT,
-    ONLY_THEN_MIN_PLAYS, PeriodPlays, SongAlbum, SpanGranularity, TrackId,
+    ONLY_THEN_MIN_PLAYS, PeriodPlays, ReleaseGroupId, SongAlbum, SpanGranularity, SpanSubject,
+    TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -1376,9 +1377,9 @@ pub(crate) const RECORDING_PREDECESSORS: &str = concat!(
 );
 
 /// Page-scoped artwork and primary-artist lookup for library release groups
-/// returned by `history.albums` and `history.span(topKind: "albums")`.
+/// returned by `history.albums`, `history.span`, and `SongAlbum.artistSubject`.
 pub(crate) const ALBUM_PAGE_ART_AND_ARTIST: &str = concat!(
-    "SELECT rg.id AS gid, ",
+    "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title, ",
     "first.id AS first_cid, first.public_uuid AS first_uuid, ",
     "first.display_name AS first_artist, credit.display_text AS credit_text, ",
     "img.public_uuid AS img_uuid, img.dominant_color AS img_color ",
@@ -1395,6 +1396,38 @@ pub(crate) const ALBUM_PAGE_ART_AND_ARTIST: &str = concat!(
     "  ORDER BY acn.position LIMIT 1) ",
     "LEFT JOIN image img ON img.id = shown.display_image_id ",
     "WHERE rg.id IN (SELECT value FROM json_each(?1))"
+);
+
+/// Keyed lookup of bound `heard_album` rows for a batch of canonical library
+/// `release_group.id`s via `heard_album`'s unique `release_group_id` index.
+pub(crate) const HEARD_ALBUMS_BY_GROUPS: &str = concat!(
+    "SELECT id AS hid, release_group_id AS gid ",
+    "FROM heard_album ",
+    "WHERE release_group_id IN (SELECT value FROM json_each(?1))"
+);
+
+/// Keyed lookup of an unbound `heard_album` row by `(heard_artist_id, name_key)`
+/// via `heard_album_name`.
+pub(crate) const HEARD_ALBUM_BY_ARTIST_AND_KEY: &str = concat!(
+    "SELECT id AS hid ",
+    "FROM heard_album ",
+    "WHERE heard_artist_id = ?1 AND name_key = ?2"
+);
+
+/// Keyed fallback lookup of a bound recording's earliest listed library album
+/// and cover when it has no album-linked plays, seeking `track_recording`.
+pub(crate) const RECORDING_FALLBACK_ALBUM_BY_ID: &str = concat!(
+    "SELECT r.sort_year AS sort_year, r.id AS rel_id, ",
+    "crg.public_uuid AS guuid, coalesce(shown.display_title, r.display_title) AS title, ",
+    "img.public_uuid AS img_uuid, img.dominant_color AS color ",
+    "FROM track t ",
+    "JOIN release r ON r.id = t.release_id AND likely(r.listed = 1) ",
+    "JOIN release_group rg ON rg.id = r.release_group_id ",
+    "LEFT JOIN entity_successor sg ON sg.entity_id = rg.id ",
+    "LEFT JOIN release_group crg ON crg.id = coalesce(sg.successor_id, rg.id) ",
+    "LEFT JOIN release shown ON shown.id = coalesce(crg.display_release_id, r.id) ",
+    "LEFT JOIN image img ON img.id = coalesce(shown.display_image_id, r.display_image_id) ",
+    "WHERE t.recording_id = ?1"
 );
 
 /// Checks whether `listener` has at least one counted play of `heard_album_id`
@@ -2370,6 +2403,482 @@ pub(crate) fn resolve_subject(
     }
 }
 
+/// Keyed lookup of one `heard_artist` row and its canonical library artist.
+pub(crate) const HEARD_ARTIST_BY_ID: &str = concat!(
+    "SELECT h.id AS hid, h.name_key AS nkey, h.name AS nname, ",
+    "ca.id AS cid, ca.public_uuid AS cuuid, ca.display_name AS cname ",
+    "FROM heard_artist h ",
+    "LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id) ",
+    "LEFT JOIN artist ca ON ca.id = coalesce(sa.successor_id, h.artist_id, h.library_artist_id) ",
+    "WHERE h.id = ?1"
+);
+
+/// Describes a resolved `HistorySubject` for `HistorySpan.about` using keyed
+/// lookups only (never scanning `heard_artist`, `heard_album`, or `play_event`).
+///
+/// Returns `Ok(None)` only when an opaque key subject names no known library
+/// entity or heard row (or an unbound song with zero counted plays anywhere).
+pub(crate) fn describe_subject(
+    connection: &Connection,
+    listener: i64,
+    subject: &HistorySubject,
+    resolved: &ResolvedSubject,
+) -> Result<Option<SpanSubject>, Error> {
+    match subject {
+        HistorySubject::Artist { artist_id, key } => {
+            let cid = match (*artist_id, key.as_deref()) {
+                (Some(id), None) => canonical_artist_by_uuid(connection, id.into())?,
+                (None, Some(k)) => {
+                    if let Some((hid, linked_cid)) = connection
+                        .prepare_cached(HEARD_ARTIST_BY_NAME_KEY)?
+                        .query_row([k], |row| {
+                            Ok((row.get::<_, i64>("hid")?, row.get::<_, Option<i64>>("cid")?))
+                        })
+                        .optional()?
+                    {
+                        if let Some(cid) = linked_cid {
+                            Some(cid)
+                        } else {
+                            let Some((nkey, nname)) = connection
+                                .prepare_cached(
+                                    "SELECT name_key AS nkey, name AS nname FROM heard_artist \
+                                     WHERE id = ?1",
+                                )?
+                                .query_row([hid], |row| {
+                                    Ok((
+                                        row.get::<_, Option<String>>("nkey")?,
+                                        row.get::<_, Option<String>>("nname")?,
+                                    ))
+                                })
+                                .optional()?
+                            else {
+                                return Ok(None);
+                            };
+                            let (Some(nkey), Some(name)) = (nkey, nname) else {
+                                return Ok(None);
+                            };
+                            return Ok(Some(SpanSubject {
+                                subject: HistorySubject::artist_key(nkey),
+                                name,
+                                artist_name: None,
+                                artist_subject: None,
+                                album_name: None,
+                                album_subject: None,
+                                image_id: None,
+                                portrait: None,
+                                dominant_color: None,
+                            }));
+                        }
+                    } else {
+                        only(library_artists(connection)?.get(k))
+                    }
+                }
+                _ => return Ok(None),
+            };
+            let Some(cid) = cid else {
+                return Ok(None);
+            };
+            let Some((uuid, name)) = connection
+                .prepare_cached(
+                    "SELECT public_uuid AS auuid, display_name AS aname FROM artist WHERE id = ?1",
+                )?
+                .query_row([cid], |row| {
+                    let id: ArtistId = Id::from_bytes(row.get("auuid")?).into();
+                    let name: String = row.get("aname")?;
+                    Ok((id, name))
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let img = load_artist_images(connection, &[cid])?.remove(&cid);
+            Ok(Some(SpanSubject {
+                subject: HistorySubject::artist_id(uuid),
+                name,
+                artist_name: None,
+                artist_subject: None,
+                album_name: None,
+                album_subject: None,
+                image_id: img.as_ref().map(|i| i.image_id),
+                portrait: img.as_ref().map(|i| i.portrait),
+                dominant_color: img.and_then(|i| i.dominant_color),
+            }))
+        }
+        HistorySubject::Album {
+            album,
+            artist_key: akey,
+            key,
+        } => {
+            let mut hids = match resolved {
+                ResolvedSubject::Albums(ids) => ids.clone(),
+                _ => Vec::new(),
+            };
+            let gid = match (*album, akey.as_deref(), key.as_deref()) {
+                (Some(a), None, None) => canonical_group_by_ref(connection, a)?,
+                (None, Some(ak), Some(k)) => {
+                    if !hids.is_empty() {
+                        let id_set: BTreeSet<i64> = hids.iter().copied().collect();
+                        let meta = resolve_heard_albums_meta(connection, &id_set)?;
+                        if let Some(gid) = meta.values().find_map(|m| m.canonical_group) {
+                            Some(gid)
+                        } else if let Some((&hid, info)) = meta.iter().next() {
+                            let artist_subject = match info.heard_artist_id {
+                                Some(ha_id)
+                                    if connection
+                                        .prepare_cached(ALBUM_ARTIST_HAS_PLAY)?
+                                        .query_row((listener, hid, ha_id), |_| Ok(()))
+                                        .optional()?
+                                        .is_some() =>
+                                {
+                                    info.artist_subject.clone()
+                                }
+                                _ => None,
+                            };
+                            return Ok(Some(SpanSubject {
+                                subject: info.subject(),
+                                name: info.name.clone(),
+                                artist_name: (!info.artist_name.is_empty())
+                                    .then(|| info.artist_name.clone()),
+                                artist_subject,
+                                album_name: None,
+                                album_subject: None,
+                                image_id: None,
+                                portrait: None,
+                                dominant_color: None,
+                            }));
+                        } else {
+                            None
+                        }
+                    } else if let Some(artist) = only(library_artists(connection)?.get(ak)) {
+                        record_named(Some(&records_of(connection, artist)?), k)
+                    } else {
+                        None
+                    }
+                }
+                _ => return Ok(None),
+            };
+            let Some(gid) = gid else {
+                return Ok(None);
+            };
+            if hids.is_empty() {
+                let gjson = serde_json::to_string(&[gid])?;
+                let mut stmt = connection.prepare_cached(HEARD_ALBUMS_BY_GROUPS)?;
+                let mut rows = stmt.query([&gjson])?;
+                while let Some(row) = rows.next()? {
+                    hids.push(row.get("hid")?);
+                }
+            }
+            let mut group_hids = HashMap::with_capacity(1);
+            group_hids.insert(gid, hids);
+            let Some(h) =
+                hydrate_album_art_and_artists(connection, listener, &group_hids)?.remove(&gid)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(SpanSubject {
+                subject: HistorySubject::album_group(h.release_group_id),
+                name: h.name,
+                artist_name: (!h.artist_name.is_empty()).then_some(h.artist_name),
+                artist_subject: h.artist_subject,
+                album_name: None,
+                album_subject: None,
+                image_id: h.image_id,
+                portrait: None,
+                dominant_color: h.dominant_color,
+            }))
+        }
+        HistorySubject::Song {
+            recording_id: Some(_),
+            ..
+        } => {
+            let ResolvedSubject::Recording(cid) = *resolved else {
+                return Ok(None);
+            };
+            let Some(meta) = load_bound_songs_meta(connection, &[cid])?.remove(&cid) else {
+                return Ok(None);
+            };
+            let artist_subject = meta.artist_id.map(HistorySubject::artist_id).or_else(|| {
+                (!meta.artist_key.is_empty())
+                    .then(|| HistorySubject::artist_key(meta.artist_key.clone()))
+            });
+            let family = recording_family(connection, cid)?;
+            let fam_json = serde_json::to_string(&family)?;
+            let mut album_counts = SmallCounts::default();
+            {
+                let mut stmt = connection.prepare_cached(SONGS_BOUND_PAGE_DETAIL)?;
+                let c_album = stmt.column_index("heard_album_id")?;
+                let mut rows = stmt.query((listener, &fam_json))?;
+                while let Some(row) = rows.next()? {
+                    if let Some(aid) = row.get::<_, Option<i64>>(c_album)? {
+                        album_counts.add(aid);
+                    }
+                }
+            }
+            let mut album_ids = BTreeSet::new();
+            album_counts.for_each(|aid, _| {
+                album_ids.insert(aid);
+            });
+            let (mut album_name, mut album_subject, mut image_id, mut dominant_color) =
+                if !album_ids.is_empty() {
+                    let ameta = resolve_heard_albums_for_songs(connection, listener, &album_ids)?;
+                    let albums = build_song_albums(&album_counts, &ameta);
+                    let primary = albums.first();
+                    let art = albums.iter().find(|a| a.image_id.is_some());
+                    (
+                        primary.map(|a| a.name.clone()),
+                        primary.map(|a| a.subject.clone()),
+                        art.and_then(|a| a.image_id),
+                        art.and_then(|a| a.dominant_color),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+            if album_name.is_none() || image_id.is_none() {
+                let mut stmt = connection.prepare_cached(RECORDING_FALLBACK_ALBUM_BY_ID)?;
+                let mut rows = stmt.query([cid])?;
+                let mut best: Option<(
+                    i64,
+                    i64,
+                    ReleaseGroupId,
+                    String,
+                    Option<ImageId>,
+                    Option<DominantColor>,
+                )> = None;
+                while let Some(row) = rows.next()? {
+                    let sort_year = row.get::<_, Option<i64>>("sort_year")?.unwrap_or(i64::MAX);
+                    let rel_id: i64 = row.get("rel_id")?;
+                    let guuid: ReleaseGroupId = Id::from_bytes(row.get("guuid")?).into();
+                    let title = row.get::<_, Option<String>>("title")?.unwrap_or_default();
+                    let img: Option<ImageId> = row
+                        .get::<_, Option<[u8; 16]>>("img_uuid")?
+                        .map(|b| Id::from_bytes(b).into());
+                    let color =
+                        img.and_then(|_| decode_dominant_color(row.get("color").ok().flatten()));
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| (sort_year, rel_id) < (b.0, b.1))
+                    {
+                        best = Some((sort_year, rel_id, guuid, title, img, color));
+                    }
+                }
+                if let Some((_, _, guuid, title, img, color)) = best {
+                    if album_name.is_none() {
+                        album_name = Some(title);
+                        album_subject = Some(HistorySubject::album_group(guuid));
+                    }
+                    if image_id.is_none() && img.is_some() {
+                        image_id = img;
+                        dominant_color = color;
+                    }
+                }
+                if image_id.is_none()
+                    && let Some((img, color)) =
+                        load_recording_fallback_covers(connection, &[cid])?.remove(&cid)
+                {
+                    image_id = Some(img);
+                    dominant_color = color;
+                }
+            }
+            Ok(Some(SpanSubject {
+                subject: HistorySubject::song_recording(meta.recording_id),
+                name: meta.title,
+                artist_name: (!meta.artist_name.is_empty()).then_some(meta.artist_name),
+                artist_subject,
+                album_name,
+                album_subject,
+                image_id,
+                portrait: None,
+                dominant_color,
+            }))
+        }
+        HistorySubject::Song {
+            recording_id: None, ..
+        } => {
+            let ResolvedSubject::UnboundSong {
+                artists,
+                title_key: target_tkey,
+            } = resolved
+            else {
+                return Ok(None);
+            };
+            let artist_set: HashSet<i64> = artists.iter().copied().collect();
+            let mut spellings: HashMap<String, u64> = HashMap::new();
+            let mut album_counts = SmallCounts::default();
+            let mut best_artist_hid: Option<i64> = None;
+            let mut seen_pe: FastHashSet<i64> = FastHashSet::default();
+            let mut fallback: Vec<(i64, Option<i64>, i64)> = Vec::new();
+            {
+                let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;
+                let c_pe = stmt.column_index("pe_id")?;
+                let c_album = stmt.column_index("heard_album_id")?;
+                let c_ikind = stmt.column_index("item_kind")?;
+                let c_pkey = stmt.column_index("pkey")?;
+                let c_paid = stmt.column_index("pa_id")?;
+                let c_haid = stmt.column_index("heard_artist_id")?;
+                for &ha_id in artists {
+                    let mut rows = stmt.query((listener, ha_id))?;
+                    let mut cur: Option<(i64, Option<i64>, Option<String>, Option<(i64, i64)>)> =
+                        None;
+                    let mut flush =
+                        |entry: (i64, Option<i64>, Option<String>, Option<(i64, i64)>)| {
+                            let (pe_id, album_id, scrobble_title, primary) = entry;
+                            if !seen_pe.insert(pe_id) {
+                                return;
+                            }
+                            let Some((_, primary_hid)) = primary else {
+                                return;
+                            };
+                            if !artist_set.contains(&primary_hid) {
+                                return;
+                            }
+                            match scrobble_title {
+                                Some(raw) => {
+                                    if title_key(&raw) == *target_tkey {
+                                        *spellings.entry(raw).or_default() += 1;
+                                        if let Some(aid) = album_id {
+                                            album_counts.add(aid);
+                                        }
+                                        if best_artist_hid.is_none_or(|cur| primary_hid < cur) {
+                                            best_artist_hid = Some(primary_hid);
+                                        }
+                                    }
+                                }
+                                None => fallback.push((pe_id, album_id, primary_hid)),
+                            }
+                        };
+                    while let Some(row) = rows.next()? {
+                        let pe_id: i64 = row.get(c_pe)?;
+                        let pa_pair = match (
+                            row.get::<_, Option<i64>>(c_paid)?,
+                            row.get::<_, Option<i64>>(c_haid)?,
+                        ) {
+                            (Some(p), Some(h)) => Some((p, h)),
+                            _ => None,
+                        };
+                        if let Some(ref mut e) = cur
+                            && e.0 == pe_id
+                        {
+                            if let Some(pair) = pa_pair
+                                && e.3.is_none_or(|p| pair.0 < p.0)
+                            {
+                                e.3 = Some(pair);
+                            }
+                            continue;
+                        }
+                        if let Some(prev) = cur.take() {
+                            flush(prev);
+                        }
+                        let album_id: Option<i64> = row.get(c_album)?;
+                        let scrobble_title =
+                            if row.get_ref(c_ikind)?.as_str().ok() == Some("scrobble_subject") {
+                                row.get_ref(c_pkey)?
+                                    .as_str()
+                                    .ok()
+                                    .and_then(scrobble_subject_title)
+                                    .map(std::borrow::Cow::into_owned)
+                            } else {
+                                None
+                            };
+                        cur = Some((pe_id, album_id, scrobble_title, pa_pair));
+                    }
+                    if let Some(prev) = cur.take() {
+                        flush(prev);
+                    }
+                }
+            }
+            if !fallback.is_empty() {
+                let mut queued_cache = HashMap::new();
+                let by_pe: HashMap<i64, (Option<i64>, i64)> = fallback
+                    .iter()
+                    .map(|&(pe_id, aid, phid)| (pe_id, (aid, phid)))
+                    .collect();
+                let mut pe_ids: Vec<i64> = by_pe.keys().copied().collect();
+                pe_ids.sort_unstable();
+                let mut obs_stmt = connection.prepare_cached(SONGS_OBS_BY_PLAY)?;
+                let c_pe = obs_stmt.column_index("pe_id")?;
+                let c_kind = obs_stmt.column_index("obs_kind")?;
+                let c_rec = obs_stmt.column_index("obs_record")?;
+                for chunk in pe_ids.chunks(500) {
+                    let json = serde_json::to_string(chunk)?;
+                    let mut rows = obs_stmt.query([&json])?;
+                    while let Some(row) = rows.next()? {
+                        let pe_id: i64 = row.get(c_pe)?;
+                        let kind = row.get_ref(c_kind)?.as_str().unwrap_or("");
+                        let raw = row.get_ref(c_rec)?.as_str().unwrap_or("");
+                        if let Some(title) = obs_title(connection, kind, raw, &mut queued_cache)?
+                            && title_key(&title) == *target_tkey
+                            && let Some(&(album_id, primary_hid)) = by_pe.get(&pe_id)
+                        {
+                            *spellings.entry(title.into_owned()).or_default() += 1;
+                            if let Some(aid) = album_id {
+                                album_counts.add(aid);
+                            }
+                            if best_artist_hid.is_none_or(|cur| primary_hid < cur) {
+                                best_artist_hid = Some(primary_hid);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(artist_hid) = best_artist_hid.filter(|_| !spellings.is_empty()) else {
+                return Ok(None);
+            };
+            let Some((artist_name, akey, artist_subject)) = connection
+                .prepare_cached(HEARD_ARTIST_BY_ID)?
+                .query_row([artist_hid], |row| {
+                    let nkey: Option<String> = row.get("nkey")?;
+                    let nname: Option<String> = row.get("nname")?;
+                    let cuuid: Option<[u8; 16]> = row.get("cuuid")?;
+                    let cname: Option<String> = row.get("cname")?;
+                    if let (Some(bytes), Some(cname)) = (cuuid, cname) {
+                        let aid: ArtistId = Id::from_bytes(bytes).into();
+                        let key = artist_key(&cname);
+                        Ok((cname, key, Some(HistorySubject::artist_id(aid))))
+                    } else {
+                        let name = nname.unwrap_or_default();
+                        let key = nkey.unwrap_or_default();
+                        let subj =
+                            (!key.is_empty()).then(|| HistorySubject::artist_key(key.clone()));
+                        Ok((name, key, subj))
+                    }
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let mut album_ids = BTreeSet::new();
+            album_counts.for_each(|aid, _| {
+                album_ids.insert(aid);
+            });
+            let (album_name, album_subject, image_id, dominant_color) = if !album_ids.is_empty() {
+                let ameta = resolve_heard_albums_for_songs(connection, listener, &album_ids)?;
+                let albums = build_song_albums(&album_counts, &ameta);
+                let primary = albums.first();
+                let art = albums.iter().find(|a| a.image_id.is_some());
+                (
+                    primary.map(|a| a.name.clone()),
+                    primary.map(|a| a.subject.clone()),
+                    art.and_then(|a| a.image_id),
+                    art.and_then(|a| a.dominant_color),
+                )
+            } else {
+                (None, None, None, None)
+            };
+            Ok(Some(SpanSubject {
+                subject: HistorySubject::song_keys(akey, target_tkey.clone()),
+                name: best_spelling(&spellings),
+                artist_name: (!artist_name.is_empty()).then_some(artist_name),
+                artist_subject,
+                album_name,
+                album_subject,
+                image_id,
+                portrait: None,
+                dominant_color,
+            }))
+        }
+    }
+}
+
 /// Resolves a display title from an observation's `(kind, record)` JSON,
 /// borrowing directly when no escape decoding is needed and caching queued
 /// capture track lookups in `queued_cache`.
@@ -3339,7 +3848,8 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
 #[derive(Clone)]
 pub(crate) struct ResolvedAlbum {
     pub(crate) canonical_group: Option<i64>,
-    pub(crate) release_group_id: Option<ritornel_contract::ReleaseGroupId>,
+    pub(crate) release_group_id: Option<ReleaseGroupId>,
+    pub(crate) heard_artist_id: Option<i64>,
     pub(crate) artist_subject: Option<HistorySubject>,
     pub(crate) artist_key: String,
     pub(crate) key: String,
@@ -3362,9 +3872,52 @@ impl ResolvedAlbum {
 /// Page-hydrated artwork and verified credited artist for one library
 /// `release_group`.
 pub(crate) struct AlbumPageHydration {
+    pub(crate) release_group_id: ReleaseGroupId,
+    pub(crate) name: String,
+    pub(crate) artist_name: String,
     pub(crate) image_id: Option<ImageId>,
     pub(crate) dominant_color: Option<DominantColor>,
     pub(crate) artist_subject: Option<HistorySubject>,
+}
+
+/// Hydrates a set of `heard_album.id`s for a page of songs, applying the exact
+/// `HeardAlbum.artistSubject` verification (`hydrate_album_art_and_artists`) to
+/// every library album on the page in one batched pass without per-row queries.
+pub(crate) fn resolve_heard_albums_for_songs(
+    connection: &Connection,
+    listener: i64,
+    heard_album_ids: &BTreeSet<i64>,
+) -> Result<HashMap<i64, ResolvedAlbum>, Error> {
+    let mut meta = resolve_heard_albums_meta(connection, heard_album_ids)?;
+    let mut group_hids: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (&hid, info) in &meta {
+        if let Some(gid) = info.canonical_group {
+            group_hids.entry(gid).or_default().push(hid);
+        }
+    }
+    if !group_hids.is_empty() {
+        let gids: Vec<i64> = group_hids.keys().copied().collect();
+        let gjson = serde_json::to_string(&gids)?;
+        let mut stmt = connection.prepare_cached(HEARD_ALBUMS_BY_GROUPS)?;
+        let mut rows = stmt.query([&gjson])?;
+        while let Some(row) = rows.next()? {
+            let hid: i64 = row.get("hid")?;
+            let gid: i64 = row.get("gid")?;
+            let list = group_hids.entry(gid).or_default();
+            if !list.contains(&hid) {
+                list.push(hid);
+            }
+        }
+        let hydrated = hydrate_album_art_and_artists(connection, listener, &group_hids)?;
+        for info in meta.values_mut() {
+            if let Some(gid) = info.canonical_group
+                && let Some(h) = hydrated.get(&gid)
+            {
+                info.artist_subject = h.artist_subject.clone();
+            }
+        }
+    }
+    Ok(meta)
 }
 
 /// Hydrates a set of `heard_album.id`s into their resolved library or unbound
@@ -3399,6 +3952,7 @@ fn resolve_heard_albums_inner(
     let mut stmt = connection.prepare_cached(
         "SELECT h.id AS hid,
                 coalesce(sg.successor_id, h.release_group_id, h.library_group_id) AS gid,
+                h.heard_artist_id AS ha_id,
                 h.name_key AS nkey, h.name AS nname,
                 ha.name_key AS akey, ha.name AS aname,
                 ca.public_uuid AS cuuid, ca.display_name AS cname
@@ -3421,6 +3975,7 @@ fn resolve_heard_albums_inner(
             groups.insert(gid);
             continue;
         }
+        let ha_id: Option<i64> = row.get("ha_id")?;
         let akey: String = row.get("akey")?;
         let spelled: String = row.get("aname")?;
         let artist_name = row.get::<_, Option<String>>("cname")?.unwrap_or(spelled);
@@ -3441,6 +3996,7 @@ fn resolve_heard_albums_inner(
             ResolvedAlbum {
                 canonical_group: None,
                 release_group_id: None,
+                heard_artist_id: ha_id,
                 artist_subject,
                 artist_key: akey,
                 key,
@@ -3524,6 +4080,7 @@ fn resolve_heard_albums_inner(
                 ResolvedAlbum {
                     canonical_group: Some(gid),
                     release_group_id: Some(id),
+                    heard_artist_id: None,
                     artist_subject,
                     artist_key: akey,
                     key,
@@ -3564,6 +4121,9 @@ pub(crate) fn hydrate_album_art_and_artists(
     let gjson = serde_json::to_string(&gids)?;
     struct RawGroup {
         gid: i64,
+        release_group_id: ReleaseGroupId,
+        name: String,
+        artist_name: String,
         first_cid: Option<i64>,
         first_uuid: Option<ArtistId>,
         fallback_key: String,
@@ -3578,6 +4138,8 @@ pub(crate) fn hydrate_album_art_and_artists(
         let mut rows = stmt.query([&gjson])?;
         while let Some(row) = rows.next()? {
             let gid: i64 = row.get("gid")?;
+            let release_group_id: ReleaseGroupId = Id::from_bytes(row.get("guuid")?).into();
+            let name = row.get::<_, Option<String>>("title")?.unwrap_or_default();
             let first_cid: Option<i64> = row.get("first_cid")?;
             let first_uuid: Option<ArtistId> = row
                 .get::<_, Option<[u8; 16]>>("first_uuid")?
@@ -3603,6 +4165,9 @@ pub(crate) fn hydrate_album_art_and_artists(
                 image_id.and_then(|_| decode_dominant_color(row.get("img_color").ok().flatten()));
             raw_groups.push(RawGroup {
                 gid,
+                release_group_id,
+                name,
+                artist_name: credit_text,
                 first_cid,
                 first_uuid,
                 fallback_key,
@@ -3628,6 +4193,7 @@ pub(crate) fn hydrate_album_art_and_artists(
     }
 
     let mut has_play_stmt = connection.prepare_cached(ALBUM_ARTIST_HAS_PLAY)?;
+    let mut by_artist_key_stmt = connection.prepare_cached(HEARD_ALBUM_BY_ARTIST_AND_KEY)?;
     let mut out: HashMap<i64, AlbumPageHydration> = HashMap::with_capacity(raw_groups.len());
     for g in raw_groups {
         let album_hids = group_hids.get(&g.gid).map_or(&[][..], Vec::as_slice);
@@ -3643,6 +4209,25 @@ pub(crate) fn hydrate_album_art_and_artists(
                     {
                         found = true;
                         break 'check_cid;
+                    }
+                }
+            }
+            if !found && !album_hids.is_empty() {
+                let akey = album_key(&g.name);
+                if !akey.is_empty() {
+                    for &artist_hid in ha_ids {
+                        if let Some(extra_hid) = by_artist_key_stmt
+                            .query_row((artist_hid, akey.as_str()), |row| row.get::<_, i64>("hid"))
+                            .optional()?
+                            && !album_hids.contains(&extra_hid)
+                            && has_play_stmt
+                                .query_row((listener, extra_hid, artist_hid), |_| Ok(()))
+                                .optional()?
+                                .is_some()
+                        {
+                            found = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -3669,6 +4254,9 @@ pub(crate) fn hydrate_album_art_and_artists(
         out.insert(
             g.gid,
             AlbumPageHydration {
+                release_group_id: g.release_group_id,
+                name: g.name,
+                artist_name: g.artist_name,
                 image_id: g.image_id,
                 dominant_color: g.dominant_color,
                 artist_subject,
@@ -5014,6 +5602,7 @@ pub(crate) fn build_song_albums(
                         info.artist_key.clone(),
                         SongAlbum {
                             subject: info.subject(),
+                            artist_subject: info.artist_subject.clone(),
                             name: info.name.clone(),
                             image_id: info.image_id,
                             dominant_color: info.dominant_color,
@@ -5029,6 +5618,7 @@ pub(crate) fn build_song_albums(
                 info.artist_key.clone(),
                 SongAlbum {
                     subject: info.subject(),
+                    artist_subject: info.artist_subject.clone(),
                     name: info.name.clone(),
                     image_id: info.image_id,
                     dominant_color: info.dominant_color,
@@ -6516,7 +7106,7 @@ fn songs_lifetime(
             page_album_ids.insert(aid);
         });
     }
-    let album_meta = resolve_heard_albums_meta(connection, &page_album_ids)?;
+    let album_meta = resolve_heard_albums_for_songs(connection, listener, &page_album_ids)?;
     let mut fallback_rids: Vec<i64> = Vec::new();
     for (idx, row) in page_rows.iter_mut().enumerate() {
         if let PageSlotKind::Unbound { .. } = row.kind {
@@ -7360,6 +7950,7 @@ fn songs(
     }
     let mut rows = hydrate_song_window(
         connection,
+        listener,
         window,
         &interner,
         params.order,
@@ -7444,6 +8035,7 @@ pub(crate) fn select_song_candidates(
 /// bound song's canonical `recording.id`.
 pub(crate) fn hydrate_song_window(
     connection: &Connection,
+    listener: i64,
     window: Vec<SongCandidate>,
     interner: &SongInterner,
     order: Option<HeardOrder>,
@@ -7540,7 +8132,7 @@ pub(crate) fn hydrate_song_window(
             page_album_ids.insert(aid);
         });
     }
-    let album_meta = resolve_heard_albums_meta(connection, &page_album_ids)?;
+    let album_meta = resolve_heard_albums_for_songs(connection, listener, &page_album_ids)?;
     let mut rows: Vec<(Option<i64>, HeardSong)> = paged
         .into_iter()
         .map(|entry| {

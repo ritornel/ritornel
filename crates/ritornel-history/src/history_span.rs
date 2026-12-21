@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use ritornel_contract::{
     DEFAULT_SPAN_TOP, DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId,
     MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId, SpanBucket, SpanGranularity, SpanLayerPlays,
-    SpanSeries, SpanTopItem, SpanTopKind,
+    SpanSeries, SpanSubject, SpanTopItem, SpanTopKind,
 };
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_store::HistorySnapshotToken;
@@ -18,10 +18,10 @@ use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, FastHashMap, FastHashSet,
     PLAY_ARTISTS_LOOKUP, PlayScope, ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject,
     SmallCounts, SongInterner, SongPlaySink, UnboundSongPlay, UnboundSongResolver, best_spelling,
-    build_song_albums, canonical_recording, for_each_counted_play, for_each_song_play,
-    hydrate_album_art_and_artists, load_artist_images, load_bound_songs_meta, load_heard_artists,
-    load_recording_fallback_covers, parse_date_range, parse_when, resolve_heard_albums_index,
-    resolve_heard_albums_meta, resolve_subject, revision,
+    build_song_albums, canonical_recording, describe_subject, for_each_counted_play,
+    for_each_song_play, hydrate_album_art_and_artists, load_artist_images, load_bound_songs_meta,
+    load_heard_artists, load_recording_fallback_covers, parse_date_range, parse_when,
+    resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
 };
 use crate::history_pages::date;
 use crate::{Error, Id, Today};
@@ -694,6 +694,7 @@ fn resolve_top_songs(
 fn finalize_span(
     connection: &Connection,
     listener: i64,
+    about: Option<SpanSubject>,
     acc: SpanAcc,
     (top, top_limit): (TopAcc, usize),
     by: SpanGranularity,
@@ -883,6 +884,7 @@ fn finalize_span(
         total_bucket_days
     };
     Ok(HistorySpan {
+        about,
         plays: acc.plays,
         days: total_days,
         first_played_date: acc.first.map(date),
@@ -969,8 +971,16 @@ fn read_span(
         .and_then(|s| s.subject.as_ref())
         .map(|s| resolve_subject(connection, s))
         .transpose()?;
+    let about = match (
+        scope.and_then(|s| s.subject.as_ref()),
+        resolved_subject.as_ref(),
+    ) {
+        (Some(subj), Some(resolved)) => describe_subject(connection, listener, subj, resolved)?,
+        _ => None,
+    };
     if matches!(resolved_subject, Some(ResolvedSubject::Empty)) {
         return Ok(HistorySpan {
+            about,
             plays: 0,
             days: 0,
             first_played_date: None,
@@ -983,14 +993,13 @@ fn read_span(
     }
 
     let mut acc = SpanAcc::default();
-    let mut scoped_album_art = None;
-    if let Some(ResolvedSubject::Albums(ha_ids)) = resolved_subject.as_ref() {
-        let album_set: BTreeSet<i64> = ha_ids.iter().copied().collect();
-        let meta = resolve_heard_albums_meta(connection, &album_set)?;
-        scoped_album_art = meta
-            .values()
-            .find_map(|info| info.image_id.map(|img| (img, info.dominant_color)));
-    }
+    let scoped_album_art = if matches!(resolved_subject, Some(ResolvedSubject::Albums(_))) {
+        about
+            .as_ref()
+            .and_then(|a| a.image_id.map(|img| (img, a.dominant_color)))
+    } else {
+        None
+    };
 
     if params.top_kind == Some(SpanTopKind::Songs) {
         let mut interner = SongInterner::new(connection)?;
@@ -1166,6 +1175,7 @@ fn read_span(
         return finalize_span(
             connection,
             listener,
+            about,
             acc,
             (
                 TopAcc::Songs {
@@ -1454,6 +1464,7 @@ fn read_span(
     finalize_span(
         connection,
         listener,
+        about,
         acc,
         (top, top_limit),
         by,

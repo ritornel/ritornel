@@ -763,8 +763,19 @@ fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
 }
 
 fn render_span(span: &HistorySpan) -> String {
+    let mut prefix = String::new();
+    if let Some(about) = &span.about {
+        let mut about_lines = vec![("Subject", server::safe_text(&about.name))];
+        if let Some(artist) = &about.artist_name {
+            about_lines.push(("Artist", server::safe_text(artist)));
+        }
+        if let Some(album) = &about.album_name {
+            about_lines.push(("Album", server::safe_text(album)));
+        }
+        prefix = server::facts(&about_lines);
+    }
     if span.plays == 0 {
-        return "No plays in this span.\n".to_owned();
+        return format!("{prefix}No plays in this span.\n");
     }
     let mut lines = vec![
         ("Plays", span.plays.to_string()),
@@ -779,7 +790,7 @@ fn render_span(span: &HistorySpan) -> String {
     if span.undated > 0 {
         lines.push(("Undated", span.undated.to_string()));
     }
-    let mut text = server::facts(&lines);
+    let mut text = format!("{prefix}{}", server::facts(&lines));
     if !span.buckets.is_empty() {
         push_bars(
             &mut text,

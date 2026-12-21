@@ -1246,12 +1246,69 @@ pub struct SpanBucket {
     pub top: Option<Vec<SpanTopItem>>,
 }
 
+/// Description of the subject scoped to `history.span` (`HistorySpan.about`),
+/// present whenever `scope.subject` is given and resolves to a known artist,
+/// album, or song.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SpanSubject {
+    /// Canonical History reference for the resolved subject (follows merges
+    /// and library links), accepted verbatim as `scope.subject`.
+    pub subject: HistorySubject,
+    /// Display name of the artist, album, or song (canonical library name when
+    /// linked; most-played spelling when unbound).
+    pub name: String,
+    /// Display artist name for albums and songs. Omitted for artists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_name: Option<String>,
+    /// Canonical artist reference for albums and songs, when known, accepted
+    /// verbatim as `scope.subject`. Omitted for artists, and for albums whose
+    /// credited artist has no counted plays on them (such as compilations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_subject: Option<HistorySubject>,
+    /// Primary album's display name for a song (most-played album across all
+    /// time, falling back to earliest listed library release for bound songs).
+    /// Omitted for artists, albums, and songs with no known album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub album_name: Option<String>,
+    /// Canonical History reference for `albumName`, accepted verbatim as
+    /// `scope.subject`. Omitted whenever `albumName` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub album_subject: Option<HistorySubject>,
+    /// Artwork for this subject (portrait or earliest own listed record cover
+    /// for artists; album cover for albums; primary album cover or earliest
+    /// listed release cover for songs), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// For artists with an `imageId`: `true` if `imageId` is an artist
+    /// portrait, `false` if it fell back to an album cover. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub portrait: Option<bool>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
+}
+
 /// The result of `history.span`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct HistorySpan {
+    /// Description of `scope.subject` when given and resolved (including when
+    /// it has zero plays in the narrowed scope). Omitted when `scope.subject`
+    /// is absent or names an unknown unbound key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<SpanSubject>,
     /// Total counted plays in the span (includes `undated` when no date bound
     /// or `when` filter is set).
     pub plays: u64,
@@ -1283,6 +1340,13 @@ pub struct SongAlbum {
     /// Canonical History reference for this album, accepted verbatim as
     /// `scope.subject`.
     pub subject: HistorySubject,
+    /// Canonical History reference for this album's credited artist, accepted
+    /// verbatim as `scope.subject`. Follows the `HeardAlbum.artistSubject`
+    /// rule: omitted when the album is a compilation or its credited artist
+    /// has no counted plays on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_subject: Option<HistorySubject>,
     /// The album's display title.
     pub name: String,
     /// Cover art of the library record, when linked and present.

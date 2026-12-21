@@ -573,6 +573,7 @@ fn neighbors(
     }
     let mut rows = hydrate_song_window(
         connection,
+        listener,
         window,
         &interner,
         params.order,

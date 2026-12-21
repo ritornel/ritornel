@@ -108,8 +108,8 @@ pub use history::{
     NeighborDirection, ONLY_THEN_MIN_PLAYS, OnThisDay, OnThisDayParams, PeriodPlays, Phrase, Play,
     PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
     RecordingHistory, RecordingHistoryParams, SESSION_MATCH_CONTEXT, SongAlbum, SpanBucket,
-    SpanGranularity, SpanLayerPlays, SpanSeries, SpanTopItem, SpanTopKind, StreamLayer, Weekday,
-    YearPlays, YearSpan,
+    SpanGranularity, SpanLayerPlays, SpanSeries, SpanSubject, SpanTopItem, SpanTopKind,
+    StreamLayer, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
