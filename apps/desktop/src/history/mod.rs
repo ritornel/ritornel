@@ -1182,6 +1182,8 @@ impl HistoryPage {
                 HistoryWhen::AllTime => SpanGranularity::Year,
                 HistoryWhen::Year(_) => SpanGranularity::Day,
             },
+            top_kind: None,
+            top_limit: None,
         };
         let client = Arc::clone(&net.client);
         let read = net
@@ -1263,6 +1265,8 @@ impl HistoryPage {
             limit: Some(limit),
             offset: None,
             scope: req.when.year().map(year_scope),
+            filter: None,
+            series_by: None,
         };
         let client = Arc::clone(&net.client);
         let rpc = net.rt().spawn(async move {
@@ -1793,8 +1797,7 @@ mod tests {
                 heard: Heard {
                     plays: (100 - i) as u64,
                     days: Some(10),
-                    first_played_date: None,
-                    last_played_date: None,
+                    ..Default::default()
                 },
             })
             .collect();
@@ -1819,14 +1822,13 @@ mod tests {
                     artist_key: Some(format!("artist-{i}")),
                     key: Some(format!("album-{i}")),
                 }),
-                artist: None,
+                artist_subject: None,
                 image_id: None,
                 dominant_color: None,
                 heard: Heard {
                     plays: (80 - i) as u64,
                     days: Some(8),
-                    first_played_date: None,
-                    last_played_date: None,
+                    ..Default::default()
                 },
             })
             .collect();

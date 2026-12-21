@@ -1111,6 +1111,7 @@ mod tests {
     #[test]
     fn group_year_months_aggregates_days_and_leap_february() {
         let span = HistorySpan {
+            about: None,
             plays: 25,
             days: 3,
             first_played_date: Some("2024-02-01".into()),
@@ -1122,18 +1123,21 @@ mod tests {
                     plays: 5,
                     days: 1,
                     layers: Vec::new(),
+                    top: None,
                 },
                 SpanBucket {
                     period: "2024-02-29".into(),
                     plays: 8,
                     days: 1,
                     layers: Vec::new(),
+                    top: None,
                 },
                 SpanBucket {
                     period: "2024-11-15".into(),
                     plays: 12,
                     days: 1,
                     layers: Vec::new(),
+                    top: None,
                 },
             ],
             series: Vec::new(),
