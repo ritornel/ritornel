@@ -798,12 +798,20 @@ fn render_search(found: &HistorySearchResults) -> String {
         }
         text.push_str("Songs\n");
         for s in &found.songs {
-            text.push_str(&format!(
-                "  {} — {} ({} plays)\n",
-                server::safe_text(&s.title),
-                server::safe_text(&s.artist_name),
-                s.heard.plays,
-            ));
+            if s.artist_name.is_empty() {
+                text.push_str(&format!(
+                    "  {} ({} plays)\n",
+                    server::safe_text(&s.title),
+                    s.heard.plays,
+                ));
+            } else {
+                text.push_str(&format!(
+                    "  {} — {} ({} plays)\n",
+                    server::safe_text(&s.title),
+                    server::safe_text(&s.artist_name),
+                    s.heard.plays,
+                ));
+            }
         }
     }
     text

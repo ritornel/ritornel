@@ -4,11 +4,11 @@
 //! fail-closed behavior during rebuilds).
 
 use ritornel_contract::{
-    CAME_BACK_GAP_DAYS, GONE_QUIET_DAYS, HeardFilter, HeardListParams, HeardOrder,
-    HistoryNeighborsParams, HistoryPlaysParams, HistoryScope, HistorySessionParams,
-    HistorySessionsParams, HistorySpanParams, HistorySubject, HistoryWhen, MAX_SERIES_LIMIT,
-    NeighborDirection, ONLY_THEN_MIN_PLAYS, PeriodPlays, PlayCursor, RecordingId, SpanGranularity,
-    SpanTopKind, Weekday,
+    CAME_BACK_GAP_DAYS, DominantColor, GONE_QUIET_DAYS, HeardFilter, HeardListParams, HeardOrder,
+    HistoryNeighborsParams, HistoryPlaysParams, HistoryScope, HistorySearchParams,
+    HistorySessionParams, HistorySessionsParams, HistorySpanParams, HistorySubject, HistoryWhen,
+    MAX_SERIES_LIMIT, NeighborDirection, ONLY_THEN_MIN_PLAYS, PeriodPlays, PlayCursor, RecordingId,
+    SpanGranularity, SpanTopKind, Weekday,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -139,6 +139,50 @@ fn new_history_reads_fail_closed_while_history_rebuild_pending() {
                 subject: None,
                 before: None,
                 after: None,
+                limit: None,
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        history.history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(HistorySubject::song_keys(
+                        "amber window".into(),
+                        "plain sight".into(),
+                    )),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        history.history_search(
+            listener,
+            HistorySearchParams {
+                query: "amber".into(),
+                scope: None,
+                limit: None,
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        history.history_search(
+            listener,
+            HistorySearchParams {
+                query: String::new(),
+                scope: None,
                 limit: None,
             },
             TODAY,
@@ -10140,6 +10184,1223 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
                     subject_opt.is_some(),
                     when_opt.is_some()
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint4_song_album_artist_subject_matches_heard_album_across_all_song_paths() {
+    use crate::invent::testing::library_drawing;
+
+    let drawn = library_drawing(8);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+
+    let (own_rg_id, comp_rg_id, comp_curator_id, own_artist_uuid, own_rid, comp_rid) = library
+        .read(|c| {
+            let mut rows = c.prepare(
+                "SELECT r.id, r.release_group_id, acn.artist_id, a.public_uuid, t.recording_id
+                     FROM release r
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = r.display_artist_credit_id AND acn.position = 0
+                     JOIN artist a ON a.id = acn.artist_id
+                     JOIN track t ON t.release_id = r.id
+                     WHERE r.listed = 1
+                     GROUP BY r.release_group_id
+                     ORDER BY r.id",
+            )?;
+            let list: Vec<(i64, i64, i64, [u8; 16], i64)> = rows
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let first = list[0];
+            let second = list.iter().copied().find(|x| x.2 != first.2).unwrap();
+            let third = list
+                .iter()
+                .copied()
+                .find(|x| x.2 != first.2 && x.2 != second.2)
+                .unwrap();
+            Ok((
+                first.1,
+                second.1,
+                third.2,
+                Id::from_bytes(first.3),
+                first.4,
+                second.4,
+            ))
+        })
+        .unwrap();
+
+    // Fetch display names for the two bound tracks + re-credit `comp_rg_id` to
+    // `comp_curator_id` (who has zero track plays on `comp_rg_id`).
+    let (own_artist, own_album, own_title, comp_artist, comp_album, comp_title, own_rec_uuid) =
+        library
+            .read(|c| {
+                let q = |rid: i64| -> rusqlite::Result<(String, String, String, [u8; 16])> {
+                    c.query_row(
+                        "SELECT ac.display_text, rel.display_title,
+                                rec.display_title, rec.public_uuid
+                         FROM recording rec
+                         JOIN track t ON t.recording_id = rec.id
+                         JOIN release rel ON rel.id = t.release_id
+                         JOIN artist_credit ac ON ac.id = rec.display_artist_credit_id
+                         WHERE rec.id = ?1 LIMIT 1",
+                        [rid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                };
+                let (oa, oal, ot, oru) = q(own_rid)?;
+                let (ca, cal, ct, _) = q(comp_rid)?;
+                Ok((oa, oal, ot, ca, cal, ct, Id::from_bytes(oru)))
+            })
+            .unwrap();
+
+    library
+        .write(
+            WriteRequest {
+                method: "test.cp4_recredit",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let c = write.connection();
+                let curator_ac: i64 = c.query_row(
+                    "SELECT r.display_artist_credit_id FROM release r
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = r.display_artist_credit_id
+                     WHERE acn.artist_id = ?1 LIMIT 1",
+                    [comp_curator_id],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE release SET display_artist_credit_id = ?1 WHERE release_group_id = ?2",
+                    (curator_ac, comp_rg_id),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let day_ms = |ymd: i64, hour: i64| {
+        ritornel_domain::history::start_of_day_ms(ymd, "UTC").unwrap() + hour * HOUR
+    };
+    let mut scrobbles = Vec::new();
+    let mut seq = 1u64;
+    let mut add = |ms: i64, artist: &str, album: &str, title: &str| {
+        scrobbles.push(scrobble(ms, artist, Some(album), title, seq));
+        seq += 1;
+    };
+    // Session 1: own song -> compilation song -> unbound song (so neighbors also sees all three!)
+    let t0 = day_ms(20260510, 12);
+    add(t0, &own_artist, &own_album, &own_title);
+    add(t0 + 4 * MINUTE, &comp_artist, &comp_album, &comp_title);
+    add(t0 + 8 * MINUTE, "Streamed Duo", "Floating LP", "Drift Song");
+    // Second session so own -> unbound also appears cleanly in neighbors
+    let t1 = day_ms(20260511, 12);
+    add(t1, &own_artist, &own_album, &own_title);
+    add(t1 + 4 * MINUTE, &comp_artist, &comp_album, &comp_title);
+
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch(scrobbles, day_ms(20260101, 0), NOW),
+            full: false,
+        })
+        .unwrap();
+
+    // Build ground-truth map from `history.albums` (subject -> artistSubject).
+    let albums = history
+        .heard_albums(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    let album_artist_map: std::collections::HashMap<HistorySubject, Option<HistorySubject>> =
+        albums
+            .albums
+            .iter()
+            .map(|a| (a.subject.clone().unwrap(), a.artist_subject.clone()))
+            .collect();
+    let own_rg_uuid: ritornel_contract::ReleaseGroupId = library
+        .read(|c| {
+            let b: [u8; 16] = c.query_row(
+                "SELECT public_uuid FROM release_group WHERE id = ?1",
+                [own_rg_id],
+                |r| r.get(0),
+            )?;
+            Ok(Id::from_bytes(b).into())
+        })
+        .unwrap();
+    let comp_rg_uuid: ritornel_contract::ReleaseGroupId = library
+        .read(|c| {
+            let b: [u8; 16] = c.query_row(
+                "SELECT public_uuid FROM release_group WHERE id = ?1",
+                [comp_rg_id],
+                |r| r.get(0),
+            )?;
+            Ok(Id::from_bytes(b).into())
+        })
+        .unwrap();
+    assert_eq!(
+        album_artist_map[&HistorySubject::album_group(own_rg_uuid)],
+        Some(HistorySubject::artist_id(own_artist_uuid.into()))
+    );
+    assert_eq!(
+        album_artist_map[&HistorySubject::album_group(comp_rg_uuid)],
+        None,
+        "compilation album must omit artistSubject"
+    );
+
+    // 1. All-time `history.songs` (`songs_lifetime` path)
+    let all_songs = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    assert_eq!(all_songs.songs.len(), 3);
+    for song in &all_songs.songs {
+        assert!(!song.albums.is_empty());
+        for alb in &song.albums {
+            assert_eq!(
+                alb.artist_subject, album_artist_map[&alb.subject],
+                "all-time SongAlbum.artistSubject must match HeardAlbum.artistSubject for {}",
+                alb.name
+            );
+        }
+    }
+
+    // 2. Date-filtered `history.songs` (`hydrate_song_window` path)
+    let filtered_songs = history
+        .heard_songs(
+            listener,
+            HeardListParams {
+                scope: Some(HistoryScope {
+                    from_date: Some("2026-05-01".to_owned()),
+                    to_date: Some("2026-05-31".to_owned()),
+                    ..HistoryScope::default()
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(filtered_songs.songs.len(), 3);
+    for song in &filtered_songs.songs {
+        for alb in &song.albums {
+            assert_eq!(
+                alb.artist_subject, album_artist_map[&alb.subject],
+                "filtered SongAlbum.artistSubject must match HeardAlbum.artistSubject"
+            );
+        }
+    }
+
+    // 3. `history.neighbors` (`hydrate_song_window` path)
+    let next = history
+        .history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(HistorySubject::song_recording(own_rec_uuid.into())),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(next.songs.len(), 1);
+    assert_eq!(next.songs[0].albums[0].artist_subject, None);
+}
+
+#[test]
+fn checkpoint4_history_span_about_describes_artists_albums_songs_merges_and_empty_scopes() {
+    use crate::invent::testing::library_drawing;
+
+    let drawn = library_drawing(12);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+
+    // Pick 5 distinct library artists/albums:
+    // 0: portrait artist + album with cover & stored dominant_color
+    // 1: fallback-cover artist (no portrait) + album re-credited as compilation
+    // 2: artist merged into artist 0 (predecessor -> canonical) + unplayed curator
+    // 3: unplayed library artist & recording (0 plays anywhere)
+    #[allow(clippy::type_complexity)]
+    let picked: Vec<(
+        i64,
+        [u8; 16],
+        String,
+        i64,
+        [u8; 16],
+        String,
+        i64,
+        [u8; 16],
+        String,
+        Option<i64>,
+    )> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.id, a.public_uuid, a.display_name,
+                            rg.id, rg.public_uuid, r.display_title,
+                            rec.id, rec.public_uuid, rec.display_title,
+                            r.display_image_id
+                     FROM release r
+                     JOIN release_group rg ON rg.id = r.release_group_id
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = r.display_artist_credit_id AND acn.position = 0
+                     JOIN artist a ON a.id = acn.artist_id
+                     JOIN track t ON t.release_id = r.id
+                     JOIN recording rec ON rec.id = t.recording_id
+                     WHERE r.listed = 1
+                     GROUP BY a.id
+                     ORDER BY a.id
+                     LIMIT 6",
+            )?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert!(picked.len() >= 5);
+    let p0 = &picked[0];
+    let p1 = &picked[1];
+    let p2 = &picked[2];
+    let p3 = &picked[3];
+    let p4 = &picked[4];
+
+    let portrait_uuid = [0xA4u8; 16];
+    let packed_portrait: i64 = (180 << 8) | 70;
+    let packed_cover0: i64 = (35 << 8) | 85;
+    let packed_cover1: i64 = (120 << 8) | 60;
+    let (p0_a, p0_rec, p0_img, p1_rg, p1_img, p2_a, p2_rec, p4_a) =
+        (p0.0, p0.6, p0.9, p1.3, p1.9, p2.0, p2.6, p4.0);
+    library
+        .write(
+            WriteRequest {
+                method: "test.cp4_about_setup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let rev = write.rev();
+                let c = write.connection();
+                if let Some(img0) = p0_img {
+                    c.execute(
+                        "UPDATE image SET dominant_color = ?1 WHERE id = ?2",
+                        (packed_cover0, img0),
+                    )?;
+                }
+                if let Some(img1) = p1_img {
+                    c.execute(
+                        "UPDATE image SET dominant_color = ?1 WHERE id = ?2",
+                        (packed_cover1, img1),
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO image
+                       (public_uuid, content_hash, dominant_color, mime_type, size_bytes, rev)
+                     VALUES (?1, randomblob(32), ?2, 'image/jpeg', 128, ?3)",
+                    (&portrait_uuid[..], packed_portrait, rev),
+                )?;
+                let portrait_img = c.last_insert_rowid();
+                let folder_id: i64 =
+                    c.query_row("SELECT id FROM source LIMIT 1", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO artist_image
+                       (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+                     VALUES (?1, 'portrait', ?2, ?3, 'p0.jpg', 'name', ?4)",
+                    (p0_a, portrait_img, folder_id, rev),
+                )?;
+                // Merge p2's artist into p0 and p2's recording into p0's recording.
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (p2_a, p0_a, rev),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (p2_rec, p0_rec, rev),
+                )?;
+                // Re-credit p1's album to p4 (curator with no plays on p1's album).
+                let curator_ac: i64 = c.query_row(
+                    "SELECT r.display_artist_credit_id FROM release r
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = r.display_artist_credit_id
+                     WHERE acn.artist_id = ?1 LIMIT 1",
+                    [p4_a],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE release SET display_artist_credit_id = ?1 WHERE release_group_id = ?2",
+                    (curator_ac, p1_rg),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let day_ms = |ymd: i64, hour: i64| {
+        ritornel_domain::history::start_of_day_ms(ymd, "UTC").unwrap() + hour * HOUR
+    };
+    let mut scrobbles = Vec::new();
+    let mut seq = 1u64;
+    let mut add = |ms: i64, artist: &str, album: Option<&str>, title: &str| {
+        scrobbles.push(scrobble(ms, artist, album, title, seq));
+        seq += 1;
+    };
+    // Plays in 2025 only (so querying 2026 tests 0-plays-in-scope-but-plays-elsewhere).
+    add(day_ms(20250601, 10), &p0.2, Some(&p0.5), &p0.8);
+    add(day_ms(20250602, 10), &p1.2, Some(&p1.5), &p1.8);
+    // Unbound song with two spellings ("Night Fog" x2 beats "night fog" x1) on two albums.
+    add(
+        day_ms(20250603, 10),
+        "Velvet Static",
+        Some("Echoes EP"),
+        "Night Fog",
+    );
+    add(
+        day_ms(20250604, 10),
+        "Velvet Static",
+        Some("Echoes EP"),
+        "Night Fog",
+    );
+    add(
+        day_ms(20250605, 10),
+        "Velvet Static",
+        Some("B-Sides"),
+        "night fog",
+    );
+
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch(scrobbles, day_ms(20250101, 0), NOW),
+            full: false,
+        })
+        .unwrap();
+
+    let span_of = |subj: Option<HistorySubject>, from: Option<&str>, to: Option<&str>| {
+        history
+            .history_span(
+                listener,
+                HistorySpanParams {
+                    scope: Some(HistoryScope {
+                        from_date: from.map(str::to_owned),
+                        to_date: to.map(str::to_owned),
+                        when: None,
+                        subject: subj,
+                    }),
+                    by: SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                TODAY,
+            )
+            .unwrap()
+    };
+
+    // 1. Unscoped span omits `about`.
+    assert_eq!(span_of(None, None, None).about, None);
+
+    // 2. Portrait artist (and Item 4: stepping to artist gets portrait via `about`).
+    let a0_subj = HistorySubject::artist_id(Id::from_bytes(p0.1).into());
+    let s_a0 = span_of(
+        Some(a0_subj.clone()),
+        Some("2026-01-01"),
+        Some("2026-12-31"),
+    );
+    assert_eq!(s_a0.plays, 0);
+    let about_a0 = s_a0
+        .about
+        .expect("artist described even with 0 plays in scope");
+    assert_eq!(about_a0.subject, a0_subj);
+    assert_eq!(about_a0.name, p0.2);
+    assert_eq!(about_a0.artist_name, None);
+    assert_eq!(about_a0.album_name, None);
+    assert_eq!(
+        about_a0.image_id,
+        Some(Id::from_bytes(portrait_uuid).into())
+    );
+    assert_eq!(about_a0.portrait, Some(true));
+    assert_eq!(
+        about_a0.dominant_color,
+        Some(DominantColor {
+            hue: 180,
+            saturation: 70
+        })
+    );
+
+    // 3. Merged artist queried by predecessor ID resolves to canonical name & subject.
+    let a2_old_subj = HistorySubject::artist_id(Id::from_bytes(p2.1).into());
+    let about_merged = span_of(Some(a2_old_subj), None, None).about.unwrap();
+    assert_eq!(about_merged.subject, a0_subj);
+    assert_eq!(about_merged.name, p0.2);
+
+    // 4. Fallback-cover artist (p1 has no portrait; falls back to own cover, portrait=false).
+    let a1_subj = HistorySubject::artist_id(Id::from_bytes(p1.1).into());
+    let about_a1 = span_of(Some(a1_subj.clone()), None, None).about.unwrap();
+    assert_eq!(about_a1.name, p1.2);
+    if about_a1.image_id.is_some() {
+        assert_eq!(about_a1.portrait, Some(false));
+    }
+
+    // 5. Compilation library album (p1 re-credited to p4): omits artistSubject, keeps art/colour.
+    let alb1_subj = HistorySubject::album_group(Id::from_bytes(p1.4).into());
+    let about_comp = span_of(
+        Some(alb1_subj.clone()),
+        Some("2026-01-01"),
+        Some("2026-12-31"),
+    )
+    .about
+    .unwrap();
+    assert_eq!(about_comp.subject, alb1_subj);
+    assert_eq!(about_comp.name, p1.5);
+    assert_eq!(about_comp.artist_subject, None);
+    assert!(about_comp.artist_name.is_some());
+    assert_eq!(about_comp.portrait, None);
+    assert_eq!(
+        about_comp.dominant_color,
+        p1.9.map(|_| DominantColor {
+            hue: 120,
+            saturation: 60
+        })
+    );
+
+    // 6. Bound song (merged predecessor ID, 0 plays in 2026): describes song, album, colour.
+    let r0_subj = HistorySubject::song_recording(Id::from_bytes(p0.7).into());
+    let r2_old_subj = HistorySubject::song_recording(Id::from_bytes(p2.7).into());
+    let about_song = span_of(Some(r2_old_subj), Some("2026-01-01"), Some("2026-12-31"))
+        .about
+        .unwrap();
+    assert_eq!(about_song.subject, r0_subj);
+    assert_eq!(about_song.name, p0.8);
+    assert_eq!(about_song.artist_subject, Some(a0_subj.clone()));
+    assert_eq!(about_song.album_name.as_deref(), Some(p0.5.as_str()));
+    assert_eq!(
+        about_song.album_subject,
+        Some(HistorySubject::album_group(Id::from_bytes(p0.4).into()))
+    );
+    assert_eq!(
+        about_song.dominant_color,
+        p0.9.map(|_| DominantColor {
+            hue: 35,
+            saturation: 85
+        })
+    );
+
+    // 7. Unplayed library artist & unplayed library recording (0 plays anywhere): still described!
+    let a3_subj = HistorySubject::artist_id(Id::from_bytes(p3.1).into());
+    let s_unplayed_a = span_of(Some(a3_subj.clone()), None, None);
+    assert_eq!(s_unplayed_a.plays, 0);
+    assert_eq!(s_unplayed_a.about.as_ref().unwrap().name, p3.2);
+    let r3_subj = HistorySubject::song_recording(Id::from_bytes(p3.7).into());
+    let s_unplayed_r = span_of(Some(r3_subj.clone()), None, None);
+    assert_eq!(s_unplayed_r.plays, 0);
+    let about_r3 = s_unplayed_r
+        .about
+        .expect("unplayed library recording described");
+    assert_eq!(about_r3.name, p3.8);
+    assert_eq!(about_r3.album_name.as_deref(), Some(p3.5.as_str()));
+    assert_eq!(
+        about_r3.album_subject,
+        Some(HistorySubject::album_group(Id::from_bytes(p3.4).into()))
+    );
+
+    // 8. Unbound artist, unbound album, and unbound song (best spelling + primary album),
+    //    queried in 2026 (0 plays in scope, plays in 2025).
+    let ua_subj = HistorySubject::artist_key("velvet static".to_owned());
+    let about_ua = span_of(
+        Some(ua_subj.clone()),
+        Some("2026-01-01"),
+        Some("2026-12-31"),
+    )
+    .about
+    .unwrap();
+    assert_eq!(about_ua.name, "Velvet Static");
+    assert_eq!(about_ua.subject, ua_subj);
+
+    let ualb_subj = HistorySubject::album_keys("velvet static".to_owned(), "echoes ep".to_owned());
+    let about_ualb = span_of(
+        Some(ualb_subj.clone()),
+        Some("2026-01-01"),
+        Some("2026-12-31"),
+    )
+    .about
+    .unwrap();
+    assert_eq!(about_ualb.name, "Echoes EP");
+    assert_eq!(about_ualb.artist_name.as_deref(), Some("Velvet Static"));
+    assert_eq!(about_ualb.artist_subject, Some(ua_subj.clone()));
+
+    let usong_subj = HistorySubject::song_keys("velvet static".to_owned(), "night fog".to_owned());
+    let s_usong = span_of(
+        Some(usong_subj.clone()),
+        Some("2026-01-01"),
+        Some("2026-12-31"),
+    );
+    assert_eq!(s_usong.plays, 0);
+    let about_usong = s_usong
+        .about
+        .expect("unbound song described when played elsewhere");
+    assert_eq!(about_usong.subject, usong_subj);
+    assert_eq!(about_usong.name, "Night Fog");
+    assert_eq!(about_usong.artist_name.as_deref(), Some("Velvet Static"));
+    assert_eq!(about_usong.artist_subject, Some(ua_subj));
+    assert_eq!(about_usong.album_name.as_deref(), Some("Echoes EP"));
+    assert_eq!(about_usong.album_subject, Some(ualb_subj));
+
+    // 9. Unknown opaque keys return `about: None` (never fabricate display names).
+    assert_eq!(
+        span_of(
+            Some(HistorySubject::artist_key("never heard xyz".to_owned())),
+            None,
+            None
+        )
+        .about,
+        None
+    );
+    assert_eq!(
+        span_of(
+            Some(HistorySubject::album_keys(
+                "velvet static".to_owned(),
+                "no such album".to_owned()
+            )),
+            None,
+            None
+        )
+        .about,
+        None
+    );
+    assert_eq!(
+        span_of(
+            Some(HistorySubject::song_keys(
+                "velvet static".to_owned(),
+                "no such song".to_owned()
+            )),
+            None,
+            None
+        )
+        .about,
+        None
+    );
+}
+
+#[test]
+fn checkpoint4_history_search_matching_rules_edge_cases_and_differential_agreement() {
+    use crate::invent::testing::library_drawing;
+
+    let drawn = library_drawing(12);
+    let library = &drawn.store;
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+
+    // Pick 5 library artists for:
+    // - p_merged_keep + p_merged_old (artist & recording merge -> 1 canonical row)
+    // - p_comp_track (on album re-credited to unplayed p_unplayed_curator)
+    // - p_unplayed (never played -> must NEVER appear in history.search)
+    // Plus we create:
+    // - two namesake library artists both named "Moss Arcade"
+    // - a guest-only unlisted library artist (`listed = 0`)
+    // - streamed-only music covering accents ("Café & Tea" / "Björk"), punctuation ("AC/DC",
+    //   "Don't Look", "!!!"), leading "The" ("The Pines"), 1-char ("X"), and Spotify stream_import.
+    let picked: Vec<(i64, String, i64, String, i64, String)> = library
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.id, a.display_name, rg.id, r.display_title, rec.id, rec.display_title
+                 FROM release r
+                 JOIN release_group rg ON rg.id = r.release_group_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id = r.display_artist_credit_id AND acn.position = 0
+                 JOIN artist a ON a.id = acn.artist_id
+                 JOIN track t ON t.release_id = r.id
+                 JOIN recording rec ON rec.id = t.recording_id
+                 WHERE r.listed = 1
+                 GROUP BY a.id
+                 ORDER BY a.id
+                 LIMIT 5",
+            )?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    let p_keep = &picked[0];
+    let p_old = &picked[1];
+    let p_comp = &picked[2];
+    let p_curator = &picked[3];
+    let p_unplayed = &picked[4];
+
+    let day_ms = |ymd: i64, hour: i64| {
+        ritornel_domain::history::start_of_day_ms(ymd, "UTC").unwrap() + hour * HOUR
+    };
+    let mut scrobbles = Vec::new();
+    let mut seq = 1u64;
+    let mut add = |ymd: i64, hour: i64, artist: &str, album: Option<&str>, title: &str| {
+        scrobbles.push(scrobble(day_ms(ymd, hour), artist, album, title, seq));
+        seq += 1;
+    };
+
+    // Merged artist/recording plays across 2025 and 2026
+    add(20250410, 10, &p_keep.1, Some(&p_keep.3), &p_keep.5);
+    add(20260410, 10, &p_old.1, Some(&p_old.3), &p_old.5);
+    add(20260411, 10, &p_old.1, Some(&p_old.3), &p_old.5);
+    // Compilation track plays
+    add(20260501, 10, &p_comp.1, Some(&p_comp.3), &p_comp.5);
+    add(20260502, 10, &p_comp.1, Some(&p_comp.3), &p_comp.5);
+    // Accents, punctuation, "&", leading "The", 1-char, streamed-only
+    add(20260601, 14, "Björk", Some("Café & Tea"), "Don't Blink");
+    add(20260602, 14, "Björk", Some("Café & Tea"), "Don't Blink");
+    add(20260603, 14, "Björk", Some("Café & Tea"), "Don't Blink");
+    add(20260604, 14, "AC/DC", Some("Back/In"), "High-Voltage");
+    add(20260605, 14, "The Pines", Some("North Woods"), "Low Tide");
+    add(20260606, 14, "The Pines", Some("North Woods"), "Low Tide");
+    add(20260607, 14, "Pines", Some("Coastline"), "Salt Air");
+    add(20260608, 14, "X", Some("Los Angeles"), "Xanadu");
+    add(20260609, 14, "!!!", Some("Louden Up"), "Hello");
+    // Unbound artist played only in 2025 (for date-scope exclusion check)
+    add(20250701, 20, "Zebra Echo", Some("Zebra LP"), "Zebra Song");
+
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch(scrobbles, day_ms(20250101, 0), NOW),
+            full: false,
+        })
+        .unwrap();
+
+    // Apply merges, re-credit compilation, create two namesake library artists
+    // ("Moss Arcade") + a guest-only unlisted artist ("Guest Velvet") + a Spotify stream_import!
+    let ns_a_bytes = [0xC1u8; 16];
+    let ns_b_bytes = [0xC2u8; 16];
+    let guest_bytes = [0xC3u8; 16];
+    let ns_a_uuid = Id::from_bytes(ns_a_bytes);
+    let ns_b_uuid = Id::from_bytes(ns_b_bytes);
+    let guest_uuid = Id::from_bytes(guest_bytes);
+    let (p_keep_a, p_keep_rec, p_old_a, p_old_rec, p_comp_a, p_comp_rg, p_cur_a, p_unp_a) = (
+        p_keep.0,
+        p_keep.4,
+        p_old.0,
+        p_old.4,
+        p_comp.0,
+        p_comp.2,
+        p_curator.0,
+        p_unplayed.0,
+    );
+    library
+        .write(
+            WriteRequest {
+                method: "test.cp4_search_setup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let rev = write.rev();
+                let c = write.connection();
+                // Merge p_old -> p_keep
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (p_old_a, p_keep_a, rev),
+                )?;
+                c.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (p_old_rec, p_keep_rec, rev),
+                )?;
+                // Re-credit compilation album p_comp to p_curator (unplayed on p_comp)
+                let curator_ac: i64 = c.query_row(
+                    "SELECT r.display_artist_credit_id FROM release r
+                     JOIN artist_credit_name acn
+                       ON acn.artist_credit_id = r.display_artist_credit_id
+                     WHERE acn.artist_id = ?1 LIMIT 1",
+                    [p_cur_a],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE release SET display_artist_credit_id = ?1 WHERE release_group_id = ?2",
+                    (curator_ac, p_comp_rg),
+                )?;
+                // Rename p_unplayed to a distinctive unplayed name to search directly.
+                c.execute(
+                    "UPDATE artist
+                     SET display_name = 'Unplayed Phantom', filed_name = 'unplayed phantom'
+                     WHERE id = ?1",
+                    [p_unp_a],
+                )?;
+                // Two namesake library artists ("Moss Arcade") + guest-only artist ("Guest Velvet")
+                let insert_artist = |c: &rusqlite::Connection,
+                                     uuid: &[u8; 16],
+                                     name: &str,
+                                     filed: &str,
+                                     listed: i64|
+                 -> rusqlite::Result<i64> {
+                    c.execute(
+                        "INSERT INTO artist (public_uuid, display_name, filed_name, listed, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        (&uuid[..], name, filed, listed, rev),
+                    )?;
+                    Ok(c.last_insert_rowid())
+                };
+                let ns_a = insert_artist(c, &ns_a_bytes, "Moss Arcade", "moss arcade", 1)?;
+                let ns_b = insert_artist(c, &ns_b_bytes, "Moss Arcade", "moss arcade", 1)?;
+                let guest = insert_artist(c, &guest_bytes, "Guest Velvet", "guest velvet", 0)?;
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (ns_a, rev),
+                )?;
+                let ha_ns_a = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (ns_b, rev),
+                )?;
+                let ha_ns_b = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
+                    (guest, rev),
+                )?;
+                let ha_guest = c.last_insert_rowid();
+                // Attach ha_guest as a guest artist on p_comp's plays.
+                let comp_ha: i64 = c.query_row(
+                    "SELECT id FROM heard_artist WHERE artist_id = ?1",
+                    [p_comp_a],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "INSERT INTO play_event_artist (
+                       play_event_id, heard_artist_id, listener_id, counted,
+                       local_date_ymd, event_at_ms, rev
+                     )
+                     SELECT pa.play_event_id, ?1, pa.listener_id, pa.counted,
+                            pa.local_date_ymd, pa.event_at_ms, ?2
+                     FROM play_event_artist pa
+                     WHERE pa.heard_artist_id = ?3",
+                    (ha_guest, rev, comp_ha),
+                )?;
+                // Attach 2 plays to ns_a and 1 play to ns_b via spotify stream_import.
+                let listener_row: i64 =
+                    c.query_row("SELECT id FROM listener LIMIT 1", [], |r| r.get(0))?;
+                let source_id: i64 =
+                    c.query_row("SELECT id FROM source LIMIT 1", [], |r| r.get(0))?;
+                let endpoint_id: i64 =
+                    c.query_row("SELECT id FROM history_endpoint LIMIT 1", [], |r| r.get(0))?;
+                for (idx, (ha_id, ymd, title)) in [
+                    (ha_ns_a, 20260710i64, "Spotted Stream"),
+                    (ha_ns_a, 20260711i64, "Spotted Stream"),
+                    (ha_ns_b, 20260712i64, "Second Moss Song"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let at_ms = day_ms(ymd, 16);
+                    let mut si_uuid = [0xD0u8; 16];
+                    si_uuid[15] = u8::try_from(idx + 1).unwrap();
+                    let pkey = if idx < 2 {
+                        "spotify:track:test0".to_owned()
+                    } else {
+                        format!("spotify:track:test{idx}")
+                    };
+                    let si_id: i64 = match c.query_row(
+                        "SELECT id FROM source_item
+                         WHERE source_id = ?1 AND item_kind = 'spotify_track'
+                           AND provider_key = ?2",
+                        (source_id, pkey.as_str()),
+                        |r| r.get(0),
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            c.execute(
+                                "INSERT INTO source_item (
+                                   public_uuid, source_id, item_kind, provider_key,
+                                   first_seen_at_ms, rev
+                                 ) VALUES (?1, ?2, 'spotify_track', ?3, ?4, ?5)",
+                                (&si_uuid[..], source_id, pkey.as_str(), at_ms, rev),
+                            )?;
+                            c.last_insert_rowid()
+                        }
+                    };
+                    let mut obs_uuid = [0xE0u8; 16];
+                    obs_uuid[15] = u8::try_from(idx + 1).unwrap();
+                    let rec_json = serde_json::json!({
+                        "artist": "Moss Arcade",
+                        "title": title,
+                    })
+                    .to_string();
+                    let ext_key = format!("sp_{idx}");
+                    c.execute(
+                        "INSERT INTO history_observation (
+                           public_uuid, endpoint_id, external_key, kind, source_item_id,
+                           listener_id, captured_at_ms, received_at_ms, zone_basis,
+                           played_at_ms, ingested_at_revision, record_version, record, rev
+                         ) VALUES (
+                           ?1, ?2, ?3, 'stream_import', ?4, ?5, ?6, ?6, 'none',
+                           ?6, ?7, 1, ?8, ?7
+                         )",
+                        (
+                            &obs_uuid[..],
+                            endpoint_id,
+                            ext_key.as_bytes(),
+                            si_id,
+                            listener_row,
+                            at_ms,
+                            rev,
+                            rec_json,
+                        ),
+                    )?;
+                    let obs_id = c.last_insert_rowid();
+                    let mut pe_uuid = [0xF0u8; 16];
+                    pe_uuid[15] = u8::try_from(idx + 1).unwrap();
+                    c.execute(
+                        "INSERT INTO play_event (
+                           public_uuid, listener_id, source_item_id,
+                           event_at_ms, time_anchor, clock_basis,
+                           zone_name, zone_basis, utc_offset_minutes,
+                           local_date_ymd, month_day, local_hour, local_dow, calendar_basis,
+                           evidence_class, outcome, counts, count_basis,
+                           play_rule_version, grouper_version, excluded, is_ours, rev
+                         ) VALUES (?1, ?2, ?3, ?4, 'start', 'source_utc',
+                                   'UTC', 'captured', 0, ?5, ?6, 16, 5, 'zone',
+                                   'observed', 'listened', 1, 'source_verdict',
+                                   1, 1, 0, 0, ?7)",
+                        (
+                            &pe_uuid[..],
+                            listener_row,
+                            si_id,
+                            at_ms,
+                            ymd,
+                            ymd % 10_000,
+                            rev,
+                        ),
+                    )?;
+                    let pe_id = c.last_insert_rowid();
+                    c.execute(
+                        "INSERT INTO play_event_observation (
+                           play_event_id, observation_id, role, rev
+                         ) VALUES (?1, ?2, 'primary', ?3)",
+                        (pe_id, obs_id, rev),
+                    )?;
+                    c.execute(
+                        "INSERT INTO play_event_artist (
+                           play_event_id, heard_artist_id, listener_id, counted,
+                           local_date_ymd, event_at_ms, rev
+                         ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                        (pe_id, ha_id, listener_row, ymd, at_ms, rev),
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let search = |q: &str, scope: Option<HistoryScope>, limit: Option<u32>| {
+        history.history_search(
+            listener,
+            HistorySearchParams {
+                query: q.to_owned(),
+                scope,
+                limit,
+            },
+            TODAY,
+        )
+    };
+
+    // 1. Validation: scope.subject -> Invalid; limit 0/21 -> Invalid; empty -> empty lists.
+    assert!(matches!(
+        search(
+            "",
+            Some(HistoryScope {
+                subject: Some(HistorySubject::artist_key("x".to_owned())),
+                ..HistoryScope::default()
+            }),
+            None
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(search("x", None, Some(0)), Err(Error::Invalid(_))));
+    assert!(matches!(
+        search("x", None, Some(21)),
+        Err(Error::Invalid(_))
+    ));
+    let empty = search("   ", None, None).unwrap();
+    assert!(empty.artists.is_empty() && empty.albums.is_empty() && empty.songs.is_empty());
+
+    // 2. Accents & "&" <-> "and" & apostrophe punctuation & "artist title" query:
+    let bjork = search("bjork", None, None).unwrap();
+    assert_eq!(bjork.artists.len(), 1);
+    assert_eq!(bjork.artists[0].name, "Björk");
+    assert_eq!(bjork.artists[0].heard.plays, 3);
+    assert_eq!(bjork.albums[0].name, "Café & Tea");
+    assert_eq!(bjork.songs[0].title, "Don't Blink");
+
+    let cafe_and = search("cafe and", None, None).unwrap();
+    assert_eq!(cafe_and.albums.len(), 1);
+    assert_eq!(cafe_and.albums[0].name, "Café & Tea");
+
+    let artist_title = search("bjork dont", None, None).unwrap();
+    assert_eq!(artist_title.songs.len(), 1);
+    assert_eq!(artist_title.songs[0].title, "Don't Blink");
+
+    // 3. Slash/dash punctuation and pure punctuation ("!!!")
+    let acdc = search("ac dc", None, None).unwrap();
+    assert_eq!(acdc.artists[0].name, "AC/DC");
+    let acdc_song = search("ac/dc high", None, None).unwrap();
+    assert_eq!(acdc_song.songs[0].title, "High-Voltage");
+    let bangs = search("!!!", None, None).unwrap();
+    assert_eq!(bangs.artists[0].name, "!!!");
+
+    // 4. Leading "the" behavior: "The Pines" (2 plays) and "Pines" (1 play) share `artist_key`
+    //    "pines" -> one heard_artist row ("The Pines", 3 plays); "the pines", "pines", and "the"
+    //    all match it, while "the" does not match "Björk", and "the pines low" finds "Low Tide".
+    let the_pines = search("the pines", None, None).unwrap();
+    assert_eq!(the_pines.artists.len(), 1);
+    assert_eq!(the_pines.artists[0].name, "The Pines");
+    assert_eq!(the_pines.artists[0].heard.plays, 3);
+    let pines_only = search("pines", None, None).unwrap();
+    assert_eq!(pines_only.artists[0].name, "The Pines");
+    assert_eq!(pines_only.artists[0].heard.plays, 3);
+    let just_the = search("the", None, None).unwrap();
+    assert!(just_the.artists.iter().any(|a| a.name == "The Pines"));
+    assert!(!just_the.artists.iter().any(|a| a.name == "Björk"));
+    let the_pines_low = search("the pines low", None, None).unwrap();
+    assert_eq!(the_pines_low.songs.len(), 1);
+    assert_eq!(the_pines_low.songs[0].title, "Low Tide");
+
+    // 5. One-character query ("x") finds "X" and "Xanadu".
+    let one_char = search("x", None, None).unwrap();
+    assert!(one_char.artists.iter().any(|a| a.name == "X"));
+    assert!(one_char.songs.iter().any(|s| s.title == "Xanadu"));
+
+    // 6. Namesakes (both "Moss Arcade" library artists, ordered by plays, distinct subjects)
+    //    AND Spotify stream_import songs found!
+    let moss = search("moss", None, None).unwrap();
+    assert_eq!(moss.artists.len(), 2);
+    assert_eq!(moss.artists[0].artist_id, Some(ns_a_uuid.into()));
+    assert_eq!(moss.artists[0].heard.plays, 2);
+    assert_eq!(moss.artists[1].artist_id, Some(ns_b_uuid.into()));
+    assert_eq!(moss.artists[1].heard.plays, 1);
+    assert!(
+        moss.songs
+            .iter()
+            .any(|s| s.title == "Spotted Stream" && s.heard.plays == 2)
+    );
+    assert!(
+        moss.songs
+            .iter()
+            .any(|s| s.title == "Second Moss Song" && s.heard.plays == 1)
+    );
+
+    // 7. Guest-only unlisted artist found in history.search!
+    let guest_res = search("guest velvet", None, None).unwrap();
+    assert_eq!(guest_res.artists.len(), 1);
+    assert_eq!(guest_res.artists[0].artist_id, Some(guest_uuid.into()));
+    assert_eq!(guest_res.artists[0].heard.plays, 2);
+
+    // 8. Unplayed library artist is absent!
+    let phantom = search("unplayed phantom", None, None).unwrap();
+    assert!(phantom.artists.is_empty() && phantom.albums.is_empty() && phantom.songs.is_empty());
+
+    // 9. Merged artist & merged recording: ONE canonical row with combined plays (1 + 2 = 3).
+    let merged_q = search(&p_keep.1, None, None).unwrap();
+    let keep_artists: Vec<_> = merged_q
+        .artists
+        .iter()
+        .filter(|a| a.name == p_keep.1)
+        .collect();
+    assert_eq!(keep_artists.len(), 1);
+    assert_eq!(keep_artists[0].heard.plays, 3);
+    let merged_song_q = search(&p_keep.5, None, None).unwrap();
+    let keep_songs: Vec<_> = merged_song_q
+        .songs
+        .iter()
+        .filter(|s| s.title == p_keep.5)
+        .collect();
+    assert_eq!(keep_songs.len(), 1);
+    assert_eq!(keep_songs[0].heard.plays, 3);
+
+    // 10. Compilation album found with `artistSubject: None`.
+    let comp_q = search(&p_comp.3, None, None).unwrap();
+    let comp_row = comp_q
+        .albums
+        .iter()
+        .find(|a| a.name == p_comp.3)
+        .expect("compilation album in search");
+    assert_eq!(comp_row.artist_subject, None);
+
+    // 11. Date-scoped search excludes 2025-only "Zebra Echo" in 2026 and counts 2026 plays only
+    //     on merged artist while preserving all-time lifetime facts!
+    let scope_2026 = HistoryScope {
+        from_date: Some("2026-01-01".to_owned()),
+        to_date: Some("2026-12-31".to_owned()),
+        ..HistoryScope::default()
+    };
+    let zebra_2026 = search("zebra", Some(scope_2026.clone()), None).unwrap();
+    assert!(
+        zebra_2026.artists.is_empty()
+            && zebra_2026.albums.is_empty()
+            && zebra_2026.songs.is_empty()
+    );
+    let zebra_all = search("zebra", None, None).unwrap();
+    assert_eq!(zebra_all.artists.len(), 1);
+
+    let merged_2026 = search(&p_keep.1, Some(scope_2026.clone()), None).unwrap();
+    let keep_2026 = merged_2026
+        .artists
+        .iter()
+        .find(|a| a.name == p_keep.1)
+        .unwrap();
+    assert_eq!(keep_2026.heard.plays, 2);
+    assert_eq!(keep_2026.heard.lifetime_plays, Some(3));
+    assert_eq!(
+        keep_2026.heard.last_played_before_scope.as_deref(),
+        Some("2025-04-10")
+    );
+
+    // 12. Differential agreement against `history.artists`, `history.albums`, `history.songs`
+    //     (both All time and 2026 scope) + verbatim subject round-trip on every hit!
+    for scope_opt in [None, Some(scope_2026)] {
+        let list_params = HeardListParams {
+            scope: scope_opt.clone(),
+            limit: Some(100),
+            ..HeardListParams::default()
+        };
+        let all_artists = history
+            .heard_artists(listener, list_params.clone(), TODAY)
+            .unwrap();
+        let all_albums = history
+            .heard_albums(listener, list_params.clone(), TODAY)
+            .unwrap();
+        let all_songs = history.heard_songs(listener, list_params, TODAY).unwrap();
+        let artist_by_subj: std::collections::HashMap<_, _> = all_artists
+            .artists
+            .iter()
+            .map(|a| (a.subject.clone().unwrap(), a))
+            .collect();
+        let album_by_subj: std::collections::HashMap<_, _> = all_albums
+            .albums
+            .iter()
+            .map(|a| (a.subject.clone().unwrap(), a))
+            .collect();
+        let song_by_subj: std::collections::HashMap<_, _> = all_songs
+            .songs
+            .iter()
+            .map(|s| (s.subject.clone(), s))
+            .collect();
+
+        for q in ["a", "e", "o", "moss", "bjork", "pines", &p_keep.1] {
+            let res = search(q, scope_opt.clone(), Some(20)).unwrap();
+            for row in &res.artists {
+                let subj = row.subject.as_ref().expect("artist subject");
+                assert_eq!(
+                    Some(row),
+                    artist_by_subj.get(subj).copied(),
+                    "artist search row diverged from history.artists for q={q:?}"
+                );
+                let span = history
+                    .history_span(
+                        listener,
+                        HistorySpanParams {
+                            scope: Some(HistoryScope {
+                                subject: Some(subj.clone()),
+                                ..scope_opt.clone().unwrap_or_default()
+                            }),
+                            by: SpanGranularity::Year,
+                            top_kind: None,
+                            top_limit: None,
+                        },
+                        TODAY,
+                    )
+                    .unwrap();
+                assert_eq!(span.plays, row.heard.plays);
+                assert!(span.about.is_some());
+            }
+            for row in &res.albums {
+                let subj = row.subject.as_ref().expect("album subject");
+                assert_eq!(
+                    Some(row),
+                    album_by_subj.get(subj).copied(),
+                    "album search row diverged from history.albums for q={q:?}"
+                );
+                let span = history
+                    .history_span(
+                        listener,
+                        HistorySpanParams {
+                            scope: Some(HistoryScope {
+                                subject: Some(subj.clone()),
+                                ..scope_opt.clone().unwrap_or_default()
+                            }),
+                            by: SpanGranularity::Year,
+                            top_kind: None,
+                            top_limit: None,
+                        },
+                        TODAY,
+                    )
+                    .unwrap();
+                assert_eq!(span.plays, row.heard.plays);
+                assert!(span.about.is_some());
+            }
+            for row in &res.songs {
+                assert_eq!(
+                    Some(row),
+                    song_by_subj.get(&row.subject).copied(),
+                    "song search row diverged from history.songs for q={q:?}"
+                );
+                let span = history
+                    .history_span(
+                        listener,
+                        HistorySpanParams {
+                            scope: Some(HistoryScope {
+                                subject: Some(row.subject.clone()),
+                                ..scope_opt.clone().unwrap_or_default()
+                            }),
+                            by: SpanGranularity::Year,
+                            top_kind: None,
+                            top_limit: None,
+                        },
+                        TODAY,
+                    )
+                    .unwrap();
+                assert_eq!(span.plays, row.heard.plays);
+                assert!(span.about.is_some());
             }
         }
     }

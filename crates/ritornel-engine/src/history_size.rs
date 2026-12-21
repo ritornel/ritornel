@@ -1442,6 +1442,110 @@ fn imported_size() {
         assert!(res.older.is_none());
         assert!(res.newer.is_none());
     });
+    // `history.search` benchmarks on the 250k fixture:
+    // - `"42"` matches ~111 unbound artists, ~1,111 unbound albums, ~1,111 unbound songs
+    // - `"mo"` matches invented library artists, albums, and songs
+    // - `"zz"` matches nothing across all three kinds
+    let search_all_2letter = slowest(5, || {
+        let res = store
+            .history()
+            .history_search(
+                listener,
+                ritornel_contract::HistorySearchParams {
+                    query: "42".to_owned(),
+                    scope: None,
+                    limit: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.artists.is_empty() && !res.albums.is_empty() && !res.songs.is_empty());
+    });
+    let search_all_2letter_alpha = slowest(5, || {
+        let _ = store
+            .history()
+            .history_search(
+                listener,
+                ritornel_contract::HistorySearchParams {
+                    query: "mo".to_owned(),
+                    scope: None,
+                    limit: None,
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let search_all_nomatch = slowest(5, || {
+        let res = store
+            .history()
+            .history_search(
+                listener,
+                ritornel_contract::HistorySearchParams {
+                    query: "zz".to_owned(),
+                    scope: None,
+                    limit: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
+    });
+    let search_year_2letter = slowest(5, || {
+        let _ = store
+            .history()
+            .history_search(
+                listener,
+                ritornel_contract::HistorySearchParams {
+                    query: "42".to_owned(),
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-01-01".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: None,
+                },
+                today,
+            )
+            .unwrap();
+    });
+    let search_year_nomatch = slowest(5, || {
+        let res = store
+            .history()
+            .history_search(
+                listener,
+                ritornel_contract::HistorySearchParams {
+                    query: "zz".to_owned(),
+                    scope: Some(ritornel_contract::HistoryScope {
+                        from_date: Some("2025-01-01".to_owned()),
+                        to_date: Some("2025-12-31".to_owned()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    limit: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty());
+    });
+    let span_about_bound_song = slowest(5, || {
+        let res = store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(top_bound_song_subj.clone()),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by: ritornel_contract::SpanGranularity::Year,
+                    top_kind: None,
+                    top_limit: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(res.about.is_some());
+    });
     let five_serial_sum =
         stream + all_time_span_month + all_time_artists_6 + all_time_albums_6 + all_time_songs_6;
     eprintln!(
@@ -1487,7 +1591,12 @@ fn imported_size() {
          neighbors (bound next / heavy unbound prev): \
          {neighbors_bound_next:?} / {neighbors_unbound_prev:?}\n\
          empty landing (all-music, unmatched when over 250k plays): \
-         {empty_landing_unmatched_when:?}",
+         {empty_landing_unmatched_when:?}\n\
+         search all-time (2-letter '42' / 2-letter 'mo' / no-match 'zz'): \
+         {search_all_2letter:?} / {search_all_2letter_alpha:?} / {search_all_nomatch:?}\n\
+         search 1-year (2-letter '42' / no-match 'zz'): \
+         {search_year_2letter:?} / {search_year_nomatch:?}\n\
+         span with about (bound song): {span_about_bound_song:?}",
         distinct_artists,
         distinct_albums,
         distinct_songs,
@@ -1666,6 +1775,30 @@ fn imported_size() {
     assert!(
         empty_landing_unmatched_when.as_millis() < 150,
         "all-music empty landing with unmatched when too slow: {empty_landing_unmatched_when:?}"
+    );
+    assert!(
+        search_all_2letter.as_millis() < 100,
+        "all-time history.search (2-letter '42') too slow: {search_all_2letter:?}"
+    );
+    assert!(
+        search_all_2letter_alpha.as_millis() < 100,
+        "all-time history.search (2-letter 'mo') too slow: {search_all_2letter_alpha:?}"
+    );
+    assert!(
+        search_all_nomatch.as_millis() < 100,
+        "all-time history.search (no-match) too slow: {search_all_nomatch:?}"
+    );
+    assert!(
+        search_year_2letter.as_millis() < 150,
+        "1-year history.search (2-letter '42') too slow: {search_year_2letter:?}"
+    );
+    assert!(
+        search_year_nomatch.as_millis() < 150,
+        "1-year history.search (no-match) too slow: {search_year_nomatch:?}"
+    );
+    assert!(
+        span_about_bound_song.as_millis() < 50,
+        "history.span with about (bound song) too slow: {span_about_bound_song:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

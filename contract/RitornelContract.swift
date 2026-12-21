@@ -309,6 +309,7 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historyRebuild = "history.rebuild"
     case historyRecent = "history.recent"
     case historyRecording = "history.recording"
+    case historySearch = "history.search"
     case historySession = "history.session"
     case historySessions = "history.sessions"
     case historySetTimeZones = "history.setTimeZones"
@@ -482,6 +483,7 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySession: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySessions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -1483,6 +1485,17 @@ public struct HistoryScope: Codable, Hashable, Sendable {
         self.subject = subject
         self.toDate = toDate
         self.when = when
+    }
+}
+
+public struct HistorySearchParams: Codable, Hashable, Sendable {
+    public var limit: Int64?
+    public var query: String
+    public var scope: HistoryScope?
+    public init(limit: Int64? = nil, query: String, scope: HistoryScope? = nil) {
+        self.limit = limit
+        self.query = query
+        self.scope = scope
     }
 }
 
@@ -6470,6 +6483,19 @@ public struct HistoryRebuilt: Codable, Hashable, Sendable {
     }
 }
 
+public struct HistorySearchResults: Codable, Hashable, Sendable {
+    public var albums: [HeardAlbum]
+    public var artists: [HeardArtist]
+    public var libraryRevision: Int64
+    public var songs: [HeardSong]
+    public init(albums: [HeardAlbum], artists: [HeardArtist], libraryRevision: Int64, songs: [HeardSong]) {
+        self.albums = albums
+        self.artists = artists
+        self.libraryRevision = libraryRevision
+        self.songs = songs
+    }
+}
+
 public struct HistorySession: Codable, Hashable, Sendable {
     public var endedAtMs: Int64?
     public var matchedCount: Int64?
@@ -6575,6 +6601,7 @@ public struct HistorySessions: Codable, Hashable, Sendable {
 }
 
 public struct HistorySpan: Codable, Hashable, Sendable {
+    public var about: SpanSubject?
     public var buckets: [SpanBucket]
     public var days: Int64
     public var firstPlayedDate: String?
@@ -6583,7 +6610,8 @@ public struct HistorySpan: Codable, Hashable, Sendable {
     public var plays: Int64
     public var series: [SpanSeries]
     public var undated: Int64
-    public init(buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
+    public init(about: SpanSubject? = nil, buckets: [SpanBucket], days: Int64, firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, libraryRevision: Int64, plays: Int64, series: [SpanSeries], undated: Int64) {
+        self.about = about
         self.buckets = buckets
         self.days = days
         self.firstPlayedDate = firstPlayedDate
@@ -8578,12 +8606,14 @@ public struct SocketTicket: Codable, Hashable, Sendable {
 }
 
 public struct SongAlbum: Codable, Hashable, Sendable {
+    public var artistSubject: HistorySubject?
     public var dominantColor: DominantColor?
     public var imageId: RitornelID<IDKinds.image>?
     public var name: String
     public var plays: Int64
     public var subject: HistorySubject
-    public init(dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+    public init(artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, plays: Int64, subject: HistorySubject) {
+        self.artistSubject = artistSubject
         self.dominantColor = dominantColor
         self.imageId = imageId
         self.name = name
@@ -8688,6 +8718,29 @@ public struct SpanSeries: Codable, Hashable, Sendable {
         self.imageId = imageId
         self.name = name
         self.plays = plays
+        self.subject = subject
+    }
+}
+
+public struct SpanSubject: Codable, Hashable, Sendable {
+    public var albumName: String?
+    public var albumSubject: HistorySubject?
+    public var artistName: String?
+    public var artistSubject: HistorySubject?
+    public var dominantColor: DominantColor?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var name: String
+    public var portrait: Bool?
+    public var subject: HistorySubject
+    public init(albumName: String? = nil, albumSubject: HistorySubject? = nil, artistName: String? = nil, artistSubject: HistorySubject? = nil, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, name: String, portrait: Bool? = nil, subject: HistorySubject) {
+        self.albumName = albumName
+        self.albumSubject = albumSubject
+        self.artistName = artistName
+        self.artistSubject = artistSubject
+        self.dominantColor = dominantColor
+        self.imageId = imageId
+        self.name = name
+        self.portrait = portrait
         self.subject = subject
     }
 }

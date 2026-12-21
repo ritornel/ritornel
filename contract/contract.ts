@@ -153,6 +153,7 @@ export const METHODS = {
   "history.sessions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.session": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.neighbors": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
+  "history.search": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 20 },
   "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.timeZones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "history.setTimeZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -282,6 +283,7 @@ export type MethodMap = {
   "history.sessions": { params: HistorySessionsParams; result: HistorySessions };
   "history.session": { params: HistorySessionParams; result: HistorySessionPage };
   "history.neighbors": { params: HistoryNeighborsParams; result: HeardSongs };
+  "history.search": { params: HistorySearchParams; result: HistorySearchResults };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
   "history.timeZones": { params: NoParams; result: TimeZonePeriods };
   "history.setTimeZones": { params: SetTimeZonesParams; result: TimeZonesSet };
@@ -4985,6 +4987,55 @@ export type HistoryScope = {
 };
 
 /**
+ * The params of `history.search`.
+ */
+export type HistorySearchParams = {
+  /**
+   * Text to search for. Matched on History's normalised keys; empty or
+   * whitespace-only queries (with no normalised words) return empty lists.
+   */
+  query: string,
+  /**
+   * Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and
+   * play counts to that period. `scope.subject` is not allowed and is
+   * refused as `invalid`.
+   */
+  scope?: HistoryScope,
+  /**
+   * Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default
+   * [`DEFAULT_HISTORY_SEARCH`]).
+   */
+  limit?: number,
+};
+
+/**
+ * The result of `history.search`: matching artists, albums, and songs that
+ * have at least one counted play in scope, ordered within each kind by plays
+ * in scope descending.
+ */
+export type HistorySearchResults = {
+  /**
+   * Matching artists with at least one counted play in scope, ordered by
+   * plays descending.
+   */
+  artists: Array<HeardArtist>,
+  /**
+   * Matching albums with at least one counted play in scope, ordered by
+   * plays descending.
+   */
+  albums: Array<HeardAlbum>,
+  /**
+   * Matching songs with at least one counted play in scope, ordered by plays
+   * descending.
+   */
+  songs: Array<HeardSong>,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
  * One listening session returned by `history.sessions`, carrying its header
  * and nested plays (either each matching play with up to
  * [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is
@@ -5322,6 +5373,12 @@ export type HistorySessionsParams = {
  * The result of `history.span`.
  */
 export type HistorySpan = {
+  /**
+   * Description of `scope.subject` when given and resolved (including when
+   * it has zero plays in the narrowed scope). Omitted when `scope.subject`
+   * is absent or names an unknown unbound key.
+   */
+  about?: SpanSubject,
   /**
    * Total counted plays in the span (includes `undated` when no date bound
    * or `when` filter is set).
@@ -11376,6 +11433,13 @@ export type SongAlbum = {
    */
   subject: HistorySubject,
   /**
+   * Canonical History reference for this album's credited artist, accepted
+   * verbatim as `scope.subject`. Follows the `HeardAlbum.artistSubject`
+   * rule: omitted when the album is a compilation or its credited artist
+   * has no counted plays on it.
+   */
+  artistSubject?: HistorySubject,
+  /**
    * The album's display title.
    */
   name: string,
@@ -11606,6 +11670,61 @@ export type SpanSeries = {
    * Total dated plays of this series within the span.
    */
   plays: number,
+};
+
+/**
+ * Description of the subject scoped to `history.span` (`HistorySpan.about`),
+ * present whenever `scope.subject` is given and resolves to a known artist,
+ * album, or song.
+ */
+export type SpanSubject = {
+  /**
+   * Canonical History reference for the resolved subject (follows merges
+   * and library links), accepted verbatim as `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
+   * Display name of the artist, album, or song (canonical library name when
+   * linked; most-played spelling when unbound).
+   */
+  name: string,
+  /**
+   * Display artist name for albums and songs. Omitted for artists.
+   */
+  artistName?: string,
+  /**
+   * Canonical artist reference for albums and songs, when known, accepted
+   * verbatim as `scope.subject`. Omitted for artists, and for albums whose
+   * credited artist has no counted plays on them (such as compilations).
+   */
+  artistSubject?: HistorySubject,
+  /**
+   * Primary album's display name for a song (most-played album across all
+   * time, falling back to earliest listed library release for bound songs).
+   * Omitted for artists, albums, and songs with no known album.
+   */
+  albumName?: string,
+  /**
+   * Canonical History reference for `albumName`, accepted verbatim as
+   * `scope.subject`. Omitted whenever `albumName` is omitted.
+   */
+  albumSubject?: HistorySubject,
+  /**
+   * Artwork for this subject (portrait or earliest own listed record cover
+   * for artists; album cover for albums; primary album cover or earliest
+   * listed release cover for songs), when present.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * For artists with an `imageId`: `true` if `imageId` is an artist
+   * portrait, `false` if it fell back to an album cover. Omitted otherwise.
+   */
+  portrait?: boolean,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read.
+   */
+  dominantColor?: DominantColor,
 };
 
 /**

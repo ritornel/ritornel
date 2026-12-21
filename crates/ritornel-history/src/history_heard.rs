@@ -2538,9 +2538,15 @@ pub(crate) fn describe_subject(
                     if !hids.is_empty() {
                         let id_set: BTreeSet<i64> = hids.iter().copied().collect();
                         let meta = resolve_heard_albums_meta(connection, &id_set)?;
-                        if let Some(gid) = meta.values().find_map(|m| m.canonical_group) {
+                        if let Some(gid) = meta
+                            .iter()
+                            .filter_map(|(&hid, m)| m.canonical_group.map(|g| (hid, g)))
+                            .min_by_key(|&(hid, _)| hid)
+                            .map(|(_, g)| g)
+                        {
                             Some(gid)
-                        } else if let Some((&hid, info)) = meta.iter().next() {
+                        } else if let Some((&hid, info)) = meta.iter().min_by_key(|&(&hid, _)| hid)
+                        {
                             let artist_subject = match info.heard_artist_id {
                                 Some(ha_id)
                                     if connection
@@ -2653,16 +2659,17 @@ pub(crate) fn describe_subject(
                     (None, None, None, None)
                 };
             if album_name.is_none() || image_id.is_none() {
+                struct FallbackAlbum {
+                    sort_year: i64,
+                    rel_id: i64,
+                    guuid: ReleaseGroupId,
+                    title: String,
+                    img: Option<ImageId>,
+                    color: Option<DominantColor>,
+                }
                 let mut stmt = connection.prepare_cached(RECORDING_FALLBACK_ALBUM_BY_ID)?;
                 let mut rows = stmt.query([cid])?;
-                let mut best: Option<(
-                    i64,
-                    i64,
-                    ReleaseGroupId,
-                    String,
-                    Option<ImageId>,
-                    Option<DominantColor>,
-                )> = None;
+                let mut best: Option<FallbackAlbum> = None;
                 while let Some(row) = rows.next()? {
                     let sort_year = row.get::<_, Option<i64>>("sort_year")?.unwrap_or(i64::MAX);
                     let rel_id: i64 = row.get("rel_id")?;
@@ -2675,19 +2682,26 @@ pub(crate) fn describe_subject(
                         img.and_then(|_| decode_dominant_color(row.get("color").ok().flatten()));
                     if best
                         .as_ref()
-                        .is_none_or(|b| (sort_year, rel_id) < (b.0, b.1))
+                        .is_none_or(|b| (sort_year, rel_id) < (b.sort_year, b.rel_id))
                     {
-                        best = Some((sort_year, rel_id, guuid, title, img, color));
+                        best = Some(FallbackAlbum {
+                            sort_year,
+                            rel_id,
+                            guuid,
+                            title,
+                            img,
+                            color,
+                        });
                     }
                 }
-                if let Some((_, _, guuid, title, img, color)) = best {
+                if let Some(fb) = best {
                     if album_name.is_none() {
-                        album_name = Some(title);
-                        album_subject = Some(HistorySubject::album_group(guuid));
+                        album_name = Some(fb.title);
+                        album_subject = Some(HistorySubject::album_group(fb.guuid));
                     }
-                    if image_id.is_none() && img.is_some() {
-                        image_id = img;
-                        dominant_color = color;
+                    if image_id.is_none() && fb.img.is_some() {
+                        image_id = fb.img;
+                        dominant_color = fb.color;
                     }
                 }
                 if image_id.is_none()
@@ -2734,37 +2748,40 @@ pub(crate) fn describe_subject(
                 let c_pkey = stmt.column_index("pkey")?;
                 let c_paid = stmt.column_index("pa_id")?;
                 let c_haid = stmt.column_index("heard_artist_id")?;
+                struct PendingUnbound {
+                    pe_id: i64,
+                    album_id: Option<i64>,
+                    scrobble_title: Option<String>,
+                    primary: Option<(i64, i64)>,
+                }
                 for &ha_id in artists {
                     let mut rows = stmt.query((listener, ha_id))?;
-                    let mut cur: Option<(i64, Option<i64>, Option<String>, Option<(i64, i64)>)> =
-                        None;
-                    let mut flush =
-                        |entry: (i64, Option<i64>, Option<String>, Option<(i64, i64)>)| {
-                            let (pe_id, album_id, scrobble_title, primary) = entry;
-                            if !seen_pe.insert(pe_id) {
-                                return;
-                            }
-                            let Some((_, primary_hid)) = primary else {
-                                return;
-                            };
-                            if !artist_set.contains(&primary_hid) {
-                                return;
-                            }
-                            match scrobble_title {
-                                Some(raw) => {
-                                    if title_key(&raw) == *target_tkey {
-                                        *spellings.entry(raw).or_default() += 1;
-                                        if let Some(aid) = album_id {
-                                            album_counts.add(aid);
-                                        }
-                                        if best_artist_hid.is_none_or(|cur| primary_hid < cur) {
-                                            best_artist_hid = Some(primary_hid);
-                                        }
+                    let mut cur: Option<PendingUnbound> = None;
+                    let mut flush = |entry: PendingUnbound| {
+                        if !seen_pe.insert(entry.pe_id) {
+                            return;
+                        }
+                        let Some((_, primary_hid)) = entry.primary else {
+                            return;
+                        };
+                        if !artist_set.contains(&primary_hid) {
+                            return;
+                        }
+                        match entry.scrobble_title {
+                            Some(raw) => {
+                                if title_key(&raw) == *target_tkey {
+                                    *spellings.entry(raw).or_default() += 1;
+                                    if let Some(aid) = entry.album_id {
+                                        album_counts.add(aid);
+                                    }
+                                    if best_artist_hid.is_none_or(|cur| primary_hid < cur) {
+                                        best_artist_hid = Some(primary_hid);
                                     }
                                 }
-                                None => fallback.push((pe_id, album_id, primary_hid)),
                             }
-                        };
+                            None => fallback.push((entry.pe_id, entry.album_id, primary_hid)),
+                        }
+                    };
                     while let Some(row) = rows.next()? {
                         let pe_id: i64 = row.get(c_pe)?;
                         let pa_pair = match (
@@ -2775,12 +2792,12 @@ pub(crate) fn describe_subject(
                             _ => None,
                         };
                         if let Some(ref mut e) = cur
-                            && e.0 == pe_id
+                            && e.pe_id == pe_id
                         {
                             if let Some(pair) = pa_pair
-                                && e.3.is_none_or(|p| pair.0 < p.0)
+                                && e.primary.is_none_or(|p| pair.0 < p.0)
                             {
-                                e.3 = Some(pair);
+                                e.primary = Some(pair);
                             }
                             continue;
                         }
@@ -2798,7 +2815,12 @@ pub(crate) fn describe_subject(
                             } else {
                                 None
                             };
-                        cur = Some((pe_id, album_id, scrobble_title, pa_pair));
+                        cur = Some(PendingUnbound {
+                            pe_id,
+                            album_id,
+                            scrobble_title,
+                            primary: pa_pair,
+                        });
                     }
                     if let Some(prev) = cur.take() {
                         flush(prev);

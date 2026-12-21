@@ -694,11 +694,13 @@ fn resolve_top_songs(
 fn finalize_span(
     connection: &Connection,
     listener: i64,
-    about: Option<SpanSubject>,
     acc: SpanAcc,
     (top, top_limit): (TopAcc, usize),
     by: SpanGranularity,
-    scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
+    (about, scoped_album_art): (
+        Option<SpanSubject>,
+        Option<(ImageId, Option<DominantColor>)>,
+    ),
     library_revision: u64,
 ) -> Result<HistorySpan, Error> {
     let mut series_album_ids = BTreeSet::new();
@@ -1175,7 +1177,6 @@ fn read_span(
         return finalize_span(
             connection,
             listener,
-            about,
             acc,
             (
                 TopAcc::Songs {
@@ -1185,7 +1186,7 @@ fn read_span(
                 top_limit,
             ),
             by,
-            scoped_album_art,
+            (about, scoped_album_art),
             library_revision,
         );
     }
@@ -1464,11 +1465,10 @@ fn read_span(
     finalize_span(
         connection,
         listener,
-        about,
         acc,
         (top, top_limit),
         by,
-        scoped_album_art,
+        (about, scoped_album_art),
         library_revision,
     )
 }

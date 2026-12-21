@@ -6567,6 +6567,45 @@
           ],
           "type": "object"
         },
+        "HistorySearchResults": {
+          "description": "The result of `history.search`: matching artists, albums, and songs that have at least one counted play in scope, ordered within each kind by plays in scope descending.",
+          "properties": {
+            "albums": {
+              "description": "Matching albums with at least one counted play in scope, ordered by plays descending.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HeardAlbum"
+              },
+              "type": "array"
+            },
+            "artists": {
+              "description": "Matching artists with at least one counted play in scope, ordered by plays descending.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HeardArtist"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "songs": {
+              "description": "Matching songs with at least one counted play in scope, ordered by plays descending.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/HeardSong"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "artists",
+            "albums",
+            "songs",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
         "HistorySession": {
           "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (either each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays starting at the session start when within [`MAX_SESSION_WALK`] plays, or from the earliest play reached by the backward walk—or `aroundPlayId`—when reached past [`MAX_SESSION_WALK`]).",
           "properties": {
@@ -6837,6 +6876,10 @@
         "HistorySpan": {
           "description": "The result of `history.span`.",
           "properties": {
+            "about": {
+              "$ref": "#/$defs/fromServer/$defs/SpanSubject",
+              "description": "Description of `scope.subject` when given and resolved (including when it has zero plays in the narrowed scope). Omitted when `scope.subject` is absent or names an unknown unbound key."
+            },
             "buckets": {
               "description": "Non-empty year, month, day, or hour buckets, in ascending order.",
               "items": {
@@ -14258,6 +14301,10 @@
         "SongAlbum": {
           "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
           "properties": {
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for this album's credited artist, accepted verbatim as `scope.subject`. Follows the `HeardAlbum.artistSubject` rule: omitted when the album is a compilation or its credited artist has no counted plays on it."
+            },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
               "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
@@ -14572,6 +14619,54 @@
             "subject",
             "name",
             "plays"
+          ],
+          "type": "object"
+        },
+        "SpanSubject": {
+          "description": "Description of the subject scoped to `history.span` (`HistorySpan.about`), present whenever `scope.subject` is given and resolves to a known artist, album, or song.",
+          "properties": {
+            "albumName": {
+              "description": "Primary album's display name for a song (most-played album across all time, falling back to earliest listed library release for bound songs). Omitted for artists, albums, and songs with no known album.",
+              "type": "string"
+            },
+            "albumSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for `albumName`, accepted verbatim as `scope.subject`. Omitted whenever `albumName` is omitted."
+            },
+            "artistName": {
+              "description": "Display artist name for albums and songs. Omitted for artists.",
+              "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical artist reference for albums and songs, when known, accepted verbatim as `scope.subject`. Omitted for artists, and for albums whose credited artist has no counted plays on them (such as compilations)."
+            },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read."
+            },
+            "imageId": {
+              "description": "Artwork for this subject (portrait or earliest own listed record cover for artists; album cover for albums; primary album cover or earliest listed release cover for songs), when present.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "name": {
+              "description": "Display name of the artist, album, or song (canonical library name when linked; most-played spelling when unbound).",
+              "type": "string"
+            },
+            "portrait": {
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it fell back to an album cover. Omitted otherwise.",
+              "type": "boolean"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference for the resolved subject (follows merges and library links), accepted verbatim as `scope.subject`."
+            }
+          },
+          "required": [
+            "subject",
+            "name"
           ],
           "type": "object"
         },
@@ -18710,6 +18805,40 @@
               "description": "Narrow by local weekday and/or hour of day."
             }
           },
+          "type": "object"
+        },
+        "HistorySearchParams": {
+          "additionalProperties": false,
+          "description": "The params of `history.search`.",
+          "properties": {
+            "limit": {
+              "description": "Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default [`DEFAULT_HISTORY_SEARCH`]).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "query": {
+              "description": "Text to search for. Matched on History's normalised keys; empty or whitespace-only queries (with no normalised words) return empty lists.",
+              "type": "string"
+            },
+            "scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/HistoryScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and play counts to that period. `scope.subject` is not allowed and is refused as `invalid`."
+            }
+          },
+          "required": [
+            "query"
+          ],
           "type": "object"
         },
         "HistorySessionParams": {
@@ -24722,6 +24851,25 @@
         "$ref": "#/$defs/fromServer/$defs/RecordingHistory"
       },
       "since": 18
+    },
+    "history.search": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/HistorySearchParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/HistorySearchResults"
+      },
+      "since": 20
     },
     "history.session": {
       "kind": "query",
