@@ -473,6 +473,15 @@ pub(crate) struct HistoryPage {
     _subs: [Subscription; 2],
 }
 
+/// Library change kinds that can alter visible History data (rows, artwork,
+/// colours, or counts). Ratings and unknown wire words are ignored.
+fn affects_history(change: &LibraryChange) -> bool {
+    matches!(
+        change,
+        LibraryChange::Membership | LibraryChange::Metadata | LibraryChange::Stats
+    )
+}
+
 impl HistoryPage {
     /// Creates a dormant page held by [`crate::shell::Shell`] that loads All time
     /// two seconds after connect while hidden, or immediately when shown first.
@@ -500,10 +509,7 @@ impl HistoryPage {
                 }
                 LinkEvent::Server(Event::Library(event))
                     if event.library_revision > page.revision
-                        && event
-                            .changed
-                            .iter()
-                            .any(|change| *change != LibraryChange::Ratings)
+                        && event.changed.iter().any(affects_history)
                         && page.freshness.heard(true).is_some() =>
                 {
                     page.quiet = Some(cx.spawn(async move |this, cx| {
@@ -4852,5 +4858,572 @@ mod tests {
                 .is_none()),
             "incomplete view with failed span must never be cached"
         );
+    }
+
+    fn test_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+        let mut body = Vec::new();
+        let img = image::RgbImage::from_pixel(32, 32, image::Rgb(rgb));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut body, 90)
+            .encode_image(&img)
+            .unwrap();
+        body
+    }
+
+    enum ArtReply {
+        Ok(Vec<u8>),
+        NotFound,
+        Error,
+    }
+
+    /// Loopback HTTP art server responding per image id and recording requested ids.
+    fn art_server(
+        routes: std::collections::HashMap<Id, ArtReply>,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let routes: Arc<HashMap<String, ArtReply>> = Arc::new(
+            routes
+                .into_iter()
+                .map(|(id, reply)| (ritornel_contract::ImageId::from(id).to_string(), reply))
+                .collect(),
+        );
+        let prefix = format!("{}/", ritornel_contract::route::IMAGES);
+        let addr = crate::net::rt().block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_req = Arc::clone(&seen_bg);
+                    let routes = Arc::clone(&routes);
+                    let prefix = prefix.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let id = path
+                            .split('?')
+                            .next()
+                            .unwrap_or(path)
+                            .trim_start_matches(prefix.as_str())
+                            .split('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        seen_req.lock().unwrap().push(id.clone());
+                        match routes.get(&id) {
+                            Some(ArtReply::Ok(bytes)) => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                                     Connection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(bytes).await;
+                            }
+                            Some(ArtReply::Error) => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 500 Internal Server Error\r\n\
+                                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            Some(ArtReply::NotFound) | None => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                          Connection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+            addr
+        });
+        (addr, seen)
+    }
+
+    fn custom_artist(
+        idx: usize,
+        artist_id: Option<ritornel_contract::ArtistId>,
+        image_id: Option<Id>,
+        portrait: Option<bool>,
+        dominant_color: Option<ritornel_contract::DominantColor>,
+    ) -> HeardArtist {
+        HeardArtist {
+            key: format!("artist-{idx}"),
+            name: format!("Artist {idx}"),
+            artist_id,
+            subject: Some(HistorySubject::Artist {
+                artist_id,
+                key: artist_id.is_none().then(|| format!("artist-{idx}")),
+            }),
+            image_id: image_id.map(Into::into),
+            portrait,
+            dominant_color,
+            heard: Heard {
+                plays: (100 - idx) as u64,
+                days: Some(10),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn custom_album(
+        idx: usize,
+        release_group_id: Option<ritornel_contract::ReleaseGroupId>,
+        image_id: Option<Id>,
+        dominant_color: Option<ritornel_contract::DominantColor>,
+    ) -> HeardAlbum {
+        HeardAlbum {
+            artist_key: format!("artist-{idx}"),
+            key: format!("album-{idx}"),
+            name: format!("Album {idx}"),
+            artist_name: format!("Artist {idx}"),
+            release_group_id,
+            subject: Some(HistorySubject::Album {
+                album: release_group_id.map(|id| ritornel_contract::AlbumRef::ReleaseGroup { id }),
+                artist_key: release_group_id.is_none().then(|| format!("artist-{idx}")),
+                key: release_group_id.is_none().then(|| format!("album-{idx}")),
+            }),
+            artist_subject: None,
+            image_id: image_id.map(Into::into),
+            dominant_color,
+            heard: Heard {
+                plays: (80 - idx) as u64,
+                days: Some(8),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn artists_payload(artists: Vec<HeardArtist>, rev: u64) -> Value {
+        let total = artists.len() as u64;
+        serde_json::to_value(HeardArtists {
+            artists,
+            total,
+            library_revision: rev,
+        })
+        .unwrap()
+    }
+
+    fn albums_payload(albums: Vec<HeardAlbum>, rev: u64) -> Value {
+        let total = albums.len() as u64;
+        serde_json::to_value(HeardAlbums {
+            albums,
+            total,
+            library_revision: rev,
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn picture_says_nothing_about_library_and_does_not_change_row_size(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::HashMap;
+
+        cx.executor().allow_parking();
+        let img_artist = Id::from_bytes([0x61; 16]);
+        let img_album = Id::from_bytes([0x62; 16]);
+        let lib_artist = Id::from_bytes([0x63; 16]);
+        let lib_album = Id::from_bytes([0x64; 16]);
+        let color = ritornel_contract::DominantColor {
+            hue: 24,
+            saturation: 72,
+        };
+        let (art_addr, _) = art_server(HashMap::from([
+            (img_artist, ArtReply::Ok(test_jpeg([200, 80, 40]))),
+            (img_album, ArtReply::Ok(test_jpeg([40, 120, 200]))),
+        ]));
+        let artists = vec![
+            custom_artist(0, None, Some(img_artist), Some(true), Some(color)),
+            custom_artist(1, Some(lib_artist.into()), None, None, None),
+        ];
+        let albums = vec![
+            custom_album(0, None, Some(img_album), Some(color)),
+            custom_album(1, Some(lib_album.into()), None, None),
+        ];
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", artists_payload(artists, 1)),
+            reply("history.albums", albums_payload(albums, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+        let (net, _) = gated_hub(replies, None);
+        let net = net.with_art(art_addr, vec![THUMB_PX]);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        let opened_artists = Arc::new(Mutex::new(Vec::new()));
+        let opened_albums = Arc::new(Mutex::new(Vec::new()));
+        let artists_out = Arc::clone(&opened_artists);
+        let albums_out = Arc::clone(&opened_albums);
+        cx.update(|_, app| {
+            app.subscribe(&page, move |_, event: &HistoryEvent, _| match event {
+                HistoryEvent::OpenArtist(id, _) => artists_out.lock().unwrap().push(*id),
+                HistoryEvent::OpenAlbum(tile) => albums_out.lock().unwrap().push(tile.album),
+                HistoryEvent::Visit { .. } | HistoryEvent::Sync(_) => {}
+            })
+            .detach();
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "lists settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        wait_for(cx, "both row pictures decoded", |cx| {
+            page.read_with(cx, |p, _| {
+                p.thumbs.contains(img_artist, THUMB_PX) && p.thumbs.contains(img_album, THUMB_PX)
+            })
+        });
+        cx.refresh().unwrap();
+
+        let artist_pic_bounds = cx.debug_bounds("hist-artist-0").unwrap();
+        let artist_none_bounds = cx.debug_bounds("hist-artist-1").unwrap();
+        let album_pic_bounds = cx.debug_bounds("hist-album-0").unwrap();
+        let album_none_bounds = cx.debug_bounds("hist-album-1").unwrap();
+        assert_eq!(artist_pic_bounds.size, artist_none_bounds.size);
+        assert_eq!(album_pic_bounds.size, album_none_bounds.size);
+
+        for bounds in [artist_pic_bounds, album_pic_bounds] {
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        }
+        assert!(
+            opened_artists.lock().unwrap().is_empty(),
+            "history-only artist with picture/portrait/colour must not open a Library artist"
+        );
+        assert!(
+            opened_albums.lock().unwrap().is_empty(),
+            "history-only album with picture/colour must not open a Library album"
+        );
+
+        cx.simulate_click(artist_none_bounds.center(), gpui::Modifiers::none());
+        cx.simulate_click(album_none_bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(*opened_artists.lock().unwrap(), vec![lib_artist]);
+        assert_eq!(
+            *opened_albums.lock().unwrap(),
+            vec![ritornel_contract::AlbumRef::ReleaseGroup {
+                id: lib_album.into(),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn pictures_cached_by_image_id_never_by_subject_on_metadata_reload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::HashMap;
+
+        cx.executor().allow_parking();
+        let img_a = Id::from_bytes([0x71; 16]);
+        let img_b = Id::from_bytes([0x72; 16]);
+        let (art_addr, art_seen) = art_server(HashMap::from([
+            (img_a, ArtReply::Ok(test_jpeg([200, 40, 40]))),
+            (img_b, ArtReply::Ok(test_jpeg([40, 120, 220]))),
+        ]));
+        let replies = vec![
+            // Initial load (rev 1): subject artist-0 carries img_a.
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply(
+                "history.artists",
+                artists_payload(vec![custom_artist(0, None, Some(img_a), None, None)], 1),
+            ),
+            reply("history.albums", albums_payload(Vec::new(), 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Metadata reload (rev 2): same subject artist-0 now carries img_b.
+            reply("history.stream", two_year_gap_stream_json(2)),
+            reply("history.span", span_json(35, 12, 2, serde_json::json!([]))),
+            reply(
+                "history.artists",
+                artists_payload(vec![custom_artist(0, None, Some(img_b), None, None)], 2),
+            ),
+            reply("history.albums", albums_payload(Vec::new(), 2)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
+            ),
+        ];
+        let (net, _) = gated_hub(replies, None);
+        let net = net.with_art(art_addr, vec![THUMB_PX]);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "rev 1 settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        wait_for(cx, "img_a decoded", |cx| {
+            page.read_with(cx, |p, _| p.thumbs.contains(img_a, THUMB_PX))
+        });
+        cx.refresh().unwrap();
+        let bounds_a = cx.debug_bounds("hist-artist-0").unwrap();
+        page.read_with(cx, |p, _| {
+            assert!(p.thumbs.is_protected(img_a));
+            assert!(!p.thumbs.is_protected(img_b));
+        });
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "rev 2 settled", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == 2)
+        });
+        cx.refresh().unwrap();
+        wait_for(cx, "img_b decoded", |cx| {
+            page.read_with(cx, |p, _| p.thumbs.contains(img_b, THUMB_PX))
+        });
+        cx.refresh().unwrap();
+
+        assert_eq!(cx.debug_bounds("hist-artist-0").unwrap(), bounds_a);
+        page.read_with(cx, |p, _| {
+            assert!(p.thumbs.is_protected(img_b), "new image id must be active");
+            assert!(
+                !p.thumbs.is_protected(img_a),
+                "old image id must not stick to the subject"
+            );
+        });
+        let seen = art_seen.lock().unwrap();
+        let img_a_wire = ritornel_contract::ImageId::from(img_a).to_string();
+        let img_b_wire = ritornel_contract::ImageId::from(img_b).to_string();
+        assert!(seen.iter().any(|id| id == &img_a_wire));
+        assert!(seen.iter().any(|id| id == &img_b_wire));
+    }
+
+    #[gpui::test]
+    fn failed_image_load_falls_back_to_no_picture_without_error_or_retry_storm(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::HashMap;
+
+        cx.executor().allow_parking();
+        let img_404 = Id::from_bytes([0x81; 16]);
+        let img_500 = Id::from_bytes([0x82; 16]);
+        let (art_addr, art_seen) = art_server(HashMap::from([
+            (img_404, ArtReply::NotFound),
+            (img_500, ArtReply::Error),
+        ]));
+        let artists = vec![
+            custom_artist(0, None, None, None, None),
+            custom_artist(1, None, Some(img_404), None, None),
+            custom_artist(2, None, Some(img_500), None, None),
+        ];
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.artists", artists_payload(artists, 1)),
+            reply("history.albums", albums_payload(Vec::new(), 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+        let (net, _) = gated_hub(replies, None);
+        let net = net.with_art(art_addr, vec![THUMB_PX]);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "lists settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        let img_404_wire = ritornel_contract::ImageId::from(img_404).to_string();
+        let img_500_wire = ritornel_contract::ImageId::from(img_500).to_string();
+        wait_for(cx, "both failed image fetches settled", |cx| {
+            let seen = art_seen.lock().unwrap();
+            let got_both = seen.iter().any(|id| id == &img_404_wire)
+                && seen.iter().any(|id| id == &img_500_wire);
+            got_both && page.read_with(cx, |p, _| !p.thumbs.has_in_flight())
+        });
+        // Re-render repeatedly; neither 404 nor 500 may retry in a storm or show an error.
+        for _ in 0..5 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+        }
+
+        let b_none = cx.debug_bounds("hist-artist-0").unwrap();
+        let b_404 = cx.debug_bounds("hist-artist-1").unwrap();
+        let b_500 = cx.debug_bounds("hist-artist-2").unwrap();
+        assert_eq!(b_404.size, b_none.size);
+        assert_eq!(b_500.size, b_none.size);
+        page.read_with(cx, |p, _| {
+            assert!(!p.thumbs.contains(img_404, THUMB_PX));
+            assert!(!p.thumbs.contains(img_500, THUMB_PX));
+            assert!(p.active_problem().is_none());
+            assert!(p.stream_problem.is_none());
+            assert!(p.view.as_ref().unwrap().artists.is_ready());
+        });
+        let seen = art_seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|id| *id == &img_404_wire).count(),
+            1,
+            "404 image must be remembered as missing without retrying"
+        );
+        assert_eq!(
+            seen.iter().filter(|id| *id == &img_500_wire).count(),
+            1,
+            "500 image must back off without a render-loop retry storm"
+        );
+    }
+
+    #[gpui::test]
+    fn library_change_kinds_and_unknown_words_handled_without_error(cx: &mut gpui::TestAppContext) {
+        use std::collections::HashMap;
+
+        cx.executor().allow_parking();
+        let img_late = Id::from_bytes([0x91; 16]);
+        let (art_addr, _) = art_server(HashMap::from([(
+            img_late,
+            ArtReply::Ok(test_jpeg([80, 180, 90])),
+        )]));
+        let round = |rev: u64, img: Option<Id>| {
+            vec![
+                reply("history.stream", two_year_gap_stream_json(rev)),
+                reply(
+                    "history.span",
+                    span_json(35, 12, rev, serde_json::json!([])),
+                ),
+                reply(
+                    "history.artists",
+                    artists_payload(vec![custom_artist(0, None, img, None, None)], rev),
+                ),
+                reply("history.albums", albums_payload(Vec::new(), rev)),
+                reply(
+                    "history.songs",
+                    serde_json::json!({ "songs": [], "total": 0, "libraryRevision": rev }),
+                ),
+            ]
+        };
+        let mut replies = round(1, None);
+        replies.extend(round(6, Some(img_late)));
+        replies.extend(round(7, Some(img_late)));
+        replies.extend(round(8, Some(img_late)));
+        let (net, asked) = gated_hub(replies, None);
+        let net = net.with_art(art_addr, vec![THUMB_PX]);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "rev 1 settled", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        let bounds_before = cx.debug_bounds("hist-artist-0").unwrap();
+        let calls_after_initial = asked.lock().unwrap().len();
+
+        // Unknown LibraryChange wire word while visible: ignored without error or reload.
+        let unknown_event: Event = serde_json::from_value(serde_json::json!({
+            "topic": "library",
+            "libraryRevision": 2,
+            "catalogRevision": 2,
+            "changed": ["future_history_art"],
+        }))
+        .unwrap();
+        let expected_unknown = LibraryChange::Unrecognized("future_history_art".into());
+        assert!(matches!(
+            &unknown_event,
+            Event::Library(e) if e.changed == vec![expected_unknown]
+        ));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Server(unknown_event)));
+        assert!(page.read_with(cx, |p, _| p.quiet.is_none()));
+        cx.background_executor.advance_clock(SETTLE);
+        cx.run_until_parked();
+        assert_eq!(asked.lock().unwrap().len(), calls_after_initial);
+
+        // Unknown LibraryChange while hidden must not mark the page stale.
+        page.update(cx, |p, cx| p.seen(false, cx));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 3,
+                catalog_revision: 3,
+                changed: vec![LibraryChange::Unrecognized("future_history_art".into())],
+            })));
+        });
+        page.update(cx, |p, cx| p.seen(true, cx));
+        cx.run_until_parked();
+        assert!(is_idle(&page, cx));
+        assert_eq!(asked.lock().unwrap().len(), calls_after_initial);
+
+        // Ratings, empty changed list, and unknown event topics are all ignored.
+        let unknown_topic: Event =
+            serde_json::from_value(serde_json::json!({ "topic": "future_topic" })).unwrap();
+        assert_eq!(unknown_topic, Event::Unrecognized);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 4,
+                catalog_revision: 4,
+                changed: vec![LibraryChange::Ratings],
+            })));
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 5,
+                catalog_revision: 5,
+                changed: Vec::new(),
+            })));
+            cx.emit(LinkEvent::Server(unknown_topic));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        cx.run_until_parked();
+        assert_eq!(asked.lock().unwrap().len(), calls_after_initial);
+
+        // Unknown word paired with Metadata reloads visible rows so late art appears in place.
+        let mixed: Event = serde_json::from_value(serde_json::json!({
+            "topic": "library",
+            "libraryRevision": 6,
+            "catalogRevision": 6,
+            "changed": ["future_history_art", "metadata"],
+        }))
+        .unwrap();
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Server(mixed)));
+        assert!(page.read_with(cx, |p, _| p.quiet.is_some()));
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "metadata reload settled", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == 6)
+        });
+        cx.refresh().unwrap();
+        wait_for(cx, "late picture decoded in place", |cx| {
+            page.read_with(cx, |p, _| p.thumbs.contains(img_late, THUMB_PX))
+        });
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("hist-artist-0").unwrap(), bounds_before);
+
+        // Membership and Stats also schedule reloads.
+        for (rev, change) in [(7, LibraryChange::Membership), (8, LibraryChange::Stats)] {
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                    library_revision: rev,
+                    catalog_revision: rev,
+                    changed: vec![change],
+                })));
+            });
+            assert!(page.read_with(cx, |p, _| p.quiet.is_some()));
+            cx.background_executor.advance_clock(SETTLE);
+            wait_for(cx, "change reload settled", |cx| {
+                is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == rev)
+            });
+        }
     }
 }

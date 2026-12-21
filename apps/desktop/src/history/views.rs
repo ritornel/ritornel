@@ -1044,7 +1044,7 @@ fn lined_row(inner: impl IntoElement) -> Div {
 }
 
 fn music_row(
-    id: impl Into<gpui::ElementId>,
+    (prefix, idx): (&'static str, usize),
     pic: Div,
     title: String,
     subtitle: String,
@@ -1054,7 +1054,8 @@ fn music_row(
 ) -> Stateful<Div> {
     let row_h = WallStyle::List.row_height();
     div()
-        .id(id)
+        .id((prefix, idx))
+        .debug_selector(move || format!("{prefix}-{idx}"))
         .h(px(row_h))
         .px(px(6.))
         .mx(px(-6.))
