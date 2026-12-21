@@ -102,11 +102,11 @@ pub use history::{
     HistoryPlay, HistoryPlaySession, HistoryPlays, HistoryPlaysContext, HistoryPlaysParams,
     HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySpan,
     HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, MAX_HEARD, MAX_PLAY_SESSIONS,
-    MAX_PLAYS, MAX_SESSION_EXPAND, MAX_SESSION_PLAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS,
-    OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack,
-    RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams, SongAlbum, SpanBucket,
-    SpanGranularity, SpanLayerPlays, SpanSeries, SpanTopItem, SpanTopKind, StreamLayer, Weekday,
-    YearPlays, YearSpan,
+    MAX_PLAYS, MAX_SESSION_EXPAND, MAX_SESSION_PLAYS, MAX_SESSION_WALK, MAX_SPAN_TOP,
+    MAX_SPAN_TOP_BUCKETS, OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome,
+    PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory,
+    RecordingHistoryParams, SongAlbum, SpanBucket, SpanGranularity, SpanLayerPlays, SpanSeries,
+    SpanTopItem, SpanTopKind, StreamLayer, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,

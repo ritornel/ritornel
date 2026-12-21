@@ -6321,11 +6321,11 @@ public struct HistoryPlay: Codable, Hashable, Sendable {
     public var playedAtMs: Int64?
     public var playedMs: Int64?
     public var sessionStart: Bool
-    public var sessionStartPlayId: RitornelID<IDKinds.play>
+    public var sessionStartPlayId: RitornelID<IDKinds.play>?
     public var track: PlayedTrack
     public var utcOffsetMinutes: Int64?
     public var zoneName: String?
-    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, firstArtistPlay: Bool, firstSongPlay: Bool, localDate: String? = nil, localHour: Int64? = nil, matched: Bool? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, sessionStartPlayId: RitornelID<IDKinds.play>, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
+    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, firstArtistPlay: Bool, firstSongPlay: Bool, localDate: String? = nil, localHour: Int64? = nil, matched: Bool? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, sessionStart: Bool, sessionStartPlayId: RitornelID<IDKinds.play>? = nil, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
         self.captures = captures
         self.clockBasis = clockBasis
         self.counts = counts
@@ -6353,10 +6353,10 @@ public struct HistoryPlaySession: Codable, Hashable, Sendable {
     public var clippedBefore: Bool
     public var endedAtMs: Int64?
     public var matchedCount: Int64?
-    public var playCount: Int64
-    public var sessionStartPlayId: RitornelID<IDKinds.play>
+    public var playCount: Int64?
+    public var sessionStartPlayId: RitornelID<IDKinds.play>?
     public var startedAtMs: Int64?
-    public init(clippedAfter: Bool, clippedBefore: Bool, endedAtMs: Int64? = nil, matchedCount: Int64? = nil, playCount: Int64, sessionStartPlayId: RitornelID<IDKinds.play>, startedAtMs: Int64? = nil) {
+    public init(clippedAfter: Bool, clippedBefore: Bool, endedAtMs: Int64? = nil, matchedCount: Int64? = nil, playCount: Int64? = nil, sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil) {
         self.clippedAfter = clippedAfter
         self.clippedBefore = clippedBefore
         self.endedAtMs = endedAtMs

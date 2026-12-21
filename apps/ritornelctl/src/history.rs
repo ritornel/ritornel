@@ -820,18 +820,29 @@ fn render_plays(result: &HistoryPlays) -> String {
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(|s| (s.session_start_play_id, s))
+        .filter_map(|s| s.session_start_play_id.map(|id| (id, s)))
         .collect();
+    let fallback_session = result
+        .sessions
+        .as_deref()
+        .and_then(|list| (list.len() == 1).then(|| &list[0]));
     let mut text = String::new();
-    let mut last_session: Option<PlayId> = None;
+    let mut last_session: Option<Option<PlayId>> = None;
     for (idx, entry) in result.plays.iter().enumerate() {
         let new_session = entry.session_start || last_session != Some(entry.session_start_play_id);
         if new_session {
             if idx > 0 {
                 text.push('\n');
             }
-            if let Some(meta) = session_map.get(&entry.session_start_play_id) {
-                let mut header = format!("--- session ({} plays", meta.play_count);
+            let meta = entry
+                .session_start_play_id
+                .and_then(|id| session_map.get(&id).copied())
+                .or(fallback_session);
+            if let Some(meta) = meta {
+                let mut header = match meta.play_count {
+                    Some(n) => format!("--- session ({n} plays"),
+                    None => "--- session (long".to_owned(),
+                };
                 if let Some(m) = meta.matched_count {
                     header.push_str(&format!(", {m} matched"));
                 }

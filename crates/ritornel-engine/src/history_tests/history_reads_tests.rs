@@ -862,7 +862,7 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
     assert!(aug3_plays.plays[0].session_start);
     assert_eq!(
         aug3_plays.plays[0].session_start_play_id,
-        aug3_plays.plays[0].play.play_id
+        Some(aug3_plays.plays[0].play.play_id)
     );
 
     // 2026-08-04 00:01 EDT continues the 23:59 EDT session across midnight!
@@ -890,7 +890,8 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
         "00:01 continues 23:59 session"
     );
     assert_eq!(
-        aug4_plays.plays[0].session_start_play_id, aug3_plays.plays[0].play.play_id,
+        aug4_plays.plays[0].session_start_play_id,
+        Some(aug3_plays.plays[0].play.play_id),
         "cross-midnight continuation keeps the 23:59 sessionStartPlayId"
     );
 
@@ -1485,7 +1486,8 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         "00:50 is 49 minutes after 00:01 and starts a new session"
     );
     assert_eq!(
-        subj_day2.plays[1].session_start_play_id, subj_day2.plays[1].play.play_id,
+        subj_day2.plays[1].session_start_play_id,
+        Some(subj_day2.plays[1].play.play_id),
         "session start play names itself as sessionStartPlayId"
     );
     assert!(
@@ -1493,7 +1495,8 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         "02:00 continues the 00:50..01:30 whole-timeline session"
     );
     assert_eq!(
-        subj_day2.plays[2].session_start_play_id, subj_day2.plays[1].play.play_id,
+        subj_day2.plays[2].session_start_play_id,
+        Some(subj_day2.plays[1].play.play_id),
         "02:00 inherits the 00:50 sessionStartPlayId through the excluded 01:15/01:30 plays"
     );
 
@@ -1527,7 +1530,8 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         "02:00 on Page A must be sessionStart=false"
     );
     assert_eq!(
-        page_a.plays[2].session_start_play_id, page_a.plays[1].play.play_id,
+        page_a.plays[2].session_start_play_id,
+        Some(page_a.plays[1].play.play_id),
         "02:00 on Page A keeps 00:50 as sessionStartPlayId"
     );
 
@@ -1558,7 +1562,8 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
         "02:00 on Page B must match Page A (sessionStart=false)"
     );
     assert_eq!(
-        page_b.plays[0].session_start_play_id, page_a.plays[1].play.play_id,
+        page_b.plays[0].session_start_play_id,
+        Some(page_a.plays[1].play.play_id),
         "02:00 on Page B keeps the same sessionStartPlayId across cursor boundaries"
     );
 }
@@ -1635,7 +1640,10 @@ fn history_plays_around_paginates_across_undated_and_dated_plays() {
     assert_eq!(around_undated.plays[0].play.play_id, undated_id);
     assert_eq!(around_undated.plays[1].play.play_id, dated_id);
     assert!(around_undated.plays[0].session_start);
-    assert_eq!(around_undated.plays[0].session_start_play_id, undated_id);
+    assert_eq!(
+        around_undated.plays[0].session_start_play_id,
+        Some(undated_id)
+    );
     assert!(!around_undated.plays[0].first_song_play);
     assert!(!around_undated.plays[0].first_artist_play);
 
@@ -2158,7 +2166,9 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
                 assert_canonical(s);
             }
         }
-        let open_id = sessions.sessions.as_ref().unwrap()[0].session_start_play_id;
+        let open_id = sessions.sessions.as_ref().unwrap()[0]
+            .session_start_play_id
+            .expect("session start id");
         let opened = history
             .history_plays(
                 listener,
@@ -3070,7 +3080,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert!(p1.newer.is_none());
 
     // Session 2 (unclipped, crosses midnight, 4 plays, 1 matched).
-    assert_eq!(s1_meta[0].play_count, 4);
+    assert_eq!(s1_meta[0].play_count, Some(4));
     assert_eq!(s1_meta[0].matched_count, Some(1));
     assert!(!s1_meta[0].clipped_before);
     assert!(!s1_meta[0].clipped_after);
@@ -3081,7 +3091,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert_eq!(s1_meta[0].ended_at_ms, Some(day2 + 15 * MINUTE));
 
     // Session 3 (120 plays, match at 60 -> window [10..111] = 101 plays, clipped both sides).
-    assert_eq!(s1_meta[1].play_count, 120);
+    assert_eq!(s1_meta[1].play_count, Some(120));
     assert_eq!(s1_meta[1].matched_count, Some(1));
     assert!(s1_meta[1].clipped_before);
     assert!(s1_meta[1].clipped_after);
@@ -3091,7 +3101,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
     assert!(!p1.plays[4].session_start);
     assert_eq!(
         p1.plays[4].session_start_play_id,
-        Id::from(s1_meta[1].session_start_play_id)
+        s1_meta[1].session_start_play_id.map(Id::from)
     );
     assert_eq!(
         p1.plays.iter().filter(|e| e.matched == Some(true)).count(),
@@ -3120,7 +3130,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .unwrap();
     let older_meta = p_older.sessions.as_ref().unwrap();
     assert_eq!(older_meta.len(), 1);
-    assert_eq!(older_meta[0].play_count, 5);
+    assert_eq!(older_meta[0].play_count, Some(5));
     assert_eq!(older_meta[0].matched_count, Some(1));
     assert!(!older_meta[0].clipped_before && !older_meta[0].clipped_after);
     assert!(p_older.older.is_none());
@@ -3158,7 +3168,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .history_plays(
             listener,
             HistoryPlaysParams {
-                session_start_play_id: Some(s1_meta[1].session_start_play_id),
+                session_start_play_id: s1_meta[1].session_start_play_id,
                 scope: Some(HistoryScope {
                     subject: Some(target.clone()),
                     ..HistoryScope::default()
@@ -3170,7 +3180,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         .unwrap();
     let opened_meta = opened.sessions.as_ref().unwrap();
     assert_eq!(opened_meta.len(), 1);
-    assert_eq!(opened_meta[0].play_count, 120);
+    assert_eq!(opened_meta[0].play_count, Some(120));
     assert_eq!(opened_meta[0].matched_count, Some(1));
     assert!(!opened_meta[0].clipped_before && !opened_meta[0].clipped_after);
     assert_eq!(opened.plays.len(), 120);
@@ -3234,7 +3244,7 @@ fn history_plays_whole_sessions_expand_clip_page_cross_midnight_and_open_in_one_
         history.history_plays(
             listener,
             HistoryPlaysParams {
-                session_start_play_id: Some(s1_meta[1].session_start_play_id),
+                session_start_play_id: s1_meta[1].session_start_play_id,
                 context: Some(HistoryPlaysContext::Sessions),
                 ..HistoryPlaysParams::default()
             },
@@ -3913,7 +3923,8 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
         .history_plays(listener, HistoryPlaysParams::default(), TODAY)
         .unwrap()
         .plays[0]
-        .session_start_play_id;
+        .session_start_play_id
+        .expect("session start id");
     let assert_empty_everywhere = |subject: HistorySubject| {
         let scope = HistoryScope {
             subject: Some(subject.clone()),
@@ -4204,4 +4215,338 @@ fn history_subjects_uniform_empty_not_found_compilation_and_stream_fallback() {
     for r in refs {
         assert_empty_everywhere(r);
     }
+}
+
+#[test]
+fn history_plays_long_session_600_and_over_4096_bound_stay_invariant() {
+    use std::sync::Arc;
+
+    // 1. 600-play (30-hour) continuous session: 3 minutes apart.
+    let clock = Arc::new(crate::testing::FixedClock::at(NOW));
+    let entropy = Arc::new(crate::OsEntropy);
+    let servers = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (identity, _) = servers.ensure_identity("desk").unwrap();
+    let (library, _) = crate::LibraryStore::create_in_memory(
+        &identity,
+        WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        },
+        |_| String::new(),
+        clock,
+        entropy,
+    )
+    .unwrap();
+    let history = library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&library, listener, "UTC");
+    let account = history
+        .ensure_service_account("lastfm", "tester", None)
+        .unwrap();
+
+    let base_600 = NOW - 40 * DAY;
+    let records: Vec<ImportRecord> = (0..600i64)
+        .map(|i| {
+            let artist = if i == 595 {
+                "Late Guest"
+            } else {
+                "Weekend Loop"
+            };
+            scrobble(
+                base_600 + i * 3 * MINUTE,
+                artist,
+                None,
+                &format!("Loop {i}"),
+                u64::try_from(i).unwrap(),
+            )
+        })
+        .collect();
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch(records, base_600 - HOUR, NOW),
+            full: false,
+        })
+        .unwrap();
+
+    // Page forward 50 at a time from oldest to newest.
+    let mut forward_ids = Vec::new();
+    let mut true_start: Option<Id> = None;
+    let mut after: Option<PlayCursor> = None;
+    loop {
+        let page = history
+            .history_plays(
+                listener,
+                HistoryPlaysParams {
+                    scope: if after.is_none() {
+                        Some(HistoryScope {
+                            from_date: Some("2020-01-01".into()),
+                            ..HistoryScope::default()
+                        })
+                    } else {
+                        None
+                    },
+                    after,
+                    limit: Some(50),
+                    ..HistoryPlaysParams::default()
+                },
+                TODAY,
+            )
+            .unwrap();
+        for entry in &page.plays {
+            if true_start.is_none() {
+                assert!(entry.session_start);
+                true_start = Some(entry.play.play_id);
+            } else {
+                assert!(!entry.session_start);
+            }
+            assert_eq!(entry.session_start_play_id, true_start);
+            forward_ids.push(entry.play.play_id);
+        }
+        after = page.newer.map(|c| PlayCursor {
+            played_at_ms: c.at_ms,
+            play_id: c.play_id.into(),
+        });
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(forward_ids.len(), 600);
+    let true_start = true_start.unwrap();
+
+    // Newest page alone must agree with every forward page on all 50 plays.
+    let newest = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                limit: Some(50),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(newest.plays.len(), 50);
+    for entry in &newest.plays {
+        assert!(!entry.session_start);
+        assert_eq!(entry.session_start_play_id, Some(true_start));
+    }
+
+    // Whole-session context on play 595 must also carry `Some(true_start)` and `playCount: Some(600)`.
+    let sess = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                scope: Some(HistoryScope {
+                    subject: Some(HistorySubject::artist_key("late guest".into())),
+                    ..HistoryScope::default()
+                }),
+                context: Some(HistoryPlaysContext::Sessions),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let sm = &sess.sessions.as_ref().unwrap()[0];
+    assert_eq!(sm.session_start_play_id, Some(true_start.into()));
+    assert_eq!(sm.play_count, Some(600));
+    assert!(sm.clipped_before);
+    assert!(!sm.clipped_after);
+    assert!(
+        sess.plays
+            .iter()
+            .all(|p| p.session_start_play_id == Some(true_start))
+    );
+
+    // Opening by a mid-session play ID must be rejected as Invalid.
+    assert!(matches!(
+        history.history_plays(
+            listener,
+            HistoryPlaysParams {
+                session_start_play_id: Some(forward_ids[50].into()),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::Invalid(_))
+    ));
+
+    // 2. Over-bound session: 4,110 plays (2 minutes apart, after a >1-day gap from the 600-play
+    //    session), inserted directly via SQL for speed.
+    let base_long = NOW - 10 * DAY;
+    let (long_start_id, play_4096_id, play_4097_id, play_4109_id): (Id, Id, Id, Id) = {
+        library
+            .write(
+                WriteRequest {
+                    method: "test.seed_4110_session",
+                    command: None,
+                    client: None,
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+                move |w| {
+                    let conn = w.connection();
+                    let lid: i64 = conn.query_row(
+                        "SELECT id FROM listener WHERE public_uuid = ?1",
+                        [listener.as_bytes()],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO heard_artist (name_key, name, rev)
+                         VALUES ('marathon marker', 'Marathon Marker', 1)",
+                        [],
+                    )?;
+                    let marker_ha = conn.last_insert_rowid();
+                    conn.execute(
+                        "WITH RECURSIVE seq(n) AS (
+                           SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 4109
+                         )
+                         INSERT INTO play_event
+                           (public_uuid, listener_id, event_at_ms, local_date_ymd, local_hour,
+                            local_dow, time_anchor, clock_basis, zone_basis, calendar_basis,
+                            evidence_class, outcome, counts, count_basis, play_rule_version,
+                            grouper_version, excluded, is_ours, rev)
+                         SELECT randomblob(16), ?1, ?2 + n * 120000, 20261105, 0, 4,
+                                'start', 'source_utc', 'assumed', 'zone', 'observed',
+                                'listened', 1, 'source_verdict', 2, 7, 0, 0, 1
+                         FROM seq",
+                        (lid, base_long),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO play_event_artist
+                           (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
+                            event_at_ms, rev)
+                         SELECT ?1, pe.id, ?2, 1, pe.local_date_ymd, pe.event_at_ms, 1
+                         FROM play_event pe
+                         WHERE pe.listener_id = ?2 AND pe.event_at_ms = ?3",
+                        (marker_ha, lid, base_long + 4109 * 120_000),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        library
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT public_uuid FROM play_event
+                     WHERE event_at_ms >= ?1 ORDER BY event_at_ms ASC, public_uuid ASC",
+                )?;
+                let uuids: Vec<Id> = stmt
+                    .query_map([base_long], |r| Ok(Id::from_bytes(r.get(0)?)))?
+                    .collect::<Result<_, _>>()?;
+                assert_eq!(uuids.len(), 4110);
+                Ok((uuids[0], uuids[4096], uuids[4097], uuids[4109]))
+            })
+            .unwrap()
+    };
+
+    // Page straddling the 4,096 boundary (`aroundPlayId: play_4096_id`, limit 21 -> 4086..=4106):
+    // every play <= 4096 carries `Some(long_start_id)`, every play > 4096 carries `None`.
+    let straddle = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                around_play_id: Some(play_4096_id.into()),
+                limit: Some(21),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let idx_4096 = straddle
+        .plays
+        .iter()
+        .position(|p| p.play.play_id == play_4096_id)
+        .unwrap();
+    let idx_4097 = straddle
+        .plays
+        .iter()
+        .position(|p| p.play.play_id == play_4097_id)
+        .unwrap();
+    assert_eq!(idx_4097, idx_4096 + 1);
+    assert!(!straddle.plays[idx_4096].session_start);
+    assert_eq!(
+        straddle.plays[idx_4096].session_start_play_id,
+        Some(long_start_id)
+    );
+    assert!(!straddle.plays[idx_4097].session_start);
+    assert_eq!(straddle.plays[idx_4097].session_start_play_id, None);
+
+    // Reading the newest page alone agrees identically (`None` on play 4097..4109).
+    let tail = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                limit: Some(20),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    for entry in &tail.plays {
+        if entry.play.play_id == play_4096_id {
+            assert_eq!(entry.session_start_play_id, Some(long_start_id));
+        } else if entry.play.at_ms.unwrap() >= base_long + 4097 * 120_000 {
+            assert!(!entry.session_start);
+            assert_eq!(entry.session_start_play_id, None);
+        }
+    }
+
+    // Whole-session context matching play 4109 (past 4,096 from start):
+    // omits `sessionStartPlayId`, `playCount`, `startedAtMs`, sets `clippedBefore: true`.
+    let over_sess = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                scope: Some(HistoryScope {
+                    subject: Some(HistorySubject::artist_key("marathon marker".into())),
+                    ..HistoryScope::default()
+                }),
+                context: Some(HistoryPlaysContext::Sessions),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let osm = &over_sess.sessions.as_ref().unwrap()[0];
+    assert_eq!(osm.session_start_play_id, None);
+    assert_eq!(osm.play_count, None);
+    assert_eq!(osm.started_at_ms, None);
+    assert!(osm.ended_at_ms.is_some());
+    assert!(osm.clipped_before);
+    assert!(!osm.clipped_after);
+    assert!(
+        over_sess
+            .plays
+            .iter()
+            .find(|p| p.play.play_id == play_4109_id)
+            .unwrap()
+            .session_start_play_id
+            .is_none()
+    );
+
+    // Opening `long_start_id` by `sessionStartPlayId` caps at 4,097 plays (`d <= 4096`)
+    // with `clippedAfter: true`, `playCount: None`, `endedAtMs: None`.
+    let open_long = history
+        .history_plays(
+            listener,
+            HistoryPlaysParams {
+                session_start_play_id: Some(long_start_id.into()),
+                limit: Some(50),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let olm = &open_long.sessions.as_ref().unwrap()[0];
+    assert_eq!(olm.session_start_play_id, Some(long_start_id.into()));
+    assert_eq!(olm.play_count, None);
+    assert_eq!(olm.started_at_ms, Some(base_long));
+    assert_eq!(olm.ended_at_ms, None);
+    assert!(!olm.clipped_before);
+    assert!(olm.clipped_after);
+    assert!(open_long.plays[0].session_start);
+    assert_eq!(
+        open_long.plays[0].session_start_play_id,
+        Some(long_start_id)
+    );
 }

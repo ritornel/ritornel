@@ -799,6 +799,60 @@ fn imported_size() {
             .unwrap();
         assert!(res.buckets.iter().all(|b| b.top.is_some()));
     });
+    // Worst-case 4,096-step session walk on a second listener in the 250k DB
+    // (leaves `listener`'s 250,000 plays untouched).
+    let marathon_listener = Id::from_bytes([0x42; 16]);
+    store
+        .write(
+            WriteRequest {
+                method: "test.seed_session_walk_bound",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO listener (public_uuid, display_name, is_default, rev)
+                     VALUES (?1, 'marathon', 0, 1)",
+                    [marathon_listener.as_bytes()],
+                )?;
+                let lid = conn.last_insert_rowid();
+                let base_ms = NOW - 10 * 86_400_000;
+                conn.execute(
+                    "WITH RECURSIVE seq(n) AS (
+                       SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 4109
+                     )
+                     INSERT INTO play_event
+                       (public_uuid, listener_id, event_at_ms, local_date_ymd, local_hour,
+                        local_dow, time_anchor, clock_basis, zone_basis, calendar_basis,
+                        evidence_class, outcome, counts, count_basis, play_rule_version,
+                        grouper_version, excluded, is_ours, rev)
+                     SELECT randomblob(16), ?1, ?2 + n * 120000, 20261105, 0, 4,
+                            'start', 'source_utc', 'assumed', 'zone', 'observed',
+                            'listened', 1, 'source_verdict', 2, 7, 0, 0, 1
+                     FROM seq",
+                    (lid, base_ms),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let session_walk_bound = slowest(5, || {
+        let res = store
+            .history()
+            .history_plays(
+                marathon_listener,
+                ritornel_contract::HistoryPlaysParams {
+                    limit: Some(50),
+                    ..ritornel_contract::HistoryPlaysParams::default()
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(res.plays.len(), 50);
+        assert_eq!(res.plays[49].session_start_play_id, None);
+    });
     eprintln!(
         "counts of every song ({} songs): {songs:?}\n\
          one artist's plays by year ({} years): {years:?}\n\
@@ -820,7 +874,8 @@ fn imported_size() {
          span top artists (years / 1y months / 1m days): {span_top_artists_years_all:?} / \
          {span_top_artists_months_year:?} / {span_top_artists_days_month:?}\n\
          span top heavy artist (albums years / songs 1m days): \
-         {span_top_albums_years_artist:?} / {span_top_songs_days_artist:?}",
+         {span_top_albums_years_artist:?} / {span_top_songs_days_artist:?}\n\
+         session walk to 4,096 bound (50-play tail): {session_walk_bound:?}",
         counts.len(),
         store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
@@ -900,6 +955,10 @@ fn imported_size() {
     assert!(
         span_top_songs_days_artist.as_millis() < 50,
         "span top songs by day (heavy artist, 1 month) too slow: {span_top_songs_days_artist:?}"
+    );
+    assert!(
+        session_walk_bound.as_millis() < 150,
+        "4,096-play session walk to bound too slow: {session_walk_bound:?}"
     );
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.

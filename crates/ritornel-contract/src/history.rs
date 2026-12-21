@@ -1270,6 +1270,10 @@ pub const MAX_SESSION_PLAYS: u32 = 200;
 /// Maximum plays returned across one `history.plays` response.
 pub const MAX_PLAYS: u32 = 500;
 
+/// Maximum number of preceding (or following) in-session plays `history.plays`
+/// walks to resolve `sessionStartPlayId` or expand a whole session.
+pub const MAX_SESSION_WALK: u32 = 4_096;
+
 /// How `history.plays` returns plays matching `scope.subject`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1292,29 +1296,38 @@ pub enum HistoryPlaysContext {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct HistoryPlaySession {
-    /// The `playId` of the play that started this listening session.
-    pub session_start_play_id: PlayId,
+    /// The `playId` of the play that started this listening session. Omitted
+    /// when the session's start lies more than [`MAX_SESSION_WALK`] plays
+    /// earlier (`clippedBefore` is `true`); never names a play whose
+    /// `sessionStart` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_start_play_id: Option<PlayId>,
     /// Total plays in the entire session (counted and uncounted, including any
-    /// plays omitted by clipping).
-    pub play_count: u64,
+    /// plays omitted by window clipping). Omitted when the session extends
+    /// beyond [`MAX_SESSION_WALK`] plays in either direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
     /// Number of plays in this session that matched `scope`. Present whenever
     /// `scope.subject` was provided; left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_count: Option<u64>,
     /// Start instant of the first play in the session (`None` for an undated
-    /// single-play session).
+    /// single-play session or when truncated before by [`MAX_SESSION_WALK`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     /// Estimated end instant of the last play in the session (following the
     /// session-gap rule: `playedAtMs + playedMs`, falling back to
-    /// `durationMs`, then `playedAtMs`; `None` for an undated play).
+    /// `durationMs`, then `playedAtMs`; `None` for an undated play or when
+    /// truncated after by [`MAX_SESSION_WALK`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<i64>,
     /// Whether plays in this session before the first returned play were
-    /// omitted to stay within the per-session cap or by pagination.
+    /// omitted to stay within the per-session cap, by pagination, or by
+    /// [`MAX_SESSION_WALK`].
     pub clipped_before: bool,
     /// Whether plays in this session after the last returned play were omitted
-    /// to stay within the per-session cap or by pagination.
+    /// to stay within the per-session cap, by pagination, or by
+    /// [`MAX_SESSION_WALK`].
     pub clipped_after: bool,
 }
 
@@ -1328,12 +1341,17 @@ pub struct HistoryPlay {
     #[serde(flatten)]
     pub play: Play,
     /// Whether this play begins a new listening session (30 minutes or more
-    /// after the previous play ended; never split at midnight).
+    /// after the previous play ended; never split at midnight). Always exact.
     pub session_start: bool,
     /// The `playId` of the play that started this play's listening session
-    /// (equal to `playId` when `sessionStart` is `true`, and invariant across
-    /// filters and page boundaries).
-    pub session_start_play_id: PlayId,
+    /// (equal to `playId` when `sessionStart` is `true`, and identical across
+    /// every page, scope, and mode whenever the play lies within
+    /// [`MAX_SESSION_WALK`] plays of its session start). Omitted when the
+    /// session start lies more than [`MAX_SESSION_WALK`] plays earlier; never
+    /// names a play whose `sessionStart` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub session_start_play_id: Option<PlayId>,
     /// Whether this play is the listener's earliest counted, dated play of its
     /// song across all time (`false` for uncounted, excluded, undated,
     /// zoneless, or future-dated plays, or when an earlier undated counted play

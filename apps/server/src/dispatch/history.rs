@@ -358,7 +358,7 @@ impl Core {
                 .map(|entry| HistoryPlay {
                     play: play(entry.play),
                     session_start: entry.session_start,
-                    session_start_play_id: entry.session_start_play_id.into(),
+                    session_start_play_id: entry.session_start_play_id.map(Into::into),
                     first_song_play: entry.first_song_play,
                     first_artist_play: entry.first_artist_play,
                     matched: entry.matched,

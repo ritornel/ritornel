@@ -4598,15 +4598,18 @@ export type HistoryOf = {
 export type HistoryPlay = {
   /**
    * Whether this play begins a new listening session (30 minutes or more
-   * after the previous play ended; never split at midnight).
+   * after the previous play ended; never split at midnight). Always exact.
    */
   sessionStart: boolean,
   /**
    * The `playId` of the play that started this play's listening session
-   * (equal to `playId` when `sessionStart` is `true`, and invariant across
-   * filters and page boundaries).
+   * (equal to `playId` when `sessionStart` is `true`, and identical across
+   * every page, scope, and mode whenever the play lies within
+   * [`MAX_SESSION_WALK`] plays of its session start). Omitted when the
+   * session start lies more than [`MAX_SESSION_WALK`] plays earlier; never
+   * names a play whose `sessionStart` is `false`.
    */
-  sessionStartPlayId: `play_${string}`,
+  sessionStartPlayId?: `play_${string}`,
   /**
    * Whether this play is the listener's earliest counted, dated play of its
    * song across all time (`false` for uncounted, excluded, undated,
@@ -4696,14 +4699,18 @@ export type HistoryPlay = {
  */
 export type HistoryPlaySession = {
   /**
-   * The `playId` of the play that started this listening session.
+   * The `playId` of the play that started this listening session. Omitted
+   * when the session's start lies more than [`MAX_SESSION_WALK`] plays
+   * earlier (`clippedBefore` is `true`); never names a play whose
+   * `sessionStart` is `false`.
    */
-  sessionStartPlayId: `play_${string}`,
+  sessionStartPlayId?: `play_${string}`,
   /**
    * Total plays in the entire session (counted and uncounted, including any
-   * plays omitted by clipping).
+   * plays omitted by window clipping). Omitted when the session extends
+   * beyond [`MAX_SESSION_WALK`] plays in either direction.
    */
-  playCount: number,
+  playCount?: number,
   /**
    * Number of plays in this session that matched `scope`. Present whenever
    * `scope.subject` was provided; left out otherwise.
@@ -4711,23 +4718,26 @@ export type HistoryPlaySession = {
   matchedCount?: number,
   /**
    * Start instant of the first play in the session (`None` for an undated
-   * single-play session).
+   * single-play session or when truncated before by [`MAX_SESSION_WALK`]).
    */
   startedAtMs?: number,
   /**
    * Estimated end instant of the last play in the session (following the
    * session-gap rule: `playedAtMs + playedMs`, falling back to
-   * `durationMs`, then `playedAtMs`; `None` for an undated play).
+   * `durationMs`, then `playedAtMs`; `None` for an undated play or when
+   * truncated after by [`MAX_SESSION_WALK`]).
    */
   endedAtMs?: number,
   /**
    * Whether plays in this session before the first returned play were
-   * omitted to stay within the per-session cap or by pagination.
+   * omitted to stay within the per-session cap, by pagination, or by
+   * [`MAX_SESSION_WALK`].
    */
   clippedBefore: boolean,
   /**
    * Whether plays in this session after the last returned play were omitted
-   * to stay within the per-session cap or by pagination.
+   * to stay within the per-session cap, by pagination, or by
+   * [`MAX_SESSION_WALK`].
    */
   clippedAfter: boolean,
 };
