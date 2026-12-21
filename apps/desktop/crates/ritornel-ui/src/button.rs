@@ -153,7 +153,7 @@ impl Button {
         self
     }
 
-    /// At 1 the trailing edge is square against a neighbouring menu button.
+    /// Straightens the trailing corners toward square against a neighbouring menu button.
     pub fn joined(mut self, fraction: f32) -> Self {
         self.joined = fraction.clamp(0., 1.);
         self
@@ -282,7 +282,8 @@ impl RenderOnce for Button {
                 .h(px(height))
                 .pl(px(pad))
                 .pr(px(right))
-                .rounded(px(radius))
+                .rounded_l(px(radius))
+                .rounded_r(px(radius * (1. - self.joined)))
                 .when(role == Role::MediaOptions, |b| {
                     b.aria_expanded(self.menu_open)
                         .when(self.menu_open, |b| b.opacity(theme::PRESSED))
@@ -298,22 +299,7 @@ impl RenderOnce for Button {
                 .text_size(px(text))
                 .font_weight(theme::text::WEIGHT_SEMIBOLD)
                 .text_color(words)
-                .when_some(ground, |button, ground| {
-                    // Fade the fill outside the trailing curve with the adjoining
-                    // control. The round end underneath stays intact throughout.
-                    button.bg(ground).when(self.joined > 0., |b| {
-                        b.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .w(px(radius))
-                                .h_full()
-                                .bg(ground)
-                                .opacity(self.joined),
-                        )
-                    })
-                })
+                .when_some(ground, |button, ground| button.bg(ground))
                 .when_some(edge, |button, edge| button.border_1().border_color(edge))
                 .when(self.disabled, |button| button.opacity(theme::DISABLED))
                 .role(A11yRole::Button)
@@ -1975,5 +1961,364 @@ mod tests {
             f32::from(short_tip.size.width) < 120.,
             "short tooltip override 'Remove filter' must render compactly (got {short_tip:?})"
         );
+    }
+
+    #[gpui::test]
+    fn joined_buttons_paint_disjoint_single_shapes_across_states(cx: &mut gpui::TestAppContext) {
+        struct JoinedHost {
+            focus: gpui::FocusHandle,
+            collapse: f32,
+            joined: f32,
+            menu_open: bool,
+            disabled: bool,
+            opacity: f32,
+        }
+
+        impl JoinedHost {
+            fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Self {
+                    focus,
+                    collapse: 0.,
+                    joined: 1.,
+                    menu_open: false,
+                    disabled: false,
+                    opacity: 1.,
+                }
+            }
+        }
+
+        impl gpui::Render for JoinedHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let options = Button::new("join-options", "Playback options", Role::MediaOptions)
+                    .icon("chevron")
+                    .menu_open(self.menu_open)
+                    .disabled(self.disabled);
+                div()
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .flex()
+                    .items_start()
+                    .p(px(20.))
+                    .opacity(self.opacity)
+                    .on_key_down(|event, window, cx| {
+                        crate::handle_tab_navigation(event, None, window, cx);
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "joined-pair".into())
+                            .flex()
+                            .items_center()
+                            .child(
+                                Button::new("join-play", "Play", Role::MediaPrimary)
+                                    .icon("play")
+                                    .collapse(self.collapse)
+                                    .joined(self.joined)
+                                    .disabled(self.disabled),
+                            )
+                            .child(if self.joined < 1. {
+                                div().opacity(self.joined).child(options).into_any_element()
+                            } else {
+                                options.into_any_element()
+                            }),
+                    )
+            }
+        }
+
+        let (host, cx) = cx.add_window_view(JoinedHost::new);
+
+        let assert_clean_join = |label: &str,
+                                 scale: f32,
+                                 joined: f32,
+                                 expect_focus: Option<&'static str>,
+                                 cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let pair = cx
+                .debug_bounds("joined-pair")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: joined-pair missing"));
+            let play = cx
+                .debug_bounds("join-play")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: join-play missing"));
+            let options = cx
+                .debug_bounds("join-options")
+                .unwrap_or_else(|| unreachable!("{label} @{scale}x: join-options missing"));
+
+            // Halves meet cleanly with no gap, overlap, or vertical misalignment,
+            // and together cover the joined container exactly.
+            assert_eq!(play.left(), pair.left(), "{label} @{scale}x: play left");
+            assert_eq!(play.right(), options.left(), "{label} @{scale}x: seam");
+            assert_eq!(
+                options.right(),
+                pair.right(),
+                "{label} @{scale}x: options right"
+            );
+            assert_eq!(play.top(), pair.top(), "{label} @{scale}x: play top");
+            assert_eq!(options.top(), pair.top(), "{label} @{scale}x: options top");
+            assert_eq!(
+                play.bottom(),
+                pair.bottom(),
+                "{label} @{scale}x: play bottom"
+            );
+            assert_eq!(
+                options.bottom(),
+                pair.bottom(),
+                "{label} @{scale}x: options bottom"
+            );
+            assert_eq!(
+                play.size.height,
+                px(theme::control::REGULAR),
+                "{label} @{scale}x: height"
+            );
+
+            cx.update(|window, _| {
+                let scene = window.rendered_scene();
+                let pair_s = pair.scale(scale);
+                let play_s = play.scale(scale);
+                let options_s = options.scale(scale);
+                let radius = (theme::control::REGULAR / 2.) * scale;
+                let right_r = (theme::control::REGULAR / 2.) * (1. - joined) * scale;
+
+                // Collect every filled quad inside the joined pair's bounds. GPUI splits
+                // asymmetric-radius quads into disjoint content-masked slices with the
+                // parent element's bounds, so check actual painted regions (bounds ∩ mask).
+                let fills: Vec<_> = scene
+                    .quads
+                    .iter()
+                    .filter(|q| {
+                        !q.background.is_transparent() && !q.bounds.intersect(&pair_s).is_empty()
+                    })
+                    .collect();
+                assert!(
+                    !fills.is_empty(),
+                    "{label} @{scale}x: no filled quads inside joined-pair"
+                );
+                for (i, a) in fills.iter().enumerate() {
+                    let pa = a.bounds.intersect(&a.content_mask.bounds);
+                    for b in fills.iter().skip(i + 1) {
+                        let pb = b.bounds.intersect(&b.content_mask.bounds);
+                        let overlap = pa.intersect(&pb);
+                        assert!(
+                            overlap.is_empty(),
+                            "{label} @{scale}x: overlapping fill pixels {overlap:?} between \
+                             {pa:?} and {pb:?}",
+                        );
+                    }
+                    assert!(
+                        a.bounds == play_s || a.bounds == options_s,
+                        "{label} @{scale}x: unexpected extra fill quad {:?} (play={play_s:?}, \
+                         options={options_s:?})",
+                        a.bounds,
+                    );
+                }
+                let corner_quad = |bounds: gpui::Bounds<gpui::ScaledPixels>,
+                                   pt: gpui::Point<gpui::ScaledPixels>,
+                                   which: &str| {
+                    fills
+                        .iter()
+                        .copied()
+                        .find(|q| {
+                            q.bounds == bounds
+                                && q.bounds.intersect(&q.content_mask.bounds).contains(&pt)
+                        })
+                        .unwrap_or_else(|| {
+                            unreachable!("{label} @{scale}x: {which} fill slice missing")
+                        })
+                };
+                let eps = gpui::ScaledPixels(1.);
+                let play_tl = corner_quad(
+                    play_s,
+                    point(play_s.left() + eps, play_s.top() + eps),
+                    "play-tl",
+                );
+                let play_bl = corner_quad(
+                    play_s,
+                    point(play_s.left() + eps, play_s.bottom() - eps),
+                    "play-bl",
+                );
+                let play_tr = corner_quad(
+                    play_s,
+                    point(play_s.right() - eps, play_s.top() + eps),
+                    "play-tr",
+                );
+                let play_br = corner_quad(
+                    play_s,
+                    point(play_s.right() - eps, play_s.bottom() - eps),
+                    "play-br",
+                );
+                let opt_tl = corner_quad(
+                    options_s,
+                    point(options_s.left() + eps, options_s.top() + eps),
+                    "opt-tl",
+                );
+                let opt_bl = corner_quad(
+                    options_s,
+                    point(options_s.left() + eps, options_s.bottom() - eps),
+                    "opt-bl",
+                );
+                let opt_tr = corner_quad(
+                    options_s,
+                    point(options_s.right() - eps, options_s.top() + eps),
+                    "opt-tr",
+                );
+                let opt_br = corner_quad(
+                    options_s,
+                    point(options_s.right() - eps, options_s.bottom() - eps),
+                    "opt-br",
+                );
+
+                assert!((play_tl.corner_radii.top_left.0 - radius).abs() < 0.5);
+                assert!((play_bl.corner_radii.bottom_left.0 - radius).abs() < 0.5);
+                assert!(
+                    (play_tr.corner_radii.top_right.0 - right_r).abs() < 0.5,
+                    "{label} @{scale}x: play top_right {:?} != {right_r}",
+                    play_tr.corner_radii.top_right
+                );
+                assert!(
+                    (play_br.corner_radii.bottom_right.0 - right_r).abs() < 0.5,
+                    "{label} @{scale}x: play bottom_right {:?} != {right_r}",
+                    play_br.corner_radii.bottom_right
+                );
+                assert_eq!(opt_tl.corner_radii.top_left.0, 0.);
+                assert_eq!(opt_bl.corner_radii.bottom_left.0, 0.);
+                assert!((opt_tr.corner_radii.top_right.0 - radius).abs() < 0.5);
+                assert!((opt_br.corner_radii.bottom_right.0 - radius).abs() < 0.5);
+                let has_divider = scene.quads.iter().any(|q| {
+                    q.bounds == options_s
+                        && !q.border_color.is_transparent()
+                        && (q.border_widths.left.0 - scale).abs() < 0.5
+                });
+                assert!(
+                    has_divider,
+                    "{label} @{scale}x: options 1 pt left divider missing"
+                );
+
+                if let Some(target) = expect_focus {
+                    let expected_bounds = if target == "join-play" {
+                        play_s
+                    } else {
+                        options_s
+                    };
+                    let ring = scene
+                        .shadows
+                        .iter()
+                        .find(|s| s.bounds == expected_bounds)
+                        .unwrap_or_else(|| {
+                            unreachable!("{label} @{scale}x: focus ring missing on {target}")
+                        });
+                    if target == "join-play" {
+                        assert!(
+                            (ring.corner_radii.top_right.0 - right_r).abs() < 0.5,
+                            "{label} @{scale}x: play focus ring top_right {:?} != {right_r}",
+                            ring.corner_radii.top_right
+                        );
+                    } else {
+                        assert_eq!(ring.corner_radii.top_left.0, 0.);
+                        assert_eq!(ring.corner_radii.bottom_left.0, 0.);
+                    }
+                }
+            });
+        };
+
+        for scale in [1.0f32, 2.0] {
+            cx.simulate_scale_factor_change(scale);
+            host.update(cx, |h, cx| {
+                h.collapse = 0.;
+                h.joined = 1.;
+                h.menu_open = false;
+                h.disabled = false;
+                h.opacity = 1.;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                let focus = host.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            });
+            // Clear pointer away from the pair for rest.
+            cx.simulate_mouse_move(point(px(2.), px(2.)), None, gpui::Modifiers::none());
+            assert_clean_join("rest", scale, 1., None, cx);
+
+            let play_center = cx
+                .debug_bounds("join-play")
+                .unwrap_or_else(|| unreachable!("join-play"))
+                .center();
+            let options_center = cx
+                .debug_bounds("join-options")
+                .unwrap_or_else(|| unreachable!("join-options"))
+                .center();
+
+            // Hover & press Play.
+            cx.simulate_mouse_move(play_center, None, gpui::Modifiers::none());
+            assert_clean_join("hover-play", scale, 1., None, cx);
+            cx.simulate_mouse_down(
+                play_center,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            assert_clean_join("press-play", scale, 1., None, cx);
+            cx.simulate_mouse_up(
+                play_center,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+
+            // Hover & press Options.
+            cx.simulate_mouse_move(options_center, None, gpui::Modifiers::none());
+            assert_clean_join("hover-options", scale, 1., None, cx);
+            cx.simulate_mouse_down(
+                options_center,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            assert_clean_join("press-options", scale, 1., None, cx);
+            cx.simulate_mouse_up(
+                options_center,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            cx.simulate_mouse_move(point(px(2.), px(2.)), None, gpui::Modifiers::none());
+
+            // Keyboard focus on Play and Options.
+            cx.simulate_keystrokes("tab");
+            assert_clean_join("focus-play", scale, 1., Some("join-play"), cx);
+            cx.simulate_keystrokes("tab");
+            assert_clean_join("focus-options", scale, 1., Some("join-options"), cx);
+
+            // Menu open.
+            host.update(cx, |h, cx| {
+                h.menu_open = true;
+                cx.notify();
+            });
+            assert_clean_join("menu-open", scale, 1., None, cx);
+
+            // Disabled.
+            host.update(cx, |h, cx| {
+                h.menu_open = false;
+                h.disabled = true;
+                cx.notify();
+            });
+            assert_clean_join("disabled", scale, 1., None, cx);
+
+            // Mid-collapse (partial joined fraction).
+            host.update(cx, |h, cx| {
+                h.disabled = false;
+                h.collapse = 0.6;
+                h.joined = 0.5;
+                cx.notify();
+            });
+            assert_clean_join("mid-collapse", scale, 0.5, None, cx);
+
+            // Mid-fade (translucent page container).
+            host.update(cx, |h, cx| {
+                h.collapse = 0.;
+                h.joined = 1.;
+                h.opacity = 0.5;
+                cx.notify();
+            });
+            assert_clean_join("mid-fade", scale, 1., None, cx);
+        }
     }
 }
