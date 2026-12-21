@@ -27,7 +27,7 @@ use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back, Find, Forward, LeanBack, ToggleUpNext};
 use crate::frost;
-use crate::history::{HistoryEvent, HistoryPage, HistoryVisit, HistoryWhat, HistoryWhen};
+use crate::history::{HistoryEvent, HistoryPage, HistoryVisit, HistoryWhen};
 use crate::link::Link;
 use crate::moves::{self, Arrival, Phase};
 use crate::notices::Notices;
@@ -262,12 +262,7 @@ impl Place for Page {
             ) => visit.same_view(other) && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(a), Self::History(b)) => {
-                a.what == b.what
-                    && a.when == b.when
-                    && a.expanded == b.expanded
-                    && (a.top - b.top).abs() <= 0.5
-            }
+            (Self::History(a), Self::History(b)) => a.same_position(b),
             (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
@@ -1349,13 +1344,7 @@ impl Shell {
         match (tab, self.pages.current()) {
             (Tab::Library, Page::Library { detour: false, .. })
             | (Tab::Devices, Page::Devices(_)) => true,
-            (Tab::History, Page::History(_)) => {
-                let live = self.history.read(cx).visit(cx);
-                live.what == HistoryWhat::All
-                    && live.when == HistoryWhen::AllTime
-                    && live.top <= 0.5
-                    && live.expanded == crate::history::ExpandedLists::default()
-            }
+            (Tab::History, Page::History(_)) => self.history.read(cx).visit(cx).is_start(),
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         }
@@ -5171,6 +5160,29 @@ mod scrub_isolation_tests {
         // Forward returns to the All time reset.
         shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
+
+        // At All time when ONLY scrolled (nothing expanded), a repeat click must still
+        // reset to the top as a Back-able navigation (kills Page::same and is_on_tab ignoring top).
+        history.update(cx, |h, _| h.set_pending_top(180.));
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.expanded, v.top)),
+            Some((
+                HistoryWhen::AllTime,
+                crate::history::ExpandedLists::default(),
+                0.
+            ))
+        );
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(
+            visit(cx).map(|v| (v.when, v.expanded, v.top)),
+            Some((
+                HistoryWhen::AllTime,
+                crate::history::ExpandedLists::default(),
+                180.
+            ))
+        );
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
 
         // B1: At All time, scrolled to 180 with Artists expanded -> click History ->
         // resets to All time at top with nothing expanded; Back restores scrolled & expanded.

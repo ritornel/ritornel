@@ -194,6 +194,11 @@ impl Freshness {
     pub(crate) fn clear_missed(&mut self) {
         self.missed = None;
     }
+
+    /// Whether the page is hidden with an unread change waiting for `shown(true)`.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.behind && self.missed.is_some()
+    }
 }
 
 #[cfg(test)]

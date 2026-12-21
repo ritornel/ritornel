@@ -267,10 +267,12 @@ pub(super) fn render_body(
     gutter: f32,
     cx: &mut Context<HistoryPage>,
 ) -> Div {
-    if let Slot::Ready(span, _) = &view.span
+    let span_matches = view.what == page.what && view.when == page.when;
+    if span_matches
+        && let Slot::Ready(span) = &view.span
         && span.plays == 0
     {
-        let message = match view.when {
+        let message = match page.when {
             HistoryWhen::AllTime => "Nothing was played.".to_owned(),
             HistoryWhen::Year(year) => format!("Nothing was played in {year}."),
         };
@@ -285,18 +287,15 @@ pub(super) fn render_body(
 
     let sort = page.sort;
     let expanded = page.expanded;
+    let lists_match = view.matches(&page.what, page.when, sort);
     let artists_failed = page.expand_failed(ListKind::Artists);
     let albums_failed = page.expand_failed(ListKind::Albums);
     let songs_failed = page.expand_failed(ListKind::Songs);
     let sort_bar = render_sort_bar(sort, cx);
     let (artists_el, albums_el, songs_el, songs_two_col) = {
         let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
-        let artists = match &view.artists {
-            Slot::Loading => {
-                render_music_placeholders("Artists", ListKind::Artists, expanded.artists, false)
-            }
-            Slot::Failed(()) => render_list_failed("Artists", ListKind::Artists, cx),
-            Slot::Ready(slice, _) => render_artists_list(
+        let artists = match (&view.artists, lists_match) {
+            (Slot::Ready(slice), true) => render_artists_list(
                 &slice.items,
                 slice.total,
                 sort,
@@ -305,13 +304,11 @@ pub(super) fn render_body(
                 &mut page.thumbs,
                 cx,
             ),
+            (Slot::Failed(()), true) => render_list_failed("Artists", ListKind::Artists, cx),
+            _ => render_music_placeholders("Artists", ListKind::Artists, page, false),
         };
-        let albums = match &view.albums {
-            Slot::Loading => {
-                render_music_placeholders("Albums", ListKind::Albums, expanded.albums, false)
-            }
-            Slot::Failed(()) => render_list_failed("Albums", ListKind::Albums, cx),
-            Slot::Ready(slice, _) => render_albums_list(
+        let albums = match (&view.albums, lists_match) {
+            (Slot::Ready(slice), true) => render_albums_list(
                 &slice.items,
                 slice.total,
                 sort,
@@ -320,13 +317,11 @@ pub(super) fn render_body(
                 &mut page.thumbs,
                 cx,
             ),
+            (Slot::Failed(()), true) => render_list_failed("Albums", ListKind::Albums, cx),
+            _ => render_music_placeholders("Albums", ListKind::Albums, page, false),
         };
-        let songs = match &view.songs {
-            Slot::Loading => {
-                render_music_placeholders("Songs", ListKind::Songs, expanded.songs, two_row_songs)
-            }
-            Slot::Failed(()) => render_list_failed("Songs", ListKind::Songs, cx),
-            Slot::Ready(slice, _) => render_songs_list(
+        let songs = match (&view.songs, lists_match) {
+            (Slot::Ready(slice), true) => render_songs_list(
                 slice,
                 sort,
                 expanded.songs,
@@ -335,6 +330,8 @@ pub(super) fn render_body(
                 &mut page.thumbs,
                 cx,
             ),
+            (Slot::Failed(()), true) => render_list_failed("Songs", ListKind::Songs, cx),
+            _ => render_music_placeholders("Songs", ListKind::Songs, page, two_row_songs),
         };
         (artists, albums, songs, two_row_songs)
     };
@@ -371,19 +368,16 @@ pub(super) fn render_body(
             .child(songs_el)
     };
 
-    let time_section = match &view.span {
-        Slot::Ready(span, _) => match view.when {
+    let time_section = match (&view.span, span_matches) {
+        (Slot::Ready(span), true) => match page.when {
             HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
             HistoryWhen::Year(year) => render_months_section(year, span, palette, content),
         },
-        Slot::Loading => Some(render_time_placeholders(view.when, calendar, content)),
-        Slot::Failed(problem) => {
-            if page.stream_problem.is_some() {
-                None
-            } else {
-                Some(render_time_failed(view.when, problem, cx))
-            }
-        }
+        (Slot::Failed(problem), true) => page
+            .stream_problem
+            .is_none()
+            .then(|| render_time_failed(page.when, problem, cx)),
+        _ => Some(render_time_placeholders(page.when, calendar, content)),
     };
 
     div()
@@ -574,15 +568,41 @@ fn placeholder_row(thumb_round: Option<bool>, title_w: f32, sub_w: f32, count_w:
     lined_row(row.child(div().w(px(count_w)).h(px(12.)).rounded(px(4.)).bg(shade)))
 }
 
+pub(super) fn music_placeholder_rows(expanded: bool, known_total: Option<u64>) -> usize {
+    match known_total {
+        Some(total) => (total as usize).min(row_limit(expanded)),
+        None => COLLAPSED_LIMIT as usize,
+    }
+}
+
+pub(super) fn time_placeholder_rows(when: HistoryWhen, calendar: Option<&CalendarStream>) -> usize {
+    match when {
+        HistoryWhen::AllTime => calendar
+            .map(|c| c.active_years().len())
+            .filter(|&n| n > 0)
+            .unwrap_or(4),
+        HistoryWhen::Year(year) => calendar
+            .map(|c| {
+                c.year_month_bars(year)
+                    .into_iter()
+                    .filter(|&p| p > 0)
+                    .count()
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(12),
+    }
+}
+
 fn render_music_placeholders(
     title: &'static str,
     kind: ListKind,
-    expanded: bool,
+    page: &HistoryPage,
     two_columns: bool,
 ) -> Div {
     let selector = format!("history-placeholder-{}", kind.noun());
     let round = kind == ListKind::Artists;
-    let rows: Vec<Div> = (0..row_limit(expanded))
+    let count = music_placeholder_rows(page.expanded.get(kind), page.known_list_total(kind));
+    let rows: Vec<Div> = (0..count)
         .map(|idx| {
             let title_w = match idx % 3 {
                 0 => 136.,
@@ -613,24 +633,11 @@ fn render_time_placeholders(
     calendar: Option<&Arc<CalendarStream>>,
     content: f32,
 ) -> Div {
-    let (title, count) = match when {
-        HistoryWhen::AllTime => (
-            "Years",
-            calendar.map_or(0, |c| c.active_years().len()).max(4),
-        ),
-        HistoryWhen::Year(year) => (
-            "Months",
-            calendar
-                .map(|c| {
-                    c.year_month_bars(year)
-                        .into_iter()
-                        .filter(|&p| p > 0)
-                        .count()
-                })
-                .filter(|&n| n > 0)
-                .unwrap_or(12),
-        ),
+    let title = match when {
+        HistoryWhen::AllTime => "Years",
+        HistoryWhen::Year(_) => "Months",
     };
+    let count = time_placeholder_rows(when, calendar.map(Arc::as_ref));
     let rows: Vec<Div> = (0..count)
         .map(|_| placeholder_row(None, 54., 72., 42.))
         .collect();
@@ -1343,5 +1350,53 @@ mod tests {
         assert_eq!(secondary_metric(1, Some(0), HistorySort::MostPlayed), "");
         assert_eq!(join_subtitle("Ada", "12 days".into()), "Ada · 12 days");
         assert_eq!(join_subtitle("Ada", String::new()), "Ada");
+    }
+
+    #[test]
+    fn placeholder_row_counts_respect_known_totals_and_active_years() {
+        use ritornel_contract::{HistoryStream, StreamLayer};
+
+        assert_eq!(music_placeholder_rows(true, Some(8)), 8);
+        assert_eq!(music_placeholder_rows(true, Some(200)), 60);
+        assert_eq!(music_placeholder_rows(true, None), 6);
+        assert_eq!(music_placeholder_rows(false, Some(200)), 6);
+        assert_eq!(music_placeholder_rows(false, Some(3)), 3);
+
+        assert_eq!(time_placeholder_rows(HistoryWhen::AllTime, None), 4);
+        assert_eq!(time_placeholder_rows(HistoryWhen::Year(2020), None), 12);
+
+        let plays: Vec<u64> = (0..24)
+            .map(|i| match i {
+                1 => 5,
+                7 => 3,
+                16 => 4,
+                _ => 0,
+            })
+            .collect();
+        let stream = HistoryStream {
+            from_month: Some("2020-01".into()),
+            months: 24,
+            total: plays.clone(),
+            layers: vec![StreamLayer {
+                year: 2020,
+                plays,
+                most: vec![vec![]; 24],
+            }],
+            artists: Vec::new(),
+            artist_refs: None,
+            days_left_out: 0,
+            library_revision: 1,
+        };
+        let cal = CalendarStream::from_stream(&stream);
+        assert_eq!(
+            cal.as_ref()
+                .map(|c| time_placeholder_rows(HistoryWhen::AllTime, Some(c))),
+            Some(2)
+        );
+        assert_eq!(
+            cal.as_ref()
+                .map(|c| time_placeholder_rows(HistoryWhen::Year(2020), Some(c))),
+            Some(2)
+        );
     }
 }
