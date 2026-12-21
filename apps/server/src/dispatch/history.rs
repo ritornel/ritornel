@@ -9,12 +9,13 @@ use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
     ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HeardSongs, HistoryAlbumParams,
     HistoryArtistParams, HistoryNeighborsParams, HistoryOf, HistoryPlay, HistoryPlays,
-    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySession,
-    HistorySessionPage, HistorySessionParams, HistorySessionPlay, HistorySessions,
-    HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream, OnThisDay,
-    OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, Receipt,
-    RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
-    TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
+    HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
+    HistorySearchParams, HistorySearchResults, HistorySession, HistorySessionPage,
+    HistorySessionParams, HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome,
+    PlayedCapture, PlayedTrack, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams,
+    RpcError, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail,
+    TrackGetParams, TrackLove,
 };
 use ritornel_engine::{Id, LibraryStore, PlayRow, Today, ZonePeriodRow, unsigned};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
@@ -336,6 +337,20 @@ impl Core {
             library
                 .history()
                 .history_neighbors(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_search(
+        &self,
+        stores: &Stores,
+        params: &HistorySearchParams,
+    ) -> Result<HistorySearchResults, RpcError> {
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .history_search(Self::listener(library)?, params.clone(), today)
                 .map_err(refused)
         })
     }

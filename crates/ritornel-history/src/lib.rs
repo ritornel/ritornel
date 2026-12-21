@@ -31,6 +31,7 @@ mod history_plays;
 mod history_projector;
 #[cfg(test)]
 mod history_schema_tests;
+mod history_search;
 mod history_span;
 mod history_store;
 mod history_stream;

@@ -646,6 +646,11 @@ methods! {
     HistoryNeighbors: "history.neighbors", Query, needs: [LibraryRead],
     HistoryNeighborsParams => HeardSongs, on_satellite: Forward, since: 20;
 
+    /// `history.search`: find heard artists, albums, and songs with at least
+    /// one counted play in scope matching a text query.
+    HistorySearch: "history.search", Query, needs: [LibraryRead],
+    HistorySearchParams => HistorySearchResults, on_satellite: Forward, since: 20;
+
     /// `history.rebuild`: drops the plays and derives them again from what
     /// the sources reported, in one transaction, or says what that would
     /// change.
@@ -1107,6 +1112,7 @@ mod tests {
                 "history.sessions",
                 "history.session",
                 "history.neighbors",
+                "history.search",
                 "history.rebuild",
                 "history.timeZones",
                 "history.setTimeZones",

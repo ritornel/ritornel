@@ -15,18 +15,19 @@ use std::time::Duration;
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
     HistoryNeighbors, HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent,
-    HistorySessionCall, HistorySessionsCall, HistorySetTimeZones, HistorySongs, HistorySpanCall,
-    HistoryStreamCall, HistoryTimeZones,
+    HistorySearch, HistorySessionCall, HistorySessionsCall, HistorySetTimeZones, HistorySongs,
+    HistorySpanCall, HistoryStreamCall, HistoryTimeZones,
 };
 use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardFilter,
     HeardListParams, HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
     HistoryNeighborsParams, HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams,
-    HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySessionPage, HistorySessionParams,
-    HistorySessions, HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream,
-    HistorySubject, HistoryWhen, ListKind, ListParams, NeighborDirection, NoParams, OnThisDay,
-    OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams,
-    SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods, Weekday,
+    HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySearchParams, HistorySearchResults,
+    HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams,
+    NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
+    RecordingId, SetTimeZonesParams, SpanGranularity, SpanTopKind, TimeZonePeriod, TimeZonePeriods,
+    Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -762,6 +763,52 @@ fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
     heard_rows(&rows, heard.total, "songs", filtered)
 }
 
+fn render_search(found: &HistorySearchResults) -> String {
+    if found.artists.is_empty() && found.albums.is_empty() && found.songs.is_empty() {
+        return "No matching heard music.\n".to_owned();
+    }
+    let mut text = String::new();
+    if !found.artists.is_empty() {
+        text.push_str("Artists\n");
+        for a in &found.artists {
+            text.push_str(&format!(
+                "  {} ({} plays)\n",
+                server::safe_text(&a.name),
+                a.heard.plays,
+            ));
+        }
+    }
+    if !found.albums.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Albums\n");
+        for a in &found.albums {
+            text.push_str(&format!(
+                "  {} — {} ({} plays)\n",
+                server::safe_text(&a.name),
+                server::safe_text(&a.artist_name),
+                a.heard.plays,
+            ));
+        }
+    }
+    if !found.songs.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Songs\n");
+        for s in &found.songs {
+            text.push_str(&format!(
+                "  {} — {} ({} plays)\n",
+                server::safe_text(&s.title),
+                server::safe_text(&s.artist_name),
+                s.heard.plays,
+            ));
+        }
+    }
+    text
+}
+
 fn render_span(span: &HistorySpan) -> String {
     let mut prefix = String::new();
     if let Some(about) = &span.about {
@@ -1360,6 +1407,34 @@ pub(crate) fn history(
             })??;
             server::print(&args.server, out, &found, |f| render_songs(f, true))
         }
+        Some(HistoryCommand::Search(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let scope = if args.when.from.is_some() || args.when.to.is_some() || when.is_some() {
+                Some(HistoryScope {
+                    from_date: args.when.from.clone(),
+                    to_date: args.when.to.clone(),
+                    when,
+                    subject: None,
+                })
+            } else {
+                None
+            };
+            let params = HistorySearchParams {
+                query: args.query.clone(),
+                scope,
+                limit: args.limit,
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySearch>(
+                    client,
+                    "server does not support history.search (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                client.call::<HistorySearch>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_search)
+        }
         Some(HistoryCommand::Stream(args)) => {
             let found = server::ask(args, env, async |client| {
                 client.call::<HistoryStreamCall>(&NoParams {}).await
@@ -1769,6 +1844,7 @@ mod tests {
         assert!(require_method::<HistorySessionsCall>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistorySessionCall>(&v19_hub, "v20").is_err());
         assert!(require_method::<HistoryNeighbors>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySearch>(&v19_hub, "v20").is_err());
         assert!(uses_v20_heard_args(
             &HeardArgs {
                 filter: Some("new".to_owned()),
@@ -1826,5 +1902,7 @@ mod tests {
         assert!(require_method::<HistoryPlaysCall>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistorySessionsCall>(&v20_hub, "v20").is_ok());
         assert!(require_method::<HistorySessionCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistoryNeighbors>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySearch>(&v20_hub, "v20").is_ok());
     }
 }

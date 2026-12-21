@@ -2493,6 +2493,11 @@ impl Core {
                     self.history_neighbors(stores, &params)
                 })
             }
+            MethodId::HistorySearch => {
+                self.run_stored::<methods::HistorySearch>(external, params, |stores, params| {
+                    self.history_search(stores, &params)
+                })
+            }
             MethodId::HistoryRebuild => {
                 self.run_stored::<methods::HistoryRebuild>(external, params, |stores, params| {
                     self.history_rebuild(stores, session, &params)

@@ -127,6 +127,25 @@ struct UnboundNamed<'a> {
     title: Option<BorrowedStr<'a>>,
 }
 
+/// Zero-copy extractor for the 1st and 3rd elements (`artist`, `title`) of a
+/// `scrobble_subject` `provider_key` tuple (`[artist, album, title]`).
+#[derive(serde::Deserialize)]
+struct SubjectArtistTitle<'a>(
+    #[serde(borrow)] std::borrow::Cow<'a, str>,
+    serde::de::IgnoredAny,
+    #[serde(borrow)] std::borrow::Cow<'a, str>,
+);
+
+/// Extracts `(artist, title)` from a `scrobble_subject` `provider_key` JSON
+/// array (`[artist, album, title]`).
+pub(crate) fn scrobble_subject_artist_and_title(
+    raw: &str,
+) -> Option<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    serde_json::from_str::<SubjectArtistTitle<'_>>(raw)
+        .ok()
+        .map(|SubjectArtistTitle(a, _, t)| (a, t))
+}
+
 /// Zero-copy extractor for the 3rd element (`title`) of a `scrobble_subject`
 /// `provider_key` tuple (`[artist, album, title]`).
 #[derive(serde::Deserialize)]
@@ -3090,7 +3109,7 @@ impl Tally {
         self.plays += 1;
     }
 
-    fn add_disposition(&mut self, disposition: PlayDisposition) {
+    pub(crate) fn add_disposition(&mut self, disposition: PlayDisposition) {
         match disposition {
             PlayDisposition::Dated { local_date, .. } => self.add_dated(local_date),
             PlayDisposition::Undated => self.add_undated(),
@@ -4361,12 +4380,12 @@ fn for_each_subject_play(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ArtistCanonKey {
+pub(crate) enum ArtistCanonKey {
     Canonical(i64),
     Named(i64),
 }
 
-fn artist_canon_key(hid: i64, info: &ResolvedHeardArtist) -> ArtistCanonKey {
+pub(crate) fn artist_canon_key(hid: i64, info: &ResolvedHeardArtist) -> ArtistCanonKey {
     match info.canonical_artist {
         Some(cid) => ArtistCanonKey::Canonical(cid),
         None => ArtistCanonKey::Named(hid),
@@ -4376,7 +4395,7 @@ fn artist_canon_key(hid: i64, info: &ResolvedHeardArtist) -> ArtistCanonKey {
 /// Loads all-time [`LifetimeStats`] for a set of canonical artists. Uses an
 /// indexed `IN` seek on `play_event_artist_listed` for small sets (`<= 256`
 /// rows) and a single covering scan of `ARTIST_TALLIES_ALL` for larger sets.
-fn load_artist_lifetime_stats(
+pub(crate) fn load_artist_lifetime_stats(
     connection: &Connection,
     listener: i64,
     resolved: &HashMap<i64, ResolvedHeardArtist>,
@@ -4877,7 +4896,7 @@ fn artists(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeardAlbumTarget {
+pub(crate) enum HeardAlbumTarget {
     Group(i64),
     Unbound,
 }
@@ -4928,14 +4947,14 @@ fn load_heard_album_targets(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum AlbumCanonKey {
+pub(crate) enum AlbumCanonKey {
     Group(i64),
     Unbound(i64),
 }
 
 /// Loads all-time [`LifetimeStats`] for a set of canonical albums (gathering
 /// every `heard_album` row linked to a target release group).
-fn load_album_lifetime_stats(
+pub(crate) fn load_album_lifetime_stats(
     connection: &Connection,
     listener: i64,
     album_targets: &FastHashMap<i64, HeardAlbumTarget>,
@@ -5663,6 +5682,10 @@ pub(crate) struct SongInterner {
 impl SongInterner {
     pub(crate) fn new(connection: &Connection) -> Result<Self, Error> {
         let heard_artists = load_heard_artists(connection)?;
+        Ok(Self::from_heard_artists(heard_artists))
+    }
+
+    pub(crate) fn from_heard_artists(heard_artists: HashMap<i64, ResolvedHeardArtist>) -> Self {
         let mut key_to_slot: FastHashMap<&str, u32> =
             FastHashMap::with_capacity_and_hasher(heard_artists.len(), Default::default());
         key_to_slot.insert("", 0);
@@ -5686,7 +5709,7 @@ impl SongInterner {
             pairs.push((hid, (slot, info.artist_id.is_none())));
         }
         let row_to_artist_slot = IdMap::from_pairs(pairs, NO_ARTIST_SLOT);
-        Ok(Self {
+        Self {
             heard_artists,
             row_to_artist_slot,
             raw_titles: Vec::new(),
@@ -5694,7 +5717,7 @@ impl SongInterner {
             raw_to_ids: FastHashMap::default(),
             key_to_id: FastHashMap::default(),
             queued_titles: HashMap::new(),
-        })
+        }
     }
 
     #[inline]

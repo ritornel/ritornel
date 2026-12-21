@@ -1799,6 +1799,53 @@ pub struct HistoryNeighborsParams {
     pub offset: Option<u32>,
 }
 
+/// Default number of matches per kind returned by `history.search`.
+pub const DEFAULT_HISTORY_SEARCH: u32 = 5;
+
+/// Maximum number of matches per kind returned by `history.search`.
+pub const MAX_HISTORY_SEARCH: u32 = 20;
+
+/// The params of `history.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistorySearchParams {
+    /// Text to search for. Matched on History's normalised keys; empty or
+    /// whitespace-only queries (with no normalised words) return empty lists.
+    pub query: String,
+    /// Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and
+    /// play counts to that period. `scope.subject` is not allowed and is
+    /// refused as `invalid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub scope: Option<HistoryScope>,
+    /// Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default
+    /// [`DEFAULT_HISTORY_SEARCH`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub limit: Option<u32>,
+}
+
+/// The result of `history.search`: matching artists, albums, and songs that
+/// have at least one counted play in scope, ordered within each kind by plays
+/// in scope descending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchResults {
+    /// Matching artists with at least one counted play in scope, ordered by
+    /// plays descending.
+    pub artists: Vec<HeardArtist>,
+    /// Matching albums with at least one counted play in scope, ordered by
+    /// plays descending.
+    pub albums: Vec<HeardAlbum>,
+    /// Matching songs with at least one counted play in scope, ordered by plays
+    /// descending.
+    pub songs: Vec<HeardSong>,
+    /// The library revision this was read at.
+    pub library_revision: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

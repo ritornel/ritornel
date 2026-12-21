@@ -627,6 +627,8 @@ pub(crate) enum HistoryCommand {
     Session(SessionArgs),
     /// List songs played immediately next or before a song in listening sessions.
     Neighbors(NeighborsArgs),
+    /// Search heard artists, albums, and songs with at least one counted play.
+    Search(HistorySearchArgs),
     /// Show the listening stream by year first heard.
     Stream(ServerArgs),
     /// Show plays on this date across the years.
@@ -843,6 +845,20 @@ pub(crate) struct NeighborsArgs {
     /// How many to skip first.
     #[arg(long, value_name = "n")]
     pub(crate) offset: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct HistorySearchArgs {
+    /// Text to search for.
+    #[arg(value_name = "query")]
+    pub(crate) query: String,
+    /// Maximum results per kind (1 to 20, default 5).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=20), value_name = "n")]
+    pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) when: WhenArgs,
     #[command(flatten)]
