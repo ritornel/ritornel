@@ -128,7 +128,7 @@ impl Actor {
         match &action {
             Action::Play | Action::Pause => {
                 let want = matches!(action, Action::Play);
-                finish_transport(&mut s, serial, want, result.is_ok(), false);
+                finish_transport(&mut s, serial, want, result.is_ok());
             }
             Action::Seek { .. } => {
                 s.finish_seek(Some(serial), result.is_ok(), Instant::now());
@@ -163,23 +163,10 @@ impl Actor {
             }
             (s.timing.guard_probe_timeout, s.timing.guard_retry)
         };
-        let mark_handoff_withheld = || {
-            if is_pause {
-                let mut s = lock(&self.shared);
-                if s.epoch == epoch
-                    && s.serial == serial
-                    && let Some(session) = s.loaded_mut()
-                {
-                    session.handoff_pause_withheld = true;
-                }
-            }
-        };
         let Some(upnp) = self.connection() else {
-            mark_handoff_withheld();
             return;
         };
         let Ok(info) = probe_for_guard(&upnp, probe_timeout, retry_delay).await else {
-            mark_handoff_withheld();
             return;
         };
         {
@@ -208,13 +195,8 @@ impl Actor {
                             && !uris.is_foreign(&info)
                             && matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
                         if defer_connecting {
-                            arm_pause_retry(&mut s, serial, now, true);
+                            arm_pause_retry(&mut s, serial, now);
                         } else {
-                            if info.state != "PAUSED_PLAYBACK"
-                                && let Some(session) = s.loaded_mut()
-                            {
-                                session.handoff_pause_withheld = true;
-                            }
                             let _ = s.observe(&info, now);
                         }
                         false
@@ -236,7 +218,7 @@ impl Actor {
         if is_pause {
             let mut s = lock(&self.shared);
             if s.epoch == epoch {
-                finish_transport(&mut s, serial, false, result.is_ok(), true);
+                finish_transport(&mut s, serial, false, result.is_ok());
             }
         }
     }
@@ -260,7 +242,7 @@ impl Actor {
                 if s.loaded().is_some_and(|session| {
                     session.current.file.allowed_audio_ip != ip
                         && session.current.uri == info.uri
-                        && session.our_uris().allows_guarded_send(info)
+                        && session.our_uris().allows_relocation(info)
                 }) {
                     match stream_endpoint(self.listener, ip)
                         .and_then(|endpoint| s.relocate(&self.tokens, endpoint, ip))
@@ -380,7 +362,7 @@ async fn probe_for_guard(
     }
 }
 
-fn arm_pause_retry(s: &mut State, serial: u64, now: Instant, from_handoff: bool) {
+fn arm_pause_retry(s: &mut State, serial: u64, now: Instant) {
     let buffering = s.timing.buffering;
     let current_command = s.serial == serial;
     if let Some(session) = s.loaded_mut()
@@ -400,12 +382,11 @@ fn arm_pause_retry(s: &mut State, serial: u64, now: Instant, from_handoff: bool)
         session.pause_retry = Some(PendingPause {
             remaining: MAX_PAUSE_RETRIES,
             until: now + buffering,
-            from_handoff,
         });
     }
 }
 
-fn finish_transport(s: &mut State, serial: u64, want: bool, ok: bool, from_handoff: bool) {
+fn finish_transport(s: &mut State, serial: u64, want: bool, ok: bool) {
     let settle = s.timing.control_settle;
     let now = Instant::now();
     if let Some(session) = s.loaded_mut() {
@@ -426,6 +407,6 @@ fn finish_transport(s: &mut State, serial: u64, want: bool, ok: bool, from_hando
         }
     }
     if !want && !ok {
-        arm_pause_retry(s, serial, now, from_handoff);
+        arm_pause_retry(s, serial, now);
     }
 }

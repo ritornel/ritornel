@@ -4518,14 +4518,16 @@ async fn retried_pause_requires_allows_guarded_send_and_withholds_on_unrecognise
     assert_eq!(rig.player.state().status, Status::Stopped);
 }
 
-/// Poll-driven relocation (`SetAVTransportURI` + `Play`) is server-initiated and
-/// requires the same strict `allows_guarded_send` gate as `Stop` and handoff `Pause`.
+/// Poll-driven relocation accepts `PLAYING`, `TRANSITIONING`, and `PAUSED_PLAYBACK`
+/// on our URI with a DLNA/empty medium and no external source, while still blocking
+/// `STOPPED`, `NO_MEDIA_PRESENT`, unrecognised media, and foreign sources.
 #[tokio::test]
 async fn relocation_requires_allows_guarded_send() {
     for (medium, state) in [
         ("SOMETHING-NEW", "PLAYING"),
-        ("THIRD-DLNA", "PAUSED_PLAYBACK"),
         ("THIRD-DLNA", "STOPPED"),
+        ("THIRD-DLNA", "NO_MEDIA_PRESENT"),
+        ("SPOTIFY", "PAUSED_PLAYBACK"),
     ] {
         let mut r = Rig::new(false).await;
         r.load(0).await;
@@ -4560,13 +4562,80 @@ async fn relocation_requires_allows_guarded_send() {
         );
     }
 
-    // Normalised DLNA medium ("third dlna") while PLAYING still relocates.
+    // Normalised DLNA medium while PLAYING relocates with SetAVTransportURI + Play;
+    // DLNA or empty medium while PAUSED_PLAYBACK relocates with SetAVTransportURI only.
+    for (medium, state, standard, expected_plays) in [
+        ("third dlna", "PLAYING", false, 1),
+        ("THIRD-DLNA", "PAUSED_PLAYBACK", false, 0),
+        ("", "PAUSED_PLAYBACK", true, 0),
+    ] {
+        let mut r = Rig::new(false).await;
+        if standard {
+            r.mock.firmware.lock().unwrap().standard = true;
+        }
+        r.load(0).await;
+        r.playing().await;
+        if state == "PAUSED_PLAYBACK" {
+            r.output.pause();
+            r.flush().await;
+            r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+            r.poll(1_000).await;
+        }
+        let old_uri = r.uri();
+        r.mock.set("PlayMedium", medium);
+        r.mock.firmware.lock().unwrap().calls.clear();
+        let new_ip = "127.0.0.2".parse().unwrap();
+        r.devices.send_modify(|devices| {
+            devices
+                .values_mut()
+                .next()
+                .unwrap()
+                .control
+                .device
+                .renderer_ip = new_ip;
+        });
+        r.poll(1_000).await;
+        let new_uri = r.uri();
+        assert_ne!(new_uri, old_uri, "({medium}, {state})");
+        assert_eq!(
+            r.calls("SetAVTransportURI", "CurrentURI").len(),
+            1,
+            "({medium}, {state})"
+        );
+        assert_eq!(
+            r.calls("Play", "InstanceID").len(),
+            expected_plays,
+            "({medium}, {state})"
+        );
+        let grant = r
+            .output
+            .tokens
+            .lookup(new_uri.rsplit('/').nth(1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(grant.allowed_audio_ip, new_ip, "({medium}, {state})");
+    }
+}
+
+/// Confirm-review blocker repro: a paused session relocates when the speaker's
+/// IP changes, rebinds its stream grant to the new address, survives subsequent
+/// polls without faulting, and resumes at the same position on Play.
+#[tokio::test]
+async fn paused_session_relocates_on_ip_change_and_resumes_at_same_place() {
     let mut r = Rig::new(false).await;
     r.load(0).await;
     r.playing().await;
+    r.mock.set("RelTime", "00:00:12");
+    r.poll(12_000).await;
+    r.output.drain();
+
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1_000).await;
     let old_uri = r.uri();
-    r.mock.set("PlayMedium", "third dlna");
     r.mock.firmware.lock().unwrap().calls.clear();
+
     let new_ip = "127.0.0.2".parse().unwrap();
     r.devices.send_modify(|devices| {
         devices
@@ -4577,8 +4646,338 @@ async fn relocation_requires_allows_guarded_send() {
             .device
             .renderer_ip = new_ip;
     });
-    r.poll(1_000).await;
-    assert_ne!(r.uri(), old_uri);
-    assert_eq!(r.calls("SetAVTransportURI", "CurrentURI").len(), 1);
+    // Two polls while paused: first relocates, second stays cleanly paused.
+    r.poll(5_000).await;
+    r.poll(5_000).await;
+
+    let new_uri = r.uri();
+    assert_ne!(new_uri, old_uri);
+    assert!(!r.live(&old_uri));
+    assert!(r.live(&new_uri));
+    let grant = r
+        .output
+        .tokens
+        .lookup(new_uri.rsplit('/').nth(1).unwrap())
+        .unwrap()
+        .0;
+    assert_eq!(grant.allowed_audio_ip, new_ip);
+    assert_eq!(r.calls("SetAVTransportURI", "CurrentURI"), [new_uri]);
+    assert!(r.calls("Play", "InstanceID").is_empty());
+    assert!(r.output.lost().is_none());
+
+    // Listener presses Play: resumes at 00:00:12 on the new address.
+    r.output.play();
+    r.flush().await;
     assert_eq!(r.calls("Play", "InstanceID").len(), 1);
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:00");
+    r.poll(1_000).await;
+    assert_eq!(r.calls("Seek", "Target"), ["00:00:12"]);
+    assert_eq!(r.output.progress().played, Played::Millis(12_000));
+    assert!(r.output.lost().is_none());
+}
+
+/// EOF duration uses the larger of catalogue duration and speaker `TrackDuration`
+/// (or either alone when the other is absent or zero): fail closed when mismatched.
+#[tokio::test]
+async fn eof_duration_uses_larger_of_catalogue_and_speaker() {
+    // 1. Catalogue shorter (30 s) than speaker TrackDuration (60 s), takeover at
+    //    35 s between the two: must fault TakenOver, send nothing, stay on entry 1.
+    let mut rig = PlayerRig::new_long_tracks().await;
+    let first = rig.track_id;
+    let second = rig.second_track_id.unwrap();
+    rig.mock.set("TrackDuration", "00:01:00");
+    rig.mock.set("RelTime", "00:00:00");
+
+    rig.play_tracks(80, vec![first, second]);
+    rig.flush().await;
+    let entry1_id = rig.player.state().current.as_ref().unwrap().entry_id;
+
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.mock.set("RelTime", "00:00:35");
+    rig.poll(35_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+    assert!(rig.player.state().output_failing.is_none());
+
+    rig.mock.set("CurrentTransportState", "STOPPED");
+    rig.mock.set("PlayMedium", "THIRD-DLNA");
+    rig.mock.set("RelTime", "00:01:00");
+    rig.mock.set("SpotifyActive", "1");
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    rig.flush().await;
+
+    let failing = rig.player.state().output_failing.unwrap();
+    assert_eq!(failing.reason, Some(OutputProblemReason::TakenOver));
+    assert_eq!(rig.calls("SetAVTransportURI"), 0);
+    assert_eq!(rig.calls("SetNextAVTransportURI"), 0);
+    assert_eq!(rig.calls("Play"), 0);
+    assert_eq!(rig.calls("Stop"), 0);
+    assert_eq!(
+        rig.player.state().current.as_ref().unwrap().entry_id,
+        entry1_id
+    );
+
+    // 2. Catalogue longer (60 s) than real audio (50 s) by more than EOF_MARGIN_MS:
+    //    real end at 50 s reads as TakenOver (pinned known fail-closed limit).
+    let mut r = Rig::new(false).await;
+    r.mock.set("TrackDuration", "00:00:50");
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("RelTime", "00:00:50");
+    r.poll(50_000).await;
+    r.output.drain();
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.mock.set("RelTime", "00:00:50");
+    r.poll(1_000).await;
+
+    assert_eq!(
+        r.output.lost().unwrap().fault.unwrap().reason,
+        OutputProblemReason::TakenOver
+    );
+    assert!(r.output.drain().iter().all(|e| !matches!(
+        e,
+        Event::Ended {
+            end: End::Drained,
+            ..
+        }
+    )));
+    assert!(r.calls("SetAVTransportURI", "CurrentURI").is_empty());
+
+    // 3. No catalogue duration (None or Some(0)): speaker TrackDuration governs.
+    for cat_duration in [None, Some(0)] {
+        let mut r = Rig::new(false).await;
+        r.meta.duration_ms = cat_duration;
+        r.mock.set("TrackDuration", "00:01:00");
+        r.load(0).await;
+        r.playing().await;
+        r.mock.set("RelTime", "00:00:10");
+        r.poll(10_000).await;
+        r.mock.set("CurrentTransportState", "STOPPED");
+        r.mock.set("RelTime", "00:01:00");
+        r.poll(1_000).await;
+        assert_eq!(
+            r.output.lost().unwrap().fault.unwrap().reason,
+            OutputProblemReason::TakenOver,
+            "early stop with cat_duration={cat_duration:?}"
+        );
+
+        let mut r = Rig::new(false).await;
+        r.meta.duration_ms = cat_duration;
+        r.mock.set("TrackDuration", "00:01:00");
+        r.load(0).await;
+        r.playing().await;
+        r.mock.set("RelTime", "00:00:59");
+        r.poll(59_000).await;
+        r.output.drain();
+        r.mock.set("CurrentTransportState", "STOPPED");
+        r.mock.set("RelTime", "00:01:00");
+        r.poll(1_000).await;
+        assert!(r.output.lost().is_none(), "cat_duration={cat_duration:?}");
+        assert!(
+            r.output.drain().iter().any(|e| matches!(
+                e,
+                Event::Ended {
+                    end: End::Drained,
+                    ..
+                }
+            )),
+            "real end with cat_duration={cat_duration:?}"
+        );
+    }
+}
+
+/// Hardware Play pressed on the speaker between handoff `Take` and `Release` is
+/// suppressed while `handoff_paused` is set, and `Release` stops it through the guard.
+#[tokio::test]
+async fn handoff_resume_pressed_at_speaker_between_take_and_release_is_suppressed_and_stopped() {
+    use ritornel_contract::{CommandId, Id, LinkHandoffParams, PlaybackMoveParams, PlayerId};
+    use ritornel_playback::Status;
+
+    let mut rig = PlayerRig::new_long_tracks().await;
+    rig.mock.set("TrackDuration", "00:00:30");
+    rig.play_track(85);
+    rig.flush().await;
+    let uri = rig.current_uri();
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.poll(1_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    let entry_id = rig.player.state().current.as_ref().unwrap().entry_id;
+    rig.mock.firmware.lock().unwrap().calls.clear();
+
+    let movement = PlaybackMoveParams {
+        command_id: CommandId::from(Id::from_bytes([86; 16])),
+        from_player_id: PlayerId::from(rig.player_id),
+        to_player_id: PlayerId::from(Id::from_bytes([9; 16])),
+        entry_id: entry_id.into(),
+    };
+    let mut events = Vec::new();
+    rig.player
+        .handoff(
+            LinkHandoffParams::Take { movement },
+            &rig.server,
+            &mut events,
+        )
+        .unwrap();
+    rig.flush().await;
+    assert_eq!(rig.calls("Pause"), 1);
+
+    // Someone presses hardware Play on the speaker before Release.
+    rig.mock.set("CurrentTransportState", "PLAYING");
+    rig.mock.set("RelTime", "00:00:06");
+    rig.poll(5_000).await;
+    rig.player
+        .tick(&rig.server, Some(rig.library.store()))
+        .unwrap();
+    assert_eq!(rig.player.state().status, Status::Paused);
+
+    // Release still unloads, revokes the lease, and stops the speaker via the guard.
+    let mut release_events = Vec::new();
+    rig.player
+        .handoff(
+            LinkHandoffParams::Release { movement },
+            &rig.server,
+            &mut release_events,
+        )
+        .unwrap();
+    rig.flush().await;
+
+    assert_eq!(rig.calls("Stop"), 1);
+    assert!(!rig.live(&uri));
+    assert!(matches!(lock(&rig.actor.shared).phase, TrackPhase::Idle));
+    assert_eq!(rig.player.state().status, Status::Stopped);
+}
+
+/// Kills four `handoff_paused` mutants: clearing on `play()`, clearing on `pause()`,
+/// clearing on `relocate()`, and skipping deferred next-track advertisement while set.
+#[tokio::test]
+async fn handoff_flag_is_cleared_by_play_pause_relocate_and_blocks_deferred_next() {
+    // 1. Cleared on play(): subsequent PLAYING polls credit position again.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("RelTime", "00:00:05");
+    r.poll(5_000).await;
+    r.output.pause_for_handoff();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1_000).await;
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:10");
+    r.poll(5_000).await;
+    assert_eq!(r.output.progress().played, Played::Millis(10_000));
+
+    // 2. Cleared on explicit pause(): a hardware resume later emits RemoteResumed.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause_for_handoff();
+    r.flush().await;
+    r.output.pause();
+    r.flush().await;
+    r.clock = Instant::now();
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(5_000).await;
+    r.output.drain();
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(5_000).await;
+    assert!(r.output.drain().contains(&Event::RemoteResumed));
+
+    // 3. Cleared on relocate(): IP change clears the handoff flag on the relocated session.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause_for_handoff();
+    r.flush().await;
+    assert!(lock(&r.output.shared).loaded().unwrap().handoff_paused);
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    let new_ip = "127.0.0.2".parse().unwrap();
+    r.devices.send_modify(|devices| {
+        devices
+            .values_mut()
+            .next()
+            .unwrap()
+            .control
+            .device
+            .renderer_ip = new_ip;
+    });
+    r.poll(5_000).await;
+    assert!(!lock(&r.output.shared).loaded().unwrap().handoff_paused);
+
+    // 4. Next-track advertising (both queue_next and take_deferred_next) respects the flag.
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("PlayMedium", "SOMETHING-NEW");
+    r.output.pause_for_handoff();
+    r.flush().await;
+    r.mock.firmware.lock().unwrap().calls.clear();
+    assert!(
+        r.output
+            .queue_next(&r.audio, r.facts, &r.meta, 2)
+            .unwrap()
+            .is_some()
+    );
+    r.flush().await;
+    assert!(r.calls("SetNextAVTransportURI", "NextURI").is_empty());
+    r.poll(1_000).await;
+    assert!(r.calls("SetNextAVTransportURI", "NextURI").is_empty());
+    assert!(
+        !lock(&r.output.shared)
+            .loaded()
+            .unwrap()
+            .next
+            .as_ref()
+            .unwrap()
+            .advertised
+    );
+    // Once local play() clears the flag, the next poll advertises the deferred track.
+    r.output.play();
+    r.flush().await;
+    r.poll(1_000).await;
+    assert_eq!(r.calls("SetNextAVTransportURI", "NextURI").len(), 1);
+}
+
+/// Kills removing the outer `tokio::time::timeout` in `probe_for_guard`: with
+/// `guard_probe_timeout` set well below `upnp::DEFAULT_TIMEOUT` (3 s), two
+/// hanging probe attempts finish far faster than `2 * DEFAULT_TIMEOUT` (6 s).
+#[tokio::test]
+async fn guard_probe_outer_timeout_bounds_hanging_speaker_below_upnp_default() {
+    let mut r = Rig::new(false).await;
+    {
+        let mut s = lock(&r.output.shared);
+        s.timing.guard_probe_timeout = Duration::from_millis(50);
+        s.timing.guard_retry = Duration::ZERO;
+    }
+    r.load(0).await;
+    r.playing().await;
+    r.mock.firmware.lock().unwrap().ignore_info = true;
+    r.mock.firmware.lock().unwrap().calls.clear();
+
+    let started = std::time::Instant::now();
+    r.output.unload();
+    r.flush().await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "probe_for_guard exceeded outer timeout bound: {elapsed:?}"
+    );
+    assert_eq!(r.calls("GetInfoEx", "InstanceID").len(), 2);
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+    assert!(r.output.lost().is_none());
 }

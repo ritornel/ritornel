@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 pub(super) struct PendingPause {
     pub(super) remaining: u8,
     pub(super) until: Instant,
-    pub(super) from_handoff: bool,
 }
 
 /// Follow-up SOAP action requested by [`State::observe`].
@@ -44,6 +43,13 @@ impl OurUris {
         info.is_dlna_medium()
             && !self.is_foreign(info)
             && matches!(info.state.as_str(), "PLAYING" | "TRANSITIONING")
+    }
+    /// Positive gate for poll-driven IP relocation: same URI, DLNA/empty medium,
+    /// and no external source, plus `PAUSED_PLAYBACK` so paused sessions rebind
+    /// stream grants to the speaker's new address without touching `STOPPED`.
+    pub(super) fn allows_relocation(&self, info: &upnp::Info) -> bool {
+        self.allows_guarded_send(info)
+            || (info.is_dlna_medium() && !self.is_foreign(info) && info.state == "PAUSED_PLAYBACK")
     }
 }
 
@@ -244,9 +250,10 @@ pub(super) struct LoadedSession {
     pub(super) transport: Setting<bool>,
     /// Bounded retry when `Pause` is refused/unanswered during startup or post-seek settle.
     pub(super) pause_retry: Option<PendingPause>,
-    /// True after a handoff `Pause` was withheld so `PLAYING` never emits `RemoteResumed`
-    /// before `Release` or `unload`.
-    pub(super) handoff_pause_withheld: bool,
+    /// True after `pause_for_handoff` until `play`, `pause`, relocation, or a new
+    /// session so `PLAYING` neither emits `RemoteResumed` nor advertises next before
+    /// `Release` or `unload`.
+    pub(super) handoff_paused: bool,
     pub(super) last_rel: Option<u64>,
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
@@ -267,7 +274,7 @@ impl LoadedSession {
             },
             transport: Setting::default(),
             pause_retry: None,
-            handoff_pause_withheld: false,
+            handoff_paused: false,
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
@@ -328,12 +335,11 @@ impl LoadedSession {
         if info.state != "STOPPED" || !self.stage.is_playing() || !uris.owned(info) {
             return None;
         }
-        let duration = self
-            .current
-            .meta
-            .duration_ms
+        let duration = [self.current.meta.duration_ms, info.duration_ms]
+            .into_iter()
+            .flatten()
             .filter(|d| *d > 0)
-            .or_else(|| info.duration_ms.filter(|d| *d > 0))?;
+            .max()?;
         let reached = self
             .current
             .position
@@ -652,7 +658,7 @@ impl State {
             confirmed: false,
         };
         s.pause_retry = None;
-        s.handoff_pause_withheld = false;
+        s.handoff_paused = false;
         s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
         if play {
@@ -663,7 +669,7 @@ impl State {
     pub(super) fn take_deferred_next(&mut self) -> Option<Action> {
         let next = self
             .loaded_mut()
-            .filter(|s| s.stage.is_playing() && !s.handoff_pause_withheld)?
+            .filter(|s| s.stage.is_playing() && !s.handoff_paused)?
             .next
             .as_mut()
             .filter(|n| !n.advertised)?;
@@ -744,11 +750,7 @@ impl State {
         };
         if playing && let Some(retry) = &mut s.pause_retry {
             if !uris.allows_guarded_send(info) {
-                let from_handoff = retry.from_handoff;
                 s.pause_retry = None;
-                if from_handoff {
-                    s.handoff_pause_withheld = true;
-                }
             } else if retry.remaining > 0 {
                 retry.remaining -= 1;
                 return Some(ObserveAction::RetryPause);
@@ -756,7 +758,7 @@ impl State {
                 s.pause_retry = None;
             }
         }
-        if playing && s.handoff_pause_withheld {
+        if playing && s.handoff_paused {
             self.observe_volume(info, now);
             return None;
         }

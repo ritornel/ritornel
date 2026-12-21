@@ -350,21 +350,19 @@ impl UpnpBackend {
         Ok((track, format, action))
     }
 
-    fn pause_with(&mut self, guarded: bool) {
+    fn pause_with(&mut self, handoff: bool) {
         let mut s = lock(&self.shared);
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
             session.transport.command(false, Instant::now() + settle);
             session.pause_retry = None;
-            if !guarded {
-                session.handoff_pause_withheld = false;
-            }
+            session.handoff_paused = handoff;
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
             if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
                 *deadline = None;
             }
-            if guarded {
+            if handoff {
                 self.send_guarded(&mut s, Guarded::Pause);
             } else {
                 self.send(&mut s, Action::Pause);
@@ -480,7 +478,7 @@ impl Renderer for UpnpBackend {
         let Some(session) = s.loaded_mut().filter(|session| session.next.is_none()) else {
             return Ok(None);
         };
-        let advertised = session.stage.is_playing();
+        let advertised = session.stage.is_playing() && !session.handoff_paused;
         session.next = Some(QueuedNext {
             track: Box::new(track),
             advertised,
@@ -496,7 +494,7 @@ impl Renderer for UpnpBackend {
         if let Some(session) = s.loaded_mut() {
             session.transport.command(true, Instant::now() + settle);
             session.pause_retry = None;
-            session.handoff_pause_withheld = false;
+            session.handoff_paused = false;
             self.send(&mut s, Action::Play);
         }
     }
