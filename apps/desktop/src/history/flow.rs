@@ -1183,5 +1183,11 @@ mod tests {
             format_date_span(Some("2026-06-01"), Some("2026-06-20")),
             Some("Jun 2026".into())
         );
+        let s2016 = year_scope(2016);
+        assert_eq!(s2016.from_date.as_deref(), Some("2016-01-01"));
+        assert_eq!(s2016.to_date.as_deref(), Some("2016-12-31"));
+        let s2024 = year_scope(2024);
+        assert_eq!(s2024.from_date.as_deref(), Some("2024-01-01"));
+        assert_eq!(s2024.to_date.as_deref(), Some("2024-12-31"));
     }
 }

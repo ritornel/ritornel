@@ -1351,7 +1351,10 @@ impl Shell {
                 visit: self.library.clone(),
                 detour: false,
             },
-            Tab::History => Page::History(HistoryVisit::default()),
+            Tab::History => Page::History(HistoryVisit {
+                sort: self.history.read(cx).sort,
+                ..HistoryVisit::default()
+            }),
             Tab::Devices => {
                 let devices = self.devices.clone();
                 let home = self.focus.clone();
@@ -5056,9 +5059,10 @@ mod scrub_isolation_tests {
         });
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::Year(2014)));
 
-        // Clicking History tab from a year navigates to All time.
+        // Clicking History tab from a year navigates to All time and keeps the current sort.
         shell.update(cx, |s, cx| s.go(Tab::History, cx));
         assert_eq!(visit(cx).map(|v| v.when), Some(HistoryWhen::AllTime));
+        assert_eq!(visit(cx).map(|v| v.sort), Some(HistorySort::MostDays));
 
         // Back retraces 2014 -> 2013 (scroll 90) -> All time (sort, expansion, scroll 240).
         shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));

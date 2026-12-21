@@ -687,6 +687,18 @@ pub enum IconShape {
     Circle,
 }
 
+/// Renders a standard help-tag tooltip view for text controls using the same
+/// styling and pointer clearance as [`IconButton`] tooltips.
+pub fn tooltip_view(label: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    let label = label.into();
+    cx.new(|_| IconTooltip {
+        label,
+        shortcut: None,
+        anchor: None,
+    })
+    .into()
+}
+
 /// Native help-tag tooltip. Anchored cleanly above `anchor` when placed on bottom-bar
 /// controls, or given pointer clearance when following the cursor elsewhere.
 struct IconTooltip {

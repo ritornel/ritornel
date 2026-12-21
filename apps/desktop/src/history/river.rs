@@ -5,7 +5,7 @@
 //! of the app's accent (oldest darkest). Clicking a year with plays opens that
 //! year in place with its twelve months widened and other years dimmed.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,6 +48,68 @@ pub(crate) struct RiverHover {
 type OnPick = Rc<dyn Fn(&i32, &mut Window, &mut App)>;
 type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
 
+/// Shared per-page cache of poured river geometry and built paths so hover and
+/// scroll frames reuse geometry without recomputing band curves or outlines.
+pub(crate) type RiverCache = Rc<RefCell<Option<CachedRiver>>>;
+
+pub(crate) fn river_cache() -> RiverCache {
+    Rc::new(RefCell::new(None))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GeometryKey {
+    stream_ptr: usize,
+    width: u32,
+    column: u32,
+    open: u32,
+    selected_year: Option<i32>,
+    band_count: usize,
+    first_band: u32,
+    ground: u32,
+}
+
+#[derive(Clone)]
+struct AxisSpec {
+    x: f32,
+    y: f32,
+    text: String,
+    size: f32,
+    line: f32,
+    weight: FontWeight,
+    tracking: f32,
+    opacity: f32,
+    tone: AxisTone,
+    hover_year: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum AxisTone {
+    Ink,
+    Dim,
+    Faint,
+}
+
+pub(crate) struct CachedRiver {
+    key: GeometryKey,
+    poured_local: Poured,
+    spread: Spread,
+    frost_colors: Rc<Vec<Rgba>>,
+    axis: Vec<AxisSpec>,
+    painted_origin: (u32, u32),
+    painted: Painted,
+    poured_at: Rc<Poured>,
+    #[cfg(test)]
+    pours: usize,
+}
+
+fn rgba_bits(c: Rgba) -> u32 {
+    let r = (c.r.clamp(0., 1.) * 255.).round() as u32;
+    let g = (c.g.clamp(0., 1.) * 255.).round() as u32;
+    let b = (c.b.clamp(0., 1.) * 255.).round() as u32;
+    let a = (c.a.clamp(0., 1.) * 255.).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
 /// Builds a [`River`] element for `calendar` with `palette`.
 pub(crate) fn river(
     id: impl Into<ElementId>,
@@ -65,6 +127,7 @@ pub(crate) fn river(
         on_pick: None,
         on_hover: None,
         bounds_out: None,
+        cache: None,
     }
 }
 
@@ -79,6 +142,7 @@ pub(crate) struct River {
     on_pick: Option<OnPick>,
     on_hover: Option<OnHover>,
     bounds_out: Option<Rc<Cell<Bounds<Pixels>>>>,
+    cache: Option<RiverCache>,
 }
 
 impl std::fmt::Debug for River {
@@ -121,6 +185,35 @@ impl River {
     pub(crate) fn report_bounds(mut self, out: Rc<Cell<Bounds<Pixels>>>) -> Self {
         self.bounds_out = Some(out);
         self
+    }
+
+    pub(crate) fn cache(mut self, cache: RiverCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn geometry_key(&self, width: f32) -> GeometryKey {
+        GeometryKey {
+            stream_ptr: Arc::as_ptr(&self.calendar) as usize,
+            width: width.to_bits(),
+            column: self.column.to_bits(),
+            open: self.open.to_bits(),
+            selected_year: self.selected_year,
+            band_count: self.palette.bands.len(),
+            first_band: self.palette.bands.first().copied().map_or(0, rgba_bits),
+            ground: rgba_bits(self.palette.ground),
+        }
+    }
+
+    fn pickable_year(
+        calendar: &CalendarStream,
+        selected: Option<i32>,
+        spread: &Spread,
+        x: f32,
+    ) -> Option<i32> {
+        let col = spread.column_at(x);
+        let year = calendar.year_at(col)?;
+        (calendar.year_plays(year) > 0 && selected != Some(year)).then_some(year)
     }
 
     fn room() -> f32 {
@@ -203,17 +296,43 @@ impl River {
         (strength > 0.01).then_some((target, strength))
     }
 
-    fn axis_labels(&self, spread: &Spread, window: &Window) -> Vec<Placed> {
+    fn measure_axis(&self, spread: &Spread, window: &Window) -> Vec<AxisSpec> {
         let cols = self.calendar.flow.columns();
         if cols == 0 {
             return Vec::new();
         }
-        let dim = theme::dim();
-        let faint = theme::faint();
         let ink = theme::ink();
         let focused = self.focused_open_year();
         let per = self.calendar.flow.per();
         let mut out = Vec::new();
+        let centered = |mid: f32,
+                        y: f32,
+                        text: String,
+                        count: bool,
+                        tracking: f32,
+                        opacity: f32,
+                        tone: AxisTone,
+                        hover_year: Option<usize>| {
+            let (size, line) = if count {
+                (COUNT_SIZE, COUNT_LINE)
+            } else {
+                (LABEL_SIZE, LABEL_LINE)
+            };
+            let w =
+                tracked(text.as_str(), size, line, FontWeight::NORMAL, ink, tracking).width(window);
+            AxisSpec {
+                x: mid - w / 2.,
+                y,
+                text,
+                size,
+                line,
+                weight: FontWeight::NORMAL,
+                tracking,
+                opacity,
+                tone,
+                hover_year,
+            }
+        };
 
         for at in 0..cols {
             let (from, to) = spread.column(at as f32);
@@ -225,65 +344,52 @@ impl River {
             if let Some((open_idx, strength)) = focused
                 && open_idx == at
             {
-                let yr_label = tracked(
-                    year.to_string(),
-                    LABEL_SIZE,
-                    LABEL_LINE,
-                    FontWeight::SEMIBOLD,
-                    ink,
-                    -0.01,
-                );
-                out.push(Placed::new(
-                    from + 10.,
-                    5.,
-                    div()
-                        .font_family(DISPLAY_FONT)
-                        .opacity(strength)
-                        .child(yr_label),
-                ));
+                out.push(AxisSpec {
+                    x: from + 10.,
+                    y: 5.,
+                    text: year.to_string(),
+                    size: LABEL_SIZE,
+                    line: LABEL_LINE,
+                    weight: FontWeight::SEMIBOLD,
+                    tracking: -0.01,
+                    opacity: strength,
+                    tone: AxisTone::Ink,
+                    hover_year: None,
+                });
                 for (m, &short_name) in SHORT_MONTHS.iter().take(per).enumerate() {
                     let step = (at * per + m) as f32;
-                    let (mx0, mx1) = (spread.x(step), spread.x(step + 1.));
+                    let mid = (spread.x(step) + spread.x(step + 1.)) / 2.;
                     let text = if cw >= 300. {
                         short_name
                     } else {
                         short_name.get(..1).unwrap_or(short_name)
                     };
                     let plays = self.calendar.month_plays(year, m);
-                    let m_label = tracked(
-                        text,
-                        LABEL_SIZE,
-                        LABEL_LINE,
-                        FontWeight::NORMAL,
-                        if plays > 0 { dim } else { faint },
-                        0.,
-                    );
-                    let nx = (mx0 + mx1 - m_label.width(window)) / 2.;
-                    out.push(Placed::new(
-                        nx,
+                    let tone = if plays > 0 {
+                        AxisTone::Dim
+                    } else {
+                        AxisTone::Faint
+                    };
+                    out.push(centered(
+                        mid,
                         RIVER_HEIGHT + 5.,
-                        div()
-                            .font_family(DISPLAY_FONT)
-                            .opacity(strength)
-                            .child(m_label),
+                        text.to_owned(),
+                        false,
+                        0.,
+                        strength,
+                        tone,
+                        None,
                     ));
                     if plays > 0 && cw >= 390. {
-                        let count = tracked(
-                            thousands(plays),
-                            COUNT_SIZE,
-                            COUNT_LINE,
-                            FontWeight::NORMAL,
-                            faint,
-                            0.,
-                        );
-                        let cx_pos = (mx0 + mx1 - count.width(window)) / 2.;
-                        out.push(Placed::new(
-                            cx_pos,
+                        out.push(centered(
+                            mid,
                             RIVER_HEIGHT + 21.,
-                            div()
-                                .font_family(DISPLAY_FONT)
-                                .opacity(strength)
-                                .child(count),
+                            thousands(plays),
+                            true,
+                            0.,
+                            strength,
+                            AxisTone::Faint,
+                            None,
                         ));
                     }
                 }
@@ -294,59 +400,84 @@ impl River {
                 continue;
             }
             let plays = self.calendar.year_plays(year);
-            let hovered = self.hover.is_some_and(|h| h.year_idx == at) && plays > 0;
+            let mid = (from + to) / 2.;
             let text = if cw >= 38. {
                 year.to_string()
             } else {
                 format!("{:02}", year.rem_euclid(100))
             };
-            let label = tracked(
-                text,
-                LABEL_SIZE,
-                LABEL_LINE,
-                if hovered {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                },
-                if hovered {
-                    ink
-                } else if plays > 0 {
-                    dim
-                } else {
-                    faint
-                },
-                -0.01,
-            );
-            let lx = (from + to - label.width(window)) / 2.;
-            out.push(Placed::new(
-                lx,
+            let tone = if plays > 0 {
+                AxisTone::Dim
+            } else {
+                AxisTone::Faint
+            };
+            out.push(centered(
+                mid,
                 RIVER_HEIGHT + 5.,
-                div().font_family(DISPLAY_FONT).child(label),
+                text,
+                false,
+                -0.01,
+                1.,
+                tone,
+                (plays > 0).then_some(at),
             ));
             if plays > 0 && cw >= 30. {
-                let count_text = if cw >= 48. {
+                let count = if cw >= 48. {
                     thousands(plays)
                 } else {
                     short_count(plays)
                 };
-                let count = tracked(
-                    count_text,
-                    COUNT_SIZE,
-                    COUNT_LINE,
-                    FontWeight::NORMAL,
-                    faint,
-                    0.,
-                );
-                let cx_pos = (from + to - count.width(window)) / 2.;
-                out.push(Placed::new(
-                    cx_pos,
+                out.push(centered(
+                    mid,
                     RIVER_HEIGHT + 21.,
-                    div().font_family(DISPLAY_FONT).child(count),
+                    count,
+                    true,
+                    0.,
+                    1.,
+                    AxisTone::Faint,
+                    None,
                 ));
             }
         }
         out
+    }
+
+    fn place_axis(&self, specs: &[AxisSpec]) -> Vec<Placed> {
+        let (ink, dim, faint) = (theme::ink(), theme::dim(), theme::faint());
+        let hover_idx = self.hover.filter(|h| h.month.is_none()).map(|h| h.year_idx);
+        specs
+            .iter()
+            .map(|spec| {
+                let hovered = spec.hover_year.is_some() && spec.hover_year == hover_idx;
+                let weight = if hovered {
+                    FontWeight::MEDIUM
+                } else {
+                    spec.weight
+                };
+                let color = if hovered {
+                    ink
+                } else {
+                    match spec.tone {
+                        AxisTone::Ink => ink,
+                        AxisTone::Dim => dim,
+                        AxisTone::Faint => faint,
+                    }
+                };
+                let label = tracked(
+                    spec.text.clone(),
+                    spec.size,
+                    spec.line,
+                    weight,
+                    color,
+                    spec.tracking,
+                );
+                let mut el = div().font_family(DISPLAY_FONT).child(label);
+                if spec.opacity < 0.999 {
+                    el = el.opacity(spec.opacity);
+                }
+                Placed::new(spec.x, spec.y, el)
+            })
+            .collect()
     }
 
     fn hover_readout(&self, spread: &Spread, width: f32) -> Option<Placed> {
@@ -408,9 +539,15 @@ impl River {
     }
 
     fn hover_clickable(&self) -> bool {
+        if self.on_pick.is_none() {
+            return false;
+        }
         let Some(hover) = self.hover else {
             return false;
         };
+        if hover.month.is_some() {
+            return false;
+        }
         let Some(year) = self.calendar.year_at(hover.year_idx) else {
             return false;
         };
@@ -418,6 +555,7 @@ impl River {
     }
 }
 
+#[derive(Clone)]
 struct Painted {
     bands: Vec<(Path, Rgba)>,
     column: Vec<(Path, Rgba)>,
@@ -491,11 +629,73 @@ impl Element for River {
             out.set(bounds);
         }
         let width = f32::from(bounds.size.width);
-        let shape = self.shape(width);
-        let poured = self.calendar.flow.pour(&shape).at(bounds.origin);
-        let spread = self.calendar.flow.spread(&shape);
+        let origin_bits = (
+            f32::from(bounds.origin.x).to_bits(),
+            f32::from(bounds.origin.y).to_bits(),
+        );
+        let key = self.geometry_key(width);
+        let (painted, spread, poured_at, frost_colors, mut words) = if let Some(cache) = &self.cache
+        {
+            let mut slot = cache.borrow_mut();
+            let same_geom = slot.as_ref().is_some_and(|c| c.key == key);
+            if !same_geom {
+                #[cfg(test)]
+                let prev_pours = slot.as_ref().map_or(0, |c| c.pours);
+                let shape = self.shape(width);
+                let poured_local = self.calendar.flow.pour(&shape);
+                let spread = self.calendar.flow.spread(&shape);
+                let axis = self.measure_axis(&spread, window);
+                let poured_at = Rc::new(poured_local.clone().at(bounds.origin));
+                let (painted, frost_colors) = self.paths(&poured_at);
+                let entry = slot.insert(CachedRiver {
+                    key,
+                    poured_local,
+                    spread,
+                    frost_colors: Rc::new(frost_colors),
+                    axis,
+                    painted_origin: origin_bits,
+                    painted,
+                    poured_at,
+                    #[cfg(test)]
+                    pours: prev_pours + 1,
+                });
+                let words = self.place_axis(&entry.axis);
+                (
+                    entry.painted.clone(),
+                    entry.spread,
+                    Rc::clone(&entry.poured_at),
+                    Rc::clone(&entry.frost_colors),
+                    words,
+                )
+            } else if let Some(cached) = slot.as_mut() {
+                if cached.painted_origin != origin_bits {
+                    let poured_at = Rc::new(cached.poured_local.clone().at(bounds.origin));
+                    let (painted, _) = self.paths(&poured_at);
+                    cached.painted_origin = origin_bits;
+                    cached.painted = painted;
+                    cached.poured_at = poured_at;
+                }
+                let words = self.place_axis(&cached.axis);
+                (
+                    cached.painted.clone(),
+                    cached.spread,
+                    Rc::clone(&cached.poured_at),
+                    Rc::clone(&cached.frost_colors),
+                    words,
+                )
+            } else {
+                unreachable!("same_geom is only true when slot is Some")
+            }
+        } else {
+            let shape = self.shape(width);
+            let poured = Rc::new(self.calendar.flow.pour(&shape).at(bounds.origin));
+            let spread = self.calendar.flow.spread(&shape);
+            let (painted, frost_colors) = self.paths(&poured);
+            let axis = self.measure_axis(&spread, window);
+            let words = self.place_axis(&axis);
+            (painted, spread, poured, Rc::new(frost_colors), words)
+        };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let (painted, frost_colors) = self.paths(&poured);
         if crate::frost::wanted() {
             let stream_bounds =
                 Bounds::new(bounds.origin, size(bounds.size.width, px(RIVER_HEIGHT)));
@@ -503,11 +703,10 @@ impl Element for River {
             crate::frost::note(
                 stream_bounds,
                 clip,
-                crate::frost::Fill::River(Rc::new(poured), Rc::new(frost_colors)),
+                crate::frost::Fill::River(poured_at, frost_colors),
                 1.,
             );
         }
-        let mut words = self.axis_labels(&spread, window);
         let mut readout = self.hover_readout(&spread, width);
         let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         for Placed { at, what } in words.iter_mut().chain(readout.iter_mut()) {
@@ -540,27 +739,21 @@ impl Element for River {
         );
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // Subtle hover highlight on clickable years or hovered months inside an open year.
-            if let Some(hover) = self.hover {
-                let highlight = if let Some(month) = hover.month {
-                    let step = (hover.year_idx * self.calendar.flow.per() + month) as f32;
-                    let (mx0, mx1) = (laid.spread.x(step), laid.spread.x(step + 1.));
-                    Some((mx0, mx1 - mx0, RIVER_HEIGHT + 40.))
-                } else if self
-                    .calendar
-                    .year_at(hover.year_idx)
-                    .is_some_and(|y| self.calendar.year_plays(y) > 0)
-                {
-                    let (a, b) = laid.spread.column(hover.year_idx as f32);
-                    Some((a, b - a, Self::room()))
-                } else {
-                    None
-                };
-                if let Some((hx, hw, hh)) = highlight {
-                    let rect =
-                        Bounds::new(origin + point(px(hx), px(0.)), size(px(hw.max(1.)), px(hh)));
-                    window.paint_quad(fill(rect, theme::fill()).corner_radii(Corners::all(px(6.))));
-                }
+            // Subtle hover highlight on clickable years only (months do not open yet, so keep
+            // only their readout pill without a clickable fill).
+            if self.on_pick.is_some()
+                && let Some(hover) = self.hover
+                && hover.month.is_none()
+                && self.calendar.year_at(hover.year_idx).is_some_and(|y| {
+                    self.calendar.year_plays(y) > 0 && self.selected_year != Some(y)
+                })
+            {
+                let (a, b) = laid.spread.column(hover.year_idx as f32);
+                let rect = Bounds::new(
+                    origin + point(px(a), px(0.)),
+                    size(px((b - a).max(1.)), px(Self::room())),
+                );
+                window.paint_quad(fill(rect, theme::fill()).corner_radii(Corners::all(px(6.))));
             }
 
             for (path, color) in laid.painted.bands.drain(..) {
@@ -626,11 +819,7 @@ impl Element for River {
                     && hitbox.is_hovered(window)
                 {
                     let x = f32::from(event.position.x - hitbox.bounds.left());
-                    let col = spread.column_at(x);
-                    if let Some(year) = calendar.year_at(col)
-                        && calendar.year_plays(year) > 0
-                        && selected != Some(year)
-                    {
+                    if let Some(year) = Self::pickable_year(&calendar, selected, &spread, x) {
                         on_pick(&year, window, cx);
                         cx.stop_propagation();
                     }
@@ -662,5 +851,173 @@ impl Element for River {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Context, MouseButton, Render, TestAppContext, VisualContext as _};
+    use ritornel_contract::{HistoryStream, StreamLayer};
+
+    use super::*;
+
+    fn gap_calendar() -> Arc<CalendarStream> {
+        // 2014 active, 2015 silent (0 plays), 2016 active.
+        let mut total = vec![0u64; 36];
+        let mut l2014 = vec![0u64; 36];
+        for m in 0..12 {
+            total[m] = 20;
+            l2014[m] = 20;
+        }
+        for m in 24..36 {
+            total[m] = 30;
+            l2014[m] = 30;
+        }
+        Arc::new(
+            CalendarStream::from_stream(&HistoryStream {
+                from_month: Some("2014-01".to_owned()),
+                months: 36,
+                total,
+                layers: vec![StreamLayer {
+                    year: 2014,
+                    plays: l2014,
+                    most: vec![vec![]; 36],
+                }],
+                artists: Vec::new(),
+                artist_refs: None,
+                days_left_out: 0,
+                library_revision: 1,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn river_never_opens_zero_play_year_and_month_hover_is_not_clickable() {
+        let cal = gap_calendar();
+        let spread = cal.flow.spread(&Shape {
+            width: 900.,
+            height: RIVER_HEIGHT,
+            column: 0.,
+            open: 0.,
+        });
+        let (a14, b14) = spread.column(0.);
+        let (a15, b15) = spread.column(1.);
+        let (a16, b16) = spread.column(2.);
+        assert_eq!(
+            River::pickable_year(&cal, None, &spread, (a14 + b14) / 2.),
+            Some(2014)
+        );
+        assert_eq!(
+            River::pickable_year(&cal, None, &spread, (a15 + b15) / 2.),
+            None
+        );
+        assert_eq!(
+            River::pickable_year(&cal, None, &spread, (a16 + b16) / 2.),
+            Some(2016)
+        );
+        assert_eq!(
+            River::pickable_year(&cal, Some(2016), &spread, (a16 + b16) / 2.),
+            None
+        );
+
+        let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
+        let base = river("r", Arc::clone(&cal), palette)
+            .on_pick(|_, _, _| {})
+            .open(2., 1., Some(2016));
+        assert!(
+            !base
+                .hover(Some(RiverHover {
+                    year_idx: 1,
+                    month: None
+                }))
+                .hover_clickable()
+        );
+        let base2 = river(
+            "r2",
+            Arc::clone(&cal),
+            RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true),
+        )
+        .on_pick(|_, _, _| {})
+        .open(2., 1., Some(2016));
+        assert!(
+            !base2
+                .hover(Some(RiverHover {
+                    year_idx: 2,
+                    month: Some(4)
+                }))
+                .hover_clickable()
+        );
+    }
+
+    #[gpui::test]
+    fn river_cache_reuses_poured_geometry_and_silent_year_click_does_not_open(
+        cx: &mut TestAppContext,
+    ) {
+        struct Host {
+            cal: Arc<CalendarStream>,
+            cache: RiverCache,
+            hover: Option<RiverHover>,
+            top_pad: f32,
+            picked: Rc<Cell<Option<i32>>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
+                let picked = Rc::clone(&self.picked);
+                div().w(px(900.)).pt(px(self.top_pad)).child(
+                    river("test-river", Arc::clone(&self.cal), palette)
+                        .cache(Rc::clone(&self.cache))
+                        .hover(self.hover)
+                        .on_pick(move |year, _, _| picked.set(Some(*year))),
+                )
+            }
+        }
+
+        let cache = river_cache();
+        let picked = Rc::new(Cell::new(None));
+        let (view, cx) = cx.add_window_view(|_, _| Host {
+            cal: gap_calendar(),
+            cache: Rc::clone(&cache),
+            hover: None,
+            top_pad: 0.,
+            picked: Rc::clone(&picked),
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(1));
+
+        // Hover change and vertical scroll offset change must NOT re-pour geometry.
+        view.update(cx, |host, cx| {
+            host.hover = Some(RiverHover {
+                year_idx: 0,
+                month: None,
+            });
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        view.update(cx, |host, cx| {
+            host.top_pad = 40.;
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(cache.borrow().as_ref().map(|c| c.pours), Some(1));
+
+        // Clicking the middle column (silent 2015) must not pick; clicking 2016 must pick 2016.
+        cx.simulate_mouse_down(
+            point(px(450.), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), None);
+        cx.simulate_mouse_down(
+            point(px(750.), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), Some(2016));
     }
 }

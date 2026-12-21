@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Render, Rgba, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    div, img, linear_color_stop, linear_gradient, px,
 };
 use ritornel_contract::{
     AlbumRef, AlbumTile, Credit, HeardAlbum, HeardArtist, HeardSong, HistorySpan, Id,
@@ -39,6 +39,50 @@ const THREE_COLS: f32 = 1273.;
 const TWO_COLS: f32 = 834.;
 /// Minimum content width for 2-column time rows.
 const TIME_TWO_COLS: f32 = 1300.;
+
+/// Quiet pending facts shown beside `History` while a newly chosen time is loading.
+pub(super) fn render_pending_facts(width: f32) -> AnyElement {
+    let text_size = if width < 700. { 12. } else { 13. };
+    div()
+        .debug_selector(|| "history-facts-pending".into())
+        .text_size(px(text_size))
+        .line_height(px(18.))
+        .text_color(theme::faint())
+        .whitespace_nowrap()
+        .child("Loading…")
+        .into_any_element()
+}
+
+/// Quiet non-error notice shown beneath the river when the hub speaks contract < 20.
+pub(super) fn render_older_hub_notice(gutter: f32) -> Div {
+    div().px(px(gutter)).pt(px(22.)).child(
+        div()
+            .debug_selector(|| "history-hub-too-old".into())
+            .max_w(px(680.))
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(theme::radius::CARD_SM))
+            .bg(theme::fill())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(theme::text::NOTICE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
+                    .child("A newer hub is needed for the full history."),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::text::NOTICE))
+                    .text_color(theme::dim())
+                    .child(
+                        "Update the hub to see top artists, albums, songs, and individual years.",
+                    ),
+            ),
+    )
+}
 
 /// Facts shown beside the `History` title in the header (kept visible when folded).
 pub(super) fn render_facts(
@@ -317,23 +361,6 @@ pub(super) fn render_body(
         .children(time_section.map(|sec| sec.mt(px(38.))))
 }
 
-struct Tip(&'static str);
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(theme::radius::SM))
-            .bg(theme::raised())
-            .shadow(theme::elevation::tooltip())
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(theme::ink())
-            .child(self.0)
-    }
-}
-
 fn render_sort_bar(active: HistorySort, cx: &Context<HistoryPage>) -> Div {
     let btn =
         |sort: HistorySort, id: &'static str, label: &'static str, tip: Option<&'static str>| {
@@ -344,7 +371,7 @@ fn render_sort_bar(active: HistorySort, cx: &Context<HistoryPage>) -> Div {
                 .keyboard_button(label, theme::focus_ring())
                 .aria_toggled(on.into())
                 .when_some(tip, |el, text| {
-                    el.tooltip(move |_, cx| cx.new(|_| Tip(text)).into())
+                    el.tooltip(move |_, cx| ritornel_ui::button::tooltip_view(text, cx))
                 })
                 .h(px(32.))
                 .px(px(11.))
