@@ -2971,19 +2971,27 @@ mod tests {
                 .await
                 .unwrap();
             let first_album = albums.items[0].album;
-            let _ = client
+            let mut page_colors = server.core().page_color_jobs();
+            let before_page_colors = *page_colors.borrow();
+            let first_page = client
                 .call::<AlbumsGet>(&AlbumGetParams { album: first_album })
                 .await
                 .unwrap();
-            let page_fallback = server
-                .core()
-                .with_library(|srv, lib| covers.color(lib, srv, art))
-                .unwrap()
-                .unwrap();
             assert_eq!(
-                page_fallback,
-                Some(expected),
-                "page-open fallback disagreed"
+                first_page.dominant_color, None,
+                "first page open must not derive colour from cached 64 px JPEG"
+            );
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                page_colors.wait_for(|&n| n > before_page_colors),
+            )
+            .await
+            .expect("page-open fallback must run submit_color")
+            .unwrap();
+            assert_eq!(
+                image_colors_in(&lib_db)[0].1,
+                Some(expected_pair),
+                "page-open fallback stored wrong colour"
             );
             let page = client
                 .call::<AlbumsGet>(&AlbumGetParams { album: first_album })

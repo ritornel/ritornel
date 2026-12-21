@@ -355,7 +355,7 @@ pub struct ScanRun {
     sidecar_ops: Vec<SidecarOp>,
     /// Dominant colours measured (or already stored) for picture hashes seen
     /// in this scan, so repeated covers across tracks decode at most once.
-    picture_colors: HashMap<String, Option<DominantColor>>,
+    picture_colors: ScanColors,
     failed: Vec<(String, &'static str, String)>,
     label: Option<String>,
     cancel: Option<crate::JobCancel>,
@@ -407,13 +407,13 @@ struct ReadBatchCtx<'a> {
     root: &'a Path,
     images: &'a HashMap<String, Vec<FolderImageRead>>,
     known: &'a HashMap<String, Known>,
-    picture_colors: &'a mut HashMap<String, Option<DominantColor>>,
+    picture_colors: &'a ScanColors,
 }
 
 /// Reads files on several threads, and tells `read` of each as it is done.
 /// `None` if it was asked to stop.
 fn read_batch(
-    ctx: &mut ReadBatchCtx<'_>,
+    ctx: &ReadBatchCtx<'_>,
     files: &[Seen],
     threads: usize,
     stop: &AtomicBool,
@@ -423,11 +423,11 @@ fn read_batch(
     let threads = threads.clamp(1, files.len().max(1));
     let (send, done) = mpsc::sync_channel(threads);
     let mut payloads: Vec<(usize, Payload)> = Vec::with_capacity(files.len());
-    let shared_colors = ScanColors::from_known(std::mem::take(ctx.picture_colors));
-    let (root, images, known) = (ctx.root, ctx.images, ctx.known);
+    let (root, images, known, shared_colors) =
+        (ctx.root, ctx.images, ctx.known, ctx.picture_colors);
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            let (send, next, shared_colors) = (send.clone(), &next, &shared_colors);
+            let (send, next) = (send.clone(), &next);
             scope.spawn(move || {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
@@ -463,7 +463,6 @@ fn read_batch(
             payloads.push((index, payload));
         }
     });
-    *ctx.picture_colors = shared_colors.into_colors();
     if stop.load(Ordering::Relaxed) || payloads.len() != files.len() {
         return None;
     }
@@ -472,11 +471,8 @@ fn read_batch(
 }
 
 /// Extracts only the picture colours referenced by `ops` for one commit step.
-fn colors_for(
-    all: &HashMap<String, Option<DominantColor>>,
-    ops: &[RecordOp],
-) -> HashMap<String, Option<DominantColor>> {
-    let mut needed = HashMap::new();
+fn colors_for(all: &ScanColors, ops: &[RecordOp]) -> HashMap<String, Option<DominantColor>> {
+    let mut hashes: Vec<&str> = Vec::new();
     for op in ops {
         match op {
             RecordOp::New(payload)
@@ -488,22 +484,18 @@ fn colors_for(
                     .iter()
                     .chain(payload.folder_images.iter().map(|image| &image.picture))
                 {
-                    if let Some(&color) = all.get(&pic.hash) {
-                        needed.insert(pic.hash.clone(), color);
-                    }
+                    hashes.push(pic.hash.as_str());
                 }
             }
             RecordOp::UpdateFolderImages { folder_images, .. } => {
                 for image in folder_images {
-                    if let Some(&color) = all.get(&image.picture.hash) {
-                        needed.insert(image.picture.hash.clone(), color);
-                    }
+                    hashes.push(image.picture.hash.as_str());
                 }
             }
             RecordOp::Displace(_) => {}
         }
     }
-    needed
+    all.copy_for(hashes)
 }
 
 /// Reads again what is not held of the files in the first of `groups`, as
@@ -513,7 +505,7 @@ fn colors_for(
 /// in `failed`. It returns how many groups, or `None` if it was asked to
 /// stop.
 fn fill(
-    ctx: &mut ReadBatchCtx<'_>,
+    ctx: &ReadBatchCtx<'_>,
     groups: &mut VecDeque<Group>,
     settings: ScanSettings,
     stop: &AtomicBool,
@@ -660,7 +652,7 @@ impl ScanRun {
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),
-            picture_colors: HashMap::new(),
+            picture_colors: ScanColors::new(),
             failed: Vec::new(),
             label: None,
             cancel: None,
@@ -719,13 +711,13 @@ impl ScanRun {
                     progress.label = Some(payload.path.clone());
                     tick(progress.clone());
                 };
-                let mut ctx = ReadBatchCtx {
+                let ctx = ReadBatchCtx {
                     root: &self.root,
                     images: &self.images,
                     known: &self.known,
-                    picture_colors: &mut self.picture_colors,
+                    picture_colors: &self.picture_colors,
                 };
-                let batch = read_batch(&mut ctx, files, self.settings.threads, stop, &mut read);
+                let batch = read_batch(&ctx, files, self.settings.threads, stop, &mut read);
                 let Some(batch) = batch else {
                     return Ok(false);
                 };
@@ -774,14 +766,13 @@ impl ScanRun {
                     Phase::Moves => &mut self.moves,
                     _ => &mut self.judged,
                 };
-                let mut ctx = ReadBatchCtx {
+                let ctx = ReadBatchCtx {
                     root: &self.root,
                     images: &self.images,
                     known: &self.known,
-                    picture_colors: &mut self.picture_colors,
+                    picture_colors: &self.picture_colors,
                 };
-                let Some(batch) = fill(&mut ctx, groups, self.settings, stop, &mut self.failed)
-                else {
+                let Some(batch) = fill(&ctx, groups, self.settings, stop, &mut self.failed) else {
                     return Ok(false);
                 };
                 self.recording = batch;
@@ -834,7 +825,7 @@ impl ScanRun {
             }
             return true;
         }
-        let shared_colors = ScanColors::from_known(std::mem::take(&mut self.picture_colors));
+        let shared_colors = &self.picture_colors;
         let workers = self
             .settings
             .threads
@@ -847,18 +838,16 @@ impl ScanRun {
         if workers == 1 {
             for (folder_idx, img_idx, path, mtime_ms) in jobs {
                 if stop.load(Ordering::Relaxed) {
-                    self.picture_colors = shared_colors.into_colors();
                     return false;
                 }
-                let outcome = read_folder_image_with_color(root, &path, mtime_ms, &shared_colors);
+                let outcome = read_folder_image_with_color(root, &path, mtime_ms, shared_colors);
                 outcomes.push((folder_idx, img_idx, path, outcome));
             }
         } else {
             let (send, done) = mpsc::sync_channel(workers);
             std::thread::scope(|scope| {
                 for _ in 0..workers {
-                    let (send, next, jobs, shared_colors) =
-                        (send.clone(), &next, &jobs, &shared_colors);
+                    let (send, next, jobs) = (send.clone(), &next, &jobs);
                     scope.spawn(move || {
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
@@ -882,12 +871,10 @@ impl ScanRun {
                 outcomes.extend(done);
             });
             if stop.load(Ordering::Relaxed) || outcomes.len() != jobs.len() {
-                self.picture_colors = shared_colors.into_colors();
                 return false;
             }
             outcomes.sort_by_key(|(folder_idx, img_idx, _, _)| (*folder_idx, *img_idx));
         }
-        self.picture_colors = shared_colors.into_colors();
         let mut by_folder: Vec<Vec<FolderImageRead>> =
             counts.into_iter().map(Vec::with_capacity).collect();
         for (folder_idx, _, path, outcome) in outcomes {
@@ -1117,9 +1104,8 @@ impl ScanRun {
             return Err(Error::Corrupt("a scan with no walk"));
         };
         self.known = library.known_items(self.source.row)?;
-        for hash in library.colored_image_hashes()? {
-            self.picture_colors.entry(hash).or_insert(None);
-        }
+        self.picture_colors
+            .seed_known(library.colored_image_hashes()?);
         let mut present: HashSet<&str> = HashSet::with_capacity(walked.files.len());
         let mut unchanged = 0;
         for file in &walked.files {

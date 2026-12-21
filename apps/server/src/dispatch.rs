@@ -464,6 +464,9 @@ pub(crate) struct Core {
     /// Incremented whenever the background colour-fill pass yields to a scan.
     #[cfg(test)]
     color_fill_yields: tokio_watch::Sender<u64>,
+    /// Incremented after each page-open `submit_color` job completes.
+    #[cfg(test)]
+    page_color_jobs: Arc<tokio_watch::Sender<u64>>,
     /// Number of scans currently running; the colour-fill pass yields while > 0.
     active_scans: std::sync::atomic::AtomicUsize,
     /// Orders a job's state check and publication against other publishers.
@@ -639,6 +642,8 @@ impl Core {
             color_fill_passes: tokio_watch::Sender::new(0),
             #[cfg(test)]
             color_fill_yields: tokio_watch::Sender::new(0),
+            #[cfg(test)]
+            page_color_jobs: Arc::new(tokio_watch::Sender::new(0)),
             active_scans: std::sync::atomic::AtomicUsize::new(0),
             job_events: Mutex::default(),
             local_credential,
@@ -736,6 +741,18 @@ impl Core {
     #[cfg(test)]
     pub(super) fn note_color_fill_yield(&self) {
         self.color_fill_yields.send_modify(|yields| *yields += 1);
+    }
+
+    /// Subscribes to completed page-open `submit_color` fallback job counts.
+    #[cfg(test)]
+    pub(crate) fn page_color_jobs(&self) -> tokio_watch::Receiver<u64> {
+        self.page_color_jobs.subscribe()
+    }
+
+    /// Clones the page-open colour job notifier for `CoverPool::submit_color`.
+    #[cfg(test)]
+    pub(super) fn page_color_notifier(&self) -> Arc<tokio_watch::Sender<u64>> {
+        Arc::clone(&self.page_color_jobs)
     }
 
     /// Signals background server loops and media followers to wind down cleanly.

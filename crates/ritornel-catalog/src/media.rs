@@ -15,51 +15,62 @@ use std::sync::{Arc, Condvar, Mutex};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
 
 /// Maximum number of pictures decoded concurrently for dominant colour during a
-/// scan. Bounds peak decoded-image memory regardless of scan worker count.
+/// scan. Caps concurrent decoded image buffers regardless of scan worker count.
 pub(crate) const MAX_SCAN_COLOR_DECODES: usize = 2;
 
-#[derive(Debug, Clone, Copy)]
-enum SeenColor {
-    /// Reserved by one worker currently decoding this hash.
-    Pending,
-    /// Measurement completed (or already known before the scan).
-    Done(Option<DominantColor>),
-}
-
-/// Shared picture-colour state across one scan batch.
+/// Shared picture-colour state held for the duration of a scan.
 ///
-/// Reserving a hash under `seen` before decoding ensures at most one worker
-/// measures any given picture hash, while `active`/`available` caps how many
-/// distinct pictures decode concurrently.
+/// Reserving a hash under `seen` with `None` before decoding ensures at most
+/// one worker measures any given picture hash, while `active`/`available` caps
+/// how many distinct pictures decode concurrently.
+#[derive(Debug)]
 pub(crate) struct ScanColors {
-    seen: Mutex<HashMap<String, SeenColor>>,
+    seen: Mutex<HashMap<String, Option<DominantColor>>>,
     active: Mutex<usize>,
     available: Condvar,
     max_concurrent: usize,
     #[cfg(test)]
     decodes: AtomicUsize,
+    #[cfg(test)]
+    panic_on_decode: bool,
 }
 
 impl ScanColors {
-    /// Wraps previously known or measured hashes for a scan batch.
-    pub(crate) fn from_known(known: HashMap<String, Option<DominantColor>>) -> Self {
-        let seen = known
-            .into_iter()
-            .map(|(hash, color)| (hash, SeenColor::Done(color)))
-            .collect();
+    /// Creates an empty scan colour tracker.
+    pub(crate) fn new() -> Self {
         Self {
-            seen: Mutex::new(seen),
+            seen: Mutex::new(HashMap::new()),
             active: Mutex::new(0),
             available: Condvar::new(),
             max_concurrent: MAX_SCAN_COLOR_DECODES,
             #[cfg(test)]
             decodes: AtomicUsize::new(0),
+            #[cfg(test)]
+            panic_on_decode: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn panicking() -> Self {
+        let mut colors = Self::new();
+        colors.panic_on_decode = true;
+        colors
+    }
+
+    /// Marks hashes that already have a stored colour in `library.db` so the
+    /// scan skips re-decoding them.
+    pub(crate) fn seed_known(&mut self, hashes: impl IntoIterator<Item = String>) {
+        if let Ok(seen) = self.seen.get_mut() {
+            for hash in hashes {
+                seen.entry(hash).or_insert(None);
+            }
         }
     }
 
     /// Reserves `hash` under the lock and decodes `bytes` once if no worker has
     /// claimed or measured it yet. Other workers encountering the same hash
-    /// return immediately without decoding.
+    /// return immediately without decoding. Any decoder panic is contained so
+    /// the track scans normally without a colour.
     pub(crate) fn measure_if_unseen(&self, hash: &str, bytes: &[u8]) {
         {
             let Ok(mut seen) = self.seen.lock() else {
@@ -68,39 +79,53 @@ impl ScanColors {
             if seen.contains_key(hash) {
                 return;
             }
-            seen.insert(hash.to_owned(), SeenColor::Pending);
+            seen.insert(hash.to_owned(), None);
         }
-        let guard = PendingColorGuard {
-            colors: self,
-            hash: Some(hash.to_owned()),
-        };
         let permit = self.acquire_permit();
         #[cfg(test)]
         self.decodes.fetch_add(1, Ordering::Relaxed);
-        let color = crate::covers::color_of_bytes(bytes).ok().flatten();
+        let color = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.panic_on_decode {
+                panic!("injected colour decoder panic");
+            }
+            crate::covers::color_of_bytes(bytes).ok().flatten()
+        }))
+        .ok()
+        .flatten();
         drop(permit);
-        guard.finish(color);
+        if let Some(color) = color
+            && let Ok(mut seen) = self.seen.lock()
+        {
+            seen.insert(hash.to_owned(), Some(color));
+        }
     }
 
-    /// Unwraps the completed colour map after all batch workers have joined.
-    pub(crate) fn into_colors(self) -> HashMap<String, Option<DominantColor>> {
-        let Ok(seen) = self.seen.into_inner() else {
+    /// Copies the recorded colour entries for `hashes` under a single lock.
+    pub(crate) fn copy_for<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, Option<DominantColor>> {
+        let Ok(seen) = self.seen.lock() else {
             return HashMap::new();
         };
-        seen.into_iter()
-            .map(|(hash, state)| {
-                let color = match state {
-                    SeenColor::Done(color) => color,
-                    SeenColor::Pending => None,
-                };
-                (hash, color)
-            })
-            .collect()
+        let mut needed = HashMap::new();
+        for hash in hashes {
+            if let Some(&color) = seen.get(hash) {
+                needed.insert(hash.to_owned(), color);
+            }
+        }
+        needed
     }
 
     #[cfg(test)]
     pub(crate) fn decode_count(&self) -> usize {
         self.decodes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, hash: &str) -> Option<Option<DominantColor>> {
+        self.seen.lock().ok()?.get(hash).copied()
     }
 
     fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
@@ -122,31 +147,6 @@ impl Drop for DecodePermit<'_> {
         if let Ok(mut active) = self.colors.active.lock() {
             *active = active.saturating_sub(1);
             self.colors.available.notify_one();
-        }
-    }
-}
-
-struct PendingColorGuard<'a> {
-    colors: &'a ScanColors,
-    hash: Option<String>,
-}
-
-impl PendingColorGuard<'_> {
-    fn finish(mut self, color: Option<DominantColor>) {
-        if let Some(hash) = self.hash.take()
-            && let Ok(mut seen) = self.colors.seen.lock()
-        {
-            seen.insert(hash, SeenColor::Done(color));
-        }
-    }
-}
-
-impl Drop for PendingColorGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(hash) = self.hash.take()
-            && let Ok(mut seen) = self.colors.seen.lock()
-        {
-            seen.insert(hash, SeenColor::Done(None));
         }
     }
 }
@@ -519,7 +519,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
-        let colors = ScanColors::from_known(HashMap::new());
+        let colors = ScanColors::new();
         let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&colors))
         else {
             panic!("at the cap, it is kept");
@@ -620,7 +620,7 @@ mod tests {
         for i in 0..track_count {
             std::fs::write(root.join(format!("track-{i:02}.flac")), &flac).unwrap();
         }
-        let shared_colors = ScanColors::from_known(HashMap::new());
+        let shared_colors = ScanColors::new();
         let next = AtomicUsize::new(0);
         let barrier = std::sync::Barrier::new(workers);
         let hashes: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -658,10 +658,32 @@ mod tests {
         assert_eq!(hashes.len(), track_count);
         let pic_hash = &hashes[0];
         assert!(hashes.iter().all(|h| h == pic_hash));
-        let colors = shared_colors.into_colors();
         assert!(
-            colors.contains_key(pic_hash),
-            "hash must be published before the batch joins"
+            shared_colors.get(pic_hash).is_some_and(|c| c.is_some()),
+            "colour must be published before the batch joins"
         );
+    }
+
+    #[test]
+    fn a_decoder_panic_while_measuring_color_keeps_track_intact() {
+        let fixtures = crate::fixtures();
+        let normal = read_file(&fixtures, "a.flac", 0, 0, Vec::new());
+        assert!(normal.error.is_none(), "{:?}", normal.error);
+        assert_eq!(normal.pictures.len(), 1);
+
+        let colors = ScanColors::panicking();
+        let first = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(first.audio, normal.audio);
+        assert_eq!(first.tags, normal.tags);
+        assert_eq!(first.pictures, normal.pictures);
+        assert_eq!(colors.decode_count(), 1);
+        assert_eq!(colors.get(&first.pictures[0].hash), Some(None));
+
+        // A second track sharing that picture skips the panicking decode too.
+        let second = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(second.audio, normal.audio);
+        assert_eq!(colors.decode_count(), 1);
     }
 }

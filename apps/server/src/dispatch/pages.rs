@@ -66,12 +66,16 @@ impl Core {
         let library = Arc::downgrade(library);
         let server = Arc::clone(&stores.server);
         let covers = self.covers.clone();
+        #[cfg(test)]
+        let page_color_done = self.page_color_notifier();
         self.cover_pool.submit_color(art, move || {
             if let Some(library) = library.upgrade()
                 && let Err(error) = covers.color(&library, &server, art)
             {
                 debug!(%art, %error, "could not store image color");
             }
+            #[cfg(test)]
+            page_color_done.send_modify(|done| *done += 1);
         });
         known.flatten()
     }
