@@ -71,8 +71,11 @@
 # narrow search-index invalidation (SearchImpact, tracked/external SearchIndexStamp,
 # poison-free BuildGate, SearchWarmCancel, conditional counted-play/name-change detection),
 # off-path debounced keep-warm worker (search_warm.rs), and SpanSeries.cohortYear raise it
-# to 212,869 (+814).
-max_shipped_loc = 212869
+# to 212,869 (+814);
+# play-id anchored history.session middle-gap paging (beforePlayId/afterPlayId/untilPlayId,
+# olderPlayId/newerPlayId, omittedBefore/omittedAfter) and session startedDate /
+# startedUtcOffsetMinutes raise it to 213,111 (+242).
+max_shipped_loc = 213111
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -191,8 +194,9 @@ shipped = true
 # `history search` subcommand and `history span` `about` header raise it to 8,683;
 # `day-hour` granularity and `--layers first-played-year` raise it to 8,692 (+9);
 # `history search` total count headings raise it to 8,711 (+19);
-# `history span` Previous day / Next day output raises it to 8,729 (+18).
-max_loc = 8729
+# `history span` Previous day / Next day output raises it to 8,729 (+18);
+# `history session` play-id paging flags (`--before`/`--after`/`--until`) and start date output raise it to 8,754 (+25).
+max_loc = 8754
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -291,8 +295,10 @@ shipped = true
 # single-parse unbound play hydration, and indexing-free search index raise it to 29,698 (+223);
 # HistorySpan previousDate/nextDate adjacent-date seeks raise it to 29,972 (+274);
 # narrow search-index invalidation, SearchWarmCancel, warm_search_index_key, and
-# SpanSeries.cohortYear raise it to 30,163 (+191).
-max_loc = 30163
+# SpanSeries.cohortYear raise it to 30,163 (+191);
+# play-id anchored history.session middle-gap paging and session startedDate /
+# startedUtcOffsetMinutes raise it to 30,376 (+213).
+max_loc = 30376
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

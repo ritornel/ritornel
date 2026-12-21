@@ -1500,17 +1500,19 @@ public struct HistorySearchParams: Codable, Hashable, Sendable {
 }
 
 public struct HistorySessionParams: Codable, Hashable, Sendable {
-    public var after: PlayCursor?
-    public var before: PlayCursor?
+    public var afterPlayId: RitornelID<IDKinds.play>?
+    public var beforePlayId: RitornelID<IDKinds.play>?
     public var limit: Int64?
     public var playId: RitornelID<IDKinds.play>?
     public var subject: HistorySubject?
-    public init(after: PlayCursor? = nil, before: PlayCursor? = nil, limit: Int64? = nil, playId: RitornelID<IDKinds.play>? = nil, subject: HistorySubject? = nil) {
-        self.after = after
-        self.before = before
+    public var untilPlayId: RitornelID<IDKinds.play>?
+    public init(afterPlayId: RitornelID<IDKinds.play>? = nil, beforePlayId: RitornelID<IDKinds.play>? = nil, limit: Int64? = nil, playId: RitornelID<IDKinds.play>? = nil, subject: HistorySubject? = nil, untilPlayId: RitornelID<IDKinds.play>? = nil) {
+        self.afterPlayId = afterPlayId
+        self.beforePlayId = beforePlayId
         self.limit = limit
         self.playId = playId
         self.subject = subject
+        self.untilPlayId = untilPlayId
     }
 }
 
@@ -6525,7 +6527,9 @@ public struct HistorySession: Codable, Hashable, Sendable {
     public var plays: [HistorySessionPlay]
     public var sessionStartPlayId: RitornelID<IDKinds.play>?
     public var startedAtMs: Int64?
-    public init(endedAtMs: Int64? = nil, matchedCount: Int64? = nil, omittedAfter: Int64? = nil, omittedBefore: Int64? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil) {
+    public var startedDate: String?
+    public var startedUtcOffsetMinutes: Int64?
+    public init(endedAtMs: Int64? = nil, matchedCount: Int64? = nil, omittedAfter: Int64? = nil, omittedBefore: Int64? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil, startedDate: String? = nil, startedUtcOffsetMinutes: Int64? = nil) {
         self.endedAtMs = endedAtMs
         self.matchedCount = matchedCount
         self.omittedAfter = omittedAfter
@@ -6534,6 +6538,8 @@ public struct HistorySession: Codable, Hashable, Sendable {
         self.plays = plays
         self.sessionStartPlayId = sessionStartPlayId
         self.startedAtMs = startedAtMs
+        self.startedDate = startedDate
+        self.startedUtcOffsetMinutes = startedUtcOffsetMinutes
     }
 }
 
@@ -6541,22 +6547,30 @@ public struct HistorySessionPage: Codable, Hashable, Sendable {
     public var endedAtMs: Int64?
     public var libraryRevision: Int64
     public var matchedCount: Int64?
-    public var newer: PlayCursor?
-    public var older: PlayCursor?
+    public var newerPlayId: RitornelID<IDKinds.play>?
+    public var olderPlayId: RitornelID<IDKinds.play>?
+    public var omittedAfter: Int64?
+    public var omittedBefore: Int64?
     public var playCount: Int64?
     public var plays: [HistorySessionPlay]
     public var sessionStartPlayId: RitornelID<IDKinds.play>?
     public var startedAtMs: Int64?
-    public init(endedAtMs: Int64? = nil, libraryRevision: Int64, matchedCount: Int64? = nil, newer: PlayCursor? = nil, older: PlayCursor? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil) {
+    public var startedDate: String?
+    public var startedUtcOffsetMinutes: Int64?
+    public init(endedAtMs: Int64? = nil, libraryRevision: Int64, matchedCount: Int64? = nil, newerPlayId: RitornelID<IDKinds.play>? = nil, olderPlayId: RitornelID<IDKinds.play>? = nil, omittedAfter: Int64? = nil, omittedBefore: Int64? = nil, playCount: Int64? = nil, plays: [HistorySessionPlay], sessionStartPlayId: RitornelID<IDKinds.play>? = nil, startedAtMs: Int64? = nil, startedDate: String? = nil, startedUtcOffsetMinutes: Int64? = nil) {
         self.endedAtMs = endedAtMs
         self.libraryRevision = libraryRevision
         self.matchedCount = matchedCount
-        self.newer = newer
-        self.older = older
+        self.newerPlayId = newerPlayId
+        self.olderPlayId = olderPlayId
+        self.omittedAfter = omittedAfter
+        self.omittedBefore = omittedBefore
         self.playCount = playCount
         self.plays = plays
         self.sessionStartPlayId = sessionStartPlayId
         self.startedAtMs = startedAtMs
+        self.startedDate = startedDate
+        self.startedUtcOffsetMinutes = startedUtcOffsetMinutes
     }
 }
 

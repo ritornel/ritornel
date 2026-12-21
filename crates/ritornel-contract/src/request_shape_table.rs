@@ -148,8 +148,6 @@ static HISTORY_SESSIONS_PARAMS: Shape = Object(&[
 ]);
 
 static HISTORY_SESSION_PARAMS: Shape = Object(&[
-    ("after", &Nullable(&OBJECT)),
-    ("before", &Nullable(&OBJECT)),
     ("subject", &Nullable(&HISTORY_SUBJECT)),
 ]);
 

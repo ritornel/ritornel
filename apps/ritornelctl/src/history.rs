@@ -1032,11 +1032,11 @@ fn render_session_page(result: &HistorySessionPage) -> String {
         }
         text.push_str(&render_play(&entry.play.play));
     }
-    if let Some(older) = &result.older {
-        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    if let Some(older) = result.older_play_id {
+        text.push_str(&format!("Older: {older}\n"));
     }
-    if let Some(newer) = &result.newer {
-        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    if let Some(newer) = result.newer_play_id {
+        text.push_str(&format!("Newer: {newer}\n"));
     }
     text
 }
@@ -1390,9 +1390,31 @@ pub(crate) fn history(
                         .map_err(|_| Error::Nothing("play_id must be a valid PlayId"))
                 })
                 .transpose()?;
-            let before = args.before.as_deref().map(parse_cursor).transpose()?;
-            let after = args.after.as_deref().map(parse_cursor).transpose()?;
-            if play_id.is_none() && before.is_none() && after.is_none() {
+            let before_play_id = args
+                .before
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--before must be a valid PlayId"))
+                })
+                .transpose()?;
+            let after_play_id = args
+                .after
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--after must be a valid PlayId"))
+                })
+                .transpose()?;
+            let until_play_id = args
+                .until
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--until must be a valid PlayId"))
+                })
+                .transpose()?;
+            if play_id.is_none() && before_play_id.is_none() && after_play_id.is_none() {
                 return Err(Error::Nothing("give a play_id or --before / --after"));
             }
             let found = server::ask(&args.server, env, async |client| {
@@ -1409,8 +1431,9 @@ pub(crate) fn history(
                 let params = HistorySessionParams {
                     play_id,
                     subject,
-                    before,
-                    after,
+                    before_play_id,
+                    after_play_id,
+                    until_play_id,
                     limit: args.limit,
                 };
                 client.call::<HistorySessionCall>(&params).await.map(Ok)

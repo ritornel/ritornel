@@ -814,16 +814,22 @@ pub(crate) struct SessionsArgs {
 pub(crate) struct SessionArgs {
     /// Any PlayId belonging to the listening session to open (omit when using
     /// `--before` or `--after`).
-    #[arg(value_name = "play_id", conflicts_with_all = ["before", "after"])]
+    #[arg(value_name = "play_id", conflicts_with_all = ["before", "after", "until"])]
     pub(crate) play_id: Option<String>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
-    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`).
-    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    /// Exclusive upper anchor PlayId (any play in the session or a previous
+    /// page's `Older:` PlayId).
+    #[arg(long, conflicts_with = "after", value_name = "play_id")]
     pub(crate) before: Option<String>,
-    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`).
-    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    /// Exclusive lower anchor PlayId (any play in the session or a previous
+    /// page's `Newer:` PlayId).
+    #[arg(long, conflicts_with = "before", value_name = "play_id")]
     pub(crate) after: Option<String>,
+    /// Optional exclusive far-side stop PlayId when expanding a middle gap
+    /// with `--before` or `--after`.
+    #[arg(long, value_name = "play_id")]
+    pub(crate) until: Option<String>,
     /// How many plays on this page.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,

@@ -5146,6 +5146,22 @@ export type HistorySession = {
    */
   startedAtMs?: number,
   /**
+   * Local calendar date (`YYYY-MM-DD`) of the session's first play in its
+   * own zone, when the session start is known and has a local date. Clients
+   * use this directly to file sessions and label "continued from …" across
+   * midnight and daylight-saving transitions even when leading plays are
+   * omitted.
+   */
+  startedDate?: string,
+  /**
+   * UTC offset in minutes of the session's first play in its own zone (same
+   * convention as [`Play::utc_offset_minutes`]), when the session start is
+   * known and has a zone. Allows formatting `startedAtMs` in the start
+   * play's offset across daylight-saving transitions when leading plays are
+   * omitted.
+   */
+  startedUtcOffsetMinutes?: number,
+  /**
    * Estimated end instant of the last play in the session (following the
    * session-gap rule: `playedAtMs + playedMs`, falling back to
    * `durationMs`, then `playedAtMs`; `None` for an undated play or when the
@@ -5184,13 +5200,13 @@ export type HistorySessionPage = {
   /**
    * Total plays in the session when the complete session fits within
    * [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on
-   * cursor pages or when truncated by [`MAX_SESSION_WALK`]).
+   * anchor pages or when truncated by [`MAX_SESSION_WALK`]).
    */
   playCount?: number,
   /**
    * Total plays of `subject` in the session when `subject` was given and
    * the complete session fits within [`MAX_SESSION_WALK`] plays (present on
-   * the initial open; omitted on cursor pages or when truncated).
+   * the initial open; omitted on anchor pages or when truncated).
    */
   matchedCount?: number,
   /**
@@ -5198,23 +5214,51 @@ export type HistorySessionPage = {
    */
   startedAtMs?: number,
   /**
+   * Local calendar date (`YYYY-MM-DD`) of the session's first play in its
+   * own zone, when the session start is known and has a local date.
+   */
+  startedDate?: string,
+  /**
+   * UTC offset in minutes of the session's first play in its own zone, when
+   * the session start is known and has a zone.
+   */
+  startedUtcOffsetMinutes?: number,
+  /**
    * Estimated end instant of the session when the session end is known.
    */
   endedAtMs?: number,
+  /**
+   * Exact count of plays remaining before the first returned play in the
+   * requested span (to the session start, or to `untilPlayId` when paging
+   * backward with `beforePlayId` and `untilPlayId`), present whenever
+   * known—including `0`. Absent means unknown (the bound lies beyond
+   * [`MAX_SESSION_WALK`] plays).
+   */
+  omittedBefore?: number,
+  /**
+   * Exact count of plays remaining after the last returned play in the
+   * requested span (to the session end, or to `untilPlayId` when paging
+   * forward with `afterPlayId` and `untilPlayId`), present whenever
+   * known—including `0`. Absent means unknown (the bound lies beyond
+   * [`MAX_SESSION_WALK`] plays or was not walked on an unbounded
+   * `beforePlayId` page).
+   */
+  omittedAfter?: number,
   /**
    * Plays on this page in chronological order (oldest first).
    */
   plays: Array<HistorySessionPlay>,
   /**
-   * Cursor to pass as `before` to load earlier plays in this session, when
-   * more exist.
+   * Play ID to pass as `beforePlayId` (keeping `untilPlayId` when paging a
+   * bounded gap) to load earlier plays in the requested span, when more
+   * exist.
    */
-  older?: PlayCursor,
+  olderPlayId?: `play_${string}`,
   /**
-   * Cursor to pass as `after` to load later plays in this session, when
-   * more exist.
+   * Play ID to pass as `afterPlayId` (keeping `untilPlayId` when paging a
+   * bounded gap) to load later plays in the requested span, when more exist.
    */
-  newer?: PlayCursor,
+  newerPlayId?: `play_${string}`,
   /**
    * The library revision this was read at.
    */
@@ -5224,17 +5268,23 @@ export type HistorySessionPage = {
 /**
  * The params of `history.session`.
  *
- * Exactly one of `playId`, `before`, or `after` is required: `playId` opens
- * the session, and `before` or `after` pages it by an opaque server-issued
- * cursor (which pages whichever session its play belongs to). Sending `playId`
- * together with a cursor, sending neither, or sending both cursors is
+ * Exactly one of `playId`, `beforePlayId`, or `afterPlayId` is required:
+ * `playId` opens the session, while `beforePlayId` or `afterPlayId` pages
+ * exclusively from any play in its session (without needing a server-issued
+ * cursor, so clients can expand leading, middle, or trailing gaps in place).
+ * Optional `untilPlayId` bounds a `beforePlayId` or `afterPlayId` walk to an
+ * exclusive far-side edge play (for example, the opposite side of a collapsed
+ * middle gap) without overlapping already-shown windows; `untilPlayId` cannot
+ * be combined with `playId`. Sending `playId` together with an anchor,
+ * sending none of them, or sending both `beforePlayId` and `afterPlayId` is
  * `invalid`.
  */
 export type HistorySessionParams = {
   /**
    * Any `playId` belonging to the listening session to open (for example
    * `session.sessionStartPlayId ?? session.plays[0].playId`). Required when
-   * neither `before` nor `after` is given; must be omitted on cursor pages.
+   * neither `beforePlayId` nor `afterPlayId` is given; must be omitted when
+   * paging with `beforePlayId` or `afterPlayId`.
    */
   playId?: `play_${string}`,
   /**
@@ -5243,17 +5293,28 @@ export type HistorySessionParams = {
    */
   subject?: HistorySubject,
   /**
-   * Opaque cursor from an earlier response's `older` field to load earlier
-   * plays in that cursor's session (cannot be combined with `playId` or
-   * `after`).
+   * Exclusive upper anchor: load up to `limit` plays strictly before this
+   * play in its listening session (cannot be combined with `playId` or
+   * `afterPlayId`). May be any loaded play in the session or a previous
+   * page's `olderPlayId`.
    */
-  before?: PlayCursor,
+  beforePlayId?: `play_${string}`,
   /**
-   * Opaque cursor from an earlier response's `newer` field to load later
-   * plays in that cursor's session (cannot be combined with `playId` or
-   * `before`).
+   * Exclusive lower anchor: load up to `limit` plays strictly after this
+   * play in its listening session (cannot be combined with `playId` or
+   * `beforePlayId`). May be any loaded play in the session or a previous
+   * page's `newerPlayId`.
    */
-  after?: PlayCursor,
+  afterPlayId?: `play_${string}`,
+  /**
+   * Optional exclusive far-side stop anchor when expanding a middle gap with
+   * `beforePlayId` or `afterPlayId` (cannot be combined with `playId`). With
+   * `afterPlayId`, must lie strictly after `afterPlayId` and stops before
+   * `untilPlayId`; with `beforePlayId`, must lie strictly before
+   * `beforePlayId` and stops after `untilPlayId`. Never crosses a session
+   * boundary even if `untilPlayId` belongs to another session.
+   */
+  untilPlayId?: `play_${string}`,
   /**
    * How many plays to return on this page (default [`MAX_PLAYS`], max
    * [`MAX_PLAYS`]).

@@ -1458,6 +1458,7 @@ fn imported_size() {
         }
     });
     let open_play_id = open_play_id.unwrap();
+    let mut open_edge_ids = None;
     let open_session_with_subject = slowest(5, || {
         let res = store
             .history()
@@ -1466,14 +1467,70 @@ fn imported_size() {
                 ritornel_contract::HistorySessionParams {
                     play_id: Some(open_play_id.into()),
                     subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
-                    before: None,
-                    after: None,
+                    before_play_id: None,
+                    after_play_id: None,
+                    until_play_id: None,
                     limit: Some(500),
                 },
                 today,
             )
             .unwrap();
         assert!(!res.plays.is_empty());
+        if open_edge_ids.is_none() && res.plays.len() >= 4 {
+            open_edge_ids = Some((
+                res.plays.first().unwrap().play.play.play_id,
+                res.plays.last().unwrap().play.play.play_id,
+                res.plays.len(),
+            ));
+        }
+    });
+    let (gap_left, gap_right, gap_span_len) =
+        open_edge_ids.expect("multi-play session should have at least 4 plays");
+    let session_middle_gap_after = slowest(5, || {
+        let res = store
+            .history()
+            .history_session(
+                listener,
+                ritornel_contract::HistorySessionParams {
+                    play_id: None,
+                    subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                    before_play_id: None,
+                    after_play_id: Some(gap_left.into()),
+                    until_play_id: Some(gap_right.into()),
+                    limit: Some(50),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.plays.is_empty());
+        assert_eq!(res.omitted_before, Some(0));
+        assert_eq!(
+            res.omitted_after,
+            Some((gap_span_len - 2).saturating_sub(res.plays.len()) as u64)
+        );
+    });
+    let session_middle_gap_before = slowest(5, || {
+        let res = store
+            .history()
+            .history_session(
+                listener,
+                ritornel_contract::HistorySessionParams {
+                    play_id: None,
+                    subject: Some(ritornel_contract::HistorySubject::artist_id(artist.into())),
+                    before_play_id: Some(gap_right.into()),
+                    after_play_id: None,
+                    until_play_id: Some(gap_left.into()),
+                    limit: Some(50),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!res.plays.is_empty());
+        assert_eq!(res.omitted_after, Some(0));
+        assert_eq!(
+            res.omitted_before,
+            Some((gap_span_len - 2).saturating_sub(res.plays.len()) as u64)
+        );
     });
     let rare_rec = counts
         .iter()
@@ -2784,6 +2841,8 @@ fn imported_size() {
          plays around (30) / page (500): {around_plays:?} / {plays_page_500:?}\n\
          whole-session (heavy artist / rare song / all-music / open): {artist_sessions:?} / \
          {rare_song_sessions:?} / {all_music_sessions:?} / {open_session_with_subject:?}\n\
+         session middle gap ({gap_span_len}p; after / before, limit 50): \
+         {session_middle_gap_after:?} / {session_middle_gap_before:?}\n\
          sessions scroll (all-music day {busiest_day_str} {}s/{}p / \
          before {}s/{}p / after {}s/{}p): {all_music_sessions_day:?} / \
          {all_music_sessions_before:?} / {all_music_sessions_after:?}\n\
@@ -2920,6 +2979,14 @@ fn imported_size() {
     assert!(
         open_session_with_subject.as_millis() < 100,
         "open session with subject too slow: {open_session_with_subject:?}"
+    );
+    assert!(
+        session_middle_gap_after.as_millis() < 50,
+        "middle-gap afterPlayId+untilPlayId too slow: {session_middle_gap_after:?}"
+    );
+    assert!(
+        session_middle_gap_before.as_millis() < 50,
+        "middle-gap beforePlayId+untilPlayId too slow: {session_middle_gap_before:?}"
     );
     assert!(
         all_music_sessions.as_millis() < 150,

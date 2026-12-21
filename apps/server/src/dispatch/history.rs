@@ -426,6 +426,8 @@ impl Core {
                     play_count: s.play_count,
                     matched_count: s.matched_count,
                     started_at_ms: s.started_at_ms,
+                    started_date: s.started_date,
+                    started_utc_offset_minutes: s.started_utc_offset_minutes,
                     ended_at_ms: s.ended_at_ms,
                     omitted_before: s.omitted_before,
                     omitted_after: s.omitted_after,
@@ -479,7 +481,11 @@ impl Core {
             play_count: page.play_count,
             matched_count: page.matched_count,
             started_at_ms: page.started_at_ms,
+            started_date: page.started_date,
+            started_utc_offset_minutes: page.started_utc_offset_minutes,
             ended_at_ms: page.ended_at_ms,
+            omitted_before: page.omitted_before,
+            omitted_after: page.omitted_after,
             plays: page
                 .plays
                 .into_iter()
@@ -496,14 +502,8 @@ impl Core {
                     matched: entry.matched,
                 })
                 .collect(),
-            older: page.older.map(|c| PlayCursor {
-                played_at_ms: c.at_ms,
-                play_id: c.play_id.into(),
-            }),
-            newer: page.newer.map(|c| PlayCursor {
-                played_at_ms: c.at_ms,
-                play_id: c.play_id.into(),
-            }),
+            older_play_id: page.older_play_id.map(Into::into),
+            newer_play_id: page.newer_play_id.map(Into::into),
             library_revision: page.library_revision,
         })
     }
