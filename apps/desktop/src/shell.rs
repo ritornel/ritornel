@@ -587,8 +587,6 @@ impl Shell {
                 shell.open_artist(event.artist, event.name.clone(), window, cx);
             },
         );
-        let history = cx.new(|cx| HistoryPage::new_dormant(&link, cx));
-        let from_history = cx.subscribe_in(&history, window, Self::on_history);
         let followed = cx.observe(&link, |_, _, cx| cx.notify());
         // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
@@ -627,6 +625,8 @@ impl Shell {
         // window's shortcuts.
         let search = cx.new(|cx| SearchBox::new(link.clone(), focus.clone(), window, cx));
         let from_search = cx.subscribe_in(&search, window, Self::on_search);
+        let history = cx.new(|cx| HistoryPage::new_dormant(&link, cx).with_home(focus.clone()));
+        let from_history = cx.subscribe_in(&history, window, Self::on_history);
         // Restore parked navigation state from a previously closed main window
         // in this app run, rebinding page event subscriptions and focus handles.
         let mut tints = Vec::new();
@@ -795,6 +795,8 @@ impl Shell {
         self.search.read(cx).focused(window, cx)
             || (matches!(self.pages.current(), Page::Library { .. })
                 && self.wall.read(cx).filter_typing(window, cx))
+            || (matches!(self.pages.current(), Page::History(_))
+                && self.history.read(cx).typing(window, cx))
             || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
     }
 
@@ -895,6 +897,11 @@ impl Shell {
             let closed = (self.lean.is_none()
                 && matches!(self.pages.current(), Page::Library { .. })
                 && self.wall.update(cx, |w, cx| w.close_filters(cx)))
+                || (self.lean.is_none()
+                    && matches!(self.pages.current(), Page::History(_))
+                    && self
+                        .history
+                        .update(cx, |history, cx| history.close_finder(window, cx)))
                 || (self.player.read(cx).open && {
                     self.toggle_card(Some(false), cx);
                     true
@@ -1306,7 +1313,7 @@ impl Shell {
         &mut self,
         _history: &Entity<HistoryPage>,
         event: &HistoryEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -1329,13 +1336,6 @@ impl Shell {
                 let left = self.shown();
                 self.pages.go(Page::History(next.clone()));
                 self.moved(left, prev.top, cx);
-            }
-            HistoryEvent::OpenArtist(artist, name) => {
-                self.open_artist(*artist, name.clone(), window, cx);
-            }
-            HistoryEvent::OpenAlbum(tile) => {
-                let row = Arc::new(TileRow::of_album(tile.clone()));
-                self.open_album(row, None, None, window, cx);
             }
         }
     }

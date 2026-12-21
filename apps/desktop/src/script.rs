@@ -372,11 +372,11 @@ pub(crate) fn run(
                 }
                 "history" => {
                     let cmd = rest.trim().to_owned();
-                    let _ = window.update(cx, |root, _, cx| {
+                    let _ = window.update(cx, |root, window, cx| {
                         if let Some(shell) = shell_of(root, cx)
                             && let Some(history) = shell.read(cx).history_page()
                         {
-                            history.update(cx, |history, cx| history.scripted(&cmd, cx));
+                            history.update(cx, |history, cx| history.scripted(&cmd, window, cx));
                         }
                     });
                 }

@@ -6,6 +6,7 @@
 //! app's accent (oldest darkest), followed by the music lists (Artists, Albums,
 //! Songs) and the time list one step finer (Years at all time, Months in a year).
 
+mod finder;
 pub(crate) mod flow;
 mod river;
 mod views;
@@ -16,23 +17,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    Keystroke, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    AnyElement, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, Keystroke, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, px,
 };
 use ritornel_contract::methods::{HistoryAlbums, HistoryArtists, HistorySongs, HistorySpanCall};
 use ritornel_contract::{
-    AlbumTile, Event, HeardAlbum, HeardArtist, HeardListParams, HeardOrder, HeardSong, HistorySpan,
-    HistorySpanParams, Id, LibraryChange, ServerRole, SpanGranularity, SpanLayers,
+    DominantColor, Event, HeardAlbum, HeardArtist, HeardListParams, HeardOrder, HeardSong,
+    HistorySpan, HistorySpanParams, HistorySubject, ImageId, LibraryChange, ServerRole,
+    SpanGranularity, SpanLayers, SpanSeries, SubjectSummary,
 };
 use ritornel_ui::{ScrollState, ScrollView};
 
-use self::flow::{CalendarStream, Feel, RiverPalette, Spring, year_scope};
+use self::finder::MusicFinder;
+use self::flow::{CalendarStream, Feel, RiverPalette, Spring, scope_of};
 use self::river::{RiverCache, RiverHover, river, river_cache};
+use self::views::{NARROW_CHIPS, TERMS_TWO_ROWS};
 use crate::covers::ImageCache;
 use crate::library_header::{COLLAPSE, Header, STRIP, TERMS, header_height};
 use crate::link::{Link, LinkEvent};
-use crate::net::{Net, no_library};
+use crate::net::{Net, no_library, not_found};
 use crate::problem::Problem;
 use crate::theme;
 use crate::wall::{gutter as wall_gutter, viewport_of};
@@ -52,12 +56,258 @@ const MAX_THUMBS: usize = 200;
 /// Maximum cached `(when, sort)` view snapshots kept for instant Back/Forward restoration.
 const MAX_CACHED_VIEWS: usize = 16;
 
-/// What music a History page is narrowed to (all music in this step).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Kind of music currently chosen on History.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WhatKind {
+    All,
+    Artist,
+    Album,
+    Song,
+}
+
+impl WhatKind {
+    pub(super) fn list_kinds(self) -> &'static [ListKind] {
+        match self {
+            Self::All => &[ListKind::Artists, ListKind::Albums, ListKind::Songs],
+            Self::Artist => &[ListKind::Albums, ListKind::Songs],
+            Self::Album => &[ListKind::Songs],
+            Self::Song => &[],
+        }
+    }
+}
+
+/// Clickable parent breadcrumb inside the History music chip (artist or album).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubjectCrumb {
+    pub subject: HistorySubject,
+    pub name: String,
+    pub image_id: Option<ImageId>,
+    pub dominant_color: Option<DominantColor>,
+    /// Parent artist crumb when this crumb is a single-artist album.
+    pub artist: Option<Box<SubjectCrumb>>,
+}
+
+impl SubjectCrumb {
+    fn named(subject: HistorySubject, name: &str) -> Self {
+        Self {
+            subject,
+            name: name.to_owned(),
+            image_id: None,
+            dominant_color: None,
+            artist: None,
+        }
+    }
+
+    fn artist_of(subject: Option<&HistorySubject>, name: &str) -> Option<Self> {
+        Some(Self::named(subject?.clone(), name))
+    }
+
+    fn from_chosen(chosen: &ChosenMusic) -> Self {
+        Self {
+            subject: chosen.subject.clone(),
+            name: chosen.name.clone(),
+            image_id: chosen.image_id,
+            dominant_color: chosen.dominant_color,
+            artist: chosen.artist.clone().map(Box::new),
+        }
+    }
+
+    fn from_song_album(
+        album: &ritornel_contract::SongAlbum,
+        song_artist: Option<&SubjectCrumb>,
+    ) -> Self {
+        let artist = album.artist_subject.as_ref().map(|sub| {
+            let crumb = song_artist
+                .filter(|a| &a.subject == sub)
+                .cloned()
+                .unwrap_or_else(|| {
+                    SubjectCrumb::named(sub.clone(), album.artist_name.as_deref().unwrap_or(""))
+                });
+            Box::new(crumb)
+        });
+        Self {
+            subject: album.subject.clone(),
+            name: album.name.clone(),
+            image_id: album.image_id,
+            dominant_color: album.dominant_color,
+            artist,
+        }
+    }
+}
+
+/// One chosen artist, album, or song on History.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChosenMusic {
+    /// Canonical wire reference passed verbatim as `scope.subject`.
+    pub subject: HistorySubject,
+    pub name: String,
+    pub image_id: Option<ImageId>,
+    pub dominant_color: Option<DominantColor>,
+    /// Parent artist for an album or song, when clickable.
+    pub artist: Option<SubjectCrumb>,
+    /// Parent album for a song, when known.
+    pub album: Option<SubjectCrumb>,
+}
+
+impl ChosenMusic {
+    pub(super) fn new(
+        subject: HistorySubject,
+        name: String,
+        image_id: Option<ImageId>,
+        dominant_color: Option<DominantColor>,
+    ) -> Self {
+        Self {
+            subject,
+            name,
+            image_id,
+            dominant_color,
+            artist: None,
+            album: None,
+        }
+    }
+
+    pub(super) fn kind(&self) -> WhatKind {
+        match self.subject {
+            HistorySubject::Artist { .. } => WhatKind::Artist,
+            HistorySubject::Album { .. } => WhatKind::Album,
+            HistorySubject::Song { .. } => WhatKind::Song,
+        }
+    }
+
+    pub(super) fn from_artist(artist: &HeardArtist) -> Option<Self> {
+        Some(Self::new(
+            artist.subject.clone()?,
+            artist.name.clone(),
+            artist.image_id,
+            artist.dominant_color,
+        ))
+    }
+
+    pub(super) fn from_album(album: &HeardAlbum) -> Option<Self> {
+        let mut chosen = Self::new(
+            album.subject.clone()?,
+            album.name.clone(),
+            album.image_id,
+            album.dominant_color,
+        );
+        chosen.artist = SubjectCrumb::artist_of(album.artist_subject.as_ref(), &album.artist_name);
+        Some(chosen)
+    }
+
+    pub(super) fn from_song(song: &HeardSong, current_album: Option<&Self>) -> Self {
+        let mut chosen = Self::new(
+            song.subject.clone(),
+            song.title.clone(),
+            song.image_id,
+            song.dominant_color,
+        );
+        chosen.artist = SubjectCrumb::artist_of(song.artist_subject.as_ref(), &song.artist_name);
+        chosen.album = current_album.map(SubjectCrumb::from_chosen).or_else(|| {
+            song.albums
+                .first()
+                .map(|a| SubjectCrumb::from_song_album(a, chosen.artist.as_ref()))
+        });
+        chosen
+    }
+
+    pub(super) fn from_series(series: &SpanSeries) -> Option<Self> {
+        Some(Self::new(
+            series.subject.clone()?,
+            series.name.clone(),
+            series.image_id,
+            series.dominant_color,
+        ))
+    }
+
+    /// Updates name, artwork, colour, and parent crumbs from `HistorySpan.about`
+    /// while preserving an explicit album crumb already navigated from.
+    pub(super) fn with_about(&self, about: &SubjectSummary) -> Self {
+        let artist = about
+            .artist_subject
+            .as_ref()
+            .zip(about.artist_name.as_deref())
+            .map(|(sub, name)| match &self.artist {
+                Some(prev) if prev.subject == *sub => SubjectCrumb {
+                    name: name.to_owned(),
+                    ..prev.clone()
+                },
+                _ => SubjectCrumb::named(sub.clone(), name),
+            });
+        let about_album = about
+            .album_subject
+            .as_ref()
+            .zip(about.album_name.as_deref());
+        let album = match (&self.album, about_album) {
+            (Some(prev), Some((sub, name))) if prev.subject == *sub => Some(SubjectCrumb {
+                name: name.to_owned(),
+                ..prev.clone()
+            }),
+            (Some(prev), _) => Some(prev.clone()),
+            (None, Some((sub, name))) => Some(SubjectCrumb::named(sub.clone(), name)),
+            (None, None) => None,
+        };
+        let image_id = about.image_id.or(self.image_id);
+        let same_or_fallback_image = about.image_id.is_none() || about.image_id == self.image_id;
+        let dominant_color = if same_or_fallback_image {
+            about.dominant_color.or(self.dominant_color)
+        } else {
+            about.dominant_color
+        };
+        Self {
+            subject: self.subject.clone(),
+            name: if about.name.is_empty() {
+                self.name.clone()
+            } else {
+                about.name.clone()
+            },
+            image_id,
+            dominant_color,
+            artist,
+            album,
+        }
+    }
+}
+
+/// What music a History page is narrowed to: all music, or one artist, album, or song.
+/// Equality compares the canonical [`HistorySubject`] so navigation and caching match
+/// regardless of how the subject was reached (list row, breadcrumb, legend, or search).
+#[derive(Clone, Debug, Default)]
 pub(crate) enum HistoryWhat {
     #[default]
     All,
+    Subject(Arc<ChosenMusic>),
 }
+
+impl HistoryWhat {
+    pub(super) fn kind(&self) -> WhatKind {
+        match self {
+            Self::All => WhatKind::All,
+            Self::Subject(chosen) => chosen.kind(),
+        }
+    }
+
+    pub(super) fn subject(&self) -> Option<&HistorySubject> {
+        match self {
+            Self::All => None,
+            Self::Subject(chosen) => Some(&chosen.subject),
+        }
+    }
+
+    pub(super) fn chosen(&self) -> Option<&Arc<ChosenMusic>> {
+        match self {
+            Self::All => None,
+            Self::Subject(chosen) => Some(chosen),
+        }
+    }
+}
+
+impl PartialEq for HistoryWhat {
+    fn eq(&self, other: &Self) -> bool {
+        self.subject() == other.subject()
+    }
+}
+
+impl Eq for HistoryWhat {}
 
 /// Which time period a History page is narrowed to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -146,8 +396,6 @@ pub(super) enum ListKind {
 }
 
 impl ListKind {
-    const ALL: [Self; 3] = [Self::Artists, Self::Albums, Self::Songs];
-
     pub(super) fn noun(self) -> &'static str {
         match self {
             Self::Artists => "artists",
@@ -191,10 +439,6 @@ pub(crate) enum HistoryEvent {
     },
     /// Synchronizes the current Shell visit in place without pushing a Back entry.
     Sync(HistoryVisit),
-    /// Opened a library artist's page.
-    OpenArtist(Id, SharedString),
-    /// Opened a library album's page.
-    OpenAlbum(AlbumTile),
 }
 
 impl EventEmitter<HistoryEvent> for HistoryPage {}
@@ -230,6 +474,31 @@ pub(super) struct ListSlice<T> {
 struct StreamData {
     span: HistorySpan,
     calendar: Option<Arc<CalendarStream>>,
+}
+
+/// Cached calendar-aligned river built from a subject's lifetime monthly span.
+struct SubjectCalendar {
+    subject: HistorySubject,
+    all_bounds: Option<(i32, i32)>,
+    span: Arc<HistorySpan>,
+    calendar: Arc<CalendarStream>,
+}
+
+/// Failure state for a view's span read: either a retryable error or a library
+/// subject ID that no longer exists (removed or merged).
+#[derive(Clone, Debug)]
+pub(super) enum SpanError {
+    Problem(Problem),
+    NotFound,
+}
+
+impl SpanError {
+    fn problem(&self) -> Option<&Problem> {
+        match self {
+            Self::Problem(p) => Some(p),
+            Self::NotFound => None,
+        }
+    }
 }
 
 /// Per-read loading/data/error state for each independent part of a History view.
@@ -276,7 +545,7 @@ pub(super) struct ViewSnapshot {
     pub what: HistoryWhat,
     pub when: HistoryWhen,
     pub sort: HistorySort,
-    pub span: Slot<HistorySpan, Problem>,
+    pub span: Slot<HistorySpan, SpanError>,
     pub artists: Slot<ListSlice<HeardArtist>>,
     pub albums: Slot<ListSlice<HeardAlbum>>,
     pub songs: Slot<ListSlice<HeardSong>>,
@@ -299,11 +568,22 @@ impl ViewSnapshot {
         self.what == *what && self.when == when && self.sort == sort
     }
 
+    fn list_ready(&self, kind: ListKind) -> bool {
+        match kind {
+            ListKind::Artists => self.artists.is_ready(),
+            ListKind::Albums => self.albums.is_ready(),
+            ListKind::Songs => self.songs.is_ready(),
+        }
+    }
+
     fn is_complete(&self) -> bool {
         self.span.is_ready()
-            && self.artists.is_ready()
-            && self.albums.is_ready()
-            && self.songs.is_ready()
+            && self
+                .what
+                .kind()
+                .list_kinds()
+                .iter()
+                .all(|&kind| self.list_ready(kind))
     }
 
     fn span_ready(&self) -> Option<&HistorySpan> {
@@ -383,6 +663,7 @@ impl ListTasks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProblemSource {
     Stream,
+    SubjectStream,
     Span,
 }
 
@@ -428,13 +709,109 @@ enum ListResult {
     Songs(ListSlice<HeardSong>),
 }
 
+enum RpcFailure {
+    NoLibrary,
+    NotFound,
+    Other(String),
+}
+
 fn flatten_rpc<T>(
     answer: Result<Result<T, ritornel_client::Error>, tokio::task::JoinError>,
-) -> Result<T, (String, bool)> {
+) -> Result<T, RpcFailure> {
     match answer {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err((error.to_string(), no_library(&error))),
-        Err(error) => Err((error.to_string(), false)),
+        Ok(Err(error)) if no_library(&error) => Err(RpcFailure::NoLibrary),
+        Ok(Err(error)) if not_found(&error) => Err(RpcFailure::NotFound),
+        Ok(Err(error)) => Err(RpcFailure::Other(error.to_string())),
+        Err(error) => Err(RpcFailure::Other(error.to_string())),
+    }
+}
+
+/// Loading, cancellation, and error state for one river read: all-music stream
+/// (`K = ()`) or a chosen subject's lifetime monthly span (`K = HistorySubject`).
+struct RiverFeed<K = ()> {
+    epoch: u64,
+    reading: Option<(K, Task<()>)>,
+    problem: Option<(K, Problem)>,
+}
+
+impl<K> Default for RiverFeed<K> {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            reading: None,
+            problem: None,
+        }
+    }
+}
+
+impl<K: PartialEq> RiverFeed<K> {
+    fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    fn is_reading_key(&self, key: &K) -> bool {
+        self.reading.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    fn has_problem(&self) -> bool {
+        self.problem.is_some()
+    }
+
+    fn problem_for(&self, key: &K) -> Option<&Problem> {
+        self.problem
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, p)| p)
+    }
+
+    fn cancel(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.reading = None;
+        if let Some((_, problem)) = &mut self.problem {
+            problem.retrying = false;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cancel();
+        self.problem = None;
+    }
+
+    fn begin(&mut self, key: &K) -> (u64, bool) {
+        let mut notified = false;
+        if let Some((k, problem)) = &mut self.problem
+            && k == key
+        {
+            problem.retrying = true;
+            notified = true;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        (self.epoch, notified)
+    }
+
+    fn start(&mut self, key: K, task: Task<()>) {
+        self.reading = Some((key, task));
+    }
+
+    fn finish(&mut self, epoch: u64) -> bool {
+        if self.epoch != epoch {
+            return false;
+        }
+        self.reading = None;
+        true
+    }
+
+    fn clear_problem(&mut self, key: &K) {
+        if self.problem.as_ref().is_some_and(|(k, _)| k == key) {
+            self.problem = None;
+        }
+    }
+
+    fn fail(&mut self, key: K, detail: String, now_ms: i64) -> Problem {
+        let problem = Problem::after(self.problem_for(&key), detail, now_ms);
+        self.problem = Some((key, problem.clone()));
+        problem
     }
 }
 
@@ -442,18 +819,22 @@ pub(crate) struct HistoryPage {
     net: Option<Arc<Net>>,
     hub_too_old: bool,
     warm: Option<Task<()>>,
+    /// All-music timeline kept even while viewing a subject so `all_year_bounds()`
+    /// anchors the subject's river to the full listening history.
     stream: Option<StreamData>,
+    all_river: RiverFeed<()>,
+    subject_spans: Vec<(HistorySubject, Arc<HistorySpan>, u64)>,
+    subject_calendar: Option<SubjectCalendar>,
+    subject_river: RiverFeed<HistorySubject>,
     view: Option<Arc<ViewSnapshot>>,
     cache: Vec<Arc<ViewSnapshot>>,
-    pub(super) stream_problem: Option<Problem>,
     expand_failed: ExpandedLists,
     unheld: bool,
     revision: u64,
-    stream_epoch: u64,
+    reload_gen: u64,
     span_epoch: u64,
     view_epoch: u64,
     freshness: crate::stage::Freshness,
-    reading_stream: Option<Task<()>>,
     reading_span: Option<((HistoryWhat, HistoryWhen), Task<()>)>,
     reading_lists: ListTasks,
     quiet: Option<Task<()>>,
@@ -461,6 +842,8 @@ pub(crate) struct HistoryPage {
     pub(super) when: HistoryWhen,
     pub(super) sort: HistorySort,
     pub(super) expanded: ExpandedLists,
+    widen_on_empty: bool,
+    finder: MusicFinder,
     column: Spring,
     open: Spring,
     hover: Option<RiverHover>,
@@ -494,17 +877,15 @@ impl HistoryPage {
                 LinkEvent::Away => {
                     page.net = None;
                     page.warm = None;
-                    page.stream_epoch = page.stream_epoch.wrapping_add(1);
-                    page.reading_stream = None;
+                    page.all_river.cancel();
+                    page.subject_river.cancel();
                     page.span_epoch = page.span_epoch.wrapping_add(1);
                     page.view_epoch = page.view_epoch.wrapping_add(1);
                     page.reading_span = None;
                     page.reading_lists.clear();
                     page.quiet = None;
+                    page.finder.on_away();
                     page.thumbs.drain(None, cx);
-                    if let Some(problem) = &mut page.stream_problem {
-                        problem.retrying = false;
-                    }
                     page.set_span_retrying(false);
                     cx.notify();
                 }
@@ -550,17 +931,19 @@ impl HistoryPage {
             hub_too_old,
             warm: None,
             stream: None,
+            all_river: RiverFeed::default(),
+            subject_spans: Vec::new(),
+            subject_calendar: None,
+            subject_river: RiverFeed::default(),
             view: None,
             cache: Vec::new(),
-            stream_problem: None,
             expand_failed: ExpandedLists::default(),
             unheld: false,
             revision: 0,
-            stream_epoch: 0,
+            reload_gen: 0,
             span_epoch: 0,
             view_epoch: 0,
             freshness,
-            reading_stream: None,
             reading_span: None,
             reading_lists: ListTasks::default(),
             quiet: None,
@@ -568,6 +951,8 @@ impl HistoryPage {
             when: HistoryWhen::AllTime,
             sort: HistorySort::MostPlayed,
             expanded: ExpandedLists::default(),
+            widen_on_empty: false,
+            finder: MusicFinder::default(),
             column: Spring::settled(0.),
             open: Spring::settled(0.),
             hover: None,
@@ -585,20 +970,47 @@ impl HistoryPage {
         page
     }
 
+    /// Attaches the window's root focus handle so closing the inline finder
+    /// returns keyboard shortcuts cleanly to the page.
+    pub(crate) fn with_home(mut self, home: FocusHandle) -> Self {
+        self.finder = MusicFinder::with_home(home);
+        self
+    }
+
+    /// Whether the inline music finder currently holds keyboard focus.
+    pub(crate) fn typing(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.finder.typing(window, cx)
+    }
+
+    /// Closes the inline music finder if open (used by Shell's Escape handler).
+    pub(crate) fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.finder.is_open() {
+            self.finder.close_in(window, cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     fn on_connect(&mut self, net: Arc<Net>, restated: bool, cx: &mut Context<Self>) {
-        self.net = Some(net);
+        self.net = Some(Arc::clone(&net));
         self.update_support(cx);
         self.unheld = false;
         self.revision = 0;
         self.cache.clear();
+        if restated {
+            self.reload_gen = self.reload_gen.wrapping_add(1);
+            self.thumbs.reset_retries();
+        } else {
+            self.subject_spans.clear();
+            self.thumbs.reset_session();
+        }
+        self.subject_river.cancel();
         self.quiet = None;
         self.warm = None;
         self.invalidate_view_reads();
-        if restated {
-            self.thumbs.reset_retries();
-        } else {
-            self.thumbs.reset_session();
-        }
+        self.finder.retry_open(Some(net), cx);
         if self.freshness.heard(false).is_some() {
             self.load_all(cx);
         } else {
@@ -614,7 +1026,7 @@ impl HistoryPage {
             && self.what == HistoryWhat::All
             && self.when == HistoryWhen::AllTime
             && self.stream.is_none()
-            && self.reading_stream.is_none()
+            && !self.all_river.is_reading()
     }
 
     fn schedule_warm(&mut self, cx: &mut Context<Self>) {
@@ -638,11 +1050,14 @@ impl HistoryPage {
         self.hub_too_old = self.net.as_deref().is_some_and(hub_lacks_history_v20);
         if self.hub_too_old {
             self.stream = None;
-            self.stream_problem = None;
-            self.stream_epoch = self.stream_epoch.wrapping_add(1);
-            self.reading_stream = None;
-            if self.when != HistoryWhen::AllTime {
+            self.all_river.reset();
+            if self.when != HistoryWhen::AllTime || self.what != HistoryWhat::All {
+                self.what = HistoryWhat::All;
                 self.when = HistoryWhen::AllTime;
+                self.widen_on_empty = false;
+                self.subject_calendar = None;
+                self.subject_river.reset();
+                self.finder.close_quiet(cx);
                 self.open.snap(0.);
                 cx.emit(HistoryEvent::Sync(self.visit(cx)));
             }
@@ -652,6 +1067,7 @@ impl HistoryPage {
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
         if !seen {
             self.hover = None;
+            self.finder.close_quiet(cx);
             self.scroll.update(cx, |scroll, _| scroll.settle());
         } else {
             self.warm = None;
@@ -660,11 +1076,16 @@ impl HistoryPage {
         if seen {
             if needs_load {
                 self.load_all(cx);
-            } else if !self.hub_too_old
-                && self.stream_problem.is_some()
-                && self.reading_stream.is_none()
-            {
-                self.load_stream(cx);
+            } else if !self.hub_too_old {
+                if self.all_river.has_problem() && !self.all_river.is_reading() {
+                    self.load_stream(cx);
+                }
+                if let Some(sub) = self.what.subject().cloned()
+                    && self.subject_river.problem_for(&sub).is_some()
+                    && !self.subject_river.is_reading_key(&sub)
+                {
+                    self.load_subject_stream(sub, cx);
+                }
             }
         }
     }
@@ -673,14 +1094,23 @@ impl HistoryPage {
         self.hub_too_old
             || self.view.is_some()
             || self.stream.is_some()
-            || self.stream_problem.is_some()
+            || self.all_river.has_problem()
+            || self.subject_river.has_problem()
             || self.unheld
             || self.net.is_none()
     }
 
+    fn reading_current_all_time_river(&self) -> bool {
+        self.when == HistoryWhen::AllTime
+            && match &self.what {
+                HistoryWhat::All => self.all_river.is_reading(),
+                HistoryWhat::Subject(chosen) => self.subject_river.is_reading_key(&chosen.subject),
+            }
+    }
+
     fn reading_any_view(&self) -> bool {
-        (self.when == HistoryWhen::AllTime && self.reading_stream.is_some())
-            || self.reading_span.is_some()
+        self.reading_span.is_some()
+            || self.reading_current_all_time_river()
             || self.reading_lists.any_running()
     }
 
@@ -689,24 +1119,42 @@ impl HistoryPage {
             .as_deref()
             .filter(|v| v.matches(&self.what, self.when, self.sort))
             .and_then(|v| v.span.failed())
+            .and_then(SpanError::problem)
     }
 
     fn set_span_retrying(&mut self, retrying: bool) {
         if let Some(current) = self.view.as_ref()
             && current.matches(&self.what, self.when, self.sort)
-            && let Slot::Failed(problem) = &current.span
+            && let Slot::Failed(SpanError::Problem(problem)) = &current.span
         {
             let mut next = (**current).clone();
             let mut updated = problem.clone();
             updated.retrying = retrying;
-            next.span = Slot::Failed(updated);
+            next.span = Slot::Failed(SpanError::Problem(updated));
             self.view = Some(Arc::new(next));
         }
     }
 
+    pub(super) fn has_active_stream_problem(&self) -> bool {
+        self.active_stream_problem().is_some()
+    }
+
+    fn active_stream_problem(&self) -> Option<(&Problem, ProblemSource)> {
+        match &self.what {
+            HistoryWhat::All => self
+                .all_river
+                .problem_for(&())
+                .map(|p| (p, ProblemSource::Stream)),
+            HistoryWhat::Subject(chosen) => self
+                .subject_river
+                .problem_for(&chosen.subject)
+                .map(|p| (p, ProblemSource::SubjectStream)),
+        }
+    }
+
     fn active_problem(&self) -> Option<(&Problem, ProblemSource)> {
-        if let Some(p) = &self.stream_problem {
-            Some((p, ProblemSource::Stream))
+        if let Some(found) = self.active_stream_problem() {
+            Some(found)
         } else if let Some(p) = self.span_problem() {
             Some((p, ProblemSource::Span))
         } else {
@@ -725,6 +1173,16 @@ impl HistoryPage {
                     self.retry_span(cx);
                 }
             }
+            ProblemSource::SubjectStream => {
+                if !self.hub_too_old {
+                    if let Some(sub) = self.what.subject().cloned() {
+                        self.load_subject_stream(sub, cx);
+                    }
+                    if self.when != HistoryWhen::AllTime && self.span_problem().is_some() {
+                        self.retry_span(cx);
+                    }
+                }
+            }
             ProblemSource::Span => {
                 if !self.hub_too_old {
                     self.retry_span(cx);
@@ -735,6 +1193,13 @@ impl HistoryPage {
 
     pub(super) fn retry_span(&mut self, cx: &mut Context<Self>) {
         if self.hub_too_old {
+            return;
+        }
+        if self.when == HistoryWhen::AllTime
+            && let Some(sub) = self.what.subject().cloned()
+        {
+            self.load_subject_stream(sub, cx);
+            cx.notify();
             return;
         }
         self.set_span_retrying(true);
@@ -764,20 +1229,23 @@ impl HistoryPage {
         self.hub_too_old = false;
         self.warm = None;
         self.stream = None;
+        self.all_river.reset();
+        self.subject_spans.clear();
+        self.subject_calendar = None;
+        self.subject_river.reset();
         self.view = None;
         self.cache.clear();
-        self.stream_problem = None;
         self.expand_failed = ExpandedLists::default();
         self.unheld = false;
         self.revision = 0;
-        self.stream_epoch = self.stream_epoch.wrapping_add(1);
-        self.reading_stream = None;
         self.invalidate_view_reads();
         self.quiet = None;
         self.what = HistoryWhat::All;
         self.when = HistoryWhen::AllTime;
         self.sort = HistorySort::MostPlayed;
         self.expanded = ExpandedLists::default();
+        self.widen_on_empty = false;
+        self.finder.close_quiet(cx);
         self.column.snap(0.);
         self.open.snap(0.);
         self.hover = None;
@@ -790,8 +1258,15 @@ impl HistoryPage {
     /// Restores a visit from Back/Forward, tab switch, or parked navigation.
     pub(crate) fn restore(&mut self, visit: &HistoryVisit, cx: &mut Context<Self>) {
         self.hover = None;
-        self.what = visit.what.clone();
-        let dropped_year = self.hub_too_old && visit.when != HistoryWhen::AllTime;
+        self.widen_on_empty = false;
+        self.finder.close_quiet(cx);
+        let dropped = self.hub_too_old
+            && (visit.when != HistoryWhen::AllTime || visit.what != HistoryWhat::All);
+        self.what = if self.hub_too_old {
+            HistoryWhat::All
+        } else {
+            visit.what.clone()
+        };
         self.when = if self.hub_too_old {
             HistoryWhen::AllTime
         } else {
@@ -799,6 +1274,8 @@ impl HistoryPage {
         };
         self.sort = visit.sort;
         self.expanded = visit.expanded;
+        self.apply_cached_about();
+        self.rebuild_subject_calendar();
         self.aim_river(self.when);
 
         let top = visit.top.max(0.);
@@ -812,11 +1289,11 @@ impl HistoryPage {
                 anchor,
             });
         }
-        if dropped_year {
+        if dropped {
             cx.emit(HistoryEvent::Sync(self.visit(cx)));
         }
 
-        self.sync_view(cx);
+        self.resync(cx);
         cx.notify();
     }
 
@@ -838,8 +1315,149 @@ impl HistoryPage {
         self.view_epoch
     }
 
+    /// Changes *what* music is shown while keeping *when* unchanged. When
+    /// `widen_if_empty` is true (choosing from inline search), an empty year
+    /// widens automatically to All time once the span confirms zero plays.
+    pub(super) fn choose_what(
+        &mut self,
+        next_what: HistoryWhat,
+        widen_if_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover = None;
+        self.finder.close_quiet(cx);
+        if self.hub_too_old {
+            return;
+        }
+        if self.what == next_what {
+            cx.notify();
+            return;
+        }
+        let prev = self.visit(cx);
+        self.what = next_what;
+        self.apply_cached_about();
+        self.widen_on_empty = widen_if_empty && self.when != HistoryWhen::AllTime;
+        if self.widen_on_empty
+            && let Some(cached) = self.find_cached(&self.what, self.when, self.sort)
+        {
+            self.widen_on_empty = false;
+            if cached.span_ready().is_some_and(|s| s.plays == 0) {
+                self.when = HistoryWhen::AllTime;
+            }
+        }
+        self.expanded = ExpandedLists::default();
+        self.pending_scroll = None;
+        self.scroll.update(cx, |s, _| s.shift(-s.top()));
+        self.rebuild_subject_calendar();
+        self.aim_river(self.when);
+        let next = HistoryVisit {
+            what: self.what.clone(),
+            when: self.when,
+            sort: self.sort,
+            expanded: self.expanded,
+            top: 0.,
+        };
+        self.resync(cx);
+        cx.emit(HistoryEvent::Visit { next, prev });
+        cx.notify();
+    }
+
+    /// Follows a clickable parent breadcrumb inside the music chip, keeping *when*.
+    pub(super) fn choose_crumb(&mut self, crumb: &SubjectCrumb, cx: &mut Context<Self>) {
+        let mut music = ChosenMusic::new(
+            crumb.subject.clone(),
+            crumb.name.clone(),
+            crumb.image_id,
+            crumb.dominant_color,
+        );
+        music.artist = crumb.artist.as_deref().cloned();
+        self.choose_what(HistoryWhat::Subject(Arc::new(music)), false, cx);
+    }
+
+    /// Chooses an album from the artist river legend; `HistorySpan.about`
+    /// supplies its verified parent artist crumb and colour on arrival.
+    pub(super) fn choose_legend_series(&mut self, series: &SpanSeries, cx: &mut Context<Self>) {
+        let Some(music) = ChosenMusic::from_series(series) else {
+            return;
+        };
+        self.choose_what(HistoryWhat::Subject(Arc::new(music)), false, cx);
+    }
+
+    fn apply_about(&mut self, subject: &HistorySubject, about: &SubjectSummary) {
+        let HistoryWhat::Subject(chosen) = &self.what else {
+            return;
+        };
+        if chosen.subject != *subject {
+            return;
+        }
+        let updated = chosen.with_about(about);
+        if updated != **chosen {
+            self.what = HistoryWhat::Subject(Arc::new(updated));
+        }
+    }
+
+    fn apply_cached_about(&mut self) {
+        let Some(subject) = self.what.subject().cloned() else {
+            return;
+        };
+        let about = self
+            .find_subject_span(&subject)
+            .and_then(|s| s.about.clone())
+            .or_else(|| {
+                self.find_cached(&self.what, self.when, self.sort)
+                    .and_then(|v| v.span_ready().and_then(|s| s.about.clone()))
+            });
+        if let Some(about) = about {
+            self.apply_about(&subject, &about);
+        }
+    }
+
+    pub(super) fn finder_typed(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finder.typed(text, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finder_ask(
+        &mut self,
+        text: String,
+        asked: u64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finder.ask(self.net.clone(), text, asked, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finder_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chosen) = self.finder.enter(self.net.clone(), window, cx) {
+            self.choose_what(HistoryWhat::Subject(Arc::new(chosen)), true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finder_pick(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chosen) = self.finder.chosen_at(index) else {
+            return;
+        };
+        self.finder.close_in(window, cx);
+        self.choose_what(HistoryWhat::Subject(Arc::new(chosen)), true, cx);
+    }
+
     pub(super) fn choose_when(&mut self, next_when: HistoryWhen, cx: &mut Context<Self>) {
         self.hover = None;
+        self.widen_on_empty = false;
+        self.finder.close_quiet(cx);
         if self.hub_too_old && next_when != HistoryWhen::AllTime {
             return;
         }
@@ -860,7 +1478,7 @@ impl HistoryPage {
             expanded: self.expanded,
             top: 0.,
         };
-        self.sync_view(cx);
+        self.resync(cx);
         cx.emit(HistoryEvent::Visit { next, prev });
         cx.notify();
     }
@@ -994,7 +1612,7 @@ impl HistoryPage {
     /// whether any read was started.
     fn start_missing_expansions(&mut self, view: &ViewSnapshot, cx: &mut Context<Self>) -> bool {
         let mut started = false;
-        for kind in ListKind::ALL {
+        for &kind in self.what.kind().list_kinds() {
             if !self.expanded.get(kind) {
                 continue;
             }
@@ -1015,6 +1633,12 @@ impl HistoryPage {
             }
         }
         started
+    }
+
+    /// Reconciles all active reads (subject river + view) with the current state.
+    fn resync(&mut self, cx: &mut Context<Self>) {
+        self.sync_subject_stream(cx);
+        self.sync_view(cx);
     }
 
     /// Reconciles the view with the current `(what, when, sort, expanded)`.
@@ -1062,8 +1686,196 @@ impl HistoryPage {
         }
     }
 
-    fn calendar(&self) -> Option<&Arc<CalendarStream>> {
+    fn all_calendar(&self) -> Option<&Arc<CalendarStream>> {
         self.stream.as_ref()?.calendar.as_ref()
+    }
+
+    fn all_year_bounds(&self) -> Option<(i32, i32)> {
+        self.all_calendar()
+            .map(|cal| (cal.first_year, cal.last_year))
+    }
+
+    fn calendar(&self) -> Option<&Arc<CalendarStream>> {
+        match &self.what {
+            HistoryWhat::All => self.all_calendar(),
+            HistoryWhat::Subject(chosen) => self
+                .subject_calendar
+                .as_ref()
+                .filter(|c| c.subject == chosen.subject)
+                .map(|c| &c.calendar),
+        }
+    }
+
+    fn find_subject_span(&self, subject: &HistorySubject) -> Option<Arc<HistorySpan>> {
+        self.subject_spans
+            .iter()
+            .rev()
+            .find(|(s, _, _)| s == subject)
+            .map(|(_, span, _)| Arc::clone(span))
+    }
+
+    fn find_fresh_subject_span(&self, subject: &HistorySubject) -> Option<Arc<HistorySpan>> {
+        self.subject_spans
+            .iter()
+            .rev()
+            .find(|(s, _, generation)| s == subject && *generation == self.reload_gen)
+            .map(|(_, span, _)| Arc::clone(span))
+    }
+
+    fn store_subject_span(&mut self, subject: HistorySubject, span: Arc<HistorySpan>) {
+        self.subject_spans.retain(|(s, _, _)| s != &subject);
+        self.subject_spans.push((subject, span, self.reload_gen));
+        if self.subject_spans.len() > MAX_CACHED_VIEWS {
+            self.subject_spans.remove(0);
+        }
+    }
+
+    fn rebuild_subject_calendar(&mut self) {
+        let Some(chosen) = self.what.chosen() else {
+            self.subject_calendar = None;
+            return;
+        };
+        let Some(span) = self.find_subject_span(&chosen.subject) else {
+            if self
+                .subject_calendar
+                .as_ref()
+                .is_some_and(|c| c.subject != chosen.subject)
+            {
+                self.subject_calendar = None;
+            }
+            return;
+        };
+        let all_bounds = self.all_year_bounds();
+        if let Some(existing) = &self.subject_calendar
+            && existing.subject == chosen.subject
+            && existing.all_bounds == all_bounds
+            && Arc::ptr_eq(&existing.span, &span)
+        {
+            return;
+        }
+        let split_series = chosen.kind() == WhatKind::Artist;
+        self.subject_calendar = CalendarStream::from_subject_span(&span, all_bounds, split_series)
+            .map(|cal| SubjectCalendar {
+                subject: chosen.subject.clone(),
+                all_bounds,
+                span,
+                calendar: Arc::new(cal),
+            });
+    }
+
+    /// Keeps the chosen subject's lifetime monthly span ready for both the
+    /// river and All-time span totals, adopting any in-flight read for the
+    /// same subject across AllTime <-> Year transitions.
+    fn sync_subject_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(subject) = self.what.subject().cloned() else {
+            self.subject_river.reset();
+            return;
+        };
+        if self.hub_too_old || self.unheld || self.freshness.is_stale() {
+            self.subject_river.cancel();
+            return;
+        }
+        if self.find_fresh_subject_span(&subject).is_some() {
+            self.subject_river.cancel();
+            self.subject_river.clear_problem(&subject);
+            self.rebuild_subject_calendar();
+            return;
+        }
+        if self.subject_river.is_reading_key(&subject) {
+            return;
+        }
+        self.load_subject_stream(subject, cx);
+    }
+
+    fn load_subject_stream(&mut self, subject: HistorySubject, cx: &mut Context<Self>) {
+        if self.hub_too_old {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let (epoch, notified) = self.subject_river.begin(&subject);
+        if self.what.subject() == Some(&subject) && self.when == HistoryWhen::AllTime {
+            self.set_span_retrying(true);
+        }
+        if notified {
+            cx.notify();
+        }
+        let params = HistorySpanParams {
+            scope: scope_of(Some(&subject), None),
+            by: SpanGranularity::Month,
+            top: None,
+            layers: matches!(subject, HistorySubject::Artist { .. }).then_some(SpanLayers::Albums),
+        };
+        let client = Arc::clone(&net.client);
+        let read = net
+            .rt()
+            .spawn(async move { client.call::<HistorySpanCall>(&params).await });
+        let sub_key = subject.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let answer = flatten_rpc(read.await);
+            let _ = this.update(cx, |page, cx| {
+                page.finish_subject_stream(epoch, subject, answer, cx);
+            });
+        });
+        self.subject_river.start(sub_key, task);
+    }
+
+    fn finish_subject_stream(
+        &mut self,
+        epoch: u64,
+        subject: HistorySubject,
+        answer: Result<HistorySpan, RpcFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.subject_river.finish(epoch) {
+            return;
+        }
+        match answer {
+            Ok(span) => {
+                self.revision = self.revision.max(span.library_revision);
+                self.store_subject_span(subject.clone(), Arc::new(span.clone()));
+                self.subject_river.clear_problem(&subject);
+                if self.what.subject() == Some(&subject) {
+                    if let Some(about) = &span.about {
+                        self.apply_about(&subject, about);
+                    }
+                    self.rebuild_subject_calendar();
+                    self.aim_river(self.when);
+                    if self.when == HistoryWhen::AllTime {
+                        let req = self.current_scope();
+                        let mut next = self.editable_view(&req);
+                        next.span = Slot::Ready(span);
+                        let next = Arc::new(next);
+                        self.unheld = false;
+                        self.store_cached(Arc::clone(&next));
+                        self.view = Some(next);
+                        if !self.reading_any_view() {
+                            self.promote_pending_scroll(cx);
+                        }
+                    }
+                }
+            }
+            Err(RpcFailure::NoLibrary) => self.handle_no_library(),
+            Err(RpcFailure::NotFound) => {
+                if self.what.subject() == Some(&subject) {
+                    let dead = self.what.clone();
+                    self.handle_subject_not_found(&dead);
+                }
+            }
+            Err(RpcFailure::Other(detail)) => {
+                if self.what.subject() == Some(&subject) {
+                    let now = crate::away::now_ms();
+                    let problem = self.subject_river.fail(subject, detail, now);
+                    if self.when == HistoryWhen::AllTime {
+                        self.pending_scroll = None;
+                        let req = self.current_scope();
+                        let mut next = self.editable_view(&req);
+                        next.span = Slot::Failed(SpanError::Problem(problem));
+                        self.view = Some(Arc::new(next));
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn aim_river(&mut self, when: HistoryWhen) {
@@ -1125,11 +1937,15 @@ impl HistoryPage {
             return;
         }
         // Drop pre-reload cached snapshots and in-flight reads directly on
-        // reload; keep `self.view` visible until refreshed parts arrive.
+        // reload; keep `self.view`, `self.subject_spans`, and
+        // `self.subject_calendar` visible until refreshed parts arrive.
         self.unheld = false;
+        self.reload_gen = self.reload_gen.wrapping_add(1);
         self.cache.clear();
+        self.subject_river.cancel();
         self.invalidate_view_reads();
         self.load_stream(cx);
+        self.sync_subject_stream(cx);
         self.sync_view_with(true, cx);
     }
 
@@ -1138,12 +1954,13 @@ impl HistoryPage {
             return;
         }
         let Some(net) = self.net.clone() else { return };
-        if let Some(problem) = &mut self.stream_problem {
-            problem.retrying = true;
+        let (epoch, notified) = self.all_river.begin(&());
+        if self.what == HistoryWhat::All && self.when == HistoryWhen::AllTime {
+            self.set_span_retrying(true);
+        }
+        if notified {
             cx.notify();
         }
-        self.stream_epoch = self.stream_epoch.wrapping_add(1);
-        let epoch = self.stream_epoch;
         let params = HistorySpanParams {
             scope: None,
             by: SpanGranularity::Month,
@@ -1154,13 +1971,12 @@ impl HistoryPage {
         let read = net
             .rt()
             .spawn(async move { client.call::<HistorySpanCall>(&params).await });
-        self.reading_stream = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let answer = flatten_rpc(read.await);
             this.update(cx, |page, cx| {
-                if page.stream_epoch != epoch {
+                if !page.all_river.finish(epoch) {
                     return;
                 }
-                page.reading_stream = None;
                 match answer {
                     Ok(span) => {
                         page.revision = page.revision.max(span.library_revision);
@@ -1171,18 +1987,19 @@ impl HistoryPage {
                             calendar,
                         });
                         page.unheld = false;
-                        page.stream_problem = None;
-                        if empty && page.when != HistoryWhen::AllTime {
+                        page.all_river.clear_problem(&());
+                        if empty
+                            && page.what == HistoryWhat::All
+                            && page.when != HistoryWhen::AllTime
+                        {
                             page.when = HistoryWhen::AllTime;
                             cx.emit(HistoryEvent::Sync(page.visit(cx)));
                             page.sync_view(cx);
-                        } else if page.when == HistoryWhen::AllTime && !page.hub_too_old {
-                            let req = ReadScope {
-                                epoch: page.view_epoch,
-                                what: page.what.clone(),
-                                when: page.when,
-                                sort: page.sort,
-                            };
+                        } else if page.what == HistoryWhat::All
+                            && page.when == HistoryWhen::AllTime
+                            && !page.hub_too_old
+                        {
+                            let req = page.current_scope();
                             let mut next = page.editable_view(&req);
                             next.span = Slot::Ready(span);
                             let next = Arc::new(next);
@@ -1192,25 +2009,27 @@ impl HistoryPage {
                                 page.promote_pending_scroll(cx);
                             }
                         }
+                        page.rebuild_subject_calendar();
                         page.aim_river(page.when);
                     }
-                    Err((_, true)) => {
+                    Err(RpcFailure::NoLibrary) => {
                         page.handle_no_library();
                     }
-                    Err((detail, false)) => {
+                    Err(RpcFailure::NotFound | RpcFailure::Other(_)) => {
+                        let detail = match answer {
+                            Err(RpcFailure::Other(d)) => d,
+                            _ => "Not found".to_owned(),
+                        };
                         let now = crate::away::now_ms();
-                        let problem = Problem::after(page.stream_problem.as_ref(), detail, now);
-                        page.stream_problem = Some(problem.clone());
-                        if page.when == HistoryWhen::AllTime && !page.hub_too_old {
+                        let problem = page.all_river.fail((), detail, now);
+                        if page.what == HistoryWhat::All
+                            && page.when == HistoryWhen::AllTime
+                            && !page.hub_too_old
+                        {
                             page.pending_scroll = None;
-                            let req = ReadScope {
-                                epoch: page.view_epoch,
-                                what: page.what.clone(),
-                                when: page.when,
-                                sort: page.sort,
-                            };
+                            let req = page.current_scope();
                             let mut next = page.editable_view(&req);
-                            next.span = Slot::Failed(problem);
+                            next.span = Slot::Failed(SpanError::Problem(problem));
                             page.view = Some(Arc::new(next));
                         }
                     }
@@ -1218,17 +2037,38 @@ impl HistoryPage {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.all_river.start((), task);
     }
 
     fn handle_no_library(&mut self) {
         self.stream = None;
+        self.all_river.reset();
+        self.subject_spans.clear();
+        self.subject_calendar = None;
+        self.subject_river.reset();
         self.view = None;
         self.cache.clear();
-        self.stream_problem = None;
         self.unheld = true;
         self.pending_scroll = None;
         self.invalidate_view_reads();
+    }
+
+    fn handle_subject_not_found(&mut self, what: &HistoryWhat) {
+        if self.what != *what {
+            return;
+        }
+        self.widen_on_empty = false;
+        self.pending_scroll = None;
+        self.invalidate_view_reads();
+        self.subject_river.reset();
+        if let Some(sub) = what.subject() {
+            self.subject_spans.retain(|(s, _, _)| s != sub);
+        }
+        self.subject_calendar = None;
+        let mut snap = ViewSnapshot::loading(what.clone(), self.when, self.sort);
+        snap.span = Slot::Failed(SpanError::NotFound);
+        self.view = Some(Arc::new(snap));
     }
 
     fn load_view(&mut self, refresh_span: bool, cx: &mut Context<Self>) {
@@ -1236,15 +2076,23 @@ impl HistoryPage {
             return;
         }
         let owned_by_river = self.when == HistoryWhen::AllTime;
-        let span_in_flight = if owned_by_river {
-            self.reading_stream.is_some()
-        } else {
-            !refresh_span && self.reading_span_for(&self.what, self.when)
-        };
-        let same_scope_span = if refresh_span {
+        let subject_all_time = owned_by_river
+            .then(|| self.what.subject().cloned())
+            .flatten();
+        let fresh_subject_span = (!refresh_span)
+            .then(|| {
+                subject_all_time
+                    .as_ref()
+                    .and_then(|s| self.find_fresh_subject_span(s))
+            })
+            .flatten();
+        let display_subject_span = subject_all_time
+            .as_ref()
+            .and_then(|s| self.find_subject_span(s));
+        let span_in_flight =
+            !owned_by_river && !refresh_span && self.reading_span_for(&self.what, self.when);
+        let same_scope_span = if owned_by_river || refresh_span {
             None
-        } else if owned_by_river {
-            self.stream.as_ref().map(|s| s.span.clone())
         } else {
             self.view
                 .as_ref()
@@ -1262,8 +2110,10 @@ impl HistoryPage {
             && current.matches(&self.what, self.when, self.sort)
         {
             let mut next = (**current).clone();
-            if let Slot::Failed(problem) = &mut next.span {
-                problem.retrying = true;
+            match &mut next.span {
+                Slot::Failed(SpanError::Problem(problem)) => problem.retrying = true,
+                Slot::Failed(SpanError::NotFound) => next.span = Slot::Loading,
+                Slot::Loading | Slot::Ready(_) => {}
             }
             next.artists.clear_failed();
             next.albums.clear_failed();
@@ -1272,37 +2122,56 @@ impl HistoryPage {
         } else {
             ViewSnapshot::loading(self.what.clone(), self.when, self.sort)
         };
-        if let Some(span) = same_scope_span {
+        if let Some(span) = &display_subject_span {
+            next.span = Slot::Ready((**span).clone());
+        } else if owned_by_river && subject_all_time.is_none() {
+            if !refresh_span {
+                if let Some(stream) = &self.stream {
+                    next.span = Slot::Ready(stream.span.clone());
+                } else if let Some(problem) = self.all_river.problem_for(&()) {
+                    next.span = Slot::Failed(SpanError::Problem(problem.clone()));
+                }
+            }
+        } else if let Some(span) = same_scope_span {
             next.span = Slot::Ready(span);
-            if !owned_by_river && !span_in_flight {
+            if !span_in_flight {
                 self.invalidate_span_read();
             }
-        } else if owned_by_river
-            && !refresh_span
-            && let Some(problem) = &self.stream_problem
-        {
-            next.span = Slot::Failed(problem.clone());
         }
+        let need_span = !owned_by_river
+            && (refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight));
+        let next = Arc::new(next);
+        self.view = Some(Arc::clone(&next));
         if owned_by_river {
             self.invalidate_span_read();
-        }
-        let need_span = if owned_by_river {
-            (refresh_span || (!next.span.is_ready() && self.stream_problem.is_none()))
-                && !span_in_flight
-        } else {
-            refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight)
-        };
-        self.view = Some(Arc::new(next));
-        if need_span {
-            if owned_by_river {
+            if let Some(sub) = subject_all_time {
+                if fresh_subject_span.is_none() && !self.subject_river.is_reading_key(&sub) {
+                    self.load_subject_stream(sub, cx);
+                }
+            } else if (refresh_span || (!next.span.is_ready() && !self.all_river.has_problem()))
+                && !self.all_river.is_reading()
+            {
                 self.load_stream(cx);
-            } else {
-                self.load_span(cx);
             }
+        } else if need_span {
+            self.load_span(cx);
         }
-        for kind in ListKind::ALL {
+        for &kind in self.what.kind().list_kinds() {
             let limit = self.expanded.limit(kind);
             self.load_list(kind, limit, ReadKind::Refresh(limit), cx);
+        }
+        if !self.reading_any_view() {
+            self.store_cached(next);
+            self.promote_pending_scroll(cx);
+        }
+    }
+
+    fn current_scope(&self) -> ReadScope {
+        ReadScope {
+            epoch: self.view_epoch,
+            what: self.what.clone(),
+            when: self.when,
+            sort: self.sort,
         }
     }
 
@@ -1310,19 +2179,23 @@ impl HistoryPage {
         if self.hub_too_old {
             return;
         }
-        let HistoryWhen::Year(year) = self.when else {
-            return;
-        };
         let Some(net) = self.net.clone() else { return };
         self.span_epoch = self.span_epoch.wrapping_add(1);
         let epoch = self.span_epoch;
         let what = self.what.clone();
         let when = self.when;
         let params = HistorySpanParams {
-            scope: Some(year_scope(year)),
-            by: SpanGranularity::Day,
+            scope: scope_of(what.subject(), when.year()),
+            by: match when {
+                HistoryWhen::AllTime => SpanGranularity::Month,
+                HistoryWhen::Year(_) => SpanGranularity::Day,
+            },
             top: None,
-            layers: None,
+            layers: match what.subject() {
+                None if when == HistoryWhen::AllTime => Some(SpanLayers::ArtistFirstPlayedYear),
+                Some(HistorySubject::Artist { .. }) => Some(SpanLayers::Albums),
+                _ => None,
+            },
         };
         let client = Arc::clone(&net.client);
         let read = net
@@ -1344,7 +2217,7 @@ impl HistoryPage {
         epoch: u64,
         what: HistoryWhat,
         when: HistoryWhen,
-        answer: Result<HistorySpan, (String, bool)>,
+        answer: Result<HistorySpan, RpcFailure>,
         cx: &mut Context<Self>,
     ) {
         if self.span_epoch != epoch {
@@ -1363,6 +2236,23 @@ impl HistoryPage {
         match answer {
             Ok(span) => {
                 self.revision = self.revision.max(span.library_revision);
+                if let (Some(sub), Some(about)) = (req.what.subject(), &span.about) {
+                    self.apply_about(sub, about);
+                }
+                if self.widen_on_empty
+                    && req.what.subject().is_some()
+                    && req.when != HistoryWhen::AllTime
+                    && span.plays == 0
+                {
+                    self.widen_on_empty = false;
+                    self.when = HistoryWhen::AllTime;
+                    self.aim_river(HistoryWhen::AllTime);
+                    cx.emit(HistoryEvent::Sync(self.visit(cx)));
+                    self.resync(cx);
+                    cx.notify();
+                    return;
+                }
+                self.widen_on_empty = false;
                 let mut next = self.editable_view(&req);
                 next.span = Slot::Ready(span);
                 let next = Arc::new(next);
@@ -1373,13 +2263,16 @@ impl HistoryPage {
                     self.promote_pending_scroll(cx);
                 }
             }
-            Err((_, true)) => self.handle_no_library(),
-            Err((detail, false)) => {
+            Err(RpcFailure::NoLibrary) => self.handle_no_library(),
+            Err(RpcFailure::NotFound) => self.handle_subject_not_found(&req.what),
+            Err(RpcFailure::Other(detail)) => {
+                self.widen_on_empty = false;
                 self.pending_scroll = None;
                 let now = crate::away::now_ms();
                 let mut next = self.editable_view(&req);
-                let problem = Problem::after(next.span.failed(), detail, now);
-                next.span = Slot::Failed(problem);
+                let prev = next.span.failed().and_then(SpanError::problem);
+                let problem = Problem::after(prev, detail, now);
+                next.span = Slot::Failed(SpanError::Problem(problem));
                 self.view = Some(Arc::new(next));
             }
         }
@@ -1392,17 +2285,12 @@ impl HistoryPage {
         }
         let Some(net) = self.net.clone() else { return };
         self.expand_failed.set(kind, false);
-        let req = ReadScope {
-            epoch: self.view_epoch,
-            what: self.what.clone(),
-            when: self.when,
-            sort: self.sort,
-        };
+        let req = self.current_scope();
         let params = HeardListParams {
             order: Some(req.sort.heard_order()),
             limit: Some(limit),
             offset: None,
-            scope: req.when.year().map(year_scope),
+            scope: scope_of(req.what.subject(), req.when.year()),
             filter: None,
             series_by: None,
         };
@@ -1446,7 +2334,7 @@ impl HistoryPage {
         req: ReadScope,
         kind: ListKind,
         read_kind: ReadKind,
-        answer: Result<ListResult, (String, bool)>,
+        answer: Result<ListResult, RpcFailure>,
         cx: &mut Context<Self>,
     ) {
         if self.view_epoch != req.epoch {
@@ -1472,8 +2360,9 @@ impl HistoryPage {
                     self.promote_pending_scroll(cx);
                 }
             }
-            Err((_, true)) => self.handle_no_library(),
-            Err((_, false)) => {
+            Err(RpcFailure::NoLibrary) => self.handle_no_library(),
+            Err(RpcFailure::NotFound) => self.handle_subject_not_found(&req.what),
+            Err(RpcFailure::Other(_)) => {
                 if read_kind == ReadKind::Expand {
                     self.expanded.set(kind, false);
                     self.expand_failed.set(kind, true);
@@ -1544,10 +2433,11 @@ impl HistoryPage {
 
     /// Dev-tools helper for scripted visual inspection.
     #[cfg(feature = "dev-tools")]
-    pub(crate) fn scripted(&mut self, cmd: &str, cx: &mut Context<Self>) {
+    pub(crate) fn scripted(&mut self, cmd: &str, window: &mut Window, cx: &mut Context<Self>) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         match parts.as_slice() {
-            ["all"] | ["life"] => self.choose_when(HistoryWhen::AllTime, cx),
+            ["all"] | ["life"] | ["clear", "time"] => self.choose_when(HistoryWhen::AllTime, cx),
+            ["clear", "music"] => self.choose_what(HistoryWhat::All, false, cx),
             ["leave"] => self.set_hover(None, cx),
             ["step", dir] => {
                 if let Ok(d) = dir.parse::<i32>() {
@@ -1559,6 +2449,74 @@ impl HistoryPage {
             ["expand", "artists"] => self.toggle_expand(ListKind::Artists, cx),
             ["expand", "albums"] => self.toggle_expand(ListKind::Albums, cx),
             ["expand", "songs"] => self.toggle_expand(ListKind::Songs, cx),
+            ["pick", kind, idx] => {
+                let Ok(i) = idx.parse::<usize>() else { return };
+                let Some(view) = self.view.clone() else {
+                    return;
+                };
+                let chosen = match *kind {
+                    "artist" => view
+                        .artists
+                        .ready()
+                        .and_then(|s| s.items.get(i))
+                        .and_then(ChosenMusic::from_artist),
+                    "album" => view
+                        .albums
+                        .ready()
+                        .and_then(|s| s.items.get(i))
+                        .and_then(ChosenMusic::from_album),
+                    "song" => {
+                        let cur_al = self
+                            .what
+                            .chosen()
+                            .filter(|c| c.kind() == WhatKind::Album)
+                            .cloned();
+                        view.songs
+                            .ready()
+                            .and_then(|s| s.items.get(i))
+                            .map(|s| ChosenMusic::from_song(s, cur_al.as_deref()))
+                    }
+                    _ => None,
+                };
+                if let Some(music) = chosen {
+                    self.choose_what(HistoryWhat::Subject(Arc::new(music)), false, cx);
+                }
+            }
+            ["legend", idx] => {
+                let Ok(i) = idx.parse::<usize>() else { return };
+                let series = self
+                    .calendar()
+                    .and_then(|cal| cal.layers.get(i))
+                    .and_then(|l| l.series.clone());
+                if let Some(s) = series {
+                    self.choose_legend_series(&s, cx);
+                }
+            }
+            ["crumb", "artist"] => {
+                if let Some(crumb) = self.what.chosen().and_then(|c| c.artist.clone()) {
+                    self.choose_crumb(&crumb, cx);
+                }
+            }
+            ["crumb", "album"] => {
+                if let Some(crumb) = self.what.chosen().and_then(|c| c.album.clone()) {
+                    self.choose_crumb(&crumb, cx);
+                }
+            }
+            ["search", "close"] => {
+                self.finder.close_in(window, cx);
+                cx.notify();
+            }
+            ["search", "pick", idx] => {
+                if let Ok(i) = idx.parse::<usize>() {
+                    self.finder_pick(i, window, cx);
+                }
+            }
+            ["search", rest @ ..] if !rest.is_empty() => {
+                let query = rest.join(" ");
+                self.finder
+                    .script_search(self.net.clone(), query, window, cx);
+                cx.notify();
+            }
             [year] => {
                 if let Ok(y) = year.parse::<i32>() {
                     self.choose_when(HistoryWhen::Year(y), cx);
@@ -1634,11 +2592,16 @@ impl Render for HistoryPage {
         animating |= m_col || m_open;
 
         let cal = self.calendar().cloned();
+        let all_cal = self.all_calendar().cloned();
         let view = self.view.clone();
-        let has_data = cal.is_some() || view.as_deref().is_some_and(ViewSnapshot::has_data);
+        let is_subject = self.what != HistoryWhat::All;
+        let has_data = cal.is_some()
+            || all_cal.is_some()
+            || view.as_deref().is_some_and(ViewSnapshot::has_data);
         let confirmed_empty = self.unheld
-            || (self.stream.is_some()
-                && cal.is_none()
+            || (!is_subject
+                && self.stream.is_some()
+                && all_cal.is_none()
                 && (self.hub_too_old
                     || view
                         .as_deref()
@@ -1649,25 +2612,52 @@ impl Render for HistoryPage {
             .as_deref()
             .filter(|v| v.what == self.what && v.when == self.when)
             .and_then(ViewSnapshot::span_ready);
-        let loading_span = self.reading_span.is_some()
-            || (self.when == HistoryWhen::AllTime && self.reading_stream.is_some());
+        let loading_span = self.reading_span.is_some() || self.reading_current_all_time_river();
         let facts = if self.hub_too_old {
             None
         } else if let Some(span) = matching_span {
-            (has_data || self.when != HistoryWhen::AllTime)
-                .then(|| views::render_facts(self.when, span, cal.as_ref(), width))
-        } else if loading_span && (has_data || self.when != HistoryWhen::AllTime) {
+            (has_data || is_subject || self.when != HistoryWhen::AllTime)
+                .then(|| views::render_facts(&self.what, self.when, span, cal.as_ref(), width))
+        } else if loading_span && (has_data || is_subject || self.when != HistoryWhen::AllTime) {
             Some(views::render_pending_facts(width))
         } else {
             None
         };
-        let show_panel = !self.hub_too_old && (has_data || self.when != HistoryWhen::AllTime);
-        let can_step = (
-            self.step_target(-1).is_some(),
-            self.step_target(1).is_some(),
-        );
-        let panel = show_panel.then(|| views::render_time_panel(self.when, can_step, gutter, cx));
-        let panel_h = if show_panel { TERMS } else { 0. };
+        let show_panel =
+            !self.hub_too_old && (has_data || is_subject || self.when != HistoryWhen::AllTime);
+        let finder_open = self.finder.is_open();
+        let panel = if show_panel {
+            let narrow = width < NARROW_CHIPS;
+            let finder_chip = self.finder.render_chip(is_subject, narrow, window, cx);
+            let can_step = (
+                self.step_target(-1).is_some(),
+                self.step_target(1).is_some(),
+            );
+            Some(views::render_chips_panel(
+                &self.what,
+                self.when,
+                can_step,
+                (finder_chip, finder_open),
+                &mut self.thumbs,
+                (width, gutter),
+                cx,
+            ))
+        } else {
+            None
+        };
+        let finder_popover = if show_panel {
+            self.finder
+                .render_popover(&mut self.thumbs, gutter, window, cx)
+        } else {
+            None
+        };
+        let panel_h = if !show_panel {
+            0.
+        } else if width < NARROW_CHIPS {
+            TERMS_TWO_ROWS
+        } else {
+            TERMS
+        };
         let open_header_h = STRIP + COLLAPSE + panel_h;
         let current_header_h = header_height(frame.top) + panel_h;
 
@@ -1683,10 +2673,21 @@ impl Render for HistoryPage {
             scroll_start: 0.,
         }
         .render_plain(rail, frame.top);
+        let overlay: AnyElement = if let Some(pop) = finder_popover {
+            div()
+                .absolute()
+                .inset_0()
+                .child(header)
+                .child(pop)
+                .into_any_element()
+        } else {
+            header
+        };
 
         let mut body = div().w(px(width)).flex().flex_col();
 
         if !has_data
+            && !is_subject
             && self.view.is_none()
             && let Some(status) = self.link.read(cx).preparing.clone()
         {
@@ -1700,6 +2701,7 @@ impl Render for HistoryPage {
             );
         } else if let Some((problem, source)) = self.active_problem()
             && !has_data
+            && !is_subject
         {
             body = body.child(
                 div()
@@ -1719,7 +2721,10 @@ impl Render for HistoryPage {
                 )
                 .render((viewport - open_header_h).max(120.)),
             );
-        } else if !has_data && (self.reading_stream.is_some() || self.reading_any_view()) {
+        } else if !has_data
+            && !is_subject
+            && (self.all_river.is_reading() || self.reading_any_view())
+        {
             body = body.child(
                 div()
                     .w_full()
@@ -1734,9 +2739,22 @@ impl Render for HistoryPage {
                     .child("Loading history"),
             );
         } else {
-            let band_count = cal.as_ref().map_or(1, |c| c.flow.bands().max(1));
-            let palette =
-                RiverPalette::from_accent(theme::acc(), theme::bg(), band_count, theme::dark());
+            let palette = match &self.what {
+                HistoryWhat::All => {
+                    let band_count = cal.as_ref().map_or(1, |c| c.flow.bands().max(1));
+                    RiverPalette::from_accent(theme::acc(), theme::bg(), band_count, theme::dark())
+                }
+                HistoryWhat::Subject(chosen) => {
+                    let layers = cal.as_ref().map_or(&[][..], |c| c.layers.as_slice());
+                    RiverPalette::for_subject(
+                        chosen.dominant_color,
+                        layers,
+                        theme::acc(),
+                        theme::bg(),
+                        theme::dark(),
+                    )
+                }
+            };
 
             if let Some(cal_arc) = &cal {
                 let mut river_el = river("history-river", Arc::clone(cal_arc), palette.clone())
@@ -1752,7 +2770,7 @@ impl Render for HistoryPage {
                         page.choose_when(HistoryWhen::Year(*year), cx);
                     }));
                 }
-                let legend = views::render_river_legend(cal_arc, &palette);
+                let legend = views::render_river_legend(&self.what, cal_arc, &palette, cx);
                 body = body.child(
                     div()
                         .id("history-river-region")
@@ -1763,10 +2781,30 @@ impl Render for HistoryPage {
                         .flex()
                         .flex_col()
                         .child(river_el)
-                        .child(legend),
+                        .children(legend),
+                );
+            } else if is_subject
+                && !self.hub_too_old
+                && self
+                    .what
+                    .subject()
+                    .is_some_and(|s| self.subject_river.is_reading_key(s))
+            {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "history-river-placeholder".into())
+                        .px(px(gutter))
+                        .pt(px(16.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(river::RIVER_HEIGHT))
+                                .rounded(px(theme::radius::MD))
+                                .bg(theme::fill()),
+                        ),
                 );
             }
-            if let Some(problem) = &self.stream_problem {
+            if let Some((problem, source)) = self.active_stream_problem() {
                 body = body.child(
                     div()
                         .debug_selector(|| "history-stream-notice".into())
@@ -1774,8 +2812,8 @@ impl Render for HistoryPage {
                         .pt(px(16.))
                         .child(problem.notice(
                             "Your history could not be read.",
-                            cx.listener(|page, _, _, cx| {
-                                page.retry_problem(ProblemSource::Stream, cx);
+                            cx.listener(move |page, _, _, cx| {
+                                page.retry_problem(source, cx);
                             }),
                         )),
                 );
@@ -1794,11 +2832,11 @@ impl Render for HistoryPage {
                     cx,
                 ));
             }
+        }
 
-            if let Some(net) = self.net.clone() {
-                self.thumbs
-                    .fetch_protected(&net, THUMB_PX, cx, |page| &mut page.thumbs);
-            }
+        if let Some(net) = self.net.clone() {
+            self.thumbs
+                .fetch_protected(&net, THUMB_PX, cx, |page| &mut page.thumbs);
         }
 
         if animating {
@@ -1838,7 +2876,7 @@ impl Render for HistoryPage {
                 .child(div().absolute().inset_0().top(px(-mask)).child(area))
                 .into_any_element()
         })
-        .overlay(header)
+        .overlay(overlay)
     }
 }
 
@@ -1851,7 +2889,7 @@ mod tests {
     use gpui::{VisualContext as _, size};
     use ritornel_contract::{
         CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Frame, Heard, HeardAlbums,
-        HeardArtists, HelloParams, HistorySubject, LibraryEvent, Limits, MIN_CONTRACT_VERSION,
+        HeardArtists, HelloParams, HistorySubject, Id, LibraryEvent, Limits, MIN_CONTRACT_VERSION,
         Permission, PublicDescriptor, Response, RpcError,
     };
     use serde_json::Value;
@@ -1883,7 +2921,7 @@ mod tests {
 
     fn is_idle(page: &Entity<HistoryPage>, cx: &gpui::TestAppContext) -> bool {
         page.read_with(cx, |p, _| {
-            p.reading_stream.is_none() && !p.reading_any_view()
+            !p.all_river.is_reading() && !p.subject_river.is_reading() && !p.reading_any_view()
         })
     }
 
@@ -2030,9 +3068,18 @@ mod tests {
             return true;
         }
         if method == "history.span"
-            && let Some(by) = planned.strip_prefix("history.span:")
+            && let Some(tag) = planned.strip_prefix("history.span:")
         {
-            return params["by"] == by;
+            let by = params.get("by").and_then(Value::as_str);
+            let has_subject = params
+                .get("scope")
+                .and_then(|s| s.get("subject"))
+                .is_some_and(|s| !s.is_null());
+            return match tag {
+                "all-month" => by == Some("month") && !has_subject,
+                "sub-month" => by == Some("month") && has_subject,
+                other => by == Some(other),
+            };
         }
         false
     }
@@ -2285,7 +3332,7 @@ mod tests {
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net)));
         wait_for(cx, "first failure settled", |cx| is_idle(&page, cx));
-        let first = page.read_with(cx, |page, _| page.stream_problem.clone());
+        let first = page.read_with(cx, |page, _| page.all_river.problem_for(&()).cloned());
         assert!(first.is_some());
         assert!(page.read_with(cx, |page, _| page.ready()));
 
@@ -2300,14 +3347,14 @@ mod tests {
             });
             if refusals == 2 {
                 assert_eq!(
-                    page.read_with(cx, |page, _| page.stream_problem.clone()),
+                    page.read_with(cx, |page, _| page.all_river.problem_for(&()).cloned()),
                     first
                 );
             }
         }
         page.read_with(cx, |page, _| {
             assert!(
-                page.stream_problem.is_none()
+                !page.all_river.has_problem()
                     && page.span_problem().is_none()
                     && page.stream.is_some()
                     && page.view.is_some()
@@ -2338,7 +3385,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
         page.read_with(cx, |page, _| {
             assert!(page.net.is_none());
-            assert!(page.reading_stream.is_none());
+            assert!(!page.all_river.is_reading());
             assert!(!page.reading_any_view());
             assert!(page.quiet.is_none());
             assert!(
@@ -3663,15 +4710,15 @@ mod tests {
         wait_for(cx, "initial stream failure settled", |cx| {
             is_idle(&page, cx)
         });
-        assert!(page.read_with(cx, |p, _| p.stream_problem.is_some()));
+        assert!(page.read_with(cx, |p, _| p.all_river.has_problem()));
 
         // Trigger full retry (`load_all`), let lists land while all-music span is still gated.
         page.update(cx, |p, cx| p.load_all(cx));
         wait_for(cx, "retry lists landed first", |cx| {
             page.read_with(cx, |p, _| !p.reading_lists.any_running())
         });
-        // Stream hasn't answered yet -> stream_problem must still be present (retrying).
-        assert!(page.read_with(cx, |p, _| p.stream_problem.is_some()));
+        // Stream hasn't answered yet -> stream problem must still be present (retrying).
+        assert!(page.read_with(cx, |p, _| p.all_river.has_problem()));
 
         let _ = rel_retry_stream.send(());
         wait_for(cx, "retry stream succeeded", |cx| is_idle(&page, cx));
@@ -3722,7 +4769,7 @@ mod tests {
             if stream_fails_first {
                 let _ = rel_stream.send(());
                 wait_for(cx, "stream failed first", |cx| {
-                    page.read_with(cx, |p, _| p.reading_stream.is_none())
+                    page.read_with(cx, |p, _| !p.all_river.is_reading())
                 });
                 let _ = rel_span.send(());
             } else {
@@ -3735,7 +4782,7 @@ mod tests {
             wait_for(cx, "both reads settled", |cx| is_idle(&page, cx));
             page.read_with(cx, |p, _| {
                 assert!(
-                    p.stream_problem.is_some(),
+                    p.all_river.has_problem(),
                     "stream error must persist (first={stream_fails_first})"
                 );
                 assert!(p.span_problem().is_none());
@@ -3983,7 +5030,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "lists loaded while stream gated", |cx| {
             page.read_with(cx, |p, _| {
-                !p.reading_lists.any_running() && p.reading_stream.is_some()
+                !p.reading_lists.any_running() && p.all_river.is_reading()
             })
         });
 
@@ -3991,17 +5038,17 @@ mod tests {
         page.update(cx, |p, cx| p.seen(false, cx));
         let _ = rel_first_stream.send(());
         wait_for(cx, "hidden stream failure recorded", |cx| {
-            page.read_with(cx, |p, _| p.reading_stream.is_none())
+            page.read_with(cx, |p, _| !p.all_river.is_reading())
         });
         assert!(
-            page.read_with(cx, |p, _| p.stream_problem.is_some()),
+            page.read_with(cx, |p, _| p.all_river.has_problem()),
             "failure while hidden must be recorded in its real slot"
         );
 
         // Return to History -> auto-retries stream once; when that also fails, notice is shown.
         page.update(cx, |p, cx| p.seen(true, cx));
         assert!(
-            page.read_with(cx, |p, _| p.reading_stream.is_some()),
+            page.read_with(cx, |p, _| p.all_river.is_reading()),
             "returning to History must auto-retry failed stream once"
         );
         wait_for(cx, "auto-retry failed", |cx| is_idle(&page, cx));
@@ -4013,7 +5060,7 @@ mod tests {
         cx.simulate_click(retry.center(), gpui::Modifiers::none());
         wait_for(cx, "manual retry succeeded", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
-        assert!(page.read_with(cx, |p, _| p.stream.is_some() && p.stream_problem.is_none()));
+        assert!(page.read_with(cx, |p, _| p.stream.is_some() && !p.all_river.has_problem()));
         assert!(cx.debug_bounds("history-stream-notice").is_none());
     }
 
@@ -4055,9 +5102,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         cx.background_executor.advance_clock(WARM_DELAY);
         wait_for(cx, "dormant load started", |cx| {
-            page.read_with(cx, |p, _| {
-                p.reading_stream.is_some() && p.reading_any_view()
-            })
+            page.read_with(cx, |p, _| p.all_river.is_reading() && p.reading_any_view())
         });
 
         // Open History in Shell's real order (restore before seen) while all 4 reads
@@ -4207,7 +5252,7 @@ mod tests {
         wait_for(cx, "both stream and span failed", |cx| {
             is_idle(&page, cx)
                 && page.read_with(cx, |p, _| {
-                    p.stream_problem.is_some() && p.span_problem().is_some()
+                    p.all_river.has_problem() && p.span_problem().is_some()
                 })
         });
 
@@ -4468,7 +5513,7 @@ mod tests {
         wait_for(cx, "initial lists loaded under failed stream", |cx| {
             is_idle(&page, cx)
         });
-        assert!(page.read_with(cx, |p, _| p.stream.is_none() && p.stream_problem.is_some()));
+        assert!(page.read_with(cx, |p, _| p.stream.is_none() && p.all_river.has_problem()));
 
         // Verify render_body never renders lists for a view whose sort disagrees with page.sort.
         page.update(cx, |p, _| p.sort = HistorySort::MostDays);
@@ -4540,8 +5585,8 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "stream failed while lists are in flight", |cx| {
             page.read_with(cx, |p, _| {
-                p.stream_problem.is_some()
-                    && p.reading_stream.is_none()
+                p.all_river.has_problem()
+                    && !p.all_river.is_reading()
                     && p.reading_lists.any_running()
             })
         });
@@ -4563,7 +5608,7 @@ mod tests {
             assert_eq!(v.span_ready().unwrap().plays, 35);
             assert_eq!(v.artists.ready().unwrap().total, 40);
             assert_eq!(v.albums.ready().unwrap().total, 10);
-            assert!(p.stream.is_some() && p.stream_problem.is_none());
+            assert!(p.stream.is_some() && !p.all_river.has_problem());
         });
         let calls = asked.lock().unwrap();
         let count = |m: &str| calls.iter().filter(|(method, _)| method == m).count();
@@ -4730,7 +5775,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "artists failed while span still in flight", |cx| {
             page.read_with(cx, |p, _| {
-                p.reading_stream.is_some()
+                p.all_river.is_reading()
                     && p.reading_lists.slot(ListKind::Artists).is_none()
                     && p.view.as_ref().is_some_and(|v| v.artists.is_failed())
             })
@@ -4923,7 +5968,7 @@ mod tests {
             "albums ready while span and artists still gated",
             |cx| {
                 page.read_with(cx, |p, _| {
-                    p.reading_stream.is_some()
+                    p.all_river.is_reading()
                         && p.reading_lists.is_refresh(ListKind::Artists)
                         && p.reading_lists.slot(ListKind::Albums).is_none()
                         && p.view.as_ref().is_some_and(|v| v.albums.is_ready())
@@ -5242,18 +6287,6 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
-        let opened_artists = Arc::new(Mutex::new(Vec::new()));
-        let opened_albums = Arc::new(Mutex::new(Vec::new()));
-        let artists_out = Arc::clone(&opened_artists);
-        let albums_out = Arc::clone(&opened_albums);
-        cx.update(|_, app| {
-            app.subscribe(&page, move |_, event: &HistoryEvent, _| match event {
-                HistoryEvent::OpenArtist(id, _) => artists_out.lock().unwrap().push(*id),
-                HistoryEvent::OpenAlbum(tile) => albums_out.lock().unwrap().push(tile.album),
-                HistoryEvent::Visit { .. } | HistoryEvent::Sync(_) => {}
-            })
-            .detach();
-        });
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "lists settled", |cx| is_idle(&page, cx));
         cx.refresh().unwrap();
@@ -5271,29 +6304,37 @@ mod tests {
         assert_eq!(artist_pic_bounds.size, artist_none_bounds.size);
         assert_eq!(album_pic_bounds.size, album_none_bounds.size);
 
-        for bounds in [artist_pic_bounds, album_pic_bounds] {
-            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
-            cx.run_until_parked();
-        }
-        assert!(
-            opened_artists.lock().unwrap().is_empty(),
-            "history-only artist with picture/portrait/colour must not open a Library artist"
-        );
-        assert!(
-            opened_albums.lock().unwrap().is_empty(),
-            "history-only album with picture/colour must not open a Library album"
-        );
-
-        cx.simulate_click(artist_none_bounds.center(), gpui::Modifiers::none());
-        cx.simulate_click(album_none_bounds.center(), gpui::Modifiers::none());
+        // Clicking a history-only artist carrying picture/portrait/colour narrows to its
+        // key-based HistorySubject (never a library id) and keeps chip height unchanged.
+        cx.simulate_click(artist_pic_bounds.center(), gpui::Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(*opened_artists.lock().unwrap(), vec![lib_artist]);
-        assert_eq!(
-            *opened_albums.lock().unwrap(),
-            vec![ritornel_contract::AlbumRef::ReleaseGroup {
-                id: lib_album.into(),
-            }]
-        );
+        page.read_with(cx, |p, _| {
+            assert_eq!(
+                p.what.subject(),
+                Some(&HistorySubject::Artist {
+                    artist_id: None,
+                    key: Some("artist-0".into()),
+                })
+            );
+        });
+        cx.refresh().unwrap();
+        let chip_with_pic = cx.debug_bounds("history-music-chip").unwrap();
+
+        // Back to All music, then click the library-bound artist without a picture:
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        cx.refresh().unwrap();
+        let artist_none_bounds = cx.debug_bounds("hist-artist-1").unwrap();
+        cx.simulate_click(artist_none_bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert_eq!(
+                p.what.subject(),
+                Some(&HistorySubject::artist_id(lib_artist.into()))
+            );
+        });
+        cx.refresh().unwrap();
+        let chip_without_pic = cx.debug_bounds("history-music-chip").unwrap();
+        assert_eq!(chip_with_pic.size.height, chip_without_pic.size.height);
     }
 
     #[gpui::test]
@@ -5441,7 +6482,7 @@ mod tests {
             assert!(!p.thumbs.contains(img_404, THUMB_PX));
             assert!(!p.thumbs.contains(img_500, THUMB_PX));
             assert!(p.active_problem().is_none());
-            assert!(p.stream_problem.is_none());
+            assert!(!p.has_active_stream_problem());
             assert!(p.view.as_ref().unwrap().artists.is_ready());
         });
         let seen = art_seen.lock().unwrap();
@@ -5588,6 +6629,2688 @@ mod tests {
         }
     }
 
+    fn artist_what(name: &str, id: Option<u8>) -> HistoryWhat {
+        let subject = match id {
+            Some(b) => HistorySubject::artist_id(Id::from_bytes([b; 16]).into()),
+            None => HistorySubject::Artist {
+                artist_id: None,
+                key: Some(name.to_lowercase()),
+            },
+        };
+        HistoryWhat::Subject(Arc::new(ChosenMusic {
+            subject,
+            name: name.to_owned(),
+            image_id: None,
+            dominant_color: None,
+            artist: None,
+            album: None,
+        }))
+    }
+
+    fn album_what(name: &str, id: u8) -> HistoryWhat {
+        HistoryWhat::Subject(Arc::new(ChosenMusic {
+            subject: HistorySubject::Album {
+                album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                    id: Id::from_bytes([id; 16]).into(),
+                }),
+                artist_key: None,
+                key: None,
+            },
+            name: name.to_owned(),
+            image_id: None,
+            dominant_color: None,
+            artist: None,
+            album: None,
+        }))
+    }
+
+    fn song_what(name: &str, id: u8) -> HistoryWhat {
+        HistoryWhat::Subject(Arc::new(ChosenMusic {
+            subject: HistorySubject::Song {
+                recording_id: Some(Id::from_bytes([id; 16]).into()),
+                artist_key: None,
+                title_key: None,
+            },
+            name: name.to_owned(),
+            image_id: None,
+            dominant_color: None,
+            artist: None,
+            album: None,
+        }))
+    }
+
+    fn month_span_json(plays: u64, days: u64, period: &str, rev: u64) -> Value {
+        let buckets = if plays > 0 {
+            serde_json::json!([{
+                "period": period, "plays": plays, "days": days, "layers": []
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        span_json(plays, days, rev, buckets)
+    }
+
+    #[gpui::test]
+    fn choosing_artist_album_and_song_loads_only_required_reads_and_keeps_when(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x11));
+        let album = album_what("Cairn", 0x22);
+        let song = song_what("Harbor", 0x33);
+        let replies = vec![
+            // Initial All music + All time:
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(3, 3, 1)),
+            reply("history.albums", rich_albums_json(3, 3, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Narrow to 2018:
+            reply("history.span", span_json(25, 8, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(2, 2, 1)),
+            reply("history.albums", rich_albums_json(2, 2, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Artist in 2018 -> subject lifetime span (Month) + year span (Day) + albums + songs:
+            reply("history.span:month", month_span_json(40, 12, "2018-03", 1)),
+            reply(
+                "history.span:day",
+                span_json(15, 5, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(2, 2, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Album in 2018 -> subject lifetime span (Month) + year span (Day) + songs ONLY:
+            reply("history.span:month", month_span_json(20, 6, "2018-03", 1)),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Song in 2018 -> subject lifetime span (Month) + year span (Day) ONLY (no lists):
+            reply("history.span:month", month_span_json(8, 3, "2018-03", 1)),
+            reply(
+                "history.span:day",
+                span_json(4, 2, 1, serde_json::json!([])),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018 loaded", |cx| is_idle(&page, cx));
+        let before_subjects = asked.lock().unwrap().len();
+
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist in 2018 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, artist);
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(
+                p.find_cached(&artist, HistoryWhen::Year(2018), p.sort)
+                    .is_some()
+            );
+        });
+
+        page.update(cx, |p, cx| p.choose_what(album.clone(), false, cx));
+        wait_for(cx, "album in 2018 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, album);
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(
+                p.find_cached(&album, HistoryWhen::Year(2018), p.sort)
+                    .is_some()
+            );
+        });
+
+        page.update(cx, |p, cx| p.choose_what(song.clone(), false, cx));
+        wait_for(cx, "song in 2018 loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, song);
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(
+                p.find_cached(&song, HistoryWhen::Year(2018), p.sort)
+                    .is_some()
+            );
+        });
+
+        let calls = asked.lock().unwrap();
+        let sub_calls: Vec<&str> = calls[before_subjects..]
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect();
+        assert!(
+            !sub_calls.contains(&"history.artists"),
+            "subject views must never call history.artists: {sub_calls:?}"
+        );
+        assert_eq!(
+            sub_calls.iter().filter(|&&m| m == "history.albums").count(),
+            1,
+            "only Artist calls history.albums"
+        );
+        assert_eq!(
+            sub_calls.iter().filter(|&&m| m == "history.songs").count(),
+            2,
+            "Artist and Album call history.songs, Song does not"
+        );
+        for (_, params) in calls[before_subjects..]
+            .iter()
+            .filter(|(m, _)| m == "history.span")
+        {
+            let kind = params["scope"]["subject"]["type"].as_str();
+            let expected = if kind == Some("artist") {
+                Some("albums")
+            } else {
+                None
+            };
+            assert_eq!(
+                params.get("layers").and_then(Value::as_str),
+                expected,
+                "explicit SpanLayers must match subject kind: {params}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn changing_what_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist_a = artist_what("Artist A", Some(0x11));
+        let artist_b = artist_what("Artist B", Some(0x22));
+        let (rel_a_span, gate_a_span) = oneshot::channel();
+        let (rel_a_albums, gate_a_albums) = oneshot::channel();
+        let (rel_a_songs, gate_a_songs) = oneshot::channel();
+        let replies = vec![
+            // Initial All music + All time:
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(3, 3, 1)),
+            reply("history.albums", rich_albums_json(3, 3, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Artist A at All time (gated in flight):
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(month_span_json(99, 20, "2018-01", 1)),
+                gate: Some(gate_a_span),
+            },
+            GatedReply {
+                method: "history.albums",
+                outcome: Ok(rich_albums_json(2, 2, 1)),
+                gate: Some(gate_a_albums),
+            },
+            GatedReply {
+                method: "history.songs",
+                outcome: Ok(serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 })),
+                gate: Some(gate_a_songs),
+            },
+            // Artist B at All time (completes cleanly):
+            reply("history.span", month_span_json(12, 4, "2016-05", 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial load", |cx| is_idle(&page, cx));
+        let before_a = asked.lock().unwrap().len();
+
+        page.update(cx, |p, cx| p.choose_what(artist_a.clone(), false, cx));
+        wait_for(cx, "Artist A reads received by hub", |_| {
+            asked.lock().unwrap().len() >= before_a + 3
+        });
+
+        // Switch to Artist B while Artist A's span/albums/songs are still pending:
+        page.update(cx, |p, cx| p.choose_what(artist_b.clone(), false, cx));
+        wait_for(cx, "Artist B settled", |cx| is_idle(&page, cx));
+
+        // Release Artist A's late answers after Artist B has landed:
+        let _ = rel_a_span.send(());
+        let _ = rel_a_albums.send(());
+        let _ = rel_a_songs.send(());
+        cx.run_until_parked();
+
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, artist_b);
+            let view = p.view.as_ref().unwrap();
+            assert_eq!(view.what, artist_b);
+            assert_eq!(view.span_ready().unwrap().plays, 12);
+            assert!(
+                p.find_cached(&artist_a, HistoryWhen::AllTime, p.sort)
+                    .is_none(),
+                "stale Artist A answers must never enter the cache"
+            );
+            assert!(
+                p.find_cached(&artist_b, HistoryWhen::AllTime, p.sort)
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_year_for_same_subject_adopts_subject_stream_and_all_time_reuses_span(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let song = song_what("Harbor", 0x33);
+        let (rel_life, gate_life) = oneshot::channel();
+        let replies = vec![
+            // All music + All time:
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Year 2016 all music:
+            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Song in 2016: lifetime span (Month, gated) + 2016 span (Day):
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(18, 7, "2016-03", 1)),
+                gate: Some(gate_life),
+            },
+            reply(
+                "history.span:day",
+                span_json(7, 3, 1, serde_json::json!([])),
+            ),
+            // Switch Song to 2018 while lifetime span is still in flight -> only 2018 Day span:
+            reply(
+                "history.span:day",
+                span_json(11, 4, 1, serde_json::json!([])),
+            ),
+            // Barrier song read to flush the mock hub channel after AllTime reuse:
+            reply("history.span:month", month_span_json(2, 1, "2018-01", 1)),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016", |cx| is_idle(&page, cx));
+        let before = asked.lock().unwrap().len();
+
+        page.update(cx, |p, cx| p.choose_what(song.clone(), false, cx));
+        wait_for(cx, "song 2016 day span done, lifetime gated at hub", |cx| {
+            asked.lock().unwrap().len() >= before + 2
+                && page.read_with(cx, |p, _| {
+                    p.subject_river.is_reading() && !p.reading_any_view()
+                })
+        });
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        let _ = rel_life.send(());
+        wait_for(cx, "song 2018 + adopted lifetime settled", |cx| {
+            is_idle(&page, cx)
+        });
+
+        // Clear time to AllTime for the same Song -> reuses stored lifetime span with ZERO RPCs.
+        let before_all_time = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 18);
+            assert!(is_idle_state(p));
+        });
+
+        // Synchronize through the mock hub with a real follow-up read so any
+        // unexpected RPC spawned by the AllTime transition would be recorded first.
+        let other = song_what("Other", 0x44);
+        page.update(cx, |p, cx| p.choose_what(other, false, cx));
+        wait_for(cx, "barrier read processed by hub", |cx| {
+            asked.lock().unwrap().len() > before_all_time && is_idle(&page, cx)
+        });
+
+        let calls = asked.lock().unwrap();
+        let song_sub_json = serde_json::to_value(song.subject().unwrap()).unwrap();
+        let song_month_spans = calls[before..]
+            .iter()
+            .filter(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == song_sub_json
+            })
+            .count();
+        assert_eq!(
+            song_month_spans, 1,
+            "lifetime month span must be adopted across year switches and reused at AllTime"
+        );
+        assert!(
+            calls[before_all_time..]
+                .iter()
+                .all(|(_, p)| p["scope"]["subject"] != song_sub_json),
+            "AllTime for a song whose lifetime span is loaded must issue zero RPCs for it"
+        );
+    }
+
+    fn is_idle_state(p: &HistoryPage) -> bool {
+        !p.all_river.is_reading() && !p.subject_river.is_reading() && !p.reading_any_view()
+    }
+
+    #[gpui::test]
+    fn finder_maps_canonical_ids_and_widens_empty_year_to_all_time(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist_id = Id::from_bytes([0x51; 16]);
+        let album_id = Id::from_bytes([0x52; 16]);
+        let artist_sub = HistorySubject::artist_id(artist_id.into());
+        let album_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: album_id.into(),
+            }),
+            artist_key: None,
+            key: None,
+        };
+        let search_json = serde_json::to_value(ritornel_contract::HistorySearchResults {
+            artists: vec![HeardArtist {
+                key: "alder".into(),
+                name: "Alder".into(),
+                artist_id: Some(artist_id.into()),
+                subject: Some(artist_sub.clone()),
+                image_id: None,
+                portrait: Some(false),
+                dominant_color: None,
+                heard: Heard {
+                    plays: 30,
+                    days: Some(10),
+                    ..Default::default()
+                },
+            }],
+            albums: vec![HeardAlbum {
+                artist_key: "alder".into(),
+                key: "cairn".into(),
+                name: "Cairn".into(),
+                artist_name: "Alder".into(),
+                release_group_id: Some(album_id.into()),
+                subject: Some(album_sub.clone()),
+                artist_subject: Some(artist_sub.clone()),
+                image_id: None,
+                dominant_color: None,
+                heard: Heard {
+                    plays: 20,
+                    days: Some(8),
+                    ..Default::default()
+                },
+            }],
+            songs: Vec::new(),
+            totals: ritornel_contract::HistorySearchTotals {
+                artists: 1,
+                albums: 1,
+                songs: 0,
+            },
+            library_revision: 1,
+        })
+        .unwrap();
+        let (rel_empty_day, gate_empty_day) = oneshot::channel();
+        let replies = vec![
+            // All music + All time:
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Narrow to 2018:
+            reply("history.span", span_json(25, 8, 1, serde_json::json!([]))),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // history.search("Alder"):
+            reply("history.search", search_json),
+            // Choosing searched Artist while in 2018: lifetime span + 2018 span (0 plays!) + lists:
+            reply("history.span:month", month_span_json(30, 10, "2016-03", 1)),
+            GatedReply {
+                method: "history.span:day",
+                outcome: Ok(span_json(0, 0, 1, serde_json::json!([]))),
+                gate: Some(gate_empty_day),
+            },
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Widened to AllTime automatically (reuses lifetime span; loads lists):
+            reply("history.albums", rich_albums_json(2, 2, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let events: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sub = Arc::clone(&events);
+        cx.update(|cx| {
+            cx.subscribe(&page, move |_, ev: &HistoryEvent, _| {
+                events_sub.lock().unwrap().push(ev.clone());
+            })
+            .detach();
+        });
+
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| {
+            let net = p.net.clone();
+            p.finder.test_set_query(net, "Alder".to_owned(), cx);
+        });
+        wait_for(cx, "finder results", |cx| {
+            page.read_with(cx, |p, _| !p.finder.test_rows().is_empty())
+        });
+
+        // Finder queries history.search across All time (no scope) with limit 8:
+        {
+            let calls = asked.lock().unwrap();
+            let search_call = calls
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "history.search")
+                .unwrap();
+            assert_eq!(search_call.1["query"], "Alder");
+            assert_eq!(search_call.1["limit"], 8);
+            assert!(
+                search_call.1.get("scope").is_none() || search_call.1["scope"].is_null(),
+                "finder must search all time so narrowing to a year can still find other years"
+            );
+        }
+
+        let (chosen_artist, chosen_album) = page.read_with(cx, |p, _| {
+            let rows = p.finder.test_rows();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].plays, Some(30));
+            assert_eq!(rows[1].plays, Some(20));
+            (rows[0].chosen.clone(), rows[1].chosen.clone())
+        });
+        assert_eq!(chosen_artist.subject, artist_sub);
+        assert_eq!(chosen_album.subject, album_sub);
+        assert_eq!(
+            chosen_album.artist.as_ref().unwrap().subject,
+            artist_sub,
+            "finder carries server-verified artistSubject from history.search"
+        );
+
+        events.lock().unwrap().clear();
+        let chosen_artist_sub = chosen_artist.subject.clone();
+        page.update(cx, |p, cx| {
+            p.choose_what(HistoryWhat::Subject(Arc::new(chosen_artist)), true, cx);
+        });
+        wait_for(cx, "lifetime span stored before empty year settles", |cx| {
+            page.read_with(cx, |p, _| p.find_subject_span(&chosen_artist_sub).is_some())
+        });
+        let _ = rel_empty_day.send(());
+        wait_for(cx, "widened to AllTime", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.when == HistoryWhen::AllTime)
+        });
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, HistoryEvent::Sync(v) if v.when == HistoryWhen::AllTime)),
+            "widening an empty searched year must emit HistoryEvent::Sync"
+        );
+    }
+
+    #[gpui::test]
+    fn gone_library_subject_cancels_siblings_and_recovers_to_all_music(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let gone_artist = artist_what("Vanished", Some(0x99));
+        let (rel_albums, gate_albums) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Gone artist: span returns NotFound while albums is still gated:
+            err_reply("history.span", ErrorCode::NotFound, "artist removed"),
+            GatedReply {
+                method: "history.albums",
+                outcome: Ok(rich_albums_json(1, 1, 1)),
+                gate: Some(gate_albums),
+            },
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_what(gone_artist.clone(), false, cx));
+        wait_for(cx, "gone artist settled", |cx| is_idle(&page, cx));
+        let _ = rel_albums.send(());
+        cx.run_until_parked();
+
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, gone_artist);
+            let v = p.view.as_ref().unwrap();
+            assert!(matches!(v.span, Slot::Failed(SpanError::NotFound)));
+            assert!(
+                p.find_cached(&gone_artist, HistoryWhen::AllTime, p.sort)
+                    .is_none()
+            );
+        });
+
+        // Choosing All music recovers cleanly from cache:
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, HistoryWhat::All);
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 35);
+        });
+    }
+
+    #[gpui::test]
+    fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x11));
+        let old_replies = Vec::new();
+        let old_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
+        let (old_net, _) = gated_hub(old_replies, Some(old_desc));
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let events: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sub = Arc::clone(&events);
+        cx.update(|cx| {
+            cx.subscribe(&page, move |_, ev: &HistoryEvent, _| {
+                events_sub.lock().unwrap().push(ev.clone());
+            })
+            .detach();
+        });
+
+        page.update(cx, |p, cx| {
+            p.what = artist.clone();
+            p.when = HistoryWhen::Year(2018);
+            cx.notify();
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(old_net))));
+        wait_for(cx, "old hub stream loaded", |cx| is_idle(&page, cx));
+
+        page.read_with(cx, |p, _| {
+            assert!(p.hub_too_old);
+            assert_eq!(p.what, HistoryWhat::All);
+            assert_eq!(p.when, HistoryWhen::AllTime);
+        });
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            HistoryEvent::Sync(v) if v.what == HistoryWhat::All && v.when == HistoryWhen::AllTime
+        )));
+
+        // Dormant warm never runs when a subject is selected (even on reconnect
+        // with no stream loaded), and does run when `what` is All music:
+        let (fresh_net, asked) = gated_hub(vec![], None);
+        let link2 = cx.update(crate::link::unlinked);
+        let dormant = gpui::AppContext::new(cx, |cx| {
+            let mut p = HistoryPage::new_dormant(&link2, cx);
+            p.what = artist.clone();
+            p
+        });
+        link2.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(fresh_net)));
+        });
+        cx.background_executor.advance_clock(WARM_DELAY);
+        cx.run_until_parked();
+        dormant.read_with(cx, |p, _| {
+            assert!(
+                p.warm.is_none() && !p.all_river.is_reading() && !p.reading_any_view(),
+                "dormant warm must not start while a subject is chosen"
+            );
+        });
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "dormant warm must stay All music + All time only"
+        );
+        // Control: switching the same hidden page back to All music and reconnecting warms:
+        let (all_net, _) = gated_hub(
+            vec![
+                reply("history.span:all-month", two_year_gap_span_json(1)),
+                reply("history.artists", rich_artists_json(1, 1, 1)),
+                reply("history.albums", rich_albums_json(1, 1, 1)),
+                reply(
+                    "history.songs",
+                    serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+                ),
+            ],
+            None,
+        );
+        dormant.update(cx, |p, _| p.what = HistoryWhat::All);
+        link2.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(all_net)));
+        });
+        cx.background_executor.advance_clock(WARM_DELAY);
+        wait_for(cx, "dormant warm runs for All music on reconnect", |cx| {
+            dormant.read_with(cx, |p, _| p.stream.is_some()) && is_idle(&dormant, cx)
+        });
+
+        // HistoryVisit::is_start and same_position include `what`:
+        let start = HistoryVisit::default();
+        assert!(start.is_start());
+        let with_artist = HistoryVisit {
+            what: artist.clone(),
+            ..HistoryVisit::default()
+        };
+        assert!(!with_artist.is_start());
+        assert!(!start.same_position(&with_artist));
+        let _ = dormant;
+
+        // Older hub with ONLY a chosen subject (at AllTime) must also drop `what` to All:
+        let old_replies2 = Vec::new();
+        let old_desc2 = descriptor_with_contract(ServerRole::Hub, 19, None);
+        let (old_net2, _) = gated_hub(old_replies2, Some(old_desc2));
+        let link3 = cx.update(crate::link::unlinked);
+        let page3 = gpui::AppContext::new(cx, |cx| shown_page(&link3, cx));
+        let events3: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events3_sub = Arc::clone(&events3);
+        cx.update(|cx| {
+            cx.subscribe(&page3, move |_, ev: &HistoryEvent, _| {
+                events3_sub.lock().unwrap().push(ev.clone());
+            })
+            .detach();
+        });
+        page3.update(cx, |p, _| {
+            p.what = artist.clone();
+            p.when = HistoryWhen::AllTime;
+        });
+        link3.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Connected(Arc::new(old_net2)))
+        });
+        wait_for(cx, "old hub subject-only drop", |cx| is_idle(&page3, cx));
+        page3.read_with(cx, |p, _| {
+            assert_eq!(p.what, HistoryWhat::All);
+            assert_eq!(p.when, HistoryWhen::AllTime);
+        });
+        assert!(events3.lock().unwrap().iter().any(|e| matches!(
+            e,
+            HistoryEvent::Sync(v) if v.what == HistoryWhat::All && v.when == HistoryWhen::AllTime
+        )));
+    }
+
+    #[gpui::test]
+    fn finder_supports_streamed_only_separate_versions_guest_artists_and_short_queries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let guest_id = Id::from_bytes([0x61; 16]);
+        let rel_id = Id::from_bytes([0x63; 16]);
+        let rec_id = Id::from_bytes([0x64; 16]);
+        let guest_sub = HistorySubject::artist_id(guest_id.into());
+        let streamed_artist_sub = HistorySubject::Artist {
+            artist_id: None,
+            key: Some("mira-stream".into()),
+        };
+        let sep_version_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::Release { id: rel_id.into() }),
+            artist_key: None,
+            key: None,
+        };
+        let streamed_album_sub = HistorySubject::Album {
+            album: None,
+            artist_key: Some("mira-stream".into()),
+            key: Some("tide-ep".into()),
+        };
+        let song_sub = HistorySubject::song_recording(rec_id.into());
+
+        // Separate-version release-group album (AlbumRef::Release), streamed-only
+        // artist/album, guest-only artist, and a song on the separate-version album.
+        let search_results = ritornel_contract::HistorySearchResults {
+            artists: vec![
+                HeardArtist {
+                    key: "mira-stream".into(),
+                    name: "Mira Stream".into(),
+                    artist_id: None,
+                    subject: Some(streamed_artist_sub.clone()),
+                    image_id: None,
+                    portrait: None,
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 42,
+                        days: Some(12),
+                        ..Default::default()
+                    },
+                },
+                HeardArtist {
+                    key: "guest-vocal".into(),
+                    name: "Guest Vocal".into(),
+                    artist_id: Some(guest_id.into()),
+                    subject: Some(guest_sub.clone()),
+                    image_id: None,
+                    portrait: Some(false),
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 11,
+                        days: Some(4),
+                        ..Default::default()
+                    },
+                },
+            ],
+            albums: vec![
+                HeardAlbum {
+                    artist_key: "guest-vocal".into(),
+                    key: "cairn-deluxe".into(),
+                    name: "Cairn (Deluxe)".into(),
+                    artist_name: "Guest Vocal".into(),
+                    release_group_id: None,
+                    subject: Some(sep_version_sub.clone()),
+                    artist_subject: Some(guest_sub.clone()),
+                    image_id: None,
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 25,
+                        days: Some(8),
+                        ..Default::default()
+                    },
+                },
+                HeardAlbum {
+                    artist_key: "mira-stream".into(),
+                    key: "tide-ep".into(),
+                    name: "Tide EP".into(),
+                    artist_name: "Mira Stream".into(),
+                    release_group_id: None,
+                    subject: Some(streamed_album_sub.clone()),
+                    artist_subject: Some(streamed_artist_sub.clone()),
+                    image_id: None,
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 19,
+                        days: Some(6),
+                        ..Default::default()
+                    },
+                },
+            ],
+            songs: vec![HeardSong {
+                subject: song_sub.clone(),
+                artist_subject: Some(guest_sub.clone()),
+                title: "Harbor".into(),
+                artist_name: "Guest Vocal".into(),
+                image_id: None,
+                dominant_color: None,
+                albums: vec![ritornel_contract::SongAlbum {
+                    subject: sep_version_sub.clone(),
+                    artist_subject: Some(guest_sub.clone()),
+                    artist_name: Some("Guest Vocal".into()),
+                    name: "Cairn (Deluxe)".into(),
+                    image_id: None,
+                    dominant_color: None,
+                    plays: 14,
+                }],
+                album_count: None,
+                heard: Heard {
+                    plays: 14,
+                    days: Some(5),
+                    ..Default::default()
+                },
+            }],
+            totals: ritornel_contract::HistorySearchTotals {
+                artists: 2,
+                albums: 2,
+                songs: 1,
+            },
+            library_revision: 1,
+        };
+        let search_json = serde_json::to_value(&search_results).unwrap();
+
+        let heard_sep_album = search_results.albums[0].clone();
+        let albums_payload = serde_json::to_value(HeardAlbums {
+            albums: vec![heard_sep_album.clone()],
+            total: 1,
+            library_revision: 1,
+        })
+        .unwrap();
+        let songs_payload = serde_json::to_value(ritornel_contract::HeardSongs {
+            songs: search_results.songs.clone(),
+            total: 1,
+            library_revision: 1,
+        })
+        .unwrap();
+        let one_char_json = serde_json::to_value(ritornel_contract::HistorySearchResults {
+            artists: vec![search_results.artists[0].clone()],
+            albums: Vec::new(),
+            songs: Vec::new(),
+            totals: ritornel_contract::HistorySearchTotals {
+                artists: 1,
+                albums: 0,
+                songs: 0,
+            },
+            library_revision: 1,
+        })
+        .unwrap();
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", albums_payload.clone()),
+            reply("history.songs", songs_payload.clone()),
+            // 1-char query ("m"):
+            reply("history.search", one_char_json),
+            // Full query ("a"):
+            reply("history.search", search_json),
+            // 1. Pick streamed-only artist verbatim:
+            reply("history.span:month", month_span_json(42, 12, "2016-03", 1)),
+            reply("history.albums", albums_payload.clone()),
+            reply("history.songs", songs_payload.clone()),
+            // 2. Pick song from finder -> separate-version album crumb -> guest artist:
+            reply("history.span:month", month_span_json(14, 5, "2016-03", 1)),
+            reply("history.span:month", month_span_json(25, 8, "2016-03", 1)),
+            reply("history.songs", songs_payload.clone()),
+            reply("history.span:month", month_span_json(11, 4, "2016-03", 1)),
+            reply("history.albums", albums_payload),
+            reply("history.songs", songs_payload),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial load", |cx| is_idle(&page, cx));
+
+        // Empty and whitespace-only queries send zero history.search RPCs:
+        let before_empty = asked.lock().unwrap().len();
+        cx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.finder.open(window, cx);
+                p.finder_typed("   ".to_owned(), window, cx);
+            });
+        });
+        cx.background_executor
+            .advance_clock(crate::search::SETTLE + Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            before_empty,
+            "whitespace-only query must not call history.search"
+        );
+        assert!(page.read_with(cx, |p, _| p.finder.test_rows().is_empty()));
+
+        // 1-char query sends history.search directly:
+        page.update(cx, |p, cx| {
+            let net = p.net.clone();
+            p.finder.test_set_query(net, "m".to_owned(), cx);
+        });
+        wait_for(cx, "1-char search settled", |cx| {
+            page.read_with(cx, |p, _| p.finder.test_rows().len() == 1)
+        });
+        {
+            let calls = asked.lock().unwrap();
+            let last = calls
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "history.search")
+                .unwrap();
+            assert_eq!(last.1["query"], "m");
+        }
+
+        // Mixed results: first row of each kind ordered by plays, then tails
+        // merged by plays without reordering within a kind, keeping Release
+        // album, streamed-only subjects, and guest-only artist verbatim:
+        page.update(cx, |p, cx| {
+            let net = p.net.clone();
+            p.finder.test_set_query(net, "a".to_owned(), cx);
+        });
+        wait_for(cx, "mixed finder rows settled", |cx| {
+            page.read_with(cx, |p, _| p.finder.test_rows().len() == 5)
+        });
+        let (streamed_artist, sep_album, song_row, streamed_album, guest_artist) =
+            page.read_with(cx, |p, _| {
+                let rows = p.finder.test_rows();
+                assert_eq!(
+                    rows.iter().map(|r| r.plays).collect::<Vec<_>>(),
+                    vec![Some(42), Some(25), Some(14), Some(19), Some(11)],
+                    "rows must place each kind's first row first, then merge tails by plays"
+                );
+                (
+                    rows[0].chosen.clone(),
+                    rows[1].chosen.clone(),
+                    rows[2].chosen.clone(),
+                    rows[3].chosen.clone(),
+                    rows[4].chosen.clone(),
+                )
+            });
+        assert_eq!(streamed_artist.subject, streamed_artist_sub);
+        assert_eq!(sep_album.subject, sep_version_sub);
+        assert_eq!(streamed_album.subject, streamed_album_sub);
+        assert_eq!(song_row.subject, song_sub);
+        assert_eq!(guest_artist.subject, guest_sub);
+
+        // Pick streamed-only artist verbatim:
+        page.update(cx, |p, cx| {
+            p.choose_what(HistoryWhat::Subject(Arc::new(streamed_artist)), true, cx);
+        });
+        wait_for(cx, "streamed artist settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p.what.subject().cloned()),
+            Some(streamed_artist_sub)
+        );
+
+        // Pick song -> follow separate-version Release album crumb -> carries guest artist crumb!
+        page.update(cx, |p, cx| {
+            p.choose_what(HistoryWhat::Subject(Arc::new(song_row)), true, cx);
+        });
+        wait_for(cx, "finder song settled", |cx| is_idle(&page, cx));
+        let song_album_crumb =
+            page.read_with(cx, |p, _| p.what.chosen().unwrap().album.clone().unwrap());
+        assert_eq!(song_album_crumb.subject, sep_version_sub);
+        assert_eq!(
+            song_album_crumb.artist.as_ref().unwrap().subject,
+            guest_sub,
+            "SongAlbum.artistSubject must attach artist crumb onto song's album crumb"
+        );
+
+        page.update(cx, |p, cx| p.choose_crumb(&song_album_crumb, cx));
+        // Before any RPC finishes, the album immediately has its guest artist crumb:
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .what
+                .chosen()
+                .unwrap()
+                .artist
+                .as_ref()
+                .unwrap()
+                .subject
+                .clone()),
+            guest_sub
+        );
+        wait_for(cx, "separate-version album settled", |cx| {
+            is_idle(&page, cx)
+        });
+        let crumb_album_what = page.read_with(cx, |p, _| p.what.clone());
+        let album_artist_crumb =
+            page.read_with(cx, |p, _| p.what.chosen().unwrap().artist.clone().unwrap());
+        page.update(cx, |p, cx| p.choose_crumb(&album_artist_crumb, cx));
+        wait_for(cx, "guest artist settled", |cx| is_idle(&page, cx));
+
+        // Clicking same separate-version Release album from artist's list hits cache (0 RPCs):
+        let before_revisit = asked.lock().unwrap().len();
+        let list_album = ChosenMusic::from_album(&heard_sep_album).unwrap();
+        page.update(cx, |p, cx| {
+            p.choose_what(HistoryWhat::Subject(Arc::new(list_album)), false, cx);
+        });
+        assert_eq!(asked.lock().unwrap().len(), before_revisit);
+        assert_eq!(page.read_with(cx, |p, _| p.what.clone()), crumb_album_what);
+    }
+
+    #[gpui::test]
+    fn bidirectional_lifetime_span_adoption_between_all_time_and_year(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist_a = artist_what("Alder", Some(0x71));
+        let artist_b = artist_what("Birch", Some(0x72));
+        let (rel_a_month, gate_a_month) = oneshot::channel();
+        let (rel_b_month, gate_b_month) = oneshot::channel();
+        let replies = vec![
+            // Initial All music + All time:
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Narrow to 2016:
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Direction 1 (Year -> AllTime): Artist A in 2016 starts gated lifetime month span:
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(44, 15, "2016-03", 1)),
+                gate: Some(gate_a_month),
+            },
+            reply(
+                "history.span:day",
+                span_json(12, 5, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Switch Artist A to AllTime while month span still gated -> ONLY lists (NO 2nd month):
+            reply("history.albums", rich_albums_json(2, 2, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Direction 2 (AllTime -> Year): Artist B at AllTime starts gated lifetime month span:
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(28, 9, "2018-04", 1)),
+                gate: Some(gate_b_month),
+            },
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Switch Artist B to 2018 while month span still gated -> ONLY day span + lists:
+            reply(
+                "history.span:day",
+                span_json(9, 3, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time loaded", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
+
+        // Direction 1: Year -> AllTime while month span is in flight:
+        let sub_a = serde_json::to_value(artist_a.subject().unwrap()).unwrap();
+        let sub_b = serde_json::to_value(artist_b.subject().unwrap()).unwrap();
+        let has_month = |sub: &Value| {
+            asked.lock().unwrap().iter().any(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == *sub
+            })
+        };
+        page.update(cx, |p, cx| p.choose_what(artist_a.clone(), false, cx));
+        wait_for(cx, "Artist A 2016 view done, month span gated", |cx| {
+            has_month(&sub_a)
+                && page.read_with(cx, |p, _| {
+                    p.subject_river.is_reading() && !p.reading_any_view()
+                })
+        });
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
+        wait_for(
+            cx,
+            "Artist A AllTime lists done, still waiting on month span",
+            |cx| {
+                page.read_with(cx, |p, _| {
+                    !p.reading_lists.any_running() && p.reading_current_all_time_river()
+                })
+            },
+        );
+        let _ = rel_a_month.send(());
+        wait_for(
+            cx,
+            "Artist A AllTime settled with adopted month span",
+            |cx| is_idle(&page, cx),
+        );
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 44);
+            assert!(
+                p.find_cached(&artist_a, HistoryWhen::AllTime, p.sort)
+                    .is_some()
+            );
+        });
+
+        // Direction 2: AllTime -> Year while month span is in flight:
+        page.update(cx, |p, cx| p.choose_what(artist_b.clone(), false, cx));
+        wait_for(cx, "Artist B AllTime lists done, month span gated", |cx| {
+            has_month(&sub_b)
+                && page.read_with(cx, |p, _| {
+                    !p.reading_lists.any_running() && p.subject_river.is_reading()
+                })
+        });
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(
+            cx,
+            "Artist B 2018 view done, month span still gated",
+            |cx| {
+                page.read_with(cx, |p, _| {
+                    !p.reading_any_view() && p.subject_river.is_reading()
+                })
+            },
+        );
+        let _ = rel_b_month.send(());
+        wait_for(cx, "Artist B 2018 settled with adopted month span", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 9);
+            assert_eq!(
+                p.find_subject_span(artist_b.subject().unwrap())
+                    .unwrap()
+                    .plays,
+                28
+            );
+            assert!(p.calendar().is_some());
+        });
+
+        let calls = asked.lock().unwrap();
+        let count_month = |sub: &Value| {
+            calls
+                .iter()
+                .filter(|(m, p)| {
+                    m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == *sub
+                })
+                .count()
+        };
+        assert_eq!(
+            count_month(&sub_a),
+            1,
+            "Year -> AllTime must adopt month span"
+        );
+        assert_eq!(
+            count_month(&sub_b),
+            1,
+            "AllTime -> Year must adopt month span"
+        );
+    }
+
+    #[gpui::test]
+    fn subject_lifetime_span_is_reread_after_library_reload(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x73));
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // First load of Artist at AllTime (40 plays):
+            reply("history.span:month", month_span_json(40, 12, "2016-03", 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Reload after library change (55 plays):
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            reply("history.span:month", month_span_json(55, 16, "2018-04", 2)),
+            reply("history.albums", rich_albums_json(2, 2, 2)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist loaded", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 40);
+            assert_eq!(
+                p.find_subject_span(artist.subject().unwrap())
+                    .unwrap()
+                    .plays,
+                40
+            );
+        });
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "artist reloaded after library change", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision >= 2)
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 55);
+            assert_eq!(
+                p.find_subject_span(artist.subject().unwrap())
+                    .unwrap()
+                    .plays,
+                55
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn finder_pick_in_year_with_plays_keeps_year_fresh_and_cached(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x74));
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Narrow to 2018:
+            reply(
+                "history.span:day",
+                span_json(25, 8, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Fresh finder pick of Artist in 2018 with 12 plays -> MUST keep 2018:
+            reply("history.span:month", month_span_json(40, 12, "2018-03", 1)),
+            reply(
+                "history.span:day",
+                span_json(12, 5, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018", |cx| is_idle(&page, cx));
+
+        // Fresh path:
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), true, cx));
+        wait_for(cx, "fresh artist in 2018 settled", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(!p.widen_on_empty);
+            assert!(
+                p.find_cached(&artist, HistoryWhen::Year(2018), p.sort)
+                    .is_some()
+            );
+        });
+
+        // Cached path: go back to All in 2018 (cached), then pick Artist again with widen=true:
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), true, cx));
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, artist);
+            assert_eq!(p.when, HistoryWhen::Year(2018));
+            assert!(!p.widen_on_empty);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_subjects_within_year_fetches_new_subject_lifetime_river(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist_a = artist_what("Artist A", Some(0x75));
+        let artist_b = artist_what("Artist B", Some(0x76));
+        let (rel_a_month, gate_a_month) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply(
+                "history.span:day",
+                span_json(25, 8, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Artist A in 2018 (month span gated):
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(40, 12, "2016-03", 1)),
+                gate: Some(gate_a_month),
+            },
+            reply(
+                "history.span:day",
+                span_json(5, 2, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Switch to Artist B in 2018 while A's month span is still pending:
+            reply("history.span:month", month_span_json(12, 4, "2018-05", 1)),
+            reply(
+                "history.span:day",
+                span_json(12, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018", |cx| is_idle(&page, cx));
+
+        let sub_a = serde_json::to_value(artist_a.subject().unwrap()).unwrap();
+        page.update(cx, |p, cx| p.choose_what(artist_a.clone(), false, cx));
+        wait_for(cx, "A day span settled while A month span gated", |cx| {
+            asked.lock().unwrap().iter().any(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == sub_a
+            }) && page.read_with(cx, |p, _| {
+                !p.reading_any_view() && p.subject_river.is_reading()
+            })
+        });
+
+        page.update(cx, |p, cx| p.choose_what(artist_b.clone(), false, cx));
+        wait_for(cx, "B settled", |cx| is_idle(&page, cx));
+
+        // Release A's cancelled month span AFTER B settled:
+        let _ = rel_a_month.send(());
+        cx.run_until_parked();
+
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, artist_b);
+            assert!(
+                p.find_subject_span(artist_a.subject().unwrap()).is_none(),
+                "cancelled lifetime span for A must never be stored"
+            );
+            assert_eq!(
+                p.find_subject_span(artist_b.subject().unwrap())
+                    .unwrap()
+                    .plays,
+                12
+            );
+            assert_eq!(p.calendar().unwrap().active_years(), vec![2018]);
+        });
+        let calls = asked.lock().unwrap();
+        let sub_b = serde_json::to_value(artist_b.subject().unwrap()).unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p)| {
+                    m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == sub_b
+                })
+                .count(),
+            1,
+            "switching A -> B within a year must fetch B's own lifetime span"
+        );
+    }
+
+    #[gpui::test]
+    fn cancelled_and_pre_reload_lifetime_answers_are_ignored(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let song_a = song_what("Alpha", 0x77);
+        let song_b = song_what("Beta", 0x78);
+        let (rel_cancelled, gate_cancelled) = oneshot::channel();
+        let (rel_pre_reload, gate_pre_reload) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Song A at AllTime (gated, then cancelled by clearing to All music):
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(77, 10, "2016-03", 1)),
+                gate: Some(gate_cancelled),
+            },
+            // Song B at AllTime (gated pre-reload answer 999, then reload answers 12):
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(999, 50, "2016-03", 1)),
+                gate: Some(gate_pre_reload),
+            },
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            reply("history.span:month", month_span_json(12, 4, "2018-03", 2)),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // Part 1: cancel Song A's lifetime span by switching back to All music:
+        let sub_a = serde_json::to_value(song_a.subject().unwrap()).unwrap();
+        page.update(cx, |p, cx| p.choose_what(song_a.clone(), false, cx));
+        wait_for(cx, "Song A month span received by hub", |cx| {
+            asked.lock().unwrap().iter().any(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == sub_a
+            }) && page.read_with(cx, |p, _| p.subject_river.is_reading())
+        });
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        let _ = rel_cancelled.send(());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert!(p.find_subject_span(song_a.subject().unwrap()).is_none());
+            assert!(p.subject_calendar.is_none());
+        });
+
+        // Part 2: Song B pre-reload answer arrives AFTER reload's fresh answer:
+        let sub_b = serde_json::to_value(song_b.subject().unwrap()).unwrap();
+        page.update(cx, |p, cx| p.choose_what(song_b.clone(), false, cx));
+        wait_for(cx, "Song B pre-reload span received by hub", |cx| {
+            asked.lock().unwrap().iter().any(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == sub_b
+            }) && page.read_with(cx, |p, _| p.subject_river.is_reading())
+        });
+        page.update(cx, |p, cx| p.load_all(cx));
+        wait_for(cx, "Song B reload settled with 12 plays", |cx| {
+            is_idle(&page, cx)
+        });
+        let _ = rel_pre_reload.send(());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert_eq!(
+                p.find_subject_span(song_b.subject().unwrap())
+                    .unwrap()
+                    .plays,
+                12
+            );
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 12);
+        });
+    }
+
+    #[gpui::test]
+    fn not_found_from_view_or_lifetime_span_cancels_siblings_and_clears_subject_span(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist_a = artist_what("Removed After Cached", Some(0x79));
+        let artist_b = artist_what("Removed On Lifetime", Some(0x7a));
+        let (rel_a_albums, gate_a_albums) = oneshot::channel();
+        let (rel_b_day, gate_b_day) = oneshot::channel();
+        let (rel_b_albums, gate_b_albums) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Case 1: Load Artist A at AllTime so subject_spans + subject_calendar are populated:
+            reply("history.span:month", month_span_json(30, 10, "2016-03", 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Narrow Artist A to 2018 -> view day span returns NotFound while albums is gated:
+            err_reply("history.span:day", ErrorCode::NotFound, "gone"),
+            GatedReply {
+                method: "history.albums",
+                outcome: Ok(rich_albums_json(1, 1, 1)),
+                gate: Some(gate_a_albums),
+            },
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Case 2: Choose Artist B in 2018 -> lifetime month span returns NotFound while
+            // day span and albums are gated:
+            err_reply("history.span:month", ErrorCode::NotFound, "gone"),
+            GatedReply {
+                method: "history.span:day",
+                outcome: Ok(span_json(5, 2, 1, serde_json::json!([]))),
+                gate: Some(gate_b_day),
+            },
+            GatedReply {
+                method: "history.albums",
+                outcome: Ok(rich_albums_json(1, 1, 1)),
+                gate: Some(gate_b_albums),
+            },
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_what(artist_a.clone(), false, cx));
+        wait_for(cx, "Artist A loaded with lifetime span", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(page.read_with(cx, |p, _| {
+            p.find_subject_span(artist_a.subject().unwrap()).is_some()
+                && p.subject_calendar.is_some()
+        }));
+
+        // View NotFound cancels sibling reads and evicts subject_spans + subject_calendar:
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "Artist A view NotFound cancels siblings", |cx| {
+            is_idle(&page, cx)
+        });
+        let _ = rel_a_albums.send(());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert!(matches!(
+                p.view.as_ref().unwrap().span,
+                Slot::Failed(SpanError::NotFound)
+            ));
+            assert!(p.find_subject_span(artist_a.subject().unwrap()).is_none());
+            assert!(p.subject_calendar.is_none());
+        });
+
+        // Lifetime span NotFound must cancel sibling day span & list reads too:
+        page.update(cx, |p, cx| p.choose_what(artist_b.clone(), false, cx));
+        wait_for(cx, "Artist B lifetime NotFound cancels siblings", |cx| {
+            is_idle(&page, cx)
+        });
+        let _ = rel_b_day.send(());
+        let _ = rel_b_albums.send(());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.what, artist_b);
+            assert!(matches!(
+                p.view.as_ref().unwrap().span,
+                Slot::Failed(SpanError::NotFound)
+            ));
+            assert!(p.find_subject_span(artist_b.subject().unwrap()).is_none());
+            assert!(p.subject_calendar.is_none());
+            assert!(
+                p.find_cached(&artist_b, HistoryWhen::Year(2018), p.sort)
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn failed_subject_lifetime_span_retries_when_shown_again(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x7b));
+        let song = song_what("Harbor", 0x7c);
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply(
+                "history.span:day",
+                span_json(25, 8, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // 1. Artist in Year(2018): lifetime span fails first, succeeds on seen(true) retry:
+            err_reply("history.span:month", ErrorCode::Internal, "river down"),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply("history.span:month", month_span_json(30, 10, "2018-03", 1)),
+            // 2. Song at AllTime: lifetime span fails first, succeeds on seen(true) retry:
+            err_reply("history.span:month", ErrorCode::Internal, "river down"),
+            reply("history.span:month", month_span_json(14, 5, "2018-04", 1)),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018", |cx| is_idle(&page, cx));
+
+        // Year case:
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist lifetime failed", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.has_active_stream_problem()));
+        page.update(cx, |p, cx| p.seen(false, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+        wait_for(cx, "artist lifetime retried on seen(true)", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert!(!p.has_active_stream_problem());
+            assert!(p.subject_calendar.is_some());
+        });
+
+        // AllTime case:
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::AllTime, cx));
+        page.update(cx, |p, cx| p.choose_what(song.clone(), false, cx));
+        wait_for(cx, "song AllTime lifetime failed", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.has_active_stream_problem()));
+        page.update(cx, |p, cx| p.seen(false, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+        wait_for(cx, "song AllTime lifetime retried on seen(true)", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert!(!p.has_active_stream_problem());
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 14);
+        });
+    }
+
+    #[gpui::test]
+    fn choosing_music_resets_list_expansion(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x7d));
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(6, 40, 1)),
+            reply("history.albums", rich_albums_json(6, 20, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Expanding Albums:
+            reply("history.albums", rich_albums_json(20, 20, 1)),
+            // Choosing Artist must reset expansion and request collapsed limit (6):
+            reply("history.span:month", month_span_json(30, 10, "2018-03", 1)),
+            reply("history.albums", rich_albums_json(6, 15, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.toggle_expand(ListKind::Albums, cx));
+        wait_for(cx, "albums expanded", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.expanded.albums));
+
+        let before = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_what(artist, false, cx));
+        wait_for(cx, "artist loaded", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p.expanded),
+            ExpandedLists::default()
+        );
+        let calls = asked.lock().unwrap();
+        let album_call = calls[before..]
+            .iter()
+            .find(|(m, _)| m == "history.albums")
+            .unwrap();
+        assert_eq!(album_call.1["limit"], COLLAPSED_LIMIT);
+    }
+
+    #[gpui::test]
+    fn reconnect_keeps_subject_calendar_until_fresh_span_arrives(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x7e));
+        let replies1 = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            reply("history.span:month", month_span_json(40, 12, "2016-03", 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+        let (rel_fresh, gate_fresh) = oneshot::channel();
+        let replies2 = vec![
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(77, 20, "2018-04", 2)),
+                gate: Some(gate_fresh),
+            },
+            reply("history.albums", rich_albums_json(1, 1, 2)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
+            ),
+        ];
+
+        let (net1, _) = gated_hub(replies1, None);
+        let (net2, _) = gated_hub(replies2, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net1))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist loaded", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.calendar().is_some()));
+
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net2))));
+        wait_for(cx, "reconnected while fresh lifetime span gated", |cx| {
+            page.read_with(cx, |p, _| {
+                !p.all_river.is_reading() && p.subject_river.is_reading()
+            })
+        });
+        page.read_with(cx, |p, _| {
+            assert!(
+                p.calendar().is_some(),
+                "subject river must stay on screen across reconnect until fresh span arrives"
+            );
+            assert_eq!(p.subject_calendar.as_ref().unwrap().span.plays, 40);
+        });
+
+        let _ = rel_fresh.send(());
+        wait_for(cx, "reconnected fresh lifetime span settled", |cx| {
+            is_idle(&page, cx)
+        });
+        page.read_with(cx, |p, _| {
+            assert_eq!(p.subject_calendar.as_ref().unwrap().span.plays, 77);
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 77);
+        });
+    }
+
+    #[gpui::test]
+    fn legend_click_attaches_artist_only_from_server_sent_artist_subject(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist_id = Id::from_bytes([0x81; 16]);
+        let solo_rg = Id::from_bytes([0x82; 16]);
+        let comp_rg = Id::from_bytes([0x83; 16]);
+        let artist_sub = HistorySubject::artist_id(artist_id.into());
+        let solo_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup { id: solo_rg.into() }),
+            artist_key: None,
+            key: None,
+        };
+        let comp_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup { id: comp_rg.into() }),
+            artist_key: None,
+            key: None,
+        };
+        let artist = artist_what("Alder", Some(0x81));
+        let artist_albums = serde_json::to_value(HeardAlbums {
+            albums: vec![
+                HeardAlbum {
+                    artist_key: "alder".into(),
+                    key: "solo".into(),
+                    name: "Solo".into(),
+                    artist_name: "Alder".into(),
+                    release_group_id: Some(solo_rg.into()),
+                    subject: Some(solo_sub.clone()),
+                    artist_subject: Some(artist_sub.clone()),
+                    image_id: None,
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 20,
+                        days: Some(6),
+                        ..Default::default()
+                    },
+                },
+                HeardAlbum {
+                    artist_key: "various".into(),
+                    key: "comp".into(),
+                    name: "Autumn Mix".into(),
+                    artist_name: "Various Artists".into(),
+                    release_group_id: Some(comp_rg.into()),
+                    subject: Some(comp_sub.clone()),
+                    artist_subject: None,
+                    image_id: None,
+                    dominant_color: None,
+                    heard: Heard {
+                        plays: 10,
+                        days: Some(4),
+                        ..Default::default()
+                    },
+                },
+            ],
+            total: 2,
+            library_revision: 1,
+        })
+        .unwrap();
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Artist AllTime (populates cached albums with solo + compilation):
+            reply("history.span:month", month_span_json(30, 10, "2018-03", 1)),
+            reply("history.albums", artist_albums),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Click compilation in legend -> about has artistSubject: null:
+            reply("history.span:month", {
+                let mut v = month_span_json(10, 4, "2018-03", 1);
+                v["about"] = serde_json::to_value(SubjectSummary {
+                    subject: Some(comp_sub.clone()),
+                    name: "Autumn Mix".into(),
+                    artist_name: Some("Various Artists".into()),
+                    artist_subject: None,
+                    album_name: None,
+                    album_subject: None,
+                    image_id: None,
+                    portrait: None,
+                    dominant_color: None,
+                })
+                .unwrap();
+                v
+            }),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Click solo album in legend -> about carries verified artistSubject:
+            reply("history.span:month", {
+                let mut v = month_span_json(20, 6, "2018-03", 1);
+                v["about"] = serde_json::to_value(SubjectSummary {
+                    subject: Some(solo_sub.clone()),
+                    name: "Solo".into(),
+                    artist_name: Some("Alder".into()),
+                    artist_subject: Some(artist_sub.clone()),
+                    album_name: None,
+                    album_subject: None,
+                    image_id: None,
+                    portrait: None,
+                    dominant_color: None,
+                })
+                .unwrap();
+                v
+            }),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist loaded", |cx| is_idle(&page, cx));
+
+        // Clicking compilation series must NOT attach Alder as parent crumb:
+        let comp_series = SpanSeries {
+            subject: Some(comp_sub),
+            name: "Autumn Mix".into(),
+            cohort_year: None,
+            image_id: None,
+            dominant_color: None,
+            plays: 10,
+        };
+        page.update(cx, |p, cx| p.choose_legend_series(&comp_series, cx));
+        wait_for(cx, "compilation loaded", |cx| is_idle(&page, cx));
+        assert!(
+            page.read_with(cx, |p, _| p.what.chosen().unwrap().artist.is_none()),
+            "compilation album from legend must have no artist crumb"
+        );
+
+        // Return to artist (cached) and click solo album -> gets server-sent artistSubject:
+        page.update(cx, |p, cx| p.choose_what(artist, false, cx));
+        let solo_series = SpanSeries {
+            subject: Some(solo_sub),
+            name: "Solo".into(),
+            cohort_year: None,
+            image_id: None,
+            dominant_color: None,
+            plays: 20,
+        };
+        page.update(cx, |p, cx| p.choose_legend_series(&solo_series, cx));
+        wait_for(cx, "solo album loaded", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .what
+                .chosen()
+                .unwrap()
+                .artist
+                .as_ref()
+                .unwrap()
+                .subject
+                .clone()),
+            artist_sub,
+            "single-artist album from legend gets server-sent artistSubject"
+        );
+    }
+
+    #[gpui::test]
+    fn restoring_subject_at_all_time_with_span_in_flight_waits_for_scroll_and_adopts_on_tab_return(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist = artist_what("Alder", Some(0x84));
+        let (rel_month, gate_month) = oneshot::channel();
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(1, 1, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Artist at AllTime: lists finish immediately while lifetime month span stays gated:
+            GatedReply {
+                method: "history.span:month",
+                outcome: Ok(month_span_json(40, 12, "2018-03", 1)),
+                gate: Some(gate_month),
+            },
+            reply("history.albums", rich_albums_json(2, 2, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+        let before_artist = asked.lock().unwrap().len();
+
+        let artist_sub = serde_json::to_value(artist.subject().unwrap()).unwrap();
+        page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
+        wait_for(cx, "artist lists done while month span gated", |cx| {
+            asked.lock().unwrap().iter().any(|(m, p)| {
+                m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == artist_sub
+            }) && page.read_with(cx, |p, _| {
+                !p.reading_lists.any_running() && p.reading_current_all_time_river()
+            })
+        });
+
+        // Restore the same subject visit with saved scroll top while lifetime span is in flight:
+        let visit = HistoryVisit {
+            what: artist.clone(),
+            when: HistoryWhen::AllTime,
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 240.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        page.read_with(cx, |p, _| {
+            let waiting = matches!(
+                p.pending_scroll,
+                Some(PendingScroll::WaitingForView { target, .. }) if (target - 240.).abs() < 0.5
+            );
+            assert!(
+                waiting,
+                "restored scroll must wait while subject lifetime span is still in flight"
+            );
+        });
+
+        // Tab round trip while lifetime span is still in flight must adopt and re-read nothing:
+        page.update(cx, |p, cx| p.seen(false, cx));
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        page.update(cx, |p, cx| p.seen(true, cx));
+        page.read_with(cx, |p, _| {
+            let waiting = matches!(
+                p.pending_scroll,
+                Some(PendingScroll::WaitingForView { target, .. }) if (target - 240.).abs() < 0.5
+            );
+            assert!(
+                waiting,
+                "tab return must still wait for in-flight subject lifetime span"
+            );
+            assert!(!p.reading_lists.any_running());
+        });
+
+        let _ = rel_month.send(());
+        wait_for(cx, "adopted lifetime span settled", |cx| is_idle(&page, cx));
+        page.read_with(cx, |p, _| {
+            assert!(
+                matches!(
+                    p.pending_scroll,
+                    Some(PendingScroll::ReadyToApply { target, .. }) if (target - 240.).abs() < 0.5
+                ),
+                "scroll must promote once lifetime span finishes"
+            );
+            assert!(
+                p.find_cached(&artist, HistoryWhen::AllTime, p.sort)
+                    .is_some()
+            );
+        });
+
+        let calls = asked.lock().unwrap();
+        let after = &calls[before_artist..];
+        let count = |m: &str| after.iter().filter(|(method, _)| method == m).count();
+        assert_eq!(count("history.span"), 1);
+        assert_eq!(count("history.albums"), 1);
+        assert_eq!(count("history.songs"), 1);
+    }
+
+    #[gpui::test]
+    fn restored_uncached_song_draws_name_picture_color_and_crumbs_from_about(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let artist_id = Id::from_bytes([0x91; 16]);
+        let album_id = Id::from_bytes([0x92; 16]);
+        let song_id = Id::from_bytes([0x93; 16]);
+        let cover_id = Id::from_bytes([0x94; 16]);
+        let artist_sub = HistorySubject::artist_id(artist_id.into());
+        let album_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: album_id.into(),
+            }),
+            artist_key: None,
+            key: None,
+        };
+        let song_sub = HistorySubject::song_recording(song_id.into());
+        let song_color = DominantColor {
+            hue: 170,
+            saturation: 72,
+        };
+        let song_about = SubjectSummary {
+            subject: Some(song_sub.clone()),
+            name: "Harbor".into(),
+            artist_name: Some("Alder".into()),
+            artist_subject: Some(artist_sub.clone()),
+            album_name: Some("Cairn".into()),
+            album_subject: Some(album_sub.clone()),
+            image_id: Some(cover_id.into()),
+            portrait: None,
+            dominant_color: Some(song_color),
+        };
+        let mut month_with_about = month_span_json(14, 6, "2018-03", 1);
+        month_with_about["about"] = serde_json::to_value(&song_about).unwrap();
+        let mut empty_day_with_about = span_json(0, 0, 1, serde_json::json!([]));
+        empty_day_with_about["about"] = serde_json::to_value(&song_about).unwrap();
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(0, 0, 1)),
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Restore bare uncached song in Year(2016) where plays == 0 (resolves but empty):
+            reply("history.span:month", month_with_about),
+            reply("history.span:day", empty_day_with_about),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        let bare_song = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            song_sub.clone(),
+            String::new(),
+            None,
+            None,
+        )));
+        let visit = HistoryVisit {
+            what: bare_song,
+            when: HistoryWhen::Year(2016),
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 0.,
+        };
+        page.update(cx, |p, cx| p.restore(&visit, cx));
+        wait_for(cx, "restored song settled", |cx| is_idle(&page, cx));
+
+        page.read_with(cx, |p, _| {
+            let chosen = p.what.chosen().unwrap();
+            assert_eq!(chosen.name, "Harbor");
+            assert_eq!(chosen.image_id, Some(cover_id.into()));
+            assert_eq!(chosen.dominant_color, Some(song_color));
+            assert_eq!(chosen.artist.as_ref().unwrap().name, "Alder");
+            assert_eq!(chosen.artist.as_ref().unwrap().subject, artist_sub);
+            assert_eq!(chosen.album.as_ref().unwrap().name, "Cairn");
+            assert_eq!(chosen.album.as_ref().unwrap().subject, album_sub);
+            // Empty-period span stays ready with 0 plays (not treated as NotFound):
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 0);
+
+            // Song river palette uses the song's own cover colour from `about`,
+            // not the app accent fallback:
+            let accent = gpui::rgb(0xd45b28);
+            let bg = gpui::rgb(0x141414);
+            let with_song_color =
+                RiverPalette::for_subject(chosen.dominant_color, &[], accent, bg, true);
+            let accent_fallback = RiverPalette::for_subject(None, &[], accent, bg, true);
+            assert_ne!(
+                with_song_color.bands[0], accent_fallback.bands[0],
+                "song river must use about.dominantColor instead of accent fallback"
+            );
+        });
+    }
+
+    #[test]
+    fn song_album_artist_subject_carries_artist_only_when_verified() {
+        let artist_id = Id::from_bytes([0x95; 16]);
+        let solo_rg = Id::from_bytes([0x96; 16]);
+        let comp_rg = Id::from_bytes([0x97; 16]);
+        let rec_id = Id::from_bytes([0x98; 16]);
+        let artist_sub = HistorySubject::artist_id(artist_id.into());
+        let solo_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup { id: solo_rg.into() }),
+            artist_key: None,
+            key: None,
+        };
+        let comp_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup { id: comp_rg.into() }),
+            artist_key: None,
+            key: None,
+        };
+
+        let solo_song = HeardSong {
+            subject: HistorySubject::song_recording(rec_id.into()),
+            artist_subject: Some(artist_sub.clone()),
+            title: "Harbor".into(),
+            artist_name: "Alder".into(),
+            image_id: None,
+            dominant_color: None,
+            albums: vec![ritornel_contract::SongAlbum {
+                subject: solo_sub,
+                artist_subject: Some(artist_sub.clone()),
+                artist_name: Some("Alder".into()),
+                name: "Cairn".into(),
+                image_id: None,
+                dominant_color: None,
+                plays: 10,
+            }],
+            album_count: None,
+            heard: Heard {
+                plays: 10,
+                days: Some(4),
+                ..Default::default()
+            },
+        };
+        let solo_chosen = ChosenMusic::from_song(&solo_song, None);
+        assert_eq!(
+            solo_chosen
+                .album
+                .as_ref()
+                .unwrap()
+                .artist
+                .as_ref()
+                .unwrap()
+                .subject,
+            artist_sub,
+            "verified SongAlbum.artistSubject carries artist crumb"
+        );
+
+        let comp_song = HeardSong {
+            albums: vec![ritornel_contract::SongAlbum {
+                subject: comp_sub,
+                artist_subject: None,
+                artist_name: Some("Various Artists".into()),
+                name: "Various Mix".into(),
+                image_id: None,
+                dominant_color: None,
+                plays: 5,
+            }],
+            ..solo_song.clone()
+        };
+        let comp_chosen = ChosenMusic::from_song(&comp_song, None);
+        assert!(
+            comp_chosen.album.as_ref().unwrap().artist.is_none(),
+            "compilation SongAlbum without artistSubject carries no artist crumb"
+        );
+
+        let host_artist_id = Id::from_bytes([0x99; 16]);
+        let host_artist_sub = HistorySubject::artist_id(host_artist_id.into());
+        let guest_album_rg = Id::from_bytes([0x9a; 16]);
+        let guest_album_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: guest_album_rg.into(),
+            }),
+            artist_key: None,
+            key: None,
+        };
+        let guest_song = HeardSong {
+            albums: vec![ritornel_contract::SongAlbum {
+                subject: guest_album_sub,
+                artist_subject: Some(host_artist_sub.clone()),
+                artist_name: Some("Host Artist".into()),
+                name: "Host Album".into(),
+                image_id: None,
+                dominant_color: None,
+                plays: 4,
+            }],
+            ..solo_song
+        };
+        let guest_chosen = ChosenMusic::from_song(&guest_song, None);
+        let guest_album_artist = guest_chosen
+            .album
+            .as_ref()
+            .unwrap()
+            .artist
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            guest_album_artist.subject, host_artist_sub,
+            "guest track's album crumb must carry SongAlbum.artistSubject, not the song's artist"
+        );
+        assert_ne!(guest_album_artist.subject, artist_sub);
+        assert_eq!(
+            guest_album_artist.name, "Host Artist",
+            "guest track's album crumb carries SongAlbum.artistName immediately"
+        );
+    }
+
+    #[test]
+    fn with_about_preserves_navigated_album_crumb_and_known_artwork() {
+        let artist_sub = HistorySubject::artist_id(Id::from_bytes([0xa1; 16]).into());
+        let nav_album_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: Id::from_bytes([0xa2; 16]).into(),
+            }),
+            artist_key: None,
+            key: None,
+        };
+        let primary_album_sub = HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: Id::from_bytes([0xa3; 16]).into(),
+            }),
+            artist_key: None,
+            key: None,
+        };
+        let song_sub = HistorySubject::song_recording(Id::from_bytes([0xa4; 16]).into());
+        let row_img = ImageId::from(Id::from_bytes([0xa5; 16]));
+        let new_img = ImageId::from(Id::from_bytes([0xa6; 16]));
+        let row_color = DominantColor {
+            hue: 210,
+            saturation: 64,
+        };
+        let new_color = DominantColor {
+            hue: 45,
+            saturation: 80,
+        };
+
+        let navigated_album = ChosenMusic::new(
+            nav_album_sub.clone(),
+            "Live Edition".into(),
+            Some(row_img),
+            Some(row_color),
+        );
+        let song = HeardSong {
+            subject: song_sub.clone(),
+            artist_subject: Some(artist_sub.clone()),
+            title: "Harbor".into(),
+            artist_name: "Alder".into(),
+            image_id: Some(row_img),
+            dominant_color: Some(row_color),
+            albums: vec![ritornel_contract::SongAlbum {
+                subject: primary_album_sub.clone(),
+                artist_subject: Some(artist_sub.clone()),
+                artist_name: Some("Alder".into()),
+                name: "Cairn".into(),
+                image_id: None,
+                dominant_color: None,
+                plays: 12,
+            }],
+            album_count: None,
+            heard: Heard {
+                plays: 12,
+                days: Some(4),
+                ..Default::default()
+            },
+        };
+        let chosen = ChosenMusic::from_song(&song, Some(&navigated_album));
+        assert_eq!(chosen.album.as_ref().unwrap().subject, nav_album_sub);
+
+        let about_no_art = SubjectSummary {
+            subject: Some(song_sub.clone()),
+            name: "Harbor".into(),
+            artist_name: Some("Alder".into()),
+            artist_subject: Some(artist_sub.clone()),
+            album_name: Some("Cairn".into()),
+            album_subject: Some(primary_album_sub.clone()),
+            image_id: None,
+            portrait: None,
+            dominant_color: None,
+        };
+        let kept = chosen.with_about(&about_no_art);
+        assert_eq!(
+            kept.album.as_ref().unwrap().subject,
+            nav_album_sub,
+            "about's primary album must not overwrite the album crumb navigated from"
+        );
+        assert_eq!(kept.album.as_ref().unwrap().name, "Live Edition");
+        assert_eq!(kept.image_id, Some(row_img));
+        assert_eq!(kept.dominant_color, Some(row_color));
+
+        let about_same_img_unmeasured = SubjectSummary {
+            image_id: Some(row_img),
+            dominant_color: None,
+            ..about_no_art.clone()
+        };
+        let kept_color = chosen.with_about(&about_same_img_unmeasured);
+        assert_eq!(kept_color.image_id, Some(row_img));
+        assert_eq!(kept_color.dominant_color, Some(row_color));
+
+        let about_new_art_no_color = SubjectSummary {
+            image_id: Some(new_img),
+            dominant_color: None,
+            ..about_no_art.clone()
+        };
+        let cleared_color = chosen.with_about(&about_new_art_no_color);
+        assert_eq!(cleared_color.image_id, Some(new_img));
+        assert_eq!(
+            cleared_color.dominant_color, None,
+            "replacing the image with a different unmeasured image must not keep the old colour"
+        );
+
+        let about_new_art = SubjectSummary {
+            image_id: Some(new_img),
+            dominant_color: Some(new_color),
+            ..about_no_art
+        };
+        let updated = chosen.with_about(&about_new_art);
+        assert_eq!(updated.image_id, Some(new_img));
+        assert_eq!(updated.dominant_color, Some(new_color));
+    }
+
+    #[gpui::test]
+    fn what_equality_ignores_name_and_restore_applies_cached_about(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let artist_sub = HistorySubject::artist_id(Id::from_bytes([0xb1; 16]).into());
+        let cover_id = ImageId::from(Id::from_bytes([0xb2; 16]));
+        let color = DominantColor {
+            hue: 120,
+            saturation: 60,
+        };
+        let bare = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            artist_sub.clone(),
+            String::new(),
+            None,
+            None,
+        )));
+        let named = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            artist_sub.clone(),
+            "Alder".into(),
+            Some(cover_id),
+            Some(color),
+        )));
+        assert_eq!(bare, named, "HistoryWhat equality must ignore name/about");
+        assert!(
+            HistoryVisit {
+                what: bare.clone(),
+                ..Default::default()
+            }
+            .same_position(&HistoryVisit {
+                what: named.clone(),
+                ..Default::default()
+            })
+        );
+
+        let about = SubjectSummary {
+            subject: Some(artist_sub.clone()),
+            name: "Alder".into(),
+            artist_name: None,
+            artist_subject: None,
+            album_name: None,
+            album_subject: None,
+            image_id: Some(cover_id),
+            portrait: Some(true),
+            dominant_color: Some(color),
+        };
+        let mut month_with_about = month_span_json(20, 8, "2018-03", 1);
+        month_with_about["about"] = serde_json::to_value(&about).unwrap();
+
+        let replies = vec![
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(0, 0, 1)),
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // First visit to bare artist at AllTime populates cache and subject_spans with `about`:
+            reply("history.span:month", month_with_about),
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+        ];
+
+        let (net, seen) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        let visits: Rc<std::cell::RefCell<Vec<HistoryEvent>>> = Rc::default();
+        let visits_seen = Rc::clone(&visits);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&page, move |_, event: &HistoryEvent, _| {
+                visits_seen.borrow_mut().push(event.clone());
+            })
+        });
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial", |cx| is_idle(&page, cx));
+
+        // Open bare subject; `about` enriches name, artwork, and colour.
+        page.update(cx, |p, cx| p.choose_what(bare.clone(), false, cx));
+        wait_for(cx, "bare subject settled", |cx| is_idle(&page, cx));
+        assert_eq!(visits.borrow().len(), 1);
+        page.read_with(cx, |p, _| {
+            let chosen = p.what.chosen().unwrap();
+            assert_eq!(chosen.name, "Alder");
+            assert_eq!(chosen.image_id, Some(cover_id));
+            assert_eq!(chosen.dominant_color, Some(color));
+        });
+
+        // Choosing the same subject again (named or bare) is one position: no second Visit event.
+        visits.borrow_mut().clear();
+        page.update(cx, |p, cx| p.choose_what(named.clone(), false, cx));
+        page.update(cx, |p, cx| p.choose_what(bare.clone(), false, cx));
+        assert!(
+            visits.borrow().is_empty(),
+            "same subject with or without about must not push a second Back entry"
+        );
+
+        // Move to All music, then restore the bare visit: hits cache (0 RPCs)
+        // and applies cached `about`.
+        page.update(cx, |p, cx| p.choose_what(HistoryWhat::All, false, cx));
+        wait_for(cx, "back to all music", |cx| is_idle(&page, cx));
+        let calls_before_restore = seen.lock().unwrap().len();
+        let bare_visit = HistoryVisit {
+            what: bare,
+            when: HistoryWhen::AllTime,
+            sort: HistorySort::MostPlayed,
+            expanded: ExpandedLists::default(),
+            top: 0.,
+        };
+        page.update(cx, |p, cx| p.restore(&bare_visit, cx));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            calls_before_restore,
+            "restoring bare visit for cached subject must reuse same cache key with zero RPCs"
+        );
+        page.read_with(cx, |p, _| {
+            let chosen = p.what.chosen().unwrap();
+            assert_eq!(chosen.name, "Alder");
+            assert_eq!(chosen.image_id, Some(cover_id));
+            assert_eq!(chosen.dominant_color, Some(color));
+        });
+    }
+
+    #[gpui::test]
+    fn subject_metadata_reload_updates_chip_picture_and_color_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::HashMap;
+
+        cx.executor().allow_parking();
+        let img_late = Id::from_bytes([0xc1; 16]);
+        let late_color = ritornel_contract::DominantColor {
+            hue: 165,
+            saturation: 68,
+        };
+        let (art_addr, _) = art_server(HashMap::from([(
+            img_late,
+            ArtReply::Ok(test_jpeg([30, 170, 140])),
+        )]));
+        let artist_sub = HistorySubject::Artist {
+            artist_id: None,
+            key: Some("artist-0".into()),
+        };
+        let history_only_artist = HistoryWhat::Subject(Arc::new(ChosenMusic::new(
+            artist_sub.clone(),
+            "Artist 0".into(),
+            None,
+            None,
+        )));
+
+        let mut span_v2 = month_span_json(20, 8, "2018-03", 2);
+        span_v2["about"] = serde_json::to_value(SubjectSummary {
+            subject: Some(artist_sub.clone()),
+            name: "Artist 0".into(),
+            artist_name: None,
+            artist_subject: None,
+            album_name: None,
+            album_subject: None,
+            image_id: Some(img_late.into()),
+            portrait: Some(true),
+            dominant_color: Some(late_color),
+        })
+        .unwrap();
+
+        let replies = vec![
+            // Initial All music (rev 1):
+            reply("history.span:all-month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Open history-only artist (rev 1, no picture or colour yet):
+            reply("history.span:month", month_span_json(20, 8, "2018-03", 1)),
+            reply("history.albums", rich_albums_json(0, 0, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Metadata reload (rev 2): server now returns image_id + dominant_color in `about`:
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            reply("history.span:month", span_v2),
+            reply("history.albums", rich_albums_json(0, 0, 2)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
+            ),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let net = net.with_art(art_addr, vec![THUMB_PX]);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all music rev 1", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| {
+            p.choose_what(history_only_artist.clone(), false, cx)
+        });
+        wait_for(cx, "history-only artist rev 1", |cx| is_idle(&page, cx));
+        cx.refresh().unwrap();
+        let chip_before = cx.debug_bounds("history-music-chip").unwrap();
+        page.read_with(cx, |p, _| {
+            let chosen = p.what.chosen().unwrap();
+            assert_eq!(chosen.image_id, None);
+            assert_eq!(chosen.dominant_color, None);
+        });
+
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        cx.background_executor.advance_clock(SETTLE);
+        wait_for(cx, "metadata reload rev 2", |cx| {
+            is_idle(&page, cx) && page.read_with(cx, |p, _| p.revision == 2)
+        });
+        cx.refresh().unwrap();
+        wait_for(cx, "chip picture decoded in place", |cx| {
+            page.read_with(cx, |p, _| p.thumbs.contains(img_late, THUMB_PX))
+        });
+        cx.refresh().unwrap();
+
+        let chip_after = cx.debug_bounds("history-music-chip").unwrap();
+        assert_eq!(chip_after.size, chip_before.size);
+        page.read_with(cx, |p, _| {
+            let chosen = p.what.chosen().unwrap();
+            assert_eq!(chosen.subject, artist_sub);
+            assert_eq!(chosen.image_id, Some(img_late.into()));
+            assert_eq!(chosen.dominant_color, Some(late_color));
+            assert!(p.thumbs.is_protected(img_late));
+        });
+    }
+
     #[gpui::test]
     fn year_steppers_use_span_adjacent_dates_even_without_stream(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
@@ -5660,7 +9383,6 @@ mod tests {
         wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
         cx.refresh().unwrap();
 
-        // Scroll partway into the music lists so a row straddles the pinned header bottom.
         page.update(cx, |p, cx| {
             p.scroll.update(cx, |s, _| s.shift(260.));
         });
@@ -5868,6 +9590,94 @@ mod tests {
                 .map(|s| s.items.len())),
             Some(6),
             "late answer from cancelled expansion must not replace collapsed list"
+        );
+    }
+
+    #[gpui::test]
+    fn river_feed_cancel_clears_retrying_flag(cx: &mut gpui::TestAppContext) {
+        let mut feed: RiverFeed<u32> = RiverFeed::default();
+        feed.fail(7, "temporary".to_owned(), 100);
+        assert!(!feed.problem_for(&7).unwrap().retrying);
+        let (_epoch, notified) = feed.begin(&7);
+        assert!(notified);
+        assert!(feed.problem_for(&7).unwrap().retrying);
+        let task = cx.spawn(async |_| {});
+        feed.start(7, task);
+        feed.cancel();
+        assert!(!feed.is_reading());
+        assert!(
+            !feed.problem_for(&7).unwrap().retrying,
+            "cancelling an in-flight retry must clear retrying so Try again stays clickable"
+        );
+    }
+
+    #[gpui::test]
+    fn reload_keeps_subject_river_visible_until_refreshed(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_reload_span, gate_reload_span) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            // Initial AllTime load:
+            reply("history.span:all-month", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Choose Artist 1 -> loads subject lifetime span (12 plays) + albums/songs:
+            reply("history.span", month_span_json(12, 5, "2018-01", 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Reload (load_all): subject lifetime span is gated; old river MUST stay visible:
+            reply("history.span:all-month", two_year_gap_span_json(2)),
+            GatedReply {
+                method: "history.span:sub-month",
+                outcome: Ok(month_span_json(15, 6, "2018-01", 2)),
+                gate: Some(gate_reload_span),
+            },
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+
+        let sub = HistorySubject::Artist {
+            artist_id: Some(ritornel_contract::EntityId::from_bytes([1; 16])),
+            key: None,
+        };
+        let artist = ChosenMusic::new(sub.clone(), "Artist 1".to_owned(), None, None);
+        page.update(cx, |p, cx| {
+            p.choose_what(HistoryWhat::Subject(Arc::new(artist)), false, cx);
+        });
+        wait_for(cx, "subject settled", |cx| is_idle(&page, cx));
+        assert!(page.read_with(cx, |p, _| p.calendar().is_some()));
+
+        page.update(cx, |p, cx| p.load_all(cx));
+        // While reload is in flight, both the subject river and its cached span stay visible:
+        assert!(
+            page.read_with(cx, |p, _| {
+                p.calendar().is_some()
+                    && p.find_subject_span(&sub).is_some_and(|s| s.plays == 12)
+                    && p.view
+                        .as_ref()
+                        .and_then(|v| v.span_ready())
+                        .is_some_and(|s| s.plays == 12)
+            }),
+            "reload must keep subject river and span visible until fresh data arrives"
+        );
+
+        let _ = rel_reload_span.send(());
+        wait_for(cx, "reload settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_ref()
+                .and_then(|v| v.span_ready())
+                .map(|s| s.plays)),
+            Some(15),
+            "fresh subject span must replace stale data in place on arrival"
         );
     }
 }

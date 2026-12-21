@@ -77,15 +77,6 @@
 # startedUtcOffsetMinutes raise it to 213,111 (+242);
 # rebasing onto main (bc8ae3bf: playback listen-end fixes #982 and desktop header-clip /
 # Play-button fixes #990 and #992) raises it to 213,188 (+77);
-# second-vendor whole-layer review fixes (day_hour song series, shared unbound identity and
-# tie-order helpers net of artistless deletions, history.stream latest-month end, v20 limit=0
-# guards, 30-minute search keep-warm lapse, and SpanBucket first/last UTC offsets) raise it to
-# 213,448 (+260);
-# response-size bounds (366-day by="day" span guard, MAX_SONGS=500 limit, and 10-album
-# SongAlbum cap with HeardSong.albumCount) raise it to 213,502 (+54);
-# History v20 span/stream design polish (HistorySpan.todayDate, explicit SpanLayers,
-# optional SubjectSummary.subject, grouped SpanTopParams, and legacy history.stream
-# minus artistRefs) raises it to 213,514 (+12);
 # HistoryScope.timeOfWeek (TimeOfWeek) and dedicated history.neighbors transition types
 # (NeighborOrder, NeighborSong, NeighborSongs) raise it to 213,629 (+115);
 # rebasing onto main (e2b392f7: #917, #977, #995, #996, #999) raises it to 214,537 (+908);
@@ -95,7 +86,12 @@
 # desktop History step 1 (all-time and year levels) raises it to 217,841.
 # desktop History step 1 (all-time and year levels on history.span) raises it to 218,038.
 # desktop History step 1 (all-time and year levels on history.span) raises it to 218,035.
-max_shipped_loc = 218035
+# desktop History step 1 (all-time and year levels on history.span) raises it to 216,858;
+# desktop History step 2 (choosing artist, album, or song; inline music finder
+# via history.search with totals/"more" and SongAlbum.artistName; SubjectSummary
+# about updates; subject river, legend, split bars, non-blanking reload_gen
+# subject spans, and keyed subject loading) raises it to 220,505.
+max_shipped_loc = 220505
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -197,7 +193,9 @@ shipped = true
 # History tab rebuild step 1 (all-time and year levels, shared Library header, accent-shaded river with geometry/axis caching, contract-19 fallback notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,689 lines.
 # History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,886 lines.
 # History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,883 lines.
-max_loc = 49883
+# History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,883 lines;
+# step 2 (choosing artist, album, or song; music chip with clickable breadcrumbs and inline history finder via history.search with totals/"more", SubjectSummary about, and SongAlbum.artistSubject/artistName; cover-coloured subject river with album legend and split time bars; non-blanking reload_gen subject spans, subject list layouts, empty/removed-subject states, and (what, when, sort)-keyed loading) raises it to 52,353 lines.
+max_loc = 52353
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

@@ -6,27 +6,33 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    div, img, linear_color_stop, linear_gradient, px,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, linear_color_stop, linear_gradient, px,
 };
-use ritornel_contract::{
-    AlbumRef, AlbumTile, Credit, HeardAlbum, HeardArtist, HeardSong, HistorySpan, Id,
-};
+use ritornel_contract::{HeardAlbum, HeardArtist, HeardSong, HistorySpan, Id};
 use ritornel_ui::InteractiveExt as _;
 
 use super::flow::{
-    CalendarStream, FULL_MONTHS, MonthRow, RiverPalette, format_date_span, group_year_months,
+    CalendarStream, FULL_MONTHS, MonthRow, RiverPalette, SubjectLayer, format_date_span,
+    group_span_years, group_year_months_layered,
 };
 use super::{
-    COLLAPSED_LIMIT, EXPANDED_LIMIT, HistoryEvent, HistoryPage, HistorySort, HistoryWhen, ListKind,
-    Slot, THUMB_PX, ViewSnapshot,
+    COLLAPSED_LIMIT, ChosenMusic, EXPANDED_LIMIT, HistoryPage, HistorySort, HistoryWhat,
+    HistoryWhen, ListKind, Slot, SpanError, SubjectCrumb, THUMB_PX, ViewSnapshot, WhatKind,
 };
 use crate::covers::ImageCache;
 use crate::icons::icon;
 use crate::layout::Style as WallStyle;
-use crate::library_header::{CHIP_HEIGHT, DISPLAY_FONT, term_remove, terms_row, tint, tinted_text};
+use crate::library_header::{
+    CHIP_GAP, CHIP_HEIGHT, DISPLAY_FONT, TERMS, term_remove, terms_row, tint, tinted_text,
+};
 use crate::theme;
 use crate::words::{plural, thousands};
+
+/// Height of the chip row when narrow layouts (`< 535pt`) stack time above music/search.
+pub(super) const TERMS_TWO_ROWS: f32 = 72.;
+/// Width below which the chip row folds into two rows.
+pub(super) const NARROW_CHIPS: f32 = 535.;
 
 /// Horizontal gap between side-by-side list columns.
 const COL_GAP: f32 = 44.;
@@ -83,6 +89,7 @@ pub(super) fn render_older_hub_notice(gutter: f32) -> Div {
 
 /// Facts shown beside the `History` title in the header (kept visible when folded).
 pub(super) fn render_facts(
+    what: &HistoryWhat,
     when: HistoryWhen,
     span: &HistorySpan,
     calendar: Option<&Arc<CalendarStream>>,
@@ -113,7 +120,7 @@ pub(super) fn render_facts(
         rest.push_str(" · ");
         rest.push_str(&plural(span.days, "day"));
     }
-    if when == HistoryWhen::AllTime {
+    if when == HistoryWhen::AllTime && *what == HistoryWhat::All {
         let range = format_date_span(
             span.first_played_date.as_deref(),
             span.last_played_date.as_deref(),
@@ -138,14 +145,75 @@ pub(super) fn render_facts(
     .into_any_element()
 }
 
-/// Time chip row supplied as the Library header's inline panel.
-pub(super) fn render_time_panel(
+/// Time chip, music chip, and inline finder row supplied as the Library header's inline panel.
+pub(super) fn render_chips_panel(
+    what: &HistoryWhat,
     when: HistoryWhen,
     can_step: (bool, bool),
-    edge: f32,
+    finder: (AnyElement, bool),
+    thumbs: &mut ImageCache,
+    layout: (f32, f32),
     cx: &Context<HistoryPage>,
 ) -> AnyElement {
-    let chip: AnyElement = match when {
+    let (finder_chip, finder_open) = finder;
+    let (width, edge) = layout;
+    let time_chip = render_time_chip(when, can_step, cx);
+    let hide_pic = width < 600.;
+    let music_chip = if finder_open {
+        None
+    } else {
+        what.chosen()
+            .map(|chosen| render_music_chip(chosen, hide_pic, thumbs, cx))
+    };
+
+    if width < NARROW_CHIPS {
+        let mut second = div()
+            .h(px(CHIP_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        if let Some(music) = music_chip {
+            second = second.child(div().min_w_0().flex_shrink(1.).child(music));
+        }
+        second = second.child(finder_chip);
+        return div()
+            .h(px(TERMS_TWO_ROWS))
+            .px(px(edge))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .h(px(CHIP_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(time_chip),
+            )
+            .child(second)
+            .into_any_element();
+    }
+
+    let gap = if width < 600. { 4. } else { CHIP_GAP };
+    terms_row(edge)
+        .h(px(TERMS))
+        .pb(px(10.))
+        .gap(px(gap))
+        .child(time_chip)
+        .when_some(music_chip, |row, music| {
+            row.child(div().min_w_0().flex_shrink(1.).child(music))
+        })
+        .child(finder_chip)
+        .into_any_element()
+}
+
+fn render_time_chip(
+    when: HistoryWhen,
+    can_step: (bool, bool),
+    cx: &Context<HistoryPage>,
+) -> AnyElement {
+    match when {
         HistoryWhen::AllTime => div()
             .id("history-time-all")
             .debug_selector(|| "history-time-all".into())
@@ -218,35 +286,198 @@ pub(super) fn render_time_panel(
                 )
                 .into_any_element()
         }
-    };
-
-    terms_row(edge).pb(px(10.)).child(chip).into_any_element()
+    }
 }
 
-/// Colour ramp key directly beneath the all-music river.
-pub(super) fn render_river_legend(cal: &CalendarStream, palette: &RiverPalette) -> Div {
-    let stride = if palette.bands.len() > 12 { 2 } else { 1 };
-    let swatches = palette
-        .bands
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| k % stride == 0)
-        .map(|(_, &color)| div().w(px(7.)).h(px(9.)).bg(color));
+fn render_music_chip(
+    chosen: &ChosenMusic,
+    hide_pic: bool,
+    thumbs: &mut ImageCache,
+    cx: &Context<HistoryPage>,
+) -> AnyElement {
+    let round = chosen.kind() == WhatKind::Artist;
+    let seed = chosen
+        .album
+        .as_ref()
+        .map(|a| a.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&chosen.name);
+    let pic = (!hide_pic).then(|| {
+        small_pic(
+            thumbs,
+            chosen.image_id.map(Id::from),
+            seed,
+            round,
+            20.,
+            THUMB_PX,
+        )
+    });
+    let ink = tinted_text();
+    let crumb_btn = |id: &'static str, crumb: SubjectCrumb| {
+        let label = crumb.name.clone();
+        let tip = label.clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .keyboard_button(label.clone(), theme::focus_ring())
+            .tooltip(move |_, cx| ritornel_ui::button::tooltip_view(&tip, cx))
+            .min_w_0()
+            .max_w(px(180.))
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.choose_crumb(&crumb, cx);
+            }))
+            .child(label)
+    };
+    let sep = || div().flex_none().opacity(0.65).child("›");
+    let title = chosen.name.clone();
+    let title_tip = title.clone();
+
     div()
-        .mt(px(4.))
+        .id("history-music-chip")
+        .debug_selector(|| "history-music-chip".into())
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap(px(6.))
+        .min_w_0()
+        .max_w_full()
+        .gap(px(if hide_pic { 4. } else { 6. }))
+        .h(px(CHIP_HEIGHT))
+        .pl(px(5.))
+        .pr(px(2.))
+        .rounded(px(7.))
+        .bg(tint())
+        .text_color(ink)
         .text_size(px(12.5))
-        .line_height(px(18.))
-        .text_color(theme::faint())
-        .font_features(crate::bar::tabular())
-        .child(format!("Artist first played {}", cal.first_year))
-        .child(div().flex().items_center().children(swatches))
-        .when(cal.last_year > cal.first_year, |row| {
-            row.child(cal.last_year.to_string())
-        })
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .children(pic)
+        .when_some(
+            chosen.artist.clone().filter(|a| !a.name.is_empty()),
+            |chip, artist| {
+                chip.child(crumb_btn("history-chip-artist", artist))
+                    .child(sep())
+            },
+        )
+        .when_some(
+            chosen.album.clone().filter(|a| !a.name.is_empty()),
+            |chip, album| {
+                chip.child(crumb_btn("history-chip-album", album))
+                    .child(sep())
+            },
+        )
+        .child(
+            div()
+                .id("history-chip-current")
+                .min_w_0()
+                .truncate()
+                .tooltip(move |_, cx| ritornel_ui::button::tooltip_view(&title_tip, cx))
+                .child(title),
+        )
+        .child(
+            term_remove("history-music-clear", "All music", "All music").on_click(cx.listener(
+                |page, _, _, cx| {
+                    page.choose_what(HistoryWhat::All, false, cx);
+                },
+            )),
+        )
+        .into_any_element()
+}
+
+/// Colour ramp key beneath the all-music river, or clickable album legend beneath
+/// a multi-album artist river.
+pub(super) fn render_river_legend(
+    what: &HistoryWhat,
+    cal: &CalendarStream,
+    palette: &RiverPalette,
+    cx: &Context<HistoryPage>,
+) -> Option<Div> {
+    if *what == HistoryWhat::All {
+        let stride = if palette.bands.len() > 12 { 2 } else { 1 };
+        let swatches = palette
+            .bands
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| k % stride == 0)
+            .map(|(_, &color)| div().w(px(7.)).h(px(9.)).bg(color));
+        return Some(
+            div()
+                .mt(px(4.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .text_color(theme::faint())
+                .font_features(crate::bar::tabular())
+                .child(format!("Artist first played {}", cal.first_year))
+                .child(div().flex().items_center().children(swatches))
+                .when(cal.last_year > cal.first_year, |row| {
+                    row.child(cal.last_year.to_string())
+                }),
+        );
+    }
+
+    if cal.layers.len() <= 1 {
+        return None;
+    }
+
+    let items = cal.layers.iter().enumerate().map(|(idx, layer)| {
+        let swatch = palette.bands.get(idx).copied().unwrap_or(palette.chart);
+        let box_el = div().flex_none().size(px(9.)).rounded(px(2.)).bg(swatch);
+        match &layer.series {
+            Some(series) if series.subject.is_some() => {
+                let label = series.name.clone();
+                let series = series.clone();
+                let id = SharedString::from(format!("history-legend-{idx}"));
+                div()
+                    .id(id)
+                    .keyboard_button(label.clone(), theme::focus_ring())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(theme::hovered_ink)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose_legend_series(&series, cx);
+                    }))
+                    .child(box_el)
+                    .child(label)
+                    .into_any_element()
+            }
+            Some(series) => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(box_el)
+                .child(series.name.clone())
+                .into_any_element(),
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(box_el)
+                .child("Everything else")
+                .into_any_element(),
+        }
+    });
+
+    Some(
+        div()
+            .debug_selector(|| "history-subject-legend".into())
+            .mt(px(4.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(16.))
+            .gap_y(px(4.))
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(theme::faint())
+            .children(items),
+    )
 }
 
 /// Renders the music lists and time list below the river for the current view snapshot.
@@ -260,126 +491,206 @@ pub(super) fn render_body(
     cx: &mut Context<HistoryPage>,
 ) -> Div {
     let span_matches = view.what == page.what && view.when == page.when;
+    if span_matches && matches!(view.span, Slot::Failed(SpanError::NotFound)) {
+        return render_subject_gone(&page.what, gutter, cx);
+    }
     if span_matches
         && let Slot::Ready(span) = &view.span
         && span.plays == 0
     {
-        let message = match page.when {
-            HistoryWhen::AllTime => "Nothing was played.".to_owned(),
-            HistoryWhen::Year(year) => format!("Nothing was played in {year}."),
-        };
         return div().px(px(gutter)).pt(px(22.)).child(
             div()
+                .debug_selector(|| "history-empty-period".into())
                 .py(px(18.))
                 .text_size(px(theme::text::BODY))
                 .text_color(theme::dim())
-                .child(message),
+                .child(empty_period_message(&page.what, page.when)),
         );
     }
 
+    let kind = page.what.kind();
     let sort = page.sort;
-    let expanded = page.expanded;
     let lists_match = view.matches(&page.what, page.when, sort);
-    let artists_failed = page.expand_failed(ListKind::Artists);
-    let albums_failed = page.expand_failed(ListKind::Albums);
-    let songs_failed = page.expand_failed(ListKind::Songs);
-    let sort_bar = render_sort_bar(sort, cx);
-    let (artists_el, albums_el, songs_el, songs_two_col) = {
-        let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
-        let artists = match (&view.artists, lists_match) {
-            (Slot::Ready(slice), true) => render_artists_list(
-                &slice.items,
-                slice.total,
-                sort,
-                expanded.artists,
-                artists_failed,
-                &mut page.thumbs,
-                cx,
-            ),
-            (Slot::Failed(()), true) => render_list_failed("Artists", ListKind::Artists, cx),
-            _ => render_music_placeholders("Artists", ListKind::Artists, page, false),
-        };
-        let albums = match (&view.albums, lists_match) {
-            (Slot::Ready(slice), true) => render_albums_list(
-                &slice.items,
-                slice.total,
-                sort,
-                expanded.albums,
-                albums_failed,
-                &mut page.thumbs,
-                cx,
-            ),
-            (Slot::Failed(()), true) => render_list_failed("Albums", ListKind::Albums, cx),
-            _ => render_music_placeholders("Albums", ListKind::Albums, page, false),
-        };
-        let songs = match (&view.songs, lists_match) {
-            (Slot::Ready(slice), true) => render_songs_list(
-                slice,
-                sort,
-                expanded.songs,
-                songs_failed,
-                two_row_songs,
-                &mut page.thumbs,
-                cx,
-            ),
-            (Slot::Failed(()), true) => render_list_failed("Songs", ListKind::Songs, cx),
-            _ => render_music_placeholders("Songs", ListKind::Songs, page, two_row_songs),
-        };
-        (artists, albums, songs, two_row_songs)
-    };
+    let current_album = page
+        .what
+        .chosen()
+        .filter(|c| c.kind() == WhatKind::Album)
+        .cloned();
 
-    let music_grid = if content >= THREE_COLS {
-        div()
-            .flex()
-            .items_start()
-            .gap(px(COL_GAP))
-            .child(artists_el.flex_1().min_w_0())
-            .child(albums_el.flex_1().min_w_0())
-            .child(songs_el.flex_1().min_w_0())
-    } else if songs_two_col {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(ROW_GAP))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(COL_GAP))
-                    .child(artists_el.flex_1().min_w_0())
-                    .child(albums_el.flex_1().min_w_0()),
+    let music_section = {
+        let mut list = |list_kind: ListKind, two_cols: bool| {
+            render_music_list(
+                list_kind,
+                page,
+                view,
+                lists_match,
+                two_cols,
+                current_album.as_deref(),
+                cx,
             )
-            .child(songs_el)
-    } else {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(ROW_GAP))
-            .child(artists_el)
-            .child(albums_el)
-            .child(songs_el)
+        };
+        let grid = match kind {
+            WhatKind::Song => None,
+            WhatKind::All => {
+                let two_row_songs = (TWO_COLS..THREE_COLS).contains(&content);
+                let artists = list(ListKind::Artists, false);
+                let albums = list(ListKind::Albums, false);
+                let songs = list(ListKind::Songs, two_row_songs);
+                Some(if content >= THREE_COLS {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(COL_GAP))
+                        .child(artists.flex_1().min_w_0())
+                        .child(albums.flex_1().min_w_0())
+                        .child(songs.flex_1().min_w_0())
+                } else if two_row_songs {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(COL_GAP))
+                                .child(artists.flex_1().min_w_0())
+                                .child(albums.flex_1().min_w_0()),
+                        )
+                        .child(songs)
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .child(artists)
+                        .child(albums)
+                        .child(songs)
+                })
+            }
+            WhatKind::Artist => {
+                let albums = list(ListKind::Albums, false);
+                let songs = list(ListKind::Songs, false);
+                Some(if content >= TWO_COLS {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(COL_GAP))
+                        .child(albums.flex_1().min_w_0())
+                        .child(songs.flex_1().min_w_0())
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .child(albums)
+                        .child(songs)
+                })
+            }
+            WhatKind::Album => Some(list(ListKind::Songs, false)),
+        };
+        grid.map(|g| {
+            div()
+                .flex()
+                .flex_col()
+                .child(render_sort_bar(sort, cx))
+                .child(g)
+        })
     };
 
+    let river_layers: &[SubjectLayer] = calendar.map_or(&[], |c| c.layers.as_slice());
+    let has_stream_notice = page.has_active_stream_problem();
     let time_section = match (&view.span, span_matches) {
         (Slot::Ready(span), true) => match page.when {
             HistoryWhen::AllTime => render_years_section(span, calendar, palette, content, cx),
-            HistoryWhen::Year(year) => render_months_section(year, span, palette, content),
+            HistoryWhen::Year(year) => {
+                render_months_section(year, span, river_layers, palette, content)
+            }
         },
-        (Slot::Failed(problem), true) => page
-            .stream_problem
-            .is_none()
-            .then(|| render_time_failed(page.when, problem, cx)),
+        (Slot::Failed(SpanError::Problem(problem)), true) => {
+            (!has_stream_notice).then(|| render_time_failed(page.when, problem, cx))
+        }
+        (Slot::Failed(SpanError::NotFound), true) => None,
         _ => Some(render_time_placeholders(page.when, calendar, content)),
     };
 
+    let has_music = music_section.is_some();
     div()
         .px(px(gutter))
         .pt(px(22.))
         .flex()
         .flex_col()
-        .child(sort_bar)
-        .child(music_grid)
-        .children(time_section.map(|sec| sec.mt(px(38.))))
+        .children(music_section)
+        .children(time_section.map(|sec| if has_music { sec.mt(px(38.)) } else { sec }))
+}
+
+fn empty_period_message(what: &HistoryWhat, when: HistoryWhen) -> String {
+    match (what, when) {
+        (HistoryWhat::All, HistoryWhen::AllTime) => "Nothing was played.".to_owned(),
+        (HistoryWhat::All, HistoryWhen::Year(year)) => format!("Nothing was played in {year}."),
+        (HistoryWhat::Subject(chosen), HistoryWhen::AllTime) => match chosen.kind() {
+            WhatKind::Artist => format!("Nothing by {} has been played.", chosen.name),
+            _ => format!("No plays of {}.", chosen.name),
+        },
+        (HistoryWhat::Subject(chosen), HistoryWhen::Year(year)) => match chosen.kind() {
+            WhatKind::Artist => format!("Nothing by {} was played in {year}.", chosen.name),
+            _ => format!("No plays of {} in {year}.", chosen.name),
+        },
+    }
+}
+
+fn render_subject_gone(what: &HistoryWhat, gutter: f32, cx: &Context<HistoryPage>) -> Div {
+    let headline = match what.chosen() {
+        Some(chosen) => format!("{} is no longer in the library.", chosen.name),
+        None => "This item is no longer in the library.".to_owned(),
+    };
+    div().px(px(gutter)).pt(px(22.)).child(
+        div()
+            .debug_selector(|| "history-subject-gone".into())
+            .max_w(px(680.))
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(theme::radius::CARD_SM))
+            .bg(theme::fill())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(theme::text::NOTICE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
+                    .child(headline),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::text::NOTICE))
+                    .text_color(theme::dim())
+                    .child("It may have been removed or merged with another entry."),
+            )
+            .child(
+                div().pt(px(4.)).flex().child(
+                    div()
+                        .id("history-gone-all-music")
+                        .keyboard_button("Show all music", theme::focus_ring())
+                        .px(px(10.))
+                        .h(px(28.))
+                        .rounded(px(7.))
+                        .bg(tint())
+                        .text_color(tinted_text())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::fill2()))
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.choose_what(HistoryWhat::All, false, cx);
+                        }))
+                        .child("Show all music"),
+                ),
+            ),
+    )
 }
 
 fn render_sort_bar(active: HistorySort, cx: &Context<HistoryPage>) -> Div {
@@ -722,41 +1033,88 @@ fn list_error_row(kind: ListKind, more: bool, cx: &Context<HistoryPage>) -> Div 
         )
 }
 
+fn render_music_list(
+    kind: ListKind,
+    page: &mut HistoryPage,
+    view: &ViewSnapshot,
+    lists_match: bool,
+    two_row_songs: bool,
+    current_album: Option<&ChosenMusic>,
+    cx: &Context<HistoryPage>,
+) -> Div {
+    let what_kind = page.what.kind();
+    let list = ListView {
+        sort: page.sort,
+        expanded: page.expanded.get(kind),
+        expand_failed: page.expand_failed(kind),
+    };
+    match kind {
+        ListKind::Artists => match (&view.artists, lists_match) {
+            (Slot::Ready(slice), true) => render_artists_list(slice, list, &mut page.thumbs, cx),
+            (Slot::Failed(()), true) => render_list_failed("Artists", kind, cx),
+            _ => render_music_placeholders("Artists", kind, page, false),
+        },
+        ListKind::Albums => match (&view.albums, lists_match) {
+            (Slot::Ready(slice), true) => render_albums_list(
+                slice,
+                list,
+                what_kind == WhatKind::All,
+                &mut page.thumbs,
+                cx,
+            ),
+            (Slot::Failed(()), true) => render_list_failed("Albums", kind, cx),
+            _ => render_music_placeholders("Albums", kind, page, false),
+        },
+        ListKind::Songs => match (&view.songs, lists_match) {
+            (Slot::Ready(slice), true) => render_songs_list(
+                slice,
+                SongListOpts {
+                    list,
+                    two_columns: two_row_songs,
+                    show_artist: matches!(what_kind, WhatKind::All | WhatKind::Album),
+                    show_album: what_kind == WhatKind::Artist,
+                },
+                current_album,
+                &mut page.thumbs,
+                cx,
+            ),
+            (Slot::Failed(()), true) => render_list_failed("Songs", kind, cx),
+            _ => render_music_placeholders("Songs", kind, page, two_row_songs),
+        },
+    }
+}
+
 fn render_artists_list(
-    artists: &[HeardArtist],
-    total: u64,
-    sort: HistorySort,
-    expanded: bool,
-    expand_failed: bool,
+    slice: &super::ListSlice<HeardArtist>,
+    list: ListView,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = row_limit(expanded);
+    let limit = row_limit(list.expanded);
     let mut rows = div().flex().flex_col();
-    if artists.is_empty() {
+    if slice.items.is_empty() {
         rows = rows.child(empty_list_note());
     } else {
-        for (idx, artist) in artists.iter().take(limit).enumerate() {
+        for (idx, artist) in slice.items.iter().take(limit).enumerate() {
             let art = artist.image_id.map(Id::from);
             let pic = music_pic(thumbs, art, &artist.name, true);
-            let sub = secondary_metric(artist.heard.plays, artist.heard.days, sort);
-            let metric = primary_metric(artist.heard.plays, artist.heard.days, sort);
-            let open = artist
-                .artist_id
-                .map(|id| (Id::from(id), SharedString::from(artist.name.clone())));
-            let clickable = open.is_some();
+            let sub = secondary_metric(artist.heard.plays, artist.heard.days, list.sort);
+            let metric = primary_metric(artist.heard.plays, artist.heard.days, list.sort);
+            let chosen = ChosenMusic::from_artist(artist);
+            let clickable = chosen.is_some();
+            let title = artist.name.clone();
             let row = music_row(
                 ("hist-artist", idx),
                 pic,
-                artist.name.clone(),
+                title.clone(),
                 sub,
                 metric,
                 clickable,
             )
-            .when_some(open, |el, (id, name)| {
-                el.keyboard_button(format!("Open {name}"), theme::focus_ring())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(HistoryEvent::OpenArtist(id, name.clone()));
+            .when_some(chosen, |el, music| {
+                el.keyboard_button(format!("Show history for {title}"), theme::focus_ring())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose_what(HistoryWhat::Subject(Arc::new(music.clone())), false, cx);
                     }))
             });
             rows = rows.child(lined_row(row));
@@ -764,53 +1122,54 @@ fn render_artists_list(
     }
     list_section(
         "Artists",
-        total,
+        slice.total,
         ListKind::Artists,
-        expanded,
-        expand_failed,
+        list.expanded,
+        list.expand_failed,
         rows,
         cx,
     )
 }
 
-fn render_albums_list(
-    albums: &[HeardAlbum],
-    total: u64,
+#[derive(Clone, Copy)]
+struct ListView {
     sort: HistorySort,
     expanded: bool,
     expand_failed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SongListOpts {
+    list: ListView,
+    two_columns: bool,
+    show_artist: bool,
+    show_album: bool,
+}
+
+fn render_albums_list(
+    slice: &super::ListSlice<HeardAlbum>,
+    list: ListView,
+    show_artist: bool,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = row_limit(expanded);
+    let limit = row_limit(list.expanded);
     let mut rows = div().flex().flex_col();
-    if albums.is_empty() {
+    if slice.items.is_empty() {
         rows = rows.child(empty_list_note());
     } else {
-        for (idx, album) in albums.iter().take(limit).enumerate() {
+        for (idx, album) in slice.items.iter().take(limit).enumerate() {
             let art = album.image_id.map(Id::from);
             let pic = music_pic(thumbs, art, &album.name, false);
-            let sub = join_subtitle(
-                &album.artist_name,
-                secondary_metric(album.heard.plays, album.heard.days, sort),
-            );
-            let metric = primary_metric(album.heard.plays, album.heard.days, sort);
-            let tile = album.release_group_id.map(|rg_id| AlbumTile {
-                album: AlbumRef::ReleaseGroup { id: rg_id },
-                title: Some(album.name.clone()),
-                artist_credit: (!album.artist_name.is_empty()).then(|| Credit {
-                    text: album.artist_name.clone(),
-                    artist_ids: Vec::new(),
-                }),
-                year: None,
-                track_count: 0,
-                duration_ms: 0,
-                version_count: 1,
-                image_id: album.image_id,
-                quality: None,
-                play_count: Some(album.heard.plays),
-            });
-            let clickable = tile.is_some();
+            let secondary = secondary_metric(album.heard.plays, album.heard.days, list.sort);
+            let sub = if show_artist {
+                join_subtitle(&album.artist_name, secondary)
+            } else {
+                secondary
+            };
+            let metric = primary_metric(album.heard.plays, album.heard.days, list.sort);
+            let chosen = ChosenMusic::from_album(album);
+            let clickable = chosen.is_some();
             let title = album.name.clone();
             let row = music_row(
                 ("hist-album", idx),
@@ -820,10 +1179,10 @@ fn render_albums_list(
                 metric,
                 clickable,
             )
-            .when_some(tile, |el, tile| {
-                el.keyboard_button(format!("Open {title}"), theme::focus_ring())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(HistoryEvent::OpenAlbum(tile.clone()));
+            .when_some(chosen, |el, music| {
+                el.keyboard_button(format!("Show history for {title}"), theme::focus_ring())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose_what(HistoryWhat::Subject(Arc::new(music.clone())), false, cx);
                     }))
             });
             rows = rows.child(lined_row(row));
@@ -831,10 +1190,10 @@ fn render_albums_list(
     }
     list_section(
         "Albums",
-        total,
+        slice.total,
         ListKind::Albums,
-        expanded,
-        expand_failed,
+        list.expanded,
+        list.expand_failed,
         rows,
         cx,
     )
@@ -842,14 +1201,12 @@ fn render_albums_list(
 
 fn render_songs_list(
     slice: &super::ListSlice<HeardSong>,
-    sort: HistorySort,
-    expanded: bool,
-    expand_failed: bool,
-    two_columns: bool,
+    opts: SongListOpts,
+    current_album: Option<&ChosenMusic>,
     thumbs: &mut ImageCache,
     cx: &Context<HistoryPage>,
 ) -> Div {
-    let limit = row_limit(expanded);
+    let limit = row_limit(opts.list.expanded);
     let shown: Vec<Div> = slice
         .items
         .iter()
@@ -864,25 +1221,41 @@ fn render_songs_list(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&song.artist_name);
             let pic = music_pic(thumbs, art, seed, false);
-            let sub = join_subtitle(
-                &song.artist_name,
-                secondary_metric(song.heard.plays, song.heard.days, sort),
-            );
-            let metric = primary_metric(song.heard.plays, song.heard.days, sort);
-            lined_row(music_row(
-                ("hist-song", idx),
-                pic,
-                song.title.clone(),
-                sub,
-                metric,
-                false,
-            ))
+            let secondary = secondary_metric(song.heard.plays, song.heard.days, opts.list.sort);
+            let lead = if opts.show_artist {
+                let same_as_album =
+                    current_album
+                        .and_then(|al| al.artist.as_ref())
+                        .is_some_and(|aa| {
+                            song.artist_subject.as_ref() == Some(&aa.subject)
+                                || song.artist_name.eq_ignore_ascii_case(&aa.name)
+                        });
+                if same_as_album {
+                    ""
+                } else {
+                    song.artist_name.as_str()
+                }
+            } else if opts.show_album {
+                song.albums.first().map(|a| a.name.as_str()).unwrap_or("")
+            } else {
+                ""
+            };
+            let sub = join_subtitle(lead, secondary);
+            let metric = primary_metric(song.heard.plays, song.heard.days, opts.list.sort);
+            let music = ChosenMusic::from_song(song, current_album);
+            let title = song.title.clone();
+            let row = music_row(("hist-song", idx), pic, title.clone(), sub, metric, true)
+                .keyboard_button(format!("Show history for {title}"), theme::focus_ring())
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.choose_what(HistoryWhat::Subject(Arc::new(music.clone())), false, cx);
+                }));
+            lined_row(row)
         })
         .collect();
 
     let body = if shown.is_empty() {
         div().child(empty_list_note())
-    } else if two_columns && shown.len() > 1 {
+    } else if opts.two_columns && shown.len() > 1 {
         two_column_flow(shown)
     } else {
         div().flex().flex_col().children(shown)
@@ -892,8 +1265,8 @@ fn render_songs_list(
         "Songs",
         slice.total,
         ListKind::Songs,
-        expanded,
-        expand_failed,
+        opts.list.expanded,
+        opts.list.expand_failed,
         body,
         cx,
     )
@@ -912,11 +1285,12 @@ fn render_years_section(
     } else {
         content
     };
-    let year_rows = super::flow::group_span_years(span);
+    let year_rows = group_span_years(span);
     let rows: Vec<Div> = year_rows
         .iter()
         .map(|entry| {
             let year = entry.year;
+            let split = calendar.and_then(|cal| cal.year_month_split_bars(year));
             let bars = calendar.map_or([0u64; 12], |cal| cal.year_month_bars(year));
             let row = time_row(
                 ("history-year", year as usize),
@@ -924,8 +1298,9 @@ fn render_years_section(
                 year.to_string(),
                 plural(entry.days, "day"),
                 &bars,
+                split.as_deref(),
                 entry.plays,
-                palette.chart,
+                palette,
                 col_w,
                 true,
             )
@@ -958,10 +1333,11 @@ fn render_years_section(
 fn render_months_section(
     year: i32,
     span: &HistorySpan,
+    river_layers: &[SubjectLayer],
     palette: &RiverPalette,
     content: f32,
 ) -> Option<Div> {
-    let months: Vec<MonthRow> = group_year_months(year, span);
+    let months: Vec<MonthRow> = group_year_months_layered(year, span, river_layers);
     if months.is_empty() {
         return None;
     }
@@ -975,6 +1351,7 @@ fn render_months_section(
         .iter()
         .map(|m| {
             let label = FULL_MONTHS.get(m.month).copied().unwrap_or_default();
+            let split = (!m.daily_layers.is_empty()).then_some(m.daily_layers.as_slice());
             // Month rows are informational in this step and must not look clickable.
             lined_row(time_row(
                 ("history-month", m.month),
@@ -982,8 +1359,9 @@ fn render_months_section(
                 label.to_owned(),
                 plural(m.days, "day"),
                 &m.daily,
+                split,
                 m.plays,
-                palette.chart,
+                palette,
                 col_w,
                 false,
             ))
@@ -1096,8 +1474,9 @@ fn time_row(
     label: String,
     days_label: String,
     bars: &[u64],
+    split_bars: Option<&[Vec<u64>]>,
     plays: u64,
-    chart_color: Rgba,
+    palette: &RiverPalette,
     col_width: f32,
     clickable: bool,
 ) -> Stateful<Div> {
@@ -1146,12 +1525,17 @@ fn time_row(
         )
         .child(div().flex_1().min_w_0())
         .when(show_spark, |row| {
-            row.child(spark_bars(bars, chart_color, spark_w))
+            row.child(spark_bars(bars, split_bars, palette, spark_w))
         })
         .child(metric_column(plays, "play"))
 }
 
-fn spark_bars(values: &[u64], color: Rgba, width: f32) -> Div {
+fn spark_bars(
+    values: &[u64],
+    split_bars: Option<&[Vec<u64>]>,
+    palette: &RiverPalette,
+    width: f32,
+) -> Div {
     const HEIGHT: f32 = 26.;
     let peak = values.iter().copied().max().unwrap_or(0);
     let mut row = div()
@@ -1163,7 +1547,7 @@ fn spark_bars(values: &[u64], color: Rgba, width: f32) -> Div {
         .gap(px(1.))
         .border_b_1()
         .border_color(theme::line());
-    for &value in values {
+    for (bin_idx, &value) in values.iter().enumerate() {
         let bar_h = if peak > 0 && value > 0 {
             ((value as f32 / peak as f32) * (HEIGHT - 1.))
                 .round()
@@ -1171,6 +1555,9 @@ fn spark_bars(values: &[u64], color: Rgba, width: f32) -> Div {
         } else {
             0.
         };
+        let split = split_bars
+            .and_then(|bins| bins.get(bin_idx))
+            .filter(|layers| bar_h > 0. && layers.iter().any(|&v| v > 0));
         row = row.child(
             div()
                 .flex_1()
@@ -1178,8 +1565,37 @@ fn spark_bars(values: &[u64], color: Rgba, width: f32) -> Div {
                 .h_full()
                 .flex()
                 .items_end()
-                .when(bar_h > 0., |slot| {
-                    slot.child(div().w_full().h(px(bar_h)).rounded_t(px(1.5)).bg(color))
+                .when_some(split, |slot, layers| {
+                    let sum: u64 = layers.iter().sum();
+                    let segments = layers
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|&(_, &q)| q > 0)
+                        .map(|(k, &q)| {
+                            let color = palette.bands.get(k).copied().unwrap_or(palette.chart);
+                            let seg_h = (bar_h * q as f32 / sum.max(1) as f32).max(1.);
+                            div().w_full().h(px(seg_h)).bg(color)
+                        });
+                    slot.child(
+                        div()
+                            .w_full()
+                            .h(px(bar_h))
+                            .rounded_t(px(1.5))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(segments),
+                    )
+                })
+                .when(split.is_none() && bar_h > 0., |slot| {
+                    slot.child(
+                        div()
+                            .w_full()
+                            .h(px(bar_h))
+                            .rounded_t(px(1.5))
+                            .bg(palette.chart),
+                    )
                 }),
         );
     }
@@ -1242,11 +1658,28 @@ fn join_subtitle(lead: &str, tail: String) -> String {
 }
 
 fn music_pic(thumbs: &mut ImageCache, art: Option<Id>, seed: &str, round: bool) -> Div {
-    let side = WallStyle::List.side();
-    let radius = if round { side / 2. } else { 6. };
+    small_pic(thumbs, art, seed, round, WallStyle::List.side(), THUMB_PX)
+}
+
+/// Renders a square or round artwork thumbnail at `side` points with gradient+initial fallback.
+pub(super) fn small_pic(
+    thumbs: &mut ImageCache,
+    art: Option<Id>,
+    seed: &str,
+    round: bool,
+    side: f32,
+    px_size: u32,
+) -> Div {
+    let radius = if round {
+        side / 2.
+    } else if side >= 40. {
+        6.
+    } else {
+        4.
+    };
     let picture = art.and_then(|id| {
         thumbs.protect(id);
-        thumbs.get(id, THUMB_PX)
+        thumbs.get(id, px_size)
     });
     let has_picture = picture.is_some();
     let (top, bottom) = theme::soft(seed);
@@ -1255,6 +1688,13 @@ fn music_pic(thumbs: &mut ImageCache, art: Option<Id>, seed: &str, round: bool) 
         .find(|ch| ch.is_alphanumeric())
         .map(|ch| ch.to_uppercase().collect())
         .unwrap_or_default();
+    let initial_size = if side >= 40. {
+        14.
+    } else if side >= 28. {
+        11.5
+    } else {
+        9.5
+    };
 
     div()
         .relative()
@@ -1283,7 +1723,7 @@ fn music_pic(thumbs: &mut ImageCache, art: Option<Id>, seed: &str, round: bool) 
         .when(!has_picture && !initial.is_empty(), |box_el| {
             box_el.child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(px(initial_size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::on_media::initial())
                     .child(initial),

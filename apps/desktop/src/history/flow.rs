@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Rgba, SpringConfig, SpringState, point, px};
-use ritornel_contract::{HistoryScope, HistorySpan};
+use ritornel_contract::{DominantColor, HistoryScope, HistorySpan, HistorySubject, SpanSeries};
 
 use crate::theme;
 
@@ -193,11 +193,117 @@ impl Spring {
     }
 }
 
+/// Maximum named album layers shown on an artist's river before grouping the rest.
+pub(crate) const MAX_SUBJECT_SERIES: usize = 5;
+
+/// Gamma-encoded Rec.601 luma weights used to enforce background and adjacent-band contrast.
+fn luma(color: Rgba) -> f32 {
+    0.299 * color.r + 0.587 * color.g + 0.114 * color.b
+}
+
+/// Circular distance in degrees (`0..=180`) between two hues.
+fn hue_distance(a: f32, b: f32) -> f32 {
+    let diff = (a - b).rem_euclid(360.);
+    diff.min(360. - diff)
+}
+
+fn clamp_subject_color(
+    hue: f32,
+    sat: f32,
+    achromatic: bool,
+    light: f32,
+    bg: Rgba,
+    dark: bool,
+) -> (f32, f32, f32, Rgba) {
+    let h = hue.rem_euclid(360.);
+    let s = if achromatic {
+        0.
+    } else {
+        sat.clamp(0.26, 0.58)
+    };
+    let (lo, hi) = if dark { (0.38, 0.68) } else { (0.34, 0.62) };
+    let mut l = light.clamp(lo, hi);
+    let bg_luma = luma(bg);
+    let make = |lv: f32| {
+        let [r, g, b] = theme::hsl(h, s, lv);
+        Rgba { r, g, b, a: 1. }
+    };
+    let mut color = make(l);
+    if (luma(color) - bg_luma).abs() < 0.18 {
+        for _ in 0..6 {
+            l = if dark {
+                (l + 0.05).min(0.76)
+            } else {
+                (l - 0.05).max(0.26)
+            };
+            color = make(l);
+            if (luma(color) - bg_luma).abs() >= 0.18 {
+                break;
+            }
+        }
+    }
+    (h, s, l, color)
+}
+
+fn separate_neighbor(
+    hue: f32,
+    achromatic: bool,
+    light: f32,
+    prev: Option<(f32, f32, f32)>,
+    dark: bool,
+) -> (f32, f32) {
+    let Some((ph, _, pl)) = prev else {
+        return (hue, light);
+    };
+    if hue_distance(hue, ph) >= 22. || (light - pl).abs() >= 0.13 {
+        return (hue, light);
+    }
+    let (lo, hi) = if dark { (0.38, 0.68) } else { (0.34, 0.62) };
+    let up = (pl + 0.15).min(hi);
+    let down = (pl - 0.15).max(lo);
+    let next_l = if (up - pl).abs() >= (pl - down).abs() {
+        up
+    } else {
+        down
+    };
+    let next_h = if !achromatic && (next_l - pl).abs() < 0.11 {
+        (hue + 26.).rem_euclid(360.)
+    } else {
+        hue
+    };
+    (next_h, next_l)
+}
+
+fn seam_bed_for(dark: bool) -> Rgba {
+    if dark {
+        Rgba {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.42,
+        }
+    } else {
+        Rgba {
+            r: 0.11,
+            g: 0.13,
+            b: 0.19,
+            a: 0.24,
+        }
+    }
+}
+
+/// One legend/layer entry of a subject's river (top records for an artist, plus
+/// an optional `"Everything else"` layer when `series` is `None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubjectLayer {
+    pub series: Option<SpanSeries>,
+}
+
 /// Shades of the app's accent for the all-music river (oldest darkest) and small charts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RiverPalette {
     pub ground: Rgba,
-    /// Band fills, oldest first (darkest to lightest).
+    /// Band fills, oldest first (darkest to lightest) or top-series first.
     pub bands: Vec<Rgba>,
     /// Subtle bed colour revealed through inter-band seams.
     pub seam_bed: Rgba,
@@ -235,25 +341,105 @@ impl RiverPalette {
             Rgba { r, g, b, a: 1. }
         };
         let chart = if dark { theme::mix(acc, bg, 0.08) } else { acc };
-        let seam_bed = if dark {
-            Rgba {
-                r: 0.,
-                g: 0.,
-                b: 0.,
-                a: 0.42,
-            }
-        } else {
-            Rgba {
-                r: 0.11,
-                g: 0.13,
-                b: 0.19,
-                a: 0.24,
-            }
-        };
         Self {
             ground: bg,
             bands: (0..count).map(band).collect(),
-            seam_bed,
+            seam_bed: seam_bed_for(dark),
+            chart,
+            dim: 0.44,
+        }
+    }
+
+    /// Builds a subject palette from stored dominant cover colours with fallbacks
+    /// when a colour is missing, too close to the background, or too close to its
+    /// adjacent layer.
+    pub(crate) fn for_subject(
+        base_color: Option<DominantColor>,
+        layers: &[SubjectLayer],
+        acc: Rgba,
+        bg: Rgba,
+        dark: bool,
+    ) -> Self {
+        let acc_hsla = Hsla::from(acc);
+        let fallback_dc = base_color.or_else(|| {
+            layers
+                .iter()
+                .find_map(|l| l.series.as_ref().and_then(|s| s.dominant_color))
+        });
+        let (base_h, base_s, base_achrom) = match fallback_dc {
+            Some(dc) if dc.saturation >= 5 => (
+                f32::from(dc.hue % 360),
+                f32::from(dc.saturation) / 100.,
+                false,
+            ),
+            _ => (acc_hsla.h * 360., acc_hsla.s, acc_hsla.s < 0.05),
+        };
+
+        if layers.is_empty() {
+            let light = if dark { 0.545 } else { 0.47 };
+            let (_, _, _, color) =
+                clamp_subject_color(base_h, base_s, base_achrom, light, bg, dark);
+            return Self {
+                ground: bg,
+                bands: vec![color],
+                seam_bed: seam_bed_for(dark),
+                chart: color,
+                dim: 0.44,
+            };
+        }
+
+        let named_count = layers.iter().filter(|l| l.series.is_some()).count();
+        let mut bands = Vec::with_capacity(layers.len());
+        let mut prev: Option<(f32, f32, f32)> = None;
+        for (idx, layer) in layers.iter().enumerate() {
+            match &layer.series {
+                Some(series) => {
+                    let (raw_h, raw_s, raw_achrom, raw_l) = match series.dominant_color {
+                        Some(dc) if dc.saturation >= 5 => (
+                            f32::from(dc.hue % 360),
+                            f32::from(dc.saturation) / 100.,
+                            false,
+                            if dark { 0.54 } else { 0.47 },
+                        ),
+                        _ => {
+                            let u = if named_count <= 1 {
+                                0.55
+                            } else {
+                                1. - idx as f32 / (named_count - 1) as f32
+                            };
+                            let l = if dark {
+                                lerp(0.38, 0.68, u)
+                            } else {
+                                lerp(0.34, 0.60, u)
+                            };
+                            (base_h, base_s, base_achrom, l)
+                        }
+                    };
+                    let (h, l) = separate_neighbor(raw_h, raw_achrom, raw_l, prev, dark);
+                    let (ch, cs, cl, color) =
+                        clamp_subject_color(h, raw_s, raw_achrom, l, bg, dark);
+                    bands.push(color);
+                    prev = Some((ch, cs, cl));
+                }
+                None => {
+                    let [r, g, b] = theme::hsl(220., 0.06, if dark { 0.46 } else { 0.56 });
+                    bands.push(Rgba { r, g, b, a: 1. });
+                    prev = None;
+                }
+            }
+        }
+        let (_, _, _, chart) = clamp_subject_color(
+            base_h,
+            base_s,
+            base_achrom,
+            if dark { 0.60 } else { 0.48 },
+            bg,
+            dark,
+        );
+        Self {
+            ground: bg,
+            bands,
+            seam_bed: seam_bed_for(dark),
             chart,
             dim: 0.44,
         }
@@ -344,6 +530,16 @@ pub(crate) struct Shape {
 impl Flow {
     /// Builds a [`Flow`] from `bands` (oldest first), with `per` steps per column.
     pub(crate) fn new(bands: &[Vec<f32>], per: usize) -> Self {
+        Self::build(bands, per, true)
+    }
+
+    /// Builds a sharper [`Flow`] for a chosen artist, album, or song (square-root
+    /// height scaling and no discovery birth taper so single-month bursts stay crisp).
+    pub(crate) fn for_subject(bands: &[Vec<f32>], per: usize) -> Self {
+        Self::build(bands, per, false)
+    }
+
+    fn build(bands: &[Vec<f32>], per: usize, smooth_all: bool) -> Self {
         let per = per.max(1);
         let steps = bands.iter().map(Vec::len).max().unwrap_or(0);
         let born: Vec<usize> = bands
@@ -352,21 +548,28 @@ impl Flow {
             .collect();
         let all: Vec<f32> = (0..steps).map(|at| sum_at(bands, at)).collect();
         let first_active = all.iter().position(|v| *v > 0.).unwrap_or(0);
-        let smoothed = |width: f32| -> (Vec<Vec<f32>>, Vec<f32>) {
-            let smoothed_bands: Vec<Vec<f32>> = bands
-                .iter()
-                .zip(&born)
-                .enumerate()
-                .map(|(idx, (band, &b))| smooth(band, b, width, idx > 0))
-                .collect();
-            let tall: Vec<f32> = smooth(&all, first_active, width, false)
-                .into_iter()
-                .map(|v| v.max(0.).powf(0.62))
-                .collect();
-            (smoothed_bands, tall)
+        let (whole, whole_tall, close, close_tall) = if smooth_all {
+            let smoothed = |width: f32| -> (Vec<Vec<f32>>, Vec<f32>) {
+                let smoothed_bands: Vec<Vec<f32>> = bands
+                    .iter()
+                    .zip(&born)
+                    .enumerate()
+                    .map(|(idx, (band, &b))| smooth(band, b, width, idx > 0))
+                    .collect();
+                let tall: Vec<f32> = smooth(&all, first_active, width, false)
+                    .into_iter()
+                    .map(|v| v.max(0.).powf(0.62))
+                    .collect();
+                (smoothed_bands, tall)
+            };
+            let (w, wt) = smoothed(1.35);
+            let (c, ct) = smoothed(0.75);
+            (w, wt, c, ct)
+        } else {
+            let raw_bands: Vec<Vec<f32>> = bands.to_vec();
+            let raw_tall: Vec<f32> = all.iter().map(|v| v.max(0.).sqrt()).collect();
+            (raw_bands.clone(), raw_tall.clone(), raw_bands, raw_tall)
         };
-        let (whole, whole_tall) = smoothed(1.35);
-        let (close, close_tall) = smoothed(0.75);
         let most = whole_tall
             .iter()
             .chain(&close_tall)
@@ -675,8 +878,8 @@ fn append_edge(path: &mut PathBuilder, points: impl Iterator<Item = Point<Pixels
     }
 }
 
-/// Calendar-aligned representation of an all-music monthly [`HistorySpan`] for
-/// the river and time lists.
+/// Calendar-aligned representation of an all-music or subject monthly
+/// [`HistorySpan`] for the river and time lists.
 #[derive(Debug)]
 pub(crate) struct CalendarStream {
     pub first_year: i32,
@@ -690,6 +893,10 @@ pub(crate) struct CalendarStream {
     /// Sorted cohort years (`SpanSeries.cohort_year`) matching `flow` bands.
     #[cfg(test)]
     pub cohort_years: Vec<i32>,
+    /// Legend metadata for multi-layer subject streams (empty for all music or single-layer).
+    pub layers: Vec<SubjectLayer>,
+    /// Exact monthly play counts per layer for multi-layer artist sparklines.
+    pub layer_months: Vec<Vec<u64>>,
     /// Precomputed river geometry.
     pub flow: Arc<Flow>,
 }
@@ -775,6 +982,125 @@ impl CalendarStream {
             year_totals,
             #[cfg(test)]
             cohort_years,
+            layers: Vec::new(),
+            layer_months: Vec::new(),
+            flow,
+        })
+    }
+
+    /// Aligns a subject's unbounded monthly [`HistorySpan`] onto whole calendar years
+    /// (extending to `all_bounds` when the all-music timeline is known so the x-axis
+    /// stays anchored across subject changes).
+    pub(crate) fn from_subject_span(
+        span: &HistorySpan,
+        all_bounds: Option<(i32, i32)>,
+        split_series: bool,
+    ) -> Option<Self> {
+        let mut parsed: Vec<(i32, &ritornel_contract::SpanBucket)> = span
+            .buckets
+            .iter()
+            .filter(|b| b.plays > 0)
+            .filter_map(|b| Some((parse_month_opt(&b.period)?, b)))
+            .collect();
+        if parsed.is_empty() {
+            return None;
+        }
+        parsed.sort_by_key(|(m, _)| *m);
+        let start = parsed.first()?.0;
+        let end = parsed.last()?.0;
+        let sub_first = start.div_euclid(12);
+        let sub_last = end.div_euclid(12);
+        let (first_year, last_year) = match all_bounds {
+            Some((a0, a1)) => (a0.min(sub_first), a1.max(sub_last)),
+            None => (sub_first, sub_last),
+        };
+        let years = (last_year - first_year + 1).max(1) as usize;
+        let steps = years * 12;
+
+        let mut month_totals = vec![0u64; steps];
+        for &(m_idx, bucket) in &parsed {
+            let slot = (m_idx - first_year * 12) as usize;
+            if let Some(cell) = month_totals.get_mut(slot) {
+                *cell += bucket.plays;
+            }
+        }
+        let year_totals: Vec<u64> = (0..years)
+            .map(|y| {
+                month_totals
+                    .get(y * 12..(y + 1) * 12)
+                    .map_or(0, |slice| slice.iter().sum())
+            })
+            .collect();
+
+        let (layers, layer_months, bands) = if split_series && !span.series.is_empty() {
+            let top_n = span.series.len().min(MAX_SUBJECT_SERIES);
+            let has_other = span.series.len() > top_n
+                || parsed.iter().any(|(_, b)| {
+                    let top_sum: u64 = b
+                        .layers
+                        .iter()
+                        .filter(|l| (l.series as usize) < top_n)
+                        .map(|l| l.plays)
+                        .sum();
+                    b.plays > top_sum
+                });
+            let n_layers = top_n + usize::from(has_other);
+            let mut l_months = vec![vec![0u64; steps]; n_layers];
+            for &(m_idx, bucket) in &parsed {
+                let slot = (m_idx - first_year * 12) as usize;
+                if slot >= steps {
+                    continue;
+                }
+                let mut top_sum = 0u64;
+                for lp in &bucket.layers {
+                    let idx = lp.series as usize;
+                    if idx < top_n
+                        && let Some(row) = l_months.get_mut(idx)
+                        && let Some(cell) = row.get_mut(slot)
+                    {
+                        *cell += lp.plays;
+                        top_sum += lp.plays;
+                    }
+                }
+                if has_other
+                    && let Some(row) = l_months.get_mut(top_n)
+                    && let Some(cell) = row.get_mut(slot)
+                {
+                    *cell += bucket.plays.saturating_sub(top_sum);
+                }
+            }
+            let mut meta: Vec<SubjectLayer> = span
+                .series
+                .iter()
+                .take(top_n)
+                .cloned()
+                .map(|s| SubjectLayer { series: Some(s) })
+                .collect();
+            if has_other {
+                meta.push(SubjectLayer { series: None });
+            }
+            let bands: Vec<Vec<f32>> = l_months
+                .iter()
+                .map(|row| row.iter().map(|&v| v as f32).collect())
+                .collect();
+            (meta, l_months, bands)
+        } else {
+            let single: Vec<f32> = month_totals.iter().map(|&v| v as f32).collect();
+            (Vec::new(), Vec::new(), vec![single])
+        };
+
+        let flow = Arc::new(Flow::for_subject(&bands, 12));
+        Some(Self {
+            first_year,
+            last_year,
+            years,
+            span_label: format_month_index_span(start, end),
+            month_totals,
+            year_totals,
+            #[cfg(test)]
+            cohort_years: Vec::new(),
+            layers,
+            layer_months,
             flow,
         })
     }
@@ -811,6 +1137,25 @@ impl CalendarStream {
         bars
     }
 
+    /// Twelve per-layer monthly counts for `year` on multi-layer artist streams.
+    pub(crate) fn year_month_split_bars(&self, year: i32) -> Option<Vec<Vec<u64>>> {
+        if self.layer_months.len() <= 1 {
+            return None;
+        }
+        let y_idx = self.year_index(year)?;
+        let base = y_idx * 12;
+        Some(
+            (0..12)
+                .map(|m| {
+                    self.layer_months
+                        .iter()
+                        .map(|row| row.get(base + m).copied().unwrap_or(0))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
     /// Sorted ascending list of calendar years with at least one play.
     pub(crate) fn active_years(&self) -> Vec<i32> {
         self.year_totals
@@ -821,16 +1166,17 @@ impl CalendarStream {
     }
 }
 
-/// One non-empty calendar year in the Years list, aggregated from either yearly
-/// (`YYYY`) or monthly (`YYYY-MM`) buckets of `history.span`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One non-empty year in the Years list, aggregated from either `by: Year` or `by: Month`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct YearRow {
     pub year: i32,
     pub plays: u64,
     pub days: u64,
 }
 
-/// Groups yearly or monthly buckets from `history.span` into oldest-first non-empty years.
+/// Aggregates year (`YYYY`) or month (`YYYY-MM`) buckets from `history.span` into
+/// oldest-first non-empty [`YearRow`]s. Because calendar months are disjoint, summing
+/// monthly `days` yields exact distinct listening days per year.
 pub(crate) fn group_span_years(span: &HistorySpan) -> Vec<YearRow> {
     let mut rows: Vec<YearRow> = Vec::new();
     for bucket in &span.buckets {
@@ -872,6 +1218,8 @@ pub(crate) struct MonthRow {
     pub days: u64,
     /// Daily play counts for each day of this month (`28..=31` bins).
     pub daily: Vec<u64>,
+    /// Optional per-layer daily counts aligned to the artist river's palette.
+    pub daily_layers: Vec<Vec<u64>>,
 }
 
 /// Builds inclusive `YYYY-01-01 ..= YYYY-12-31` scope for a calendar year.
@@ -882,6 +1230,17 @@ pub(crate) fn year_scope(year: i32) -> HistoryScope {
         time_of_week: None,
         subject: None,
     }
+}
+
+/// Builds a [`HistoryScope`] combining an optional year and an optional subject.
+/// Returns `None` when both are absent.
+pub(crate) fn scope_of(
+    subject: Option<&HistorySubject>,
+    year: Option<i32>,
+) -> Option<HistoryScope> {
+    let mut scope = year.map(year_scope).unwrap_or_default();
+    scope.subject = subject.cloned();
+    (!scope.is_empty()).then_some(scope)
 }
 
 /// Number of calendar days in `(year, month)` where `month` is `1..=12`.
@@ -900,14 +1259,48 @@ pub(crate) fn days_in_month(year: i32, month: u32) -> usize {
     }
 }
 
-/// Groups daily buckets from `history.span(..., by: Day)` into oldest-first non-empty months.
-pub(crate) fn group_year_months(year: i32, span: &HistorySpan) -> Vec<MonthRow> {
+/// Groups daily buckets from `history.span(..., by: Day)` into oldest-first non-empty months,
+/// optionally mapping each day's `layers` onto the artist river's `river_layers` indices for
+/// split-coloured bars.
+pub(crate) fn group_year_months_layered(
+    year: i32,
+    span: &HistorySpan,
+    river_layers: &[SubjectLayer],
+) -> Vec<MonthRow> {
+    let split = river_layers.len() > 1;
+    let other_idx = river_layers.iter().position(|l| l.series.is_none());
+    let series_to_layer: Vec<Option<usize>> = if split {
+        span.series
+            .iter()
+            .map(|s| {
+                s.subject
+                    .as_ref()
+                    .and_then(|sub| {
+                        river_layers.iter().position(|rl| {
+                            rl.series.as_ref().and_then(|rs| rs.subject.as_ref()) == Some(sub)
+                        })
+                    })
+                    .or(other_idx)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut rows: Vec<MonthRow> = (0..12)
-        .map(|m| MonthRow {
-            month: m,
-            plays: 0,
-            days: 0,
-            daily: vec![0; days_in_month(year, (m + 1) as u32)],
+        .map(|m| {
+            let days = days_in_month(year, (m + 1) as u32);
+            MonthRow {
+                month: m,
+                plays: 0,
+                days: 0,
+                daily: vec![0; days],
+                daily_layers: if split {
+                    vec![vec![0; river_layers.len()]; days]
+                } else {
+                    Vec::new()
+                },
+            }
         })
         .collect();
     for bucket in &span.buckets {
@@ -931,6 +1324,22 @@ pub(crate) fn group_year_months(year: i32, span: &HistorySpan) -> Vec<MonthRow> 
             row.plays += bucket.plays;
             if bucket.plays > 0 {
                 row.days += 1;
+            }
+            if split && let Some(day_bins) = row.daily_layers.get_mut(d - 1) {
+                let mut accounted = 0u64;
+                for lp in &bucket.layers {
+                    if let Some(Some(target)) = series_to_layer.get(lp.series as usize)
+                        && let Some(cell) = day_bins.get_mut(*target)
+                    {
+                        *cell += lp.plays;
+                        accounted += lp.plays;
+                    }
+                }
+                if let Some(oi) = other_idx
+                    && let Some(cell) = day_bins.get_mut(oi)
+                {
+                    *cell += bucket.plays.saturating_sub(accounted);
+                }
             }
         }
     }
@@ -1301,7 +1710,7 @@ mod tests {
             series: Vec::new(),
             library_revision: 1,
         };
-        let months = group_year_months(2024, &span);
+        let months = group_year_months_layered(2024, &span, &[]);
         assert_eq!(months.len(), 2);
         assert_eq!(months[0].month, 1);
         assert_eq!(months[0].plays, 13);
@@ -1351,5 +1760,313 @@ mod tests {
         let s2024 = year_scope(2024);
         assert_eq!(s2024.from_date.as_deref(), Some("2024-01-01"));
         assert_eq!(s2024.to_date.as_deref(), Some("2024-12-31"));
+    }
+
+    #[test]
+    fn subject_span_builds_multi_album_layers_with_everything_else_and_all_bounds() {
+        use ritornel_contract::{SpanLayerPlays, SpanSeries};
+        let series: Vec<SpanSeries> = (0..6)
+            .map(|i| SpanSeries {
+                subject: Some(HistorySubject::Album {
+                    album: None,
+                    artist_key: Some("a".into()),
+                    key: Some(format!("al-{i}")),
+                }),
+                name: format!("Album {i}"),
+                cohort_year: None,
+                plays: (20 - i) as u64,
+                image_id: None,
+                dominant_color: Some(DominantColor {
+                    hue: (i as u16) * 55,
+                    saturation: 65,
+                }),
+            })
+            .collect();
+        let span = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 30,
+            days: 6,
+            first_played_date: Some("2020-03-01".into()),
+            last_played_date: Some("2021-05-10".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![
+                SpanBucket {
+                    period: "2020-03".into(),
+                    plays: 14,
+                    days: 3,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: vec![
+                        SpanLayerPlays {
+                            series: 0,
+                            plays: 8,
+                        },
+                        SpanLayerPlays {
+                            series: 1,
+                            plays: 4,
+                        },
+                        SpanLayerPlays {
+                            series: 5,
+                            plays: 2,
+                        },
+                    ],
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2021-05".into(),
+                    plays: 16,
+                    days: 3,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: vec![SpanLayerPlays {
+                        series: 0,
+                        plays: 10,
+                    }],
+                    top: None,
+                },
+            ],
+            series,
+            library_revision: 1,
+        };
+        let cal = CalendarStream::from_subject_span(&span, Some((2018, 2022)), true).unwrap();
+        assert_eq!((cal.first_year, cal.last_year, cal.years), (2018, 2022, 5));
+        assert_eq!(cal.layers.len(), MAX_SUBJECT_SERIES + 1);
+        assert!(cal.layers[MAX_SUBJECT_SERIES].series.is_none());
+        assert_eq!(cal.active_years(), vec![2020, 2021]);
+        let split = cal.year_month_split_bars(2020).unwrap();
+        assert_eq!(split[2][0], 8);
+        assert_eq!(split[2][1], 4);
+        assert_eq!(split[2][MAX_SUBJECT_SERIES], 2);
+        let split_21 = cal.year_month_split_bars(2021).unwrap();
+        assert_eq!(split_21[4][0], 10);
+        assert_eq!(split_21[4][MAX_SUBJECT_SERIES], 6);
+
+        let single = CalendarStream::from_subject_span(&span, None, false).unwrap();
+        assert_eq!((single.first_year, single.last_year), (2020, 2021));
+        assert!(single.layers.is_empty());
+        assert!(single.year_month_split_bars(2020).is_none());
+    }
+
+    #[test]
+    fn subject_palette_respects_dominant_colors_contrast_and_neighbor_separation() {
+        use ritornel_contract::SpanSeries;
+        let same_red = DominantColor {
+            hue: 12,
+            saturation: 72,
+        };
+        let layers = vec![
+            SubjectLayer {
+                series: Some(SpanSeries {
+                    subject: Some(HistorySubject::Album {
+                        album: None,
+                        artist_key: Some("a".into()),
+                        key: Some("1".into()),
+                    }),
+                    name: "One".into(),
+                    cohort_year: None,
+                    plays: 10,
+                    image_id: None,
+                    dominant_color: Some(same_red),
+                }),
+            },
+            SubjectLayer {
+                series: Some(SpanSeries {
+                    subject: Some(HistorySubject::Album {
+                        album: None,
+                        artist_key: Some("a".into()),
+                        key: Some("2".into()),
+                    }),
+                    name: "Two".into(),
+                    cohort_year: None,
+                    plays: 8,
+                    image_id: None,
+                    dominant_color: Some(same_red),
+                }),
+            },
+            SubjectLayer { series: None },
+        ];
+        for (dark, acc, bg) in [
+            (true, gpui::rgba(0x8fb4d9ff), gpui::rgba(0x1b1c1fff)),
+            (false, gpui::rgba(0x5a61d6ff), gpui::rgba(0xf7f8faff)),
+        ] {
+            let p = RiverPalette::for_subject(None, &layers, acc, bg, dark);
+            assert_eq!(p.bands.len(), 3);
+            let dist = (p.bands[0].r - p.bands[1].r).abs()
+                + (p.bands[0].g - p.bands[1].g).abs()
+                + (p.bands[0].b - p.bands[1].b).abs();
+            assert!(
+                dist > 0.08,
+                "adjacent same-colour bands must separate: {dist}"
+            );
+            let muted_cover = DominantColor {
+                hue: 220,
+                saturation: 5,
+            };
+            let single = RiverPalette::for_subject(Some(muted_cover), &[], acc, bg, dark);
+            assert_eq!(single.bands.len(), 1);
+            let c = single.bands[0];
+            let luma = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+            let bg_luma = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+            assert!(
+                (luma - bg_luma).abs() >= 0.16,
+                "single band must lift off bg: luma={luma} bg={bg_luma}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_span_years_and_layered_months_map_series_cleanly() {
+        use ritornel_contract::{SpanLayerPlays, SpanSeries};
+        let al1 = HistorySubject::Album {
+            album: None,
+            artist_key: Some("a".into()),
+            key: Some("al-1".into()),
+        };
+        let al2 = HistorySubject::Album {
+            album: None,
+            artist_key: Some("a".into()),
+            key: Some("al-2".into()),
+        };
+        let monthly = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 15,
+            days: 5,
+            first_played_date: None,
+            last_played_date: None,
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![
+                SpanBucket {
+                    period: "2022-01".into(),
+                    plays: 4,
+                    days: 2,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: Vec::new(),
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2022-06".into(),
+                    plays: 6,
+                    days: 2,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: Vec::new(),
+                    top: None,
+                },
+                SpanBucket {
+                    period: "2024-02".into(),
+                    plays: 5,
+                    days: 1,
+                    first_played_at_ms: None,
+                    first_utc_offset_minutes: None,
+                    last_played_at_ms: None,
+                    last_utc_offset_minutes: None,
+                    layers: Vec::new(),
+                    top: None,
+                },
+            ],
+            series: Vec::new(),
+            library_revision: 1,
+        };
+        let years = group_span_years(&monthly);
+        assert_eq!(
+            years,
+            vec![
+                YearRow {
+                    year: 2022,
+                    plays: 10,
+                    days: 4,
+                },
+                YearRow {
+                    year: 2024,
+                    plays: 5,
+                    days: 1,
+                },
+            ]
+        );
+
+        let river_layers = vec![
+            SubjectLayer {
+                series: Some(SpanSeries {
+                    subject: Some(al1.clone()),
+                    name: "Al 1".into(),
+                    cohort_year: None,
+                    plays: 5,
+                    image_id: None,
+                    dominant_color: None,
+                }),
+            },
+            SubjectLayer { series: None },
+        ];
+        let daily = HistorySpan {
+            about: None,
+            today_date: "2026-12-20".into(),
+            plays: 9,
+            days: 1,
+            first_played_date: None,
+            last_played_date: None,
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![SpanBucket {
+                period: "2024-04-03".into(),
+                plays: 9,
+                days: 1,
+                first_played_at_ms: None,
+                first_utc_offset_minutes: None,
+                last_played_at_ms: None,
+                last_utc_offset_minutes: None,
+                layers: vec![
+                    SpanLayerPlays {
+                        series: 0,
+                        plays: 5,
+                    },
+                    SpanLayerPlays {
+                        series: 1,
+                        plays: 3,
+                    },
+                ],
+                top: None,
+            }],
+            series: vec![
+                SpanSeries {
+                    subject: Some(al1),
+                    name: "Al 1".into(),
+                    cohort_year: None,
+                    plays: 5,
+                    image_id: None,
+                    dominant_color: None,
+                },
+                SpanSeries {
+                    subject: Some(al2),
+                    name: "Al 2".into(),
+                    cohort_year: None,
+                    plays: 3,
+                    image_id: None,
+                    dominant_color: None,
+                },
+            ],
+            library_revision: 1,
+        };
+        let months = group_year_months_layered(2024, &daily, &river_layers);
+        assert_eq!(months.len(), 1);
+        assert_eq!(months[0].month, 3);
+        assert_eq!(months[0].daily[2], 9);
+        // al1 -> layer 0 (5); al2 (unlisted in river) + remaining 1 -> other layer 1 (4)
+        assert_eq!(months[0].daily_layers[2], vec![5, 4]);
     }
 }
