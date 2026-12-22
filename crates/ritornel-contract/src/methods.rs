@@ -614,9 +614,9 @@ methods! {
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
 
-    /// `history.rebuild`: drops the plays and derives them again from what
-    /// the sources reported, in one transaction, or says what that would
-    /// change.
+    /// `history.rebuild`: derives every play again from what the sources
+    /// reported and writes those that differ, a batch at a time, or says what
+    /// that would change.
     HistoryRebuild: "history.rebuild", Command, needs: [LibraryWrite],
     HistoryRebuildParams => HistoryRebuilt, on_satellite: Forward;
 
