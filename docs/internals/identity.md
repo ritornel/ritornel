@@ -53,7 +53,7 @@ On the hub, `apps/server/src/watch.rs` watches all music roots and artist pictur
 
 - Drops NUL characters, so a key never holds one. Applies Unicode NFKC, lowercasing (normalizing dotted `İ` / `i\u{0307}`), NFC, `"&"` → `"and"`, and collapses runs of whitespace.
 - Punctuation that separates words (hyphens/dashes, slashes, parentheses, brackets, `+`, `×`, etc.) becomes a space rather than disappearing completely, keeping word boundaries intact.
-- **Combining marks stay in keys.** Accents and scripts' combining marks are preserved in stored keys so distinct names do not silently merge; Latin accents are folded only during candidate scoring (`fold_accents`).
+- **Combining marks stay in keys.** Accents and scripts' combining marks are preserved in the keys `normalize` makes, the library's stored artist name keys among them, so distinct names do not silently merge. Folding Latin accents (`fold_accents`) only ever makes a key and never changes a displayed spelling: candidate scoring and scrobble matching compare folded keys, and History's heard artist and album keys and the library's search and sort text are stored folded.
 - **Edge symbols stay in keys.** Leading or trailing symbols (`+`, `=`, `÷`, `$`, `★`, etc., ignoring emoji presentation selectors `U+FE0E`/`U+FE0F`) remain as tokens so titles or names distinguished by a symbol (such as `"Night Drives +"` vs. `"Night Drives"`) do not collide. Punctuation-only names (`"!!!"`, `"???"`) keep their characters verbatim.
 
 ## Recording resolution
