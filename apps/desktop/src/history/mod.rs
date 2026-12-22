@@ -1310,22 +1310,19 @@ impl HistoryPage {
         if self.hub_too_old {
             return;
         }
+        let HistoryWhen::Year(year) = self.when else {
+            return;
+        };
         let Some(net) = self.net.clone() else { return };
         self.span_epoch = self.span_epoch.wrapping_add(1);
         let epoch = self.span_epoch;
         let what = self.what.clone();
         let when = self.when;
         let params = HistorySpanParams {
-            scope: when.year().map(year_scope),
-            by: match when {
-                HistoryWhen::AllTime => SpanGranularity::Month,
-                HistoryWhen::Year(_) => SpanGranularity::Day,
-            },
+            scope: Some(year_scope(year)),
+            by: SpanGranularity::Day,
             top: None,
-            layers: match when {
-                HistoryWhen::AllTime => Some(SpanLayers::ArtistFirstPlayedYear),
-                HistoryWhen::Year(_) => None,
-            },
+            layers: None,
         };
         let client = Arc::clone(&net.client);
         let read = net
