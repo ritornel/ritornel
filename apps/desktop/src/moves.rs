@@ -434,7 +434,8 @@ mod tests {
 
     #[test]
     fn pin_guard_overrides_frame_clock_and_restores_on_drop_and_unwind() {
-        let base = Instant::now() + Duration::from_secs(60);
+        let pinned = || PINNED_NOW.with(std::cell::Cell::get);
+        let base = Instant::now();
         let later = base + Duration::from_millis(120);
         let inner_at = later + Duration::from_millis(40);
         {
@@ -464,7 +465,7 @@ mod tests {
                 "panic inside inner guard must restore outer pin"
             );
         }
-        assert!(now() < base, "outer drop must restore live clock");
+        assert_eq!(pinned(), None, "outer drop must restore live clock");
 
         let unwound = std::panic::catch_unwind(|| {
             let _guard = PinGuard::at(base);
@@ -472,8 +473,9 @@ mod tests {
             std::panic::resume_unwind(Box::new("simulated panic under top-level guard"));
         });
         assert!(unwound.is_err());
-        assert!(
-            now() < base,
+        assert_eq!(
+            pinned(),
+            None,
             "panic inside top-level guard must restore live clock"
         );
     }

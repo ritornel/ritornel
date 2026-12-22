@@ -416,6 +416,15 @@ pub(crate) fn not_found(error: &ritornel_client::Error) -> bool {
         )
 }
 
+/// Whether the server explicitly refused the call's parameters as invalid for
+/// this scope (for example a filter not supported in the requested scope).
+pub(crate) fn invalid(error: &ritornel_client::Error) -> bool {
+    matches!(
+        error,
+        ritornel_client::Error::Call(rpc) if rpc.known_kind() == ErrorCode::Invalid
+    )
+}
+
 /// A few HTTP/1.1 connections to the server, kept alive between covers.
 pub(crate) struct ArtHttp {
     endpoint: SocketAddr,

@@ -1,7 +1,7 @@
 //! One choice per group. Counts replace just that group's choice in the current query.
 use super::*;
 use crate::icons::icon;
-use crate::library_header::{tint, tinted_text};
+use crate::library_header::{CHIP_HEIGHT, TERMS, term_remove, terms_row, tint, tinted_text};
 use jiff::ZonedDateTime;
 use ritornel_contract::{ArtistId, ListKind, ListSupport, PredicateName};
 mod motion;
@@ -9,7 +9,6 @@ mod panel;
 use crate::input::{Field, FieldEvent};
 use gpui::AppContext as _;
 
-const TERMS: f32 = 38.;
 const QUICK: f32 = 204.;
 const DETAIL: f32 = 300.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
