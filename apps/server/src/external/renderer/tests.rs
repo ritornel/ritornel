@@ -3001,6 +3001,46 @@ async fn startup_pause_during_track_switch_tolerates_stale_own_uri() {
             .iter()
             .any(|e| matches!(e, Event::Began { span: 2, .. }))
     );
+
+    // A known external source (AirPlay or Spotify) taking over during paused
+    // startup must still fault even when TrackURI still holds our old own URI.
+    for (medium, expected_source) in [("AIRPLAY", "AirPlay"), ("SPOTIFY", "Spotify")] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.playing().await;
+        let old_uri = r.uri();
+
+        r.output.load(&r.audio, r.facts, &r.meta, 0, 2).unwrap();
+        r.output.play();
+        r.output.pause();
+        r.flush().await;
+        let new_uri = r.uri();
+        assert_ne!(old_uri, new_uri);
+
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("PlayMedium", medium);
+        r.mock.set("TrackURI", &old_uri);
+        r.poll(1000).await;
+
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| {
+                panic!("takeover ({medium}) with stale own URI during track switch was ignored")
+            })
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), Some(expected_source));
+        assert!(!r.live(&new_uri));
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent after {medium} takeover with stale own URI"
+        );
+    }
 }
 
 #[tokio::test]
