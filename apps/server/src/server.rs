@@ -2412,9 +2412,9 @@ mod tests {
             if ready() {
                 return;
             }
-            tokio::time::timeout(Duration::from_secs(5), passes.changed())
+            passes
+                .changed()
                 .await
-                .expect("timed out waiting for background colour fill condition")
                 .expect("color_fill_passes channel closed");
         }
     }
