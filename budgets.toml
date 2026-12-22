@@ -87,8 +87,9 @@
 # optional SubjectSummary.subject, grouped SpanTopParams, and legacy history.stream
 # minus artistRefs) raises it to 213,514 (+12);
 # HistoryScope.timeOfWeek (TimeOfWeek) and dedicated history.neighbors transition types
-# (NeighborOrder, NeighborSong, NeighborSongs) raise it to 213,629 (+115).
-max_shipped_loc = 213629
+# (NeighborOrder, NeighborSong, NeighborSongs) raise it to 213,629 (+115);
+# rebasing onto main (e2b392f7: #917, #977, #995, #996, #999) raises it to 214,537 (+908).
+max_shipped_loc = 214537
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
