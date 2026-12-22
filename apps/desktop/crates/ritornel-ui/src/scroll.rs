@@ -215,6 +215,24 @@ impl ScrollState {
         self.top = (self.top + dy).clamp(0., self.max());
     }
 
+    /// Adjusts scroll offset and known content height together when content
+    /// above or below the viewport grows or shrinks (e.g. prepending older
+    /// sessions or expanding a collapsed gap), preserving visual position and
+    /// active scroll momentum without clamping against stale layout metrics.
+    pub fn adjust_content(&mut self, dy: f32, new_height: f32) {
+        self.metrics.height.set(new_height.max(0.));
+        self.top = (self.top + dy).clamp(0., self.max());
+    }
+
+    /// Jumps directly to `top` against an already-known `new_height` without
+    /// waiting for the next layout pass or waking the scrollbar (used when
+    /// landing on or restoring a known position in a virtualized feed).
+    pub fn set_top_with_height(&mut self, top: f32, new_height: f32) {
+        self.elastic.reset();
+        self.metrics.height.set(new_height.max(0.));
+        self.top = top.clamp(0., self.max());
+    }
+
     /// Clears transient elastic overscroll, scrollbar drag/hover, and focus
     /// tracking while keeping the logical scroll offset `top`.
     pub fn settle(&mut self) {
@@ -1235,5 +1253,24 @@ mod tests {
             400.,
             "focusing a pinned overlay button inside top_inset must not scroll the page"
         );
+    }
+
+    #[gpui::test]
+    fn adjust_content_updates_height_before_clamping_prepend(cx: &mut gpui::TestAppContext) {
+        let scroll = cx.new(|_| ScrollState::new());
+        scroll.update(cx, |s, _| {
+            s.metrics.viewport.set(600.);
+            s.metrics.height.set(1000.);
+            s.top = 200.;
+        });
+        // Prepending 1500pt grows total height to 2500pt; top must advance to 1700pt
+        // rather than clamping against the stale 1000pt max (400pt).
+        scroll.update(cx, |s, _| s.adjust_content(1500., 2500.));
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 1700.);
+        assert_eq!(scroll.read_with(cx, |s, _| s.max()), 1900.);
+
+        // Direct landing against known height sets exact offset before first layout.
+        scroll.update(cx, |s, _| s.set_top_with_height(1850., 2600.));
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 1850.);
     }
 }

@@ -49,7 +49,10 @@
 # that period ends, re-measure and set every line cap tight again; the rule
 # against shaping code to fit a cap still holds.
 # Contract 20 adds the History reads, their in-memory search index and its keep-warm loop.
-max_shipped_loc = 215081
+# The desktop History tab on contract 20 (every level from All time to the Day
+# scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays)
+# raises it to 228,781.
+max_shipped_loc = 228781
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -135,7 +138,8 @@ shipped = true
 # Artist filters, navigation and list alignment add 47 desktop lines.
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
-max_loc = 47550
+# The History tab on contract 20 (every level from All time to the Day scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays) raises it to 60,348 lines.
+max_loc = 60348
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

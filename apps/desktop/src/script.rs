@@ -19,8 +19,10 @@
 //!   `artist <name>`: the artist of that name
 //! - `album play`, `album shuffle`, `album row <n>` (a double-click on it),
 //!   `album next <n>` (its +) or `album rate <n> <stars>`: on the album page open
-//! - `point <across> <down>`: hold the pointer over History's picture there,
-//!   as shares of the window; `hold <n>`: click its nth layer (newest first)
+//! - `point <across> <down>`: hold the pointer over History's river there,
+//!   as shares of the window; `hold <n>`: open History's nth active year from the end;
+//!   `history <all|year|step -1|step 1|lens plays|lens days|expand artists|albums|songs|leave>`
+//! - `back`; `forward`
 //! - `size <w>x<h>`: resize the window
 //! - `menu <index>`: open that tile's context menu; `dismiss` puts it away;
 //!   `do <index> <item>`: what an item of it does, as `do 3 Play Next`
@@ -194,11 +196,11 @@ pub(crate) fn run(
                         {
                             history.update(cx, |history, cx| {
                                 match (verb, numbers.as_slice()) {
-                                    ("point", [across, down]) => history.point(gpui::point(
-                                        size.width * *across,
-                                        size.height * *down,
-                                    )),
-                                    ("hold", [n]) => history.hold(*n as usize),
+                                    ("point", [across, down]) => history.point(
+                                        gpui::point(size.width * *across, size.height * *down),
+                                        cx,
+                                    ),
+                                    ("hold", [n]) => history.hold(*n as usize, cx),
                                     _ => {}
                                 }
                                 cx.notify();
@@ -368,10 +370,27 @@ pub(crate) fn run(
                         }
                     });
                 }
+                "history" => {
+                    let cmd = rest.trim().to_owned();
+                    let _ = window.update(cx, |root, window, cx| {
+                        if let Some(shell) = shell_of(root, cx)
+                            && let Some(history) = shell.read(cx).history_page()
+                        {
+                            history.update(cx, |history, cx| history.scripted(&cmd, window, cx));
+                        }
+                    });
+                }
                 "back" => {
                     let _ = window.update(cx, |root, window, cx| {
                         if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.back(window, cx));
+                        }
+                    });
+                }
+                "forward" => {
+                    let _ = window.update(cx, |root, window, cx| {
+                        if let Some(shell) = shell_of(root, cx) {
+                            shell.update(cx, |shell, cx| shell.forward(window, cx));
                         }
                     });
                 }

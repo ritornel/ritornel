@@ -354,74 +354,60 @@ impl Wall {
 
     pub(super) fn chips(&self, width: f32, cx: &Context<Self>) -> gpui::Div {
         let edge = gutter(width);
-        div()
-            .h(px(TERMS))
-            .px(px(edge))
-            .flex()
-            .gap(px(7.))
-            .items_center()
-            .children(self.rules.active().map(|rule| {
-                let text = rule.term(self);
-                let id = SharedString::from(format!("chip-{rule:?}"));
-                div()
-                    .id(id)
-                    .flex()
-                    .min_w_0()
-                    .h(px(28.))
-                    .items_center()
-                    .rounded(px(7.))
-                    .bg(tint())
-                    .text_color(tinted_text())
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        div()
-                            .id("edit")
-                            .keyboard_button(format!("Edit {text}"), theme::focus_ring())
-                            .min_w_0()
-                            .px(px(8.))
-                            .h_full()
-                            .flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .hover(theme::hovered_on_fill)
-                            .active(theme::pressed)
-                            .child(icon(Group::of(rule).symbol(), 13., tinted_text()))
-                            .child(div().min_w_0().truncate().child(text.clone()))
-                            .on_click(cx.listener(move |wall, _, window, cx| {
-                                if wall.is_stale() {
-                                    return;
-                                }
-                                // An edited chip takes precedence over the previous search.
-                                wall.close_filter_search(window, cx);
-                                wall.reveal_group(Group::of(rule), false, window, cx);
-                                if let Artist(id) = rule
-                                    && let Some(name) = wall.panel.names.get(&id)
-                                    && let Some((field, _)) = &wall.filter_search
-                                {
-                                    field.update(cx, |f, cx| {
-                                        f.fill(name.clone(), cx);
-                                        f.focus_all(window, cx);
-                                    });
-                                    wall.find_artists(0, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        crate::button::icon_button("remove", "close", format!("Remove {text}"))
-                            .tooltip("Remove filter")
-                            .variant(crate::button::IconVariant::Subtle)
-                            .dimensions(22., 24.)
-                            .icon_size(11.)
-                            .radius(theme::radius::SM)
-                            .icon_color(tinted_text())
-                            .hover_bg(theme::fill2())
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
-                            ),
-                    )
-            }))
+        terms_row(edge).children(self.rules.active().map(|rule| {
+            let text = rule.term(self);
+            let id = SharedString::from(format!("chip-{rule:?}"));
+            div()
+                .id(id)
+                .flex()
+                .min_w_0()
+                .h(px(CHIP_HEIGHT))
+                .items_center()
+                .rounded(px(7.))
+                .bg(tint())
+                .text_color(tinted_text())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .id("edit")
+                        .keyboard_button(format!("Edit {text}"), theme::focus_ring())
+                        .min_w_0()
+                        .px(px(8.))
+                        .h_full()
+                        .flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .hover(theme::hovered_on_fill)
+                        .active(theme::pressed)
+                        .child(icon(Group::of(rule).symbol(), 13., tinted_text()))
+                        .child(div().min_w_0().truncate().child(text.clone()))
+                        .on_click(cx.listener(move |wall, _, window, cx| {
+                            if wall.is_stale() {
+                                return;
+                            }
+                            // An edited chip takes precedence over the previous search.
+                            wall.close_filter_search(window, cx);
+                            wall.reveal_group(Group::of(rule), false, window, cx);
+                            if let Artist(id) = rule
+                                && let Some(name) = wall.panel.names.get(&id)
+                                && let Some((field, _)) = &wall.filter_search
+                            {
+                                field.update(cx, |f, cx| {
+                                    f.fill(name.clone(), cx);
+                                    f.focus_all(window, cx);
+                                });
+                                wall.find_artists(0, cx);
+                            }
+                        })),
+                )
+                .child(
+                    term_remove("remove", format!("Remove {text}"), "Remove filter").on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(Choice::Filter(Some(rule)))),
+                    ),
+                )
+        }))
     }
 
     fn value(&self, rule: Rule, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {

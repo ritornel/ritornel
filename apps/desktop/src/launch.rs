@@ -686,6 +686,7 @@ fn waiting(scene: &Scene, inputs: &Inputs<'_>, opacity: f32, message: f32) -> An
         title: inputs.title,
         enabled: true,
         count: None,
+        facts: None,
         order: Some(inputs.order),
         filter: Some((inputs.filter_count, false)),
         panel: None,

@@ -40,7 +40,7 @@ use crate::wall::TileRow;
 /// Transient overlay ID for the Search results dropdown.
 const SEARCH_ID: &str = "search-results";
 /// How long typing pauses before the library is asked.
-const SETTLE: Duration = Duration::from_millis(60);
+pub(crate) const SETTLE: Duration = Duration::from_millis(60);
 /// How many results of each kind appear in the dropdown.
 const ARTISTS: usize = 3;
 const ALBUMS: usize = 4;
@@ -52,7 +52,7 @@ const THUMB_PX: u32 = 72;
 
 /// One result as it drops down.
 #[derive(Debug, Clone)]
-pub(crate) enum Hit {
+enum Hit {
     Artist(ArtistRow),
     Album(AlbumTile),
     Song(TrackFound),
@@ -77,7 +77,7 @@ impl Hit {
 }
 
 /// The results as they drop down: artists, then records, then songs.
-pub(crate) fn hits_of(results: &SearchResults) -> Vec<Hit> {
+fn hits_of(results: &SearchResults) -> Vec<Hit> {
     let artists = results
         .artists
         .iter()
@@ -90,7 +90,7 @@ pub(crate) fn hits_of(results: &SearchResults) -> Vec<Hit> {
 }
 
 /// Where the lit row starts: the first of the kind that matched best.
-pub(crate) fn top_of(hits: &[Hit], results: &SearchResults) -> usize {
+fn top_of(hits: &[Hit], results: &SearchResults) -> usize {
     let found = hits.iter().position(|hit| {
         matches!(
             (hit, &results.top),
@@ -116,36 +116,69 @@ pub(crate) enum SearchEvent {
     Play(Id),
 }
 
-/// What the field and its dropdown show.
-#[derive(Debug, Clone, Default)]
-struct View {
-    text: String,
-    /// Whether anything was typed, and so whether the dropdown is down.
-    open: bool,
-    hits: Vec<Hit>,
-    /// The chosen result: the first, until the arrows move it.
-    selected: usize,
-    /// Whether `hits` answer `text`.
-    settled: bool,
-    failed: bool,
-    sent: bool,
-    waiting: bool,
+/// What pressing Return in an open search or finder query should do.
+pub(crate) enum EnterAction {
+    /// Already settled: choose the highlighted row.
+    Pick(usize),
+    /// Still unsettled: ask immediately and choose on arrival.
+    AskNow(String, u64),
+    /// Closed or empty text: do nothing.
+    Ignore,
 }
 
-impl View {
-    fn dispatch(&mut self) -> bool {
-        !self.settled && !std::mem::replace(&mut self.sent, true)
-    }
+/// Shared debounced query state for the title-bar search dropdown and History's
+/// inline music finder.
+#[derive(Debug, Clone)]
+pub(crate) struct QueryState<T> {
+    pub(crate) text: String,
+    /// Whether the query session / dropdown is open.
+    pub(crate) open: bool,
+    pub(crate) hits: Vec<T>,
+    /// The chosen result: the best match, until the arrows move it.
+    pub(crate) selected: usize,
+    /// Whether `hits` answer `text`.
+    pub(crate) settled: bool,
+    pub(crate) failed: bool,
+    pub(crate) sent: bool,
+    pub(crate) waiting: bool,
+    /// Bumped by every keystroke, reset, away, or retry: stale answers are dropped.
+    pub(crate) asked: u64,
+    pub(crate) scroll_needed: bool,
+}
 
-    fn fail(&mut self) {
+impl<T> Default for QueryState<T> {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            open: false,
+            hits: Vec::new(),
+            selected: 0,
+            settled: true,
+            failed: false,
+            sent: false,
+            waiting: false,
+            asked: 0,
+            scroll_needed: false,
+        }
+    }
+}
+
+impl<T> QueryState<T> {
+    pub(crate) fn clear_query(&mut self, keep_open: bool) {
+        self.asked = self.asked.wrapping_add(1);
+        self.text.clear();
+        self.open = keep_open;
         self.hits.clear();
         self.selected = 0;
         self.settled = true;
-        self.failed = true;
+        self.failed = false;
+        self.sent = false;
         self.waiting = false;
+        self.scroll_needed = false;
     }
 
-    fn start(&mut self, text: String) {
+    pub(crate) fn start(&mut self, text: String) -> u64 {
+        self.asked = self.asked.wrapping_add(1);
         self.text = text;
         self.open = true;
         self.selected = 0;
@@ -153,15 +186,85 @@ impl View {
         self.failed = false;
         self.sent = false;
         self.waiting = false;
+        self.asked
+    }
+
+    pub(crate) fn dispatch(&mut self, asked: u64) -> bool {
+        asked == self.asked && !self.settled && !std::mem::replace(&mut self.sent, true)
+    }
+
+    pub(crate) fn accept(&mut self, hits: Vec<T>, selected: usize, scroll_needed: bool) -> bool {
+        self.open = true;
+        self.hits = hits;
+        self.selected = selected;
+        self.settled = true;
+        self.failed = false;
+        self.sent = true;
+        self.scroll_needed = scroll_needed;
+        std::mem::take(&mut self.waiting)
+    }
+
+    pub(crate) fn fail(&mut self) {
+        self.hits.clear();
+        self.selected = 0;
+        self.settled = true;
+        self.failed = true;
+        self.waiting = false;
+    }
+
+    pub(crate) fn on_away(&mut self) {
+        self.asked = self.asked.wrapping_add(1);
+        if self.open && !self.text.trim().is_empty() && !self.settled {
+            self.fail();
+        }
+    }
+
+    pub(crate) fn prepare_retry(&mut self, refresh_settled: bool) -> Option<(String, u64, bool)> {
+        self.asked = self.asked.wrapping_add(1);
+        if !self.open || self.text.trim().is_empty() {
+            return None;
+        }
+        let text = self.text.clone();
+        let asked = self.asked;
+        if refresh_settled && self.settled && !self.failed {
+            return Some((text, asked, true));
+        }
+        self.selected = 0;
+        self.settled = false;
+        self.failed = false;
+        self.sent = true;
+        Some((text, asked, false))
+    }
+
+    pub(crate) fn move_by(&mut self, by: i32) -> bool {
+        if !self.settled {
+            return false;
+        }
+        let Some(last) = self.hits.len().checked_sub(1) else {
+            return false;
+        };
+        let at = self.selected as i64 + i64::from(by);
+        self.selected = at.clamp(0, last as i64) as usize;
+        self.scroll_needed = true;
+        true
+    }
+
+    pub(crate) fn enter(&mut self) -> EnterAction {
+        if !self.open || self.text.trim().is_empty() {
+            return EnterAction::Ignore;
+        }
+        if self.settled {
+            return EnterAction::Pick(self.selected);
+        }
+        self.waiting = true;
+        EnterAction::AskNow(self.text.clone(), self.asked)
     }
 }
 
 pub(crate) struct SearchBox {
     net: Option<Arc<Net>>,
     pub field: Entity<Field>,
-    view: View,
-    /// Bumped by every keystroke: an answer for an older one is dropped.
-    asked: u64,
+    view: QueryState<Hit>,
     asking: Option<Task<()>>,
     /// When the dropdown came down, for it to rise into place.
     dropped: Option<Instant>,
@@ -174,7 +277,6 @@ pub(crate) struct SearchBox {
     drop_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Keeps the keyboard-selected result scrolled into view.
     scroll: ScrollHandle,
-    scroll_needed: bool,
     /// True when dismissed externally by `OverlayHost` so focus returns to `home` if still here.
     return_home: bool,
     hovered_song: Option<usize>,
@@ -238,11 +340,8 @@ impl SearchBox {
                 }
                 LinkEvent::Away => {
                     search.net = None;
-                    search.asked += 1;
                     search.asking = None;
-                    if search.view.open && !search.view.settled {
-                        search.view.fail();
-                    }
+                    search.view.on_away();
                     cx.notify();
                 }
                 LinkEvent::Server(_) => {}
@@ -256,11 +355,7 @@ impl SearchBox {
         Self {
             net,
             field,
-            view: View {
-                settled: true,
-                ..View::default()
-            },
-            asked: 0,
+            view: QueryState::default(),
             asking: None,
             dropped: None,
             pictures: crate::covers::ImageCache::lru_count(MAX_PICTURES).immediate_retry(),
@@ -268,7 +363,6 @@ impl SearchBox {
             box_bounds: Rc::default(),
             drop_bounds: Rc::default(),
             scroll: ScrollHandle::new(),
-            scroll_needed: false,
             return_home: false,
             hovered_song: None,
             home,
@@ -303,16 +397,11 @@ impl SearchBox {
     }
 
     fn reset_view(&mut self) {
-        self.asked += 1;
         self.hovered_song = None;
         self.asking = None;
         self.pictures.cancel();
-        self.view = View {
-            settled: true,
-            ..View::default()
-        };
+        self.view.clear_query(false);
         self.dropped = None;
-        self.scroll_needed = false;
         self.arts.borrow_mut().clear();
     }
 
@@ -332,17 +421,12 @@ impl SearchBox {
 
     /// The field's text changed.
     fn typed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.asked += 1;
         self.hovered_song = None;
         if text.trim().is_empty() {
             self.asking = None;
             self.pictures.cancel();
-            self.view = View {
-                settled: true,
-                ..View::default()
-            };
+            self.view.clear_query(false);
             self.dropped = None;
-            self.scroll_needed = false;
             cx.notify();
             return;
         }
@@ -350,8 +434,7 @@ impl SearchBox {
         if !self.view.open {
             self.dropped = Some(Instant::now());
         }
-        self.view.start(text.clone());
-        let asked = self.asked;
+        let asked = self.view.start(text.clone());
         self.asking = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update_in(cx, |search, window, cx| search.ask(text, asked, window, cx))
@@ -363,26 +446,14 @@ impl SearchBox {
     /// Invalidates any in-flight search from an earlier session or before the
     /// hub returned, and retries an open query without needing another edit.
     fn retry_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.asked += 1;
         self.asking = None;
-        if !self.view.open || self.view.text.trim().is_empty() {
-            return;
+        if let Some((text, asked, keep_selected)) = self.view.prepare_retry(true) {
+            self.send_query(text, asked, keep_selected, window, cx);
         }
-        let text = self.view.text.clone();
-        let asked = self.asked;
-        if self.view.settled && !self.view.failed {
-            // Keep visible hits and selection interactive while refreshing.
-            self.send_query(text, asked, true, window, cx);
-            return;
-        }
-        let waiting = self.view.waiting;
-        self.view.start(text.clone());
-        self.view.waiting = waiting;
-        self.ask(text, asked, window, cx);
     }
 
     fn ask(&mut self, text: String, asked: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if asked != self.asked || !self.view.dispatch() {
+        if !self.view.dispatch(asked) {
             return;
         }
         self.send_query(text, asked, false, window, cx);
@@ -401,20 +472,20 @@ impl SearchBox {
             cx.notify();
             return;
         };
+        let limit = SONGS.max(ALBUMS).max(ARTISTS) as u32;
         let client = Arc::clone(&net.client);
-        let query = text.clone();
         let answer = net.rt().spawn(async move {
             client
                 .call::<LibrarySearch>(&SearchParams {
-                    text: query,
-                    limit: Some(SONGS.max(ALBUMS).max(ARTISTS) as u32),
+                    text,
+                    limit: Some(limit),
                 })
                 .await
         });
         self.asking = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |search, window, cx| {
-                if asked != search.asked {
+                if asked != search.view.asked {
                     return;
                 }
                 match answer {
@@ -430,18 +501,8 @@ impl SearchBox {
                                 })
                                 .flatten()
                                 .unwrap_or_else(|| top_of(&hits, &results));
-                        let waiting = search.view.waiting;
-                        search.view = View {
-                            text,
-                            open: true,
-                            hits,
-                            selected,
-                            settled: true,
-                            failed: false,
-                            sent: true,
-                            waiting: false,
-                        };
-                        search.scroll_needed = !keep_selected || selected != prev_selected;
+                        let scroll = !keep_selected || selected != prev_selected;
+                        let waiting = search.view.accept(hits, selected, scroll);
                         search.pictures_wanted(cx);
                         if waiting {
                             search.pick(selected, window, cx);
@@ -486,31 +547,19 @@ impl SearchBox {
 
     /// The arrows: moves the choice, staying within the results.
     fn move_by(&mut self, by: i32, cx: &mut Context<Self>) {
-        if !self.view.settled {
-            return;
+        if self.view.move_by(by) {
+            cx.notify();
         }
-        let Some(last) = self.view.hits.len().checked_sub(1) else {
-            return;
-        };
-        let at = self.view.selected as i64 + i64::from(by);
-        self.view.selected = at.clamp(0, last as i64) as usize;
-        self.scroll_needed = true;
-        cx.notify();
     }
 
     /// Return: chooses the chosen result; typed faster than the settle, it
     /// asks at once and chooses the first of the answer.
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.view.open {
-            return;
+        match self.view.enter() {
+            EnterAction::Ignore => {}
+            EnterAction::Pick(selected) => self.pick(selected, window, cx),
+            EnterAction::AskNow(text, asked) => self.ask(text, asked, window, cx),
         }
-        if self.view.settled {
-            self.pick(self.view.selected, window, cx);
-            return;
-        }
-        self.view.waiting = true;
-        let (text, asked) = (self.view.text.clone(), self.asked);
-        self.ask(text, asked, window, cx);
     }
 
     /// Chooses the result at `index`, and the dropdown closes.
@@ -730,7 +779,7 @@ impl SearchBox {
                 child_idx += 1;
             }
         }
-        if std::mem::take(&mut self.scroll_needed)
+        if std::mem::take(&mut self.view.scroll_needed)
             && let Some(idx) = selected_child
         {
             self.scroll.scroll_to_item(idx);
@@ -762,7 +811,7 @@ impl SearchBox {
     ) -> AnyElement {
         let (title, sub, art, key, round) = Self::shown(hit);
         let hit_key = hit.key();
-        let asked = self.asked;
+        let asked = self.view.asked;
         let settled = self.view.settled;
         let lit = settled && index == self.view.selected;
         let picture = art.and_then(|art| self.pictures.get(art, THUMB_PX));
@@ -822,7 +871,7 @@ impl SearchBox {
                         cx.listener(move |search, _, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
-                            if search.asked == asked {
+                            if search.view.asked == asked {
                                 search.close(window, cx);
                                 cx.emit(SearchEvent::Play(appearance.into()));
                             }
@@ -846,7 +895,7 @@ impl SearchBox {
             .when(lit, |row| row.bg(theme::fill()))
             .when(settled, |row| {
                 row.on_mouse_move(cx.listener(move |search, _, _, cx| {
-                    if search.asked != asked {
+                    if search.view.asked != asked {
                         return;
                     }
                     let hovered = song.then_some(index);
@@ -857,7 +906,7 @@ impl SearchBox {
                     }
                 }))
                 .on_click(cx.listener(move |search, _, window, cx| {
-                    if search.asked == asked
+                    if search.view.asked == asked
                         && let Some(at) = search.view.hits.iter().position(|h| h.key() == hit_key)
                     {
                         search.pick(at, window, cx);
@@ -1001,7 +1050,7 @@ mod tests {
 
     #[test]
     fn previous_hits_stay_visible_until_the_next_search_fails() {
-        let mut view = View {
+        let mut view = QueryState {
             text: "Harbour".to_owned(),
             hits: vec![Hit::Artist(ArtistRow {
                 play_count: None,
@@ -1015,15 +1064,15 @@ mod tests {
             })],
             settled: true,
             open: true,
-            ..View::default()
+            ..QueryState::default()
         };
-        view.start("North".to_owned());
+        let asked = view.start("North".to_owned());
         assert_eq!(view.hits.len(), 1);
         assert_eq!(view.selected, 0);
         assert!(!view.settled);
-        assert!(view.dispatch());
+        assert!(view.dispatch(asked));
         view.waiting = true;
-        assert!(!view.dispatch());
+        assert!(!view.dispatch(asked));
         view.fail();
         assert!(view.failed && view.settled);
         assert!(!view.waiting);
@@ -1345,7 +1394,7 @@ mod tests {
             search.view.hits = hits;
             search.view.selected = 0;
             search.view.settled = true;
-            search.scroll_needed = true;
+            search.view.scroll_needed = true;
             cx.notify();
         });
         assert!(cx.refresh().is_ok());

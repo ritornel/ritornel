@@ -127,7 +127,7 @@ switch ($Command) {
         } finally {
             $env:RITORNEL_TEST_SERVER_BIN = $prevTestServerBin
         }
-        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile -E 'test(capture::) | test(parse_args_gates_script)'
+        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile -E 'test(capture::) | test(parse_args_gates_script) | test(scripted_search)'
         Assert-Exit
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit
