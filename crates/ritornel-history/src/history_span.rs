@@ -19,11 +19,12 @@ use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, FastHashMap, FastHashSet,
     PLAY_ARTISTS_LOOKUP, PlayScope, ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject,
     SmallCounts, SongInterner, SongPlaySink, UnboundSongPlay, UnboundSongResolver, best_spelling,
-    build_song_albums, canonical_recording, describe_subject, for_each_counted_play,
-    for_each_song_play, format_span_period, hydrate_album_art_and_artists, load_artist_images,
+    build_song_albums, canonical_recording, cmp_album_tie, cmp_artist_tie, cmp_song_tie,
+    describe_subject, for_each_counted_play, for_each_song_play, format_span_period,
+    hydrate_album_art_and_artists, is_unbound_song_identity, load_artist_images,
     load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers, parse_date_range,
     parse_when, resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
-    span_bucket_key, span_needs_hour,
+    span_bucket_key, span_needs_hour, unbound_artist_subject, unbound_song_subject,
 };
 use crate::history_pages::date;
 use crate::history_plays::{cached_scrobble_title_key, when_masks};
@@ -36,7 +37,8 @@ use crate::{Error, Id, Today};
 /// Lightweight all-time scan for `history.span` (`scope: None`, no `topKind`,
 /// `by != hour`), seeking `play_event_counted` and reading only date and instant.
 pub(crate) const SPAN_ALL_PLAYS_SQL: &str = concat!(
-    "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms ",
+    "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
+    "pe.utc_offset_minutes AS utc_offset_minutes ",
     "FROM play_event pe INDEXED BY play_event_counted ",
     "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
 );
@@ -44,7 +46,7 @@ pub(crate) const SPAN_ALL_PLAYS_SQL: &str = concat!(
 /// Variant of [`SPAN_ALL_PLAYS_SQL`] including `pe.local_hour` for `by: "hour"`.
 pub(crate) const SPAN_ALL_PLAYS_HOUR_SQL: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
-    "pe.local_hour AS local_hour ",
+    "pe.local_hour AS local_hour, pe.utc_offset_minutes AS utc_offset_minutes ",
     "FROM play_event pe INDEXED BY play_event_counted ",
     "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
 );
@@ -55,7 +57,8 @@ pub(crate) const SPAN_ALL_PLAYS_HOUR_SQL: &str = concat!(
 /// `pe.id` arrive together.
 pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
-    "pe.local_hour AS local_hour, pa.heard_artist_id AS ha_id ",
+    "pe.local_hour AS local_hour, pe.utc_offset_minutes AS utc_offset_minutes, ",
+    "pa.heard_artist_id AS ha_id ",
     "FROM play_event pe INDEXED BY play_event_counted ",
     "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
     "WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0"
@@ -67,6 +70,7 @@ pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
 pub(crate) const SPAN_DATED_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_dow AS local_dow, pe.local_hour AS local_hour, ",
+    "pe.utc_offset_minutes AS utc_offset_minutes, ",
     "pe.heard_album_id AS heard_album_id, pa.id AS link_id, pa.heard_artist_id AS ha_id ",
     "FROM play_event pe INDEXED BY counted_date ",
     "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
@@ -82,6 +86,7 @@ pub(crate) const SPAN_DATED_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
 pub(crate) const SPAN_ALL_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_dow AS local_dow, pe.local_hour AS local_hour, ",
+    "pe.utc_offset_minutes AS utc_offset_minutes, ",
     "pe.heard_album_id AS heard_album_id, pa.id AS link_id, pa.heard_artist_id AS ha_id ",
     "FROM play_event pe INDEXED BY play_event_counted ",
     "LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id ",
@@ -280,7 +285,9 @@ struct BucketAcc {
     plays: u64,
     days: BucketDays,
     first_at_ms: i64,
+    first_utc_offset: Option<i32>,
     last_at_ms: i64,
+    last_utc_offset: Option<i32>,
     layers: HashMap<LayerKey, u64>,
 }
 
@@ -291,9 +298,35 @@ impl BucketAcc {
             plays: 0,
             days: BucketDays::new(by),
             first_at_ms: i64::MAX,
+            first_utc_offset: None,
             last_at_ms: i64::MIN,
+            last_utc_offset: None,
             layers: HashMap::new(),
         }
+    }
+}
+
+/// Deterministic tie-break for `firstUtcOffsetMinutes` when two plays in a
+/// bucket share the exact same `firstPlayedAtMs`: prefer a recorded offset over
+/// `None`, then the smaller offset.
+#[inline]
+fn prefer_first_offset(cand: Option<i32>, cur: Option<i32>) -> bool {
+    match (cand, cur) {
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
+}
+
+/// Deterministic tie-break for `lastUtcOffsetMinutes` when two plays in a
+/// bucket share the exact same `lastPlayedAtMs`: prefer a recorded offset over
+/// `None`, then the larger offset.
+#[inline]
+fn prefer_last_offset(cand: Option<i32>, cur: Option<i32>) -> bool {
+    match (cand, cur) {
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => a > b,
+        _ => false,
     }
 }
 
@@ -339,6 +372,7 @@ impl SpanAcc {
         &mut self,
         disposition: PlayDisposition,
         local_hour: Option<i64>,
+        utc_offset_minutes: Option<i32>,
         by: SpanGranularity,
         layer: Option<LayerKey>,
     ) -> Option<i64> {
@@ -372,11 +406,19 @@ impl SpanAcc {
                     .or_insert_with(|| BucketAcc::new(by));
                 bucket.plays += 1;
                 bucket.days.insert(local_date);
-                if at_ms < bucket.first_at_ms {
+                if at_ms < bucket.first_at_ms
+                    || (at_ms == bucket.first_at_ms
+                        && prefer_first_offset(utc_offset_minutes, bucket.first_utc_offset))
+                {
                     bucket.first_at_ms = at_ms;
+                    bucket.first_utc_offset = utc_offset_minutes;
                 }
-                if at_ms > bucket.last_at_ms {
+                if at_ms > bucket.last_at_ms
+                    || (at_ms == bucket.last_at_ms
+                        && prefer_last_offset(utc_offset_minutes, bucket.last_utc_offset))
+                {
                     bucket.last_at_ms = at_ms;
+                    bucket.last_utc_offset = utc_offset_minutes;
                 }
                 if let Some(layer) = layer {
                     *bucket.layers.entry(layer).or_default() += 1;
@@ -442,6 +484,7 @@ fn resolve_top_artists(
     struct Winner {
         canonical: Option<i64>,
         subject: HistorySubject,
+        key: String,
         name: String,
         tie: i64,
         plays: u64,
@@ -469,6 +512,7 @@ fn resolve_top_artists(
                             .or_insert_with(|| Winner {
                                 canonical: Some(cid),
                                 subject,
+                                key: info.key.clone(),
                                 name: info.name.clone(),
                                 tie: cid,
                                 plays: 0,
@@ -478,6 +522,7 @@ fn resolve_top_artists(
                     None => named.push(Winner {
                         canonical: None,
                         subject,
+                        key: info.key.clone(),
                         name: info.name.clone(),
                         tie: -hid,
                         plays,
@@ -489,8 +534,7 @@ fn resolve_top_artists(
         named.sort_by(|a, b| {
             b.plays
                 .cmp(&a.plays)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.tie.cmp(&b.tie))
+                .then_with(|| cmp_artist_tie(&a.key, a.tie, &b.key, b.tie))
         });
         named.truncate(top_limit);
         for w in &named {
@@ -574,11 +618,16 @@ fn resolve_top_albums(
         }
         items.extend(by_group.into_values());
         items.sort_by(|a, b| {
-            b.plays
-                .cmp(&a.plays)
-                .then_with(|| a.info.name.cmp(&b.info.name))
-                .then_with(|| a.info.artist_name.cmp(&b.info.artist_name))
-                .then_with(|| a.tie.cmp(&b.tie))
+            b.plays.cmp(&a.plays).then_with(|| {
+                cmp_album_tie(
+                    &a.info.key,
+                    &a.info.artist_key,
+                    a.tie,
+                    &b.info.key,
+                    &b.info.artist_key,
+                    b.tie,
+                )
+            })
         });
         items.truncate(top_limit);
         for c in &items {
@@ -686,19 +735,15 @@ fn resolve_top_songs(
     let bound_meta = load_bound_songs_meta(connection, &bound_list)?;
     let empty_artist = ResolvedHeardArtist::default();
 
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    enum SongTie {
-        Unbound(String, String),
-        Bound(i64),
-    }
-
     struct RankedSong {
         bound_rid: Option<i64>,
         subject: HistorySubject,
+        title_key: String,
+        artist_key: String,
         name: String,
         artist_name: String,
         artist: Option<HistorySubject>,
-        tie: SongTie,
+        tie: i64,
         plays: u64,
         albums: SmallCounts<i64>,
     }
@@ -716,18 +761,18 @@ fn resolve_top_songs(
                     };
                     let artist = if let Some(id) = meta.artist_id {
                         Some(HistorySubject::artist_id(id))
-                    } else if !meta.artist_key.is_empty() {
-                        Some(HistorySubject::artist_key(meta.artist_key.clone()))
                     } else {
-                        None
+                        unbound_artist_subject(&meta.artist_key)
                     };
                     rows.push(RankedSong {
                         bound_rid: Some(rid),
                         subject: HistorySubject::song_recording(meta.recording_id),
+                        title_key: meta.title_key.clone(),
+                        artist_key: meta.artist_key.clone(),
                         name: meta.title.clone(),
                         artist_name: meta.artist_name.clone(),
                         artist,
-                        tie: SongTie::Bound(rid),
+                        tie: rid,
                         plays: acc.plays,
                         albums: acc.albums,
                     });
@@ -742,16 +787,18 @@ fn resolve_top_songs(
                         .get(title_key_id)
                         .cloned()
                         .unwrap_or_default();
-                    if artist.key.is_empty() || tkey.is_empty() {
+                    let Some(subject) = unbound_song_subject(&artist.key, &tkey) else {
                         continue;
-                    }
+                    };
                     rows.push(RankedSong {
                         bound_rid: None,
-                        subject: HistorySubject::song_keys(artist.key.clone(), tkey.clone()),
+                        subject,
+                        title_key: tkey,
+                        artist_key: artist.key.clone(),
                         name: interner.best_spelling(&acc.spellings),
                         artist_name: artist.name.clone(),
                         artist: artist.subject(),
-                        tie: SongTie::Unbound(artist.key.clone(), tkey),
+                        tie: -1,
                         plays: acc.plays,
                         albums: acc.albums,
                     });
@@ -759,11 +806,16 @@ fn resolve_top_songs(
             }
         }
         rows.sort_by(|a, b| {
-            b.plays
-                .cmp(&a.plays)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.artist_name.cmp(&b.artist_name))
-                .then_with(|| a.tie.cmp(&b.tie))
+            b.plays.cmp(&a.plays).then_with(|| {
+                cmp_song_tie(
+                    &a.title_key,
+                    &a.artist_key,
+                    a.tie,
+                    &b.title_key,
+                    &b.artist_key,
+                    b.tie,
+                )
+            })
         });
         rows.truncate(top_limit);
         for row in &rows {
@@ -1006,13 +1058,15 @@ fn finalize_span(
         let bucket_days = bucket.days.count();
         total_bucket_days += bucket_days;
         let first_at_ms = (bucket.first_at_ms != i64::MAX).then_some(bucket.first_at_ms);
+        let first_utc_offset = first_at_ms.and(bucket.first_utc_offset);
         let last_at_ms = (bucket.last_at_ms != i64::MIN).then_some(bucket.last_at_ms);
+        let last_utc_offset = last_at_ms.and(bucket.last_utc_offset);
         merged_buckets.push((
             *period_key,
             bucket.plays,
             bucket_days,
-            first_at_ms,
-            last_at_ms,
+            (first_at_ms, first_utc_offset),
+            (last_at_ms, last_utc_offset),
             merged,
         ));
     }
@@ -1041,7 +1095,14 @@ fn finalize_span(
     let buckets = merged_buckets
         .into_iter()
         .map(
-            |(period_key, plays, days, first_played_at_ms, last_played_at_ms, merged)| {
+            |(
+                period_key,
+                plays,
+                days,
+                (first_played_at_ms, first_utc_offset_minutes),
+                (last_played_at_ms, last_utc_offset_minutes),
+                merged,
+            )| {
                 let mut layers: Vec<SpanLayerPlays> = merged
                     .into_iter()
                     .filter_map(|(sid, plays)| {
@@ -1060,7 +1121,9 @@ fn finalize_span(
                     plays,
                     days,
                     first_played_at_ms,
+                    first_utc_offset_minutes,
                     last_played_at_ms,
+                    last_utc_offset_minutes,
                     layers,
                     top,
                 }
@@ -1366,12 +1429,13 @@ impl CohortTargets<'_> {
         &mut self,
         disp: PlayDisposition,
         hour: Option<i64>,
+        utc_offset_minutes: Option<i32>,
         by: SpanGranularity,
         album: Option<i64>,
         ha_ids: &[i64],
     ) -> Option<i64> {
         let key = if self.populate_acc {
-            self.acc.add(disp, hour, by, None)
+            self.acc.add(disp, hour, utc_offset_minutes, by, None)
         } else if let PlayDisposition::Dated { local_date, .. } = disp {
             span_bucket_key(local_date, hour, by)
         } else {
@@ -1406,6 +1470,7 @@ fn populate_all_music_cohorts(
     let need_hour = need_when || span_needs_hour(by);
     let want_top_artists = targets.top_artists.is_some();
     let want_top_albums = targets.top_albums.is_some();
+    let populate_acc = targets.populate_acc;
 
     if filter.from.is_some() || filter.to.is_some() {
         let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
@@ -1421,6 +1486,7 @@ fn populate_all_music_cohorts(
             let c_at = stmt.column_index("at_ms")?;
             let c_dow = stmt.column_index("local_dow")?;
             let c_hour = stmt.column_index("local_hour")?;
+            let c_offset = stmt.column_index("utc_offset_minutes")?;
             let c_album = stmt.column_index("heard_album_id")?;
             let c_link = stmt.column_index("link_id")?;
             let c_ha = stmt.column_index("ha_id")?;
@@ -1429,6 +1495,7 @@ fn populate_all_music_cohorts(
             let mut cur_pe = i64::MIN;
             let mut cur_disp: Option<PlayDisposition> = None;
             let mut cur_hour: Option<i64> = None;
+            let mut cur_offset: Option<i32> = None;
             let mut cur_album: Option<i64> = None;
             let mut best_link = i64::MAX;
             let mut best_artist = NO_ARTIST;
@@ -1436,11 +1503,12 @@ fn populate_all_music_cohorts(
             let mut flush_play = |pe_id: i64,
                                   disp: Option<PlayDisposition>,
                                   hour: Option<i64>,
+                                  offset: Option<i32>,
                                   album: Option<i64>,
                                   best_artist: u32,
                                   ha_ids: &mut Vec<i64>| {
                 if let Some(disp) = disp
-                    && let Some(key) = targets.record_play(disp, hour, by, album, ha_ids)
+                    && let Some(key) = targets.record_play(disp, hour, offset, by, album, ha_ids)
                 {
                     if best_artist != NO_ARTIST {
                         if let Some(flag) = used_artists.get_mut(best_artist as usize) {
@@ -1461,6 +1529,7 @@ fn populate_all_music_cohorts(
                         cur_pe,
                         cur_disp,
                         cur_hour,
+                        cur_offset,
                         cur_album,
                         best_artist,
                         &mut cur_ha_ids,
@@ -1472,6 +1541,11 @@ fn populate_all_music_cohorts(
                     let dow = if need_when { row.get(c_dow)? } else { None };
                     cur_disp =
                         filter.classify_cols(row.get(c_at)?, row.get(c_date)?, dow, cur_hour);
+                    cur_offset = if cur_disp.is_some() && populate_acc {
+                        row.get(c_offset)?
+                    } else {
+                        None
+                    };
                     cur_album = if cur_disp.is_some() && want_top_albums {
                         row.get(c_album)?
                     } else {
@@ -1500,6 +1574,7 @@ fn populate_all_music_cohorts(
                 cur_pe,
                 cur_disp,
                 cur_hour,
+                cur_offset,
                 cur_album,
                 best_artist,
                 &mut cur_ha_ids,
@@ -1557,42 +1632,53 @@ fn populate_all_music_cohorts(
         let c_at = stmt.column_index("at_ms")?;
         let c_dow = stmt.column_index("local_dow")?;
         let c_hour = stmt.column_index("local_hour")?;
+        let c_offset = stmt.column_index("utc_offset_minutes")?;
         let c_album = stmt.column_index("heard_album_id")?;
         let c_link = stmt.column_index("link_id")?;
         let c_ha = stmt.column_index("ha_id")?;
         let mut rows = stmt.query([listener])?;
 
-        let mut cur_pe = i64::MIN;
-        let mut cur_disp = PlayDisposition::Uncounted;
-        let mut cur_month = i64::MIN;
-        let mut cur_hour: Option<i64> = None;
-        let mut cur_album: Option<i64> = None;
-        let mut cur_in_when = false;
+        struct PendingCohortAll {
+            pe_id: i64,
+            disp: PlayDisposition,
+            month: i64,
+            hour: Option<i64>,
+            offset: Option<i32>,
+            album: Option<i64>,
+            in_when: bool,
+            best_artist: u32,
+        }
+        let mut cur = PendingCohortAll {
+            pe_id: i64::MIN,
+            disp: PlayDisposition::Uncounted,
+            month: i64::MIN,
+            hour: None,
+            offset: None,
+            album: None,
+            in_when: false,
+            best_artist: NO_ARTIST,
+        };
         let mut best_link = i64::MAX;
-        let mut best_artist = NO_ARTIST;
 
-        let mut flush_all = |pe_id: i64,
-                             disp: PlayDisposition,
-                             month: i64,
-                             hour: Option<i64>,
-                             album: Option<i64>,
-                             in_when: bool,
-                             best_artist: u32,
-                             ha_ids: &mut Vec<i64>| {
-            match disp {
+        let mut flush_all = |p: &PendingCohortAll, ha_ids: &mut Vec<i64>| {
+            match p.disp {
                 PlayDisposition::Uncounted => {}
                 PlayDisposition::Undated => {
                     if targets.populate_acc && !filter.dated_only() {
-                        let _ = targets.acc.add(PlayDisposition::Undated, None, by, None);
+                        let _ = targets
+                            .acc
+                            .add(PlayDisposition::Undated, None, None, by, None);
                     }
                 }
                 PlayDisposition::Dated { .. } => {
-                    if best_artist == NO_ARTIST {
-                        all_unlinked.push((pe_id, month));
+                    if p.best_artist == NO_ARTIST {
+                        all_unlinked.push((p.pe_id, p.month));
                     }
-                    if in_when && let Some(key) = targets.record_play(disp, hour, by, album, ha_ids)
+                    if p.in_when
+                        && let Some(key) =
+                            targets.record_play(p.disp, p.hour, p.offset, by, p.album, ha_ids)
                     {
-                        scoped_plays.push((key, best_artist, pe_id));
+                        scoped_plays.push((key, p.best_artist, p.pe_id));
                     }
                 }
             }
@@ -1601,76 +1687,64 @@ fn populate_all_music_cohorts(
 
         while let Some(row) = rows.next()? {
             let pe_id: i64 = row.get(c_pe)?;
-            if pe_id != cur_pe {
-                flush_all(
-                    cur_pe,
-                    cur_disp,
-                    cur_month,
-                    cur_hour,
-                    cur_album,
-                    cur_in_when,
-                    best_artist,
-                    &mut cur_ha_ids,
-                );
-                cur_pe = pe_id;
+            if pe_id != cur.pe_id {
+                flush_all(&cur, &mut cur_ha_ids);
+                cur.pe_id = pe_id;
                 best_link = i64::MAX;
-                best_artist = NO_ARTIST;
-                cur_disp = classify_play(
+                cur.best_artist = NO_ARTIST;
+                cur.disp = classify_play(
                     true,
                     false,
                     row.get(c_at)?,
                     row.get(c_date)?,
                     filter.today.now_ms,
                 );
-                if let PlayDisposition::Dated { local_date, .. } = cur_disp {
-                    cur_month = month_of(local_date);
-                    cur_hour = if need_hour { row.get(c_hour)? } else { None };
+                if let PlayDisposition::Dated { local_date, .. } = cur.disp {
+                    cur.month = month_of(local_date);
+                    cur.hour = if need_hour { row.get(c_hour)? } else { None };
                     let dow = if need_when { row.get(c_dow)? } else { None };
-                    cur_in_when = filter.when.is_none_or(|w| w.matches(dow, cur_hour));
-                    cur_album = if cur_in_when && want_top_albums {
+                    cur.in_when = filter.when.is_none_or(|w| w.matches(dow, cur.hour));
+                    cur.offset = if cur.in_when && populate_acc {
+                        row.get(c_offset)?
+                    } else {
+                        None
+                    };
+                    cur.album = if cur.in_when && want_top_albums {
                         row.get(c_album)?
                     } else {
                         None
                     };
                 } else {
-                    cur_in_when = false;
-                    cur_hour = None;
-                    cur_album = None;
+                    cur.in_when = false;
+                    cur.hour = None;
+                    cur.offset = None;
+                    cur.album = None;
                 }
             }
-            if !matches!(cur_disp, PlayDisposition::Dated { .. }) {
+            if !matches!(cur.disp, PlayDisposition::Dated { .. }) {
                 continue;
             }
             if let (Some(link_id), Some(ha_id)) = (
                 row.get::<_, Option<i64>>(c_link)?,
                 row.get::<_, Option<i64>>(c_ha)?,
             ) {
-                if cur_in_when && want_top_artists {
+                if cur.in_when && want_top_artists {
                     cur_ha_ids.push(ha_id);
                 }
                 if let Some(artist_idx) = reg.ha_to_idx.get(ha_id, NO_ARTIST) {
                     if let Some(slot) = reg.first_month.get_mut(artist_idx as usize)
-                        && cur_month < *slot
+                        && cur.month < *slot
                     {
-                        *slot = cur_month;
+                        *slot = cur.month;
                     }
                     if link_id < best_link {
                         best_link = link_id;
-                        best_artist = artist_idx;
+                        cur.best_artist = artist_idx;
                     }
                 }
             }
         }
-        flush_all(
-            cur_pe,
-            cur_disp,
-            cur_month,
-            cur_hour,
-            cur_album,
-            cur_in_when,
-            best_artist,
-            &mut cur_ha_ids,
-        );
+        flush_all(&cur, &mut cur_ha_ids);
     }
 
     let mut unlinked_map = FastHashMap::default();
@@ -1869,12 +1943,14 @@ fn read_span(
         }
         impl<const NEED_HOUR: bool> SongPlaySink for SpanSongsSink<NEED_HOUR> {
             const NEED_HOUR: bool = NEED_HOUR;
+            const NEED_OFFSET: bool = true;
 
             #[inline]
             fn on_bound(
                 &mut self,
                 disposition: PlayDisposition,
                 local_hour: Option<i64>,
+                utc_offset_minutes: Option<i32>,
                 heard_album_id: Option<i64>,
                 cid: i64,
             ) {
@@ -1887,7 +1963,10 @@ fn read_span(
                 } else {
                     None
                 };
-                let Some(key) = self.acc.add(disposition, local_hour, self.by, layer) else {
+                let Some(key) =
+                    self.acc
+                        .add(disposition, local_hour, utc_offset_minutes, self.by, layer)
+                else {
                     return;
                 };
                 let s = self
@@ -1908,6 +1987,7 @@ fn read_span(
                 &mut self,
                 disposition: PlayDisposition,
                 local_hour: Option<i64>,
+                utc_offset_minutes: Option<i32>,
                 heard_album_id: Option<i64>,
                 song: UnboundSongPlay,
             ) {
@@ -1918,7 +1998,10 @@ fn read_span(
                 } else {
                     None
                 };
-                let Some(key) = self.acc.add(disposition, local_hour, self.by, layer) else {
+                let Some(key) =
+                    self.acc
+                        .add(disposition, local_hour, utc_offset_minutes, self.by, layer)
+                else {
                     return;
                 };
                 if self.is_album_subject {
@@ -1949,8 +2032,23 @@ fn read_span(
             }
 
             #[inline]
-            fn on_unresolved(&mut self, disposition: PlayDisposition, local_hour: Option<i64>) {
-                let _ = self.acc.add(disposition, local_hour, self.by, None);
+            fn on_unresolved(
+                &mut self,
+                disposition: PlayDisposition,
+                local_hour: Option<i64>,
+                utc_offset_minutes: Option<i32>,
+                heard_album_id: Option<i64>,
+            ) {
+                let layer = if matches!(disposition, PlayDisposition::Dated { .. })
+                    && self.is_artist_subject
+                {
+                    heard_album_id.map(LayerKey::HeardAlbum)
+                } else {
+                    None
+                };
+                let _ = self
+                    .acc
+                    .add(disposition, local_hour, utc_offset_minutes, self.by, layer);
             }
         }
         let (mut acc, buckets, unbound_layer_hits) = if span_needs_hour(by) {
@@ -2000,7 +2098,7 @@ fn read_span(
                 .get(hit.title_key_id)
                 .cloned()
                 .unwrap_or_default();
-            if akey.is_empty() || tkey.is_empty() {
+            if !is_unbound_song_identity(&akey, &tkey) {
                 continue;
             }
             let raw = interner
@@ -2079,6 +2177,7 @@ fn read_span(
                 let mut stmt = connection.prepare_cached(sql)?;
                 let c_date = stmt.column_index("local_date")?;
                 let c_at = stmt.column_index("at_ms")?;
+                let c_offset = stmt.column_index("utc_offset_minutes")?;
                 let c_hour = if need_hour {
                     Some(stmt.column_index("local_hour")?)
                 } else {
@@ -2092,7 +2191,8 @@ fn read_span(
                         Some(c) => row.get(c)?,
                         None => None,
                     };
-                    let _ = acc.add(disposition, hour, by, None);
+                    let offset: Option<i32> = row.get(c_offset)?;
+                    let _ = acc.add(disposition, hour, offset, by, None);
                 }
                 if want_top_artists {
                     // Covering-index scan on `play_event_artist_listed` avoids
@@ -2129,6 +2229,7 @@ fn read_span(
                 let c_date = stmt.column_index("local_date")?;
                 let c_at = stmt.column_index("at_ms")?;
                 let c_hour = stmt.column_index("local_hour")?;
+                let c_offset = stmt.column_index("utc_offset_minutes")?;
                 let c_ha = stmt.column_index("ha_id")?;
                 let mut rows = stmt.query([listener])?;
                 let mut cur_pe = i64::MIN;
@@ -2145,7 +2246,8 @@ fn read_span(
                             today.now_ms,
                         );
                         let hour: Option<i64> = row.get(c_hour)?;
-                        cur_key = acc.add(disposition, hour, by, None);
+                        let offset: Option<i32> = row.get(c_offset)?;
+                        cur_key = acc.add(disposition, hour, offset, by, None);
                     }
                     if let (Some(key), Some(ha_id)) = (cur_key, row.get::<_, Option<i64>>(c_ha)?) {
                         *top_artists
@@ -2157,7 +2259,13 @@ fn read_span(
                 }
             } else {
                 for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
-                    let key = acc.add(play.disposition, play.local_hour, by, None);
+                    let key = acc.add(
+                        play.disposition,
+                        play.local_hour,
+                        play.utc_offset_minutes,
+                        by,
+                        None,
+                    );
                     if want_top_albums && let (Some(key), Some(aid)) = (key, play.heard_album_id) {
                         *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
                     }
@@ -2201,6 +2309,7 @@ fn read_span(
                     let key = acc.add(
                         play.disposition,
                         play.local_hour,
+                        play.utc_offset_minutes,
                         by,
                         play.heard_album_id.map(LayerKey::HeardAlbum),
                     );
@@ -2238,8 +2347,7 @@ fn read_span(
                             rec,
                         )?))
                     } else if let Some(info) = unbound.resolve(connection, play.id)?
-                        && !info.artist_key.is_empty()
-                        && !info.title_key.is_empty()
+                        && is_unbound_song_identity(&info.artist_key, &info.title_key)
                     {
                         *acc.unbound_titles
                             .entry((info.artist_key.clone(), info.title_key.clone()))
@@ -2250,7 +2358,13 @@ fn read_span(
                     } else {
                         None
                     };
-                    let key = acc.add(play.disposition, play.local_hour, by, layer);
+                    let key = acc.add(
+                        play.disposition,
+                        play.local_hour,
+                        play.utc_offset_minutes,
+                        by,
+                        layer,
+                    );
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
                             *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
@@ -2274,7 +2388,13 @@ fn read_span(
                 PlayScope::Recording(*cid),
                 filter,
                 |play| {
-                    let key = acc.add(play.disposition, play.local_hour, by, None);
+                    let key = acc.add(
+                        play.disposition,
+                        play.local_hour,
+                        play.utc_offset_minutes,
+                        by,
+                        None,
+                    );
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
                             *top_albums.entry(key).or_default().entry(aid).or_default() += 1;
@@ -2303,7 +2423,13 @@ fn read_span(
                         return Ok(());
                     }
                     if unbound.matches_subject(connection, play.id, artists, title_key)? {
-                        let key = acc.add(play.disposition, play.local_hour, by, None);
+                        let key = acc.add(
+                            play.disposition,
+                            play.local_hour,
+                            play.utc_offset_minutes,
+                            by,
+                            None,
+                        );
                         if let Some(key) = key {
                             if want_top_albums && let Some(aid) = play.heard_album_id {
                                 *top_albums.entry(key).or_default().entry(aid).or_default() += 1;

@@ -393,6 +393,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let mut played: Vec<(i64, u32)> = Vec::new();
     let mut unlinked: Vec<(i64, i64)> = Vec::new();
     let mut start: Option<i64> = None;
+    let mut latest: Option<i64> = None;
     {
         let mut statement = connection.prepare_cached(STREAM_PLAYS_WITH_ARTISTS_SQL)?;
         let c_pe = statement.column_index("pe_id")?;
@@ -427,6 +428,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                 {
                     let month = month_of(local_date);
                     start = Some(start.map_or(month, |s| s.min(month)));
+                    latest = Some(latest.map_or(month, |l| l.max(month)));
                     cur_month = month;
                     cur_eligible = true;
                 } else {
@@ -486,7 +488,8 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         played.extend(extra);
     }
 
-    let end = (i64::from(today.year) * 12 + i64::from(today.month) - 1).max(start);
+    let end =
+        (i64::from(today.year) * 12 + i64::from(today.month) - 1).max(latest.unwrap_or(start));
     let months = usize::try_from(end - start + 1).unwrap_or(0);
     let at = |month: i64| {
         usize::try_from(month - start)

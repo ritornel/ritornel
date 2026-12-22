@@ -76,8 +76,12 @@
 # olderPlayId/newerPlayId, omittedBefore/omittedAfter) and session startedDate /
 # startedUtcOffsetMinutes raise it to 213,111 (+242);
 # rebasing onto main (bc8ae3bf: playback listen-end fixes #982 and desktop header-clip /
-# Play-button fixes #990 and #992) raises it to 213,188 (+77).
-max_shipped_loc = 213188
+# Play-button fixes #990 and #992) raises it to 213,188 (+77);
+# second-vendor whole-layer review fixes (day_hour song series, shared unbound identity and
+# tie-order helpers net of artistless deletions, history.stream latest-month end, v20 limit=0
+# guards, 30-minute search keep-warm lapse, and SpanBucket first/last UTC offsets) raise it to
+# 213,448 (+260).
+max_shipped_loc = 213448
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -299,8 +303,11 @@ shipped = true
 # narrow search-index invalidation, SearchWarmCancel, warm_search_index_key, and
 # SpanSeries.cohortYear raise it to 30,163 (+191);
 # play-id anchored history.session middle-gap paging and session startedDate /
-# startedUtcOffsetMinutes raise it to 30,376 (+213).
-max_loc = 30376
+# startedUtcOffsetMinutes raise it to 30,376 (+213);
+# shared unbound identity and tie-order helpers (net of artistless deletions),
+# history.stream latest-month end, v20 limit=0 guards, and SpanBucket first/last UTC offsets
+# raise it to 30,619 (+243).
+max_loc = 30619
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

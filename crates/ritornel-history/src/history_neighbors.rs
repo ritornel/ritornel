@@ -335,6 +335,9 @@ fn neighbors(
     params: &HistoryNeighborsParams,
     today: Today,
 ) -> Result<HeardSongs, Error> {
+    if params.limit == Some(0) {
+        return Err(Error::Invalid("limit must be at least 1"));
+    }
     let (from, to) = parse_date_range(
         params.scope.from_date.as_deref(),
         params.scope.to_date.as_deref(),
@@ -533,15 +536,21 @@ fn neighbors(
                     {
                         break 'walk;
                     }
-                    let (artist_slot, artist_row) = interner.artist_ref(primary_artist);
-                    let entry = unbound.entry((artist_slot, title_key_id)).or_default();
-                    if let Some(ar) = artist_row
+                    let Some(song) =
+                        interner.unbound_song_play(primary_artist, raw_title_id, title_key_id)
+                    else {
+                        break 'walk;
+                    };
+                    let entry = unbound
+                        .entry((song.artist_slot, song.title_key_id))
+                        .or_default();
+                    if let Some(ar) = song.artist_row
                         && entry.artist_row.is_none_or(|cur| ar < cur)
                     {
                         entry.artist_row = Some(ar);
                     }
                     entry.tally.add_dated(anchor.local_date);
-                    entry.spellings.add(raw_title_id);
+                    entry.spellings.add(song.raw_title_id);
                     if let Some(aid) = heard_album_id {
                         entry.albums.add(aid);
                     }

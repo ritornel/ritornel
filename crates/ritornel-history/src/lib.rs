@@ -104,7 +104,6 @@ pub use stream_import::{APPLY_METHOD, StoredRun, StoredStream, UNDO_METHOD};
 #[cfg(feature = "test-helpers")]
 pub mod test_helpers {
     pub use crate::delivery_store::{ALREADY_SCROBBLED, SEND_AGAIN};
-    pub use crate::history_search::search_index_build_count;
     pub use crate::history_store::{
         derived_history, exclude, ingest_listen_by, ingest_listen_unread, rebind,
         rebuild_history_between, rebuild_history_by, rederive_delivery,

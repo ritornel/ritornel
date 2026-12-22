@@ -8726,15 +8726,19 @@ public struct SourcesList: Codable, Hashable, Sendable {
 public struct SpanBucket: Codable, Hashable, Sendable {
     public var days: Int64
     public var firstPlayedAtMs: Int64?
+    public var firstUtcOffsetMinutes: Int64?
     public var lastPlayedAtMs: Int64?
+    public var lastUtcOffsetMinutes: Int64?
     public var layers: [SpanLayerPlays]
     public var period: String
     public var plays: Int64
     public var top: [SpanTopItem]?
-    public init(days: Int64, firstPlayedAtMs: Int64? = nil, lastPlayedAtMs: Int64? = nil, layers: [SpanLayerPlays], period: String, plays: Int64, top: [SpanTopItem]? = nil) {
+    public init(days: Int64, firstPlayedAtMs: Int64? = nil, firstUtcOffsetMinutes: Int64? = nil, lastPlayedAtMs: Int64? = nil, lastUtcOffsetMinutes: Int64? = nil, layers: [SpanLayerPlays], period: String, plays: Int64, top: [SpanTopItem]? = nil) {
         self.days = days
         self.firstPlayedAtMs = firstPlayedAtMs
+        self.firstUtcOffsetMinutes = firstUtcOffsetMinutes
         self.lastPlayedAtMs = lastPlayedAtMs
+        self.lastUtcOffsetMinutes = lastUtcOffsetMinutes
         self.layers = layers
         self.period = period
         self.plays = plays

@@ -2617,17 +2617,15 @@ fn play_rows_with_ids(
         pending.play.artist_subject = primary.and_then(|(_, aid, akey)| {
             if let Some(id) = aid {
                 Some(HistorySubject::artist_id(*id))
-            } else if !akey.is_empty() {
-                Some(HistorySubject::artist_key(akey.clone()))
             } else {
-                None
+                crate::history_heard::unbound_artist_subject(akey)
             }
         });
         pending.play.song_subject = if let Some(rec_id) = pending.canonical_recording {
             Some(HistorySubject::song_recording(rec_id))
         } else if let Some(tkey) = pending.unbound_title_key {
             let akey = primary.map(|(_, _, k)| k.as_str()).unwrap_or_default();
-            (!akey.is_empty()).then(|| HistorySubject::song_keys(akey.to_owned(), tkey))
+            crate::history_heard::unbound_song_subject(akey, &tkey)
         } else {
             None
         };

@@ -4389,7 +4389,10 @@ export type HeardListParams = {
   order?: HeardOrder,
   /**
    * How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when
-   * `seriesBy` is set). [`DEFAULT_HEARD`] when left out.
+   * `seriesBy` is set). [`DEFAULT_HEARD`] when left out. For `history.songs`
+   * (new in contract 20), `0` is refused as `invalid`; for pre-contract-20
+   * `history.artists` and `history.albums`, `0` is accepted and returns an
+   * empty page with `total`.
    */
   limit?: number,
   /**
@@ -4398,20 +4401,20 @@ export type HeardListParams = {
   offset?: number,
   /**
    * Shared time and music scope (dates, time-of-week, and optional artist,
-   * album, or song).
+   * album, or song). Omit for all music across all time.
    */
   scope?: HistoryScope,
   /**
    * Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or
-   * `gone_quiet`).
+   * `gone_quiet`). Omit for no lifetime filter.
    */
   filter?: HeardFilter,
   /**
    * Optional per-row sparkline bucket granularity (`year`, `month`, `day`,
-   * `day_hour`, or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100);
-   * `day` requires `scope.fromDate` and `scope.toDate` spanning at most
-   * [`MAX_SERIES_DAYS`] (366) calendar days; `day_hour` requires
-   * `scope.fromDate` and `scope.toDate` spanning at most
+   * `day_hour`, or `hour`). Omit to omit `Heard.series`. Requires
+   * `limit <= MAX_SERIES_LIMIT` (100); `day` requires `scope.fromDate` and
+   * `scope.toDate` spanning at most [`MAX_SERIES_DAYS`] (366) calendar days;
+   * `day_hour` requires `scope.fromDate` and `scope.toDate` spanning at most
    * [`MAX_SPAN_DAY_HOUR_DAYS`] (64) calendar days.
    */
   seriesBy?: SpanGranularity,
@@ -4419,13 +4422,20 @@ export type HeardListParams = {
 
 /**
  * How `history.artists`, `history.albums`, and `history.songs` order what
- * they list.
+ * they list. Ties break in one canonical order everywhere (ranked lists,
+ * `history.span` top items, and `history.search`): normalised name or title
+ * key ascending, then normalised artist key ascending (for albums and songs),
+ * then canonical tie ID ascending (`artist.id`/`release_group.id`/`recording.id`
+ * for library entities, `-heard_artist.id`/`-heard_album.id`/`-1` for unbound
+ * entities).
  */
 export type HeardOrder = "plays" | "first" | "last" | "days";
 
 /**
  * One song heard, ranked by recording when bound or by `(artistKey, titleKey)`
- * when unbound.
+ * when unbound. Unbound plays with an empty artist key or empty title key stay
+ * in listening totals (`history.stream`, `history.span`, `history.plays`,
+ * `history.sessions`, `history.session`) and are omitted here.
  */
 export type HeardSong = {
   /**
@@ -4435,7 +4445,8 @@ export type HeardSong = {
   subject: HistorySubject,
   /**
    * Canonical History reference for the song's primary artist, when known,
-   * accepted verbatim as `scope.subject`.
+   * accepted verbatim as `scope.subject`. Omitted when no primary artist
+   * subject is known.
    */
   artistSubject?: HistorySubject,
   /**
@@ -4451,12 +4462,13 @@ export type HeardSong = {
    * Says nothing about whether the song is in the library (told only by
    * `subject`). May differ between reads of the same subject (key caches on
    * `imageId`, never on the subject), and a failed load must be treated as
-   * no picture.
+   * no picture. Omitted when none is available.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
    * decoded during a History read and says nothing about library membership.
+   * Omitted when `imageId` is absent, close to grey, or not yet measured.
    */
   dominantColor?: DominantColor,
   /**
@@ -4718,12 +4730,12 @@ export type HistoryNeighborsParams = {
    */
   order?: HeardOrder,
   /**
-   * How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left
-   * out.
+   * How many to give (1 to [`MAX_HEARD`], default [`DEFAULT_HEARD`] when
+   * omitted; `0` is refused as `invalid`).
    */
   limit?: number,
   /**
-   * How many to pass over first. None when left out.
+   * How many to pass over first. `0` when omitted.
    */
   offset?: number,
 };
@@ -4893,11 +4905,13 @@ export type HistoryPlays = {
    */
   plays: Array<HistoryPlay>,
   /**
-   * Cursor to pass as `before` to load older plays, when more exist.
+   * Cursor to pass as `before` to load older plays. Omitted when no older
+   * plays exist in scope.
    */
   older?: PlayCursor,
   /**
-   * Cursor to pass as `after` to load newer plays, when more exist.
+   * Cursor to pass as `after` to load newer plays. Omitted when no newer
+   * plays exist in scope.
    */
   newer?: PlayCursor,
   /**
@@ -4911,28 +4925,30 @@ export type HistoryPlays = {
  */
 export type HistoryPlaysParams = {
   /**
-   * Open a chronological window centered on this play. Cannot be combined
-   * with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or
-   * `after` (may be combined with `scope.subject`).
+   * Open a chronological window centered on this play. Omit for a standard
+   * newest-first or scoped listing. Cannot be combined with
+   * `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after`
+   * (may be combined with `scope.subject`).
    */
   aroundPlayId?: `play_${string}`,
   /**
    * Shared time and music scope (dates, time-of-week, and optional artist,
-   * album, or song).
+   * album, or song). Omit for all plays across all time.
    */
   scope?: HistoryScope,
   /**
    * Load plays strictly older than this cursor (cannot be combined with
-   * `after` or `aroundPlayId`).
+   * `after` or `aroundPlayId`). Omit on the initial landing page.
    */
   before?: PlayCursor,
   /**
    * Load plays strictly newer than this cursor (cannot be combined with
-   * `before` or `aroundPlayId`).
+   * `before` or `aroundPlayId`). Omit on the initial landing page.
    */
   after?: PlayCursor,
   /**
-   * How many plays to return (default 50, max [`MAX_PLAYS`]).
+   * How many plays to return (1 to [`MAX_PLAYS`], default 50 when omitted;
+   * `0` is refused as `invalid`).
    */
   limit?: number,
 };
@@ -5002,7 +5018,8 @@ export type HistoryRebuilt = {
  */
 export type HistoryRecentParams = {
   /**
-   * How many plays, at most 500. The default is 20.
+   * How many plays, at most 500. The default is 20; pre-contract-20
+   * behaviour clamps `0` to `1`.
    */
   limit?: number,
   /**
@@ -5014,23 +5031,27 @@ export type HistoryRecentParams = {
 
 /**
  * Shared time and music scope for History reads (`history.artists`,
- * `history.albums`, `history.songs`, `history.span`, and `history.plays`).
+ * `history.albums`, `history.songs`, `history.neighbors`, `history.search`,
+ * `history.span`, `history.plays`, and `history.sessions`).
  */
 export type HistoryScope = {
   /**
-   * First local date to include, as `YYYY-MM-DD` (inclusive).
+   * First local date to include, as `YYYY-MM-DD` (inclusive). Omit for no
+   * lower date bound.
    */
   fromDate?: string,
   /**
-   * Last local date to include, as `YYYY-MM-DD` (inclusive).
+   * Last local date to include, as `YYYY-MM-DD` (inclusive). Omit for no
+   * upper date bound.
    */
   toDate?: string,
   /**
-   * Narrow by local weekday and/or hour of day.
+   * Narrow by local weekday and/or hour of day. Omit to include all weekdays
+   * and hours.
    */
   when?: HistoryWhen,
   /**
-   * Narrow to one artist, album, or song.
+   * Narrow to one artist, album, or song. Omit for all music.
    */
   subject?: HistorySubject,
 };
@@ -5046,13 +5067,13 @@ export type HistorySearchParams = {
   query: string,
   /**
    * Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and
-   * play counts to that period. `scope.subject` is not allowed and is
-   * refused as `invalid`.
+   * play counts to that period. Omit for all time. `scope.subject` is not
+   * allowed and is refused as `invalid`.
    */
   scope?: HistoryScope,
   /**
    * Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default
-   * [`DEFAULT_HISTORY_SEARCH`]).
+   * [`DEFAULT_HISTORY_SEARCH`] when omitted; `0` is refused as `invalid`).
    */
   limit?: number,
 };
@@ -5060,7 +5081,11 @@ export type HistorySearchParams = {
 /**
  * The result of `history.search`: matching artists, albums, and songs that
  * have at least one counted play in scope, ordered within each kind with
- * exact normalised name matches first and then by plays in scope descending.
+ * exact normalised name matches first, then plays in scope descending and the
+ * shared History tie order (normalised name or title key, then artist key for
+ * albums and songs, then canonical tie ID). Unbound songs with an empty artist
+ * or title key (and unbound artists or albums with an empty key) are not
+ * subjects and are omitted.
  */
 export type HistorySearchResults = {
   /**
@@ -5116,6 +5141,15 @@ export type HistorySearchTotals = {
  * starting at the session start when within [`MAX_SESSION_WALK`] plays, or
  * from the earliest play reached by the backward walk—or `aroundPlayId`—when
  * reached past [`MAX_SESSION_WALK`]).
+ *
+ * **Over-long sessions (> 4,097 plays):** Each expansion walks at most
+ * [`MAX_SESSION_WALK`] (4,096) plays in each direction from its anchor and
+ * omits `playCount`, `matchedCount`, and any unreached side's bounds
+ * (`omittedBefore`/`omittedAfter` absent means unknown, while `0` means
+ * closed). In such a session a client cannot infer from `older`/`newer`
+ * cursors that it has seen every match, because overlapping ±4,096 expansions
+ * are suppressed during paging (which can hide a second match 4,097–8,192
+ * plays away, while matches 8,193+ plays apart appear as separate entries).
  */
 export type HistorySession = {
   /**
@@ -5140,32 +5174,32 @@ export type HistorySession = {
    */
   matchedCount?: number,
   /**
-   * Start instant of the first play in the session (`None` for an undated
+   * Start instant of the first play in the session. Omitted for an undated
    * single-play session or when the session start lies beyond
-   * [`MAX_SESSION_WALK`] plays).
+   * [`MAX_SESSION_WALK`] plays.
    */
   startedAtMs?: number,
   /**
    * Local calendar date (`YYYY-MM-DD`) of the session's first play in its
-   * own zone, when the session start is known and has a local date. Clients
-   * use this directly to file sessions and label "continued from …" across
-   * midnight and daylight-saving transitions even when leading plays are
-   * omitted.
+   * own zone. Omitted when the session start lies beyond [`MAX_SESSION_WALK`]
+   * plays or the first play has no local date. Clients use this directly to
+   * file sessions and label "continued from …" across midnight and
+   * daylight-saving transitions even when leading plays are omitted.
    */
   startedDate?: string,
   /**
    * UTC offset in minutes of the session's first play in its own zone (same
-   * convention as [`Play::utc_offset_minutes`]), when the session start is
-   * known and has a zone. Allows formatting `startedAtMs` in the start
-   * play's offset across daylight-saving transitions when leading plays are
-   * omitted.
+   * convention as [`Play::utc_offset_minutes`]). Omitted when the session
+   * start lies beyond [`MAX_SESSION_WALK`] plays or the first play has no
+   * zone. Allows formatting `startedAtMs` in the start play's offset across
+   * daylight-saving transitions when leading plays are omitted.
    */
   startedUtcOffsetMinutes?: number,
   /**
    * Estimated end instant of the last play in the session (following the
    * session-gap rule: `playedAtMs + playedMs`, falling back to
-   * `durationMs`, then `playedAtMs`; `None` for an undated play or when the
-   * session end lies beyond [`MAX_SESSION_WALK`] plays).
+   * `durationMs`, then `playedAtMs`). Omitted for an undated single-play
+   * session or when the session end lies beyond [`MAX_SESSION_WALK`] plays.
    */
   endedAtMs?: number,
   /**
@@ -5190,41 +5224,56 @@ export type HistorySession = {
 
 /**
  * The result of `history.session`.
+ *
+ * Sessions of any length page cleanly to both true ends via `olderPlayId` and
+ * `newerPlayId`. When a session extends beyond [`MAX_SESSION_WALK`] (4,096)
+ * plays in either direction from the requested anchor, unreached bounds and
+ * totals (`playCount`, `matchedCount`, `omittedBefore`, `omittedAfter`) are
+ * omitted rather than guessed (absent means unknown; `0` means closed).
  */
 export type HistorySessionPage = {
   /**
    * The `playId` of the play that started this listening session, when
-   * within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.
+   * within [`MAX_SESSION_WALK`] plays of session start. Omitted when the
+   * session start lies beyond [`MAX_SESSION_WALK`] plays.
    */
   sessionStartPlayId?: `play_${string}`,
   /**
    * Total plays in the session when the complete session fits within
-   * [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on
-   * anchor pages or when truncated by [`MAX_SESSION_WALK`]).
+   * [`MAX_SESSION_WALK`] plays (present on the initial open). Omitted on
+   * anchor pages or when either end lies beyond [`MAX_SESSION_WALK`] plays.
    */
   playCount?: number,
   /**
    * Total plays of `subject` in the session when `subject` was given and
    * the complete session fits within [`MAX_SESSION_WALK`] plays (present on
-   * the initial open; omitted on anchor pages or when truncated).
+   * the initial open). Omitted when `subject` was omitted, on anchor pages,
+   * or when either end lies beyond [`MAX_SESSION_WALK`] plays.
    */
   matchedCount?: number,
   /**
-   * Start instant of the session when the session start is known.
+   * Start instant of the session when the session start is known. Omitted
+   * for an undated single-play session or when the session start lies beyond
+   * [`MAX_SESSION_WALK`] plays.
    */
   startedAtMs?: number,
   /**
    * Local calendar date (`YYYY-MM-DD`) of the session's first play in its
-   * own zone, when the session start is known and has a local date.
+   * own zone. Omitted when the session start lies beyond [`MAX_SESSION_WALK`]
+   * plays or the first play has no local date.
    */
   startedDate?: string,
   /**
-   * UTC offset in minutes of the session's first play in its own zone, when
-   * the session start is known and has a zone.
+   * UTC offset in minutes of the session's first play in its own zone.
+   * Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays or
+   * the first play has no zone.
    */
   startedUtcOffsetMinutes?: number,
   /**
    * Estimated end instant of the session when the session end is known.
+   * Omitted for an undated single-play session, on `beforePlayId` pages, on
+   * `afterPlayId` pages stopped by `untilPlayId`, or when the session end
+   * lies beyond [`MAX_SESSION_WALK`] plays.
    */
   endedAtMs?: number,
   /**
@@ -5250,13 +5299,14 @@ export type HistorySessionPage = {
   plays: Array<HistorySessionPlay>,
   /**
    * Play ID to pass as `beforePlayId` (keeping `untilPlayId` when paging a
-   * bounded gap) to load earlier plays in the requested span, when more
-   * exist.
+   * bounded gap) to load earlier plays in the requested span. Omitted when
+   * no earlier plays remain in the requested span.
    */
   olderPlayId?: `play_${string}`,
   /**
    * Play ID to pass as `afterPlayId` (keeping `untilPlayId` when paging a
-   * bounded gap) to load later plays in the requested span, when more exist.
+   * bounded gap) to load later plays in the requested span. Omitted when no
+   * later plays remain in the requested span.
    */
   newerPlayId?: `play_${string}`,
   /**
@@ -5289,35 +5339,37 @@ export type HistorySessionParams = {
   playId?: `play_${string}`,
   /**
    * Optional subject used to flag `matched` on each play in the session
-   * (same meaning as in `history.sessions`).
+   * (same meaning as in `history.sessions`). Omit to omit `matched` and
+   * `matchedCount`.
    */
   subject?: HistorySubject,
   /**
    * Exclusive upper anchor: load up to `limit` plays strictly before this
    * play in its listening session (cannot be combined with `playId` or
-   * `afterPlayId`). May be any loaded play in the session or a previous
-   * page's `olderPlayId`.
+   * `afterPlayId`). Omit unless paging backward from an anchor. May be any
+   * loaded play in the session or a previous page's `olderPlayId`.
    */
   beforePlayId?: `play_${string}`,
   /**
    * Exclusive lower anchor: load up to `limit` plays strictly after this
    * play in its listening session (cannot be combined with `playId` or
-   * `beforePlayId`). May be any loaded play in the session or a previous
-   * page's `newerPlayId`.
+   * `beforePlayId`). Omit unless paging forward from an anchor. May be any
+   * loaded play in the session or a previous page's `newerPlayId`.
    */
   afterPlayId?: `play_${string}`,
   /**
    * Optional exclusive far-side stop anchor when expanding a middle gap with
-   * `beforePlayId` or `afterPlayId` (cannot be combined with `playId`). With
-   * `afterPlayId`, must lie strictly after `afterPlayId` and stops before
-   * `untilPlayId`; with `beforePlayId`, must lie strictly before
-   * `beforePlayId` and stops after `untilPlayId`. Never crosses a session
-   * boundary even if `untilPlayId` belongs to another session.
+   * `beforePlayId` or `afterPlayId` (cannot be combined with `playId`). Omit
+   * for an unbounded walk to the session end. With `afterPlayId`, must lie
+   * strictly after `afterPlayId` and stops before `untilPlayId`; with
+   * `beforePlayId`, must lie strictly before `beforePlayId` and stops after
+   * `untilPlayId`. Never crosses a session boundary even if `untilPlayId`
+   * belongs to another session.
    */
   untilPlayId?: `play_${string}`,
   /**
-   * How many plays to return on this page (default [`MAX_PLAYS`], max
-   * [`MAX_PLAYS`]).
+   * How many plays to return on this page (1 to [`MAX_PLAYS`], default
+   * [`MAX_PLAYS`] when omitted; `0` is refused as `invalid`).
    */
   limit?: number,
 };
@@ -5337,9 +5389,9 @@ export type HistorySessionPlay = {
   position?: number,
   /**
    * Exact count of plays in this session omitted between the previous
-   * returned match window and this play in `history.sessions`. Only present
-   * for gaps between windows (never set on the first row of a session;
-   * plays omitted before the first returned row live on
+   * returned match window and this play in `history.sessions`. Omitted when
+   * no plays were skipped immediately before this row, and always omitted on
+   * the first row of a session (leading omitted plays live on
    * `HistorySession.omittedBefore`).
    */
   omittedBefore?: number,
@@ -5442,6 +5494,12 @@ export type HistorySessionPlay = {
 
 /**
  * The result of `history.sessions`.
+ *
+ * For any session longer than `MAX_SESSION_WALK + 1` (4,097) plays, a client
+ * cannot infer from `older`/`newer` cursors that it has seen every match in
+ * that session: each expansion walks at most [`MAX_SESSION_WALK`] (4,096)
+ * plays in each direction and overlapping expansions are suppressed during
+ * paging (hiding a second match 4,097–8,192 plays away).
  */
 export type HistorySessions = {
   /**
@@ -5451,12 +5509,14 @@ export type HistorySessions = {
   sessions: Array<HistorySession>,
   /**
    * Cursor to pass as `before` (without date bounds) to load older sessions
-   * for the same subject, when more exist across all dates.
+   * for the same subject. Omitted when no older sessions exist across all
+   * dates.
    */
   older?: PlayCursor,
   /**
    * Cursor to pass as `after` (without date bounds) to load newer sessions
-   * for the same subject, when more exist across all dates.
+   * for the same subject. Omitted when no newer sessions exist across all
+   * dates.
    */
   newer?: PlayCursor,
   /**
@@ -5467,38 +5527,49 @@ export type HistorySessions = {
 
 /**
  * The params of `history.sessions`.
+ *
+ * Sessions of at most `MAX_SESSION_WALK + 1` (4,097) plays are exact. In a
+ * longer session, each expansion walks at most [`MAX_SESSION_WALK`] (4,096)
+ * plays in each direction, and overlapping expansions are suppressed during
+ * paging so a client cannot infer from `older`/`newer` cursors that it has
+ * seen every match in that session.
  */
 export type HistorySessionsParams = {
   /**
-   * Shared time and music scope. When `subject` is set, returns sessions
-   * containing it with ±[`SESSION_MATCH_CONTEXT`] neighbours around each
-   * match and `matched` flagged on every play; when `subject` is omitted,
-   * returns whole sessions in scope with their leading plays up to
-   * [`MAX_SESSION_PLAYS`] and `matched`/`matchedCount` omitted. `fromDate`
-   * and `toDate` pick the landing range and cannot be combined with
-   * `before`, `after`, or `aroundPlayId`; returned `older`/`newer` cursors
-   * always page across all dates (even when the landing range is empty).
+   * Shared time and music scope. Omit for all music across all dates. When
+   * `subject` is set, returns sessions containing it with
+   * ±[`SESSION_MATCH_CONTEXT`] neighbours around each match and `matched`
+   * flagged on every play; when `subject` is omitted, returns whole sessions
+   * in scope with their leading plays up to [`MAX_SESSION_PLAYS`] and
+   * `matched`/`matchedCount` omitted. `fromDate` and `toDate` pick the
+   * landing range and cannot be combined with `before`, `after`, or
+   * `aroundPlayId`; returned `older`/`newer` cursors always page across all
+   * dates (even when the landing range is empty).
    */
   scope?: HistoryScope,
   /**
-   * Center on the session containing this play. Cannot be combined with
+   * Center on the session containing this play. Omit for a standard
+   * newest-first or date-range landing. Cannot be combined with
    * `scope.fromDate`, `scope.toDate`, `before`, or `after`.
    */
   aroundPlayId?: `play_${string}`,
   /**
    * Load sessions strictly older than this cursor (cannot be combined with
-   * `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+   * `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`). Omit on
+   * the initial landing page.
    */
   before?: PlayCursor,
   /**
    * Load sessions strictly newer than this cursor (cannot be combined with
-   * `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`).
+   * `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`). Omit on
+   * the initial landing page.
    */
   after?: PlayCursor,
   /**
-   * How many sessions to return (default [`DEFAULT_SESSIONS`], max
-   * [`MAX_SESSIONS`]). Responses also stop on a session boundary at
-   * [`MAX_PLAYS`] total plays while always returning at least one session.
+   * How many sessions to return (1 to [`MAX_SESSIONS`], default
+   * [`DEFAULT_SESSIONS`] when omitted; `0` is refused as `invalid`).
+   * Responses also stop on a session boundary at [`MAX_PLAYS`] total plays
+   * while always returning at least one session.
    */
   limit?: number,
 };
@@ -5524,10 +5595,12 @@ export type HistorySpan = {
   days: number,
   /**
    * Earliest local date (`YYYY-MM-DD`) among dated plays in the span.
+   * Omitted when there are no dated plays in the span.
    */
   firstPlayedDate?: string,
   /**
    * Latest local date (`YYYY-MM-DD`) among dated plays in the span.
+   * Omitted when there are no dated plays in the span.
    */
   lastPlayedDate?: string,
   /**
@@ -5576,7 +5649,7 @@ export type HistorySpan = {
 export type HistorySpanParams = {
   /**
    * Shared time and music scope (dates, time-of-week, and optional artist,
-   * album, or song).
+   * album, or song). Omit for all music across all time.
    */
   scope?: HistoryScope,
   /**
@@ -5585,23 +5658,26 @@ export type HistorySpanParams = {
   by: SpanGranularity,
   /**
    * Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-   * For `by: "day"`, `by: "month"`, and `by: "day_hour"`, both `fromDate`
-   * and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`]
-   * (64) calendar buckets (64 days, 64 months, or 2 calendar days = 48
-   * hours respectively, independent of the data). For `by: "year"` and
-   * `by: "hour"`, date bounds are optional. Requesting the same kind as
-   * `scope.subject` is defined (for example, `topKind: "artists"` under an
-   * artist subject returns that artist plus co-credited artists).
+   * Omit to omit `SpanBucket.top`. For `by: "day"`, `by: "month"`, and
+   * `by: "day_hour"`, both `fromDate` and `toDate` are required and must
+   * span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar buckets (64 days,
+   * 64 months, or 2 calendar days = 48 hours respectively, independent of
+   * the data). For `by: "year"` and `by: "hour"`, date bounds are optional.
+   * Requesting the same kind as `scope.subject` is defined (for example,
+   * `topKind: "artists"` under an artist subject returns that artist plus
+   * co-credited artists).
    */
   topKind?: SpanTopKind,
   /**
    * How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
-   * default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.
+   * default [`DEFAULT_SPAN_TOP`] when omitted; `0` is refused as `invalid`).
+   * Requires `topKind`.
    */
   topLimit?: number,
   /**
    * Optional layer breakdown for all-music spans (`first_played_year`).
-   * Refused as `invalid` when `scope.subject` is present.
+   * Omit for no layer breakdown; refused as `invalid` when `scope.subject`
+   * is present.
    */
   layers?: SpanLayers,
 };
@@ -5614,9 +5690,11 @@ export type HistorySpanParams = {
  *
  * Each month shown includes all counted, non-excluded plays with an eligible
  * local date in that month (instant at or before now). The chart runs through
- * the server's current month or the first month of listening if later. Artists
- * are resolved through `heard_artist` links, and each play contributes once to
- * its first-credited artist's first-heard layer.
+ * the later of the server's current month and the latest month holding an
+ * eligible play (for example, when a listener in an east-of-UTC zone has plays
+ * in the next calendar month while the server's clock is still in the previous
+ * month). Artists are resolved through `heard_artist` links, and each play
+ * contributes once to its first-credited artist's first-heard layer.
  */
 export type HistoryStream = {
   /**
@@ -5662,39 +5740,44 @@ export type HistoryStream = {
  * Returned by History reads and accepted verbatim as `scope.subject`. When
  * emitted by the server, only the authoritative identifier is set (library
  * ID or `ref` when linked to the library; opaque heard key(s) only when
- * unbound), never both.
+ * unbound), never both. Unbound songs with an empty artist or title key (and
+ * unbound artists or albums with an empty key) cannot be addressed and are
+ * never emitted as subjects anywhere, though their plays remain in listening
+ * totals.
  */
 export type HistorySubject = { "type": "artist",
   /**
-   * The library's artist.
+   * The library's artist. Omitted for unbound artists.
    */
   artistId?: `artist_${string}`,
   /**
-   * An artist heard, by their name's key.
+   * An artist heard, by their name's key. Omitted for library artists.
    */
   key?: string, } | { "type": "album",
   /**
-   * The library's album.
+   * The library's album. Omitted for unbound albums.
    */
   ref?: AlbumRef,
   /**
-   * An album heard: its artist's key.
+   * An album heard: its artist's key. Omitted for library albums.
    */
   artistKey?: string,
   /**
-   * An album heard: its own key, under its artist.
+   * An album heard: its own key, under its artist. Omitted for library
+   * albums.
    */
   key?: string, } | { "type": "song",
   /**
-   * The library's recording.
+   * The library's recording. Omitted for unbound songs.
    */
   recordingId?: `recording_${string}`,
   /**
-   * An unbound song heard: its artist's key.
+   * An unbound song heard: its artist's key. Omitted for library songs.
    */
   artistKey?: string,
   /**
-   * An unbound song heard: its normalized title key.
+   * An unbound song heard: its normalized title key. Omitted for library
+   * songs.
    */
   titleKey?: string,
 };
@@ -5709,12 +5792,14 @@ export type HistoryWhen = {
    */
   weekdays?: Array<Weekday>,
   /**
-   * First local hour (`0..=23`, inclusive). Must be paired with `toHour`.
-   * When `fromHour > toHour`, wraps past midnight.
+   * First local hour (`0..=23`, inclusive). Must be paired with `toHour`;
+   * omit both for every hour of the day. When `fromHour > toHour`, wraps
+   * past midnight.
    */
   fromHour?: number,
   /**
-   * Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`.
+   * Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`;
+   * omit both for every hour of the day.
    */
   toHour?: number,
 };
@@ -9519,20 +9604,23 @@ export type PlayedTrack = {
   album?: string,
   /**
    * Canonical History reference for this play's song, accepted verbatim as
-   * `scope.subject`. Left out when the play has no title or by servers
-   * before contract 20.
+   * `scope.subject`. Left out when the play has no title, when an unbound
+   * play has an empty artist or title key (such plays stay in listening
+   * totals while not being song subjects), or by servers before contract 20.
    */
   songSubject?: HistorySubject,
   /**
    * Canonical History reference for this play's primary (first-credited)
    * artist, accepted verbatim as `scope.subject`. Left out when unattributed
-   * or by servers before contract 20.
+   * or when an unbound artist key is empty, and by servers before contract
+   * 20.
    */
   artistSubject?: HistorySubject,
   /**
    * Canonical History reference for this play's album, accepted verbatim as
-   * `scope.subject`. Left out when no album is known or by servers before
-   * contract 20.
+   * `scope.subject`. Left out when no album is known or when an unbound
+   * album has an empty artist or title key, and by servers before contract
+   * 20.
    */
   albumSubject?: HistorySubject,
   /**
@@ -11605,7 +11693,7 @@ export type SongAlbum = {
   /**
    * Display name of this album's credited artist, when known (present even
    * on compilations and re-credited records whose `artistSubject` is
-   * omitted).
+   * omitted). Omitted when no artist name is known.
    */
   artistName?: string,
   /**
@@ -11616,12 +11704,14 @@ export type SongAlbum = {
    * Cover art for this album, when the hub has one. Says nothing about
    * whether the album is in the library (told only by `subject`). May differ
    * between reads of the same subject (key caches on `imageId`, never on the
-   * subject), and a failed load must be treated as no picture.
+   * subject), and a failed load must be treated as no picture. Omitted when
+   * none is available.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
    * decoded during a History read and says nothing about library membership.
+   * Omitted when `imageId` is absent, close to grey, or not yet measured.
    */
   dominantColor?: DominantColor,
   /**
@@ -11786,25 +11876,53 @@ export type SpanBucket = {
   days: number,
   /**
    * UTC instant (Unix milliseconds) of the earliest counted, dated play in
-   * this bucket within `scope`. Present on every non-empty bucket.
+   * this bucket within `scope`. Always present on every non-empty bucket
+   * returned by `history.span` (only omitted if a bucket has no dated play).
    */
   firstPlayedAtMs?: number,
   /**
+   * UTC offset in minutes of the earliest counted, dated play in this bucket
+   * in its own recorded zone (same convention as [`Play::utc_offset_minutes`]
+   * and [`HistorySession::started_utc_offset_minutes`]). Present whenever
+   * that play has a recorded zone (which holds for every dated play produced
+   * by ingestion or derivation, since `local_date_ymd` and
+   * `utc_offset_minutes` are populated together); omitted only if a bucket
+   * has no dated play, if a legacy or synthetic dated row carries no offset,
+   * or by servers before this field was added.
+   */
+  firstUtcOffsetMinutes?: number,
+  /**
    * UTC instant (Unix milliseconds) of the latest counted, dated play in
-   * this bucket within `scope`. Present on every non-empty bucket.
+   * this bucket within `scope`. Always present on every non-empty bucket
+   * returned by `history.span` (only omitted if a bucket has no dated play).
    */
   lastPlayedAtMs?: number,
+  /**
+   * UTC offset in minutes of the latest counted, dated play in this bucket
+   * in its own recorded zone (same convention as [`Play::utc_offset_minutes`]
+   * and [`HistorySession::started_utc_offset_minutes`]). Present whenever
+   * that play has a recorded zone (which holds for every dated play produced
+   * by ingestion or derivation, since `local_date_ymd` and
+   * `utc_offset_minutes` are populated together); omitted only if a bucket
+   * has no dated play, if a legacy or synthetic dated row carries no offset,
+   * or by servers before this field was added.
+   */
+  lastUtcOffsetMinutes?: number,
   /**
    * Breakdown by [`HistorySpan::series`] when the query has an artist or
    * album subject, or `layers: "first_played_year"` for all music (empty
    * otherwise). For an artist subject, plays with no album contribute to
-   * `plays` and are omitted from `layers`.
+   * `plays` and are omitted from `layers`; for an album subject, unidentifiable
+   * unbound songs (empty artist or title key) likewise stay in `plays` and
+   * are omitted from `layers`.
    */
   layers: Array<SpanLayerPlays>,
   /**
    * Top subjects in this bucket when `topKind` was requested (at most
-   * `topLimit`, default 3), ordered by plays descending. Omitted when
-   * `topKind` was not requested.
+   * `topLimit`, default 3), ordered by plays descending and then the shared
+   * History tie order (normalised name/title key, then artist key for albums
+   * and songs, then canonical tie ID). Omitted when `topKind` was not
+   * requested.
    */
   top?: Array<SpanTopItem>,
 };
@@ -11858,12 +11976,14 @@ export type SpanSeries = {
    * Cover art for this series, when the hub has one. Says nothing about
    * whether the music is in the library (told only by `subject`). May differ
    * between reads of the same subject (key caches on `imageId`, never on the
-   * subject), and a failed load must be treated as no picture.
+   * subject), and a failed load must be treated as no picture. Omitted when
+   * none is available or for all-music cohort series.
    */
   imageId?: `image_${string}`,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
    * decoded during a History read and says nothing about library membership.
+   * Omitted when `imageId` is absent, close to grey, or not yet measured.
    */
   dominantColor?: DominantColor,
   /**
@@ -11900,18 +12020,21 @@ export type SpanTopItem = {
    * cover from one of its albums), when the hub has one. Says nothing about
    * whether the music is in the library (told only by `subject`). May differ
    * between reads of the same subject (key caches on `imageId`, never on the
-   * subject), and a failed load must be treated as no picture.
+   * subject), and a failed load must be treated as no picture. Omitted when
+   * no picture is available.
    */
   imageId?: `image_${string}`,
   /**
    * For artists with an `imageId`: `true` if `imageId` is an artist
    * portrait, `false` if it is a record cover standing in for one. Says
-   * nothing about library membership. Omitted otherwise.
+   * nothing about library membership. Omitted when `imageId` is absent or
+   * for albums and songs.
    */
   portrait?: boolean,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
    * decoded during a History read and says nothing about library membership.
+   * Omitted when `imageId` is absent, close to grey, or not yet measured.
    */
   dominantColor?: DominantColor,
   /**
@@ -12113,18 +12236,21 @@ export type SubjectSummary = {
    * cover from one of its albums), when the hub has one. Says nothing about
    * whether the music is in the library (told only by `subject`). May differ
    * between reads of the same subject (key caches on `imageId`, never on the
-   * subject), and a failed load must be treated as no picture.
+   * subject), and a failed load must be treated as no picture. Omitted when
+   * none is available.
    */
   imageId?: `image_${string}`,
   /**
    * For artists with an `imageId`: `true` if `imageId` is an artist
    * portrait, `false` if it is a record cover standing in for one. Says
-   * nothing about library membership. Omitted otherwise.
+   * nothing about library membership. Omitted when `imageId` is absent or
+   * for albums and songs.
    */
   portrait?: boolean,
   /**
    * Stored dominant colour of `imageId`, when already measured. Never
    * decoded during a History read and says nothing about library membership.
+   * Omitted when `imageId` is absent, close to grey, or not yet measured.
    */
   dominantColor?: DominantColor,
 };

@@ -11,8 +11,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
-#[cfg(feature = "test-helpers")]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,12 +32,14 @@ use crate::history_heard::{
     HeardAlbumTarget, IdMap, LifetimeStats, NO_ARTIST_SLOT, NO_TITLE_KEY, PlayScope,
     ResolvedHeardArtist, SONGS_BOUND_ALL, SONGS_BOUND_PAGE_DETAIL, SONGS_OBS_BY_PLAY,
     SONGS_UNBOUND_ALL, SONGS_UNBOUND_ARTIST_DETAIL, SmallCounts, Tally, best_spelling,
-    build_song_albums, follow_successor, for_each_counted_play, for_each_grouped_play,
-    hydrate_album_art_and_artists, intern_title_key, load_artist_images, load_bound_songs_meta,
-    load_entity_successors, load_heard_album_targets, load_heard_artists, load_live_recording_ids,
+    build_song_albums, cmp_album_tie, cmp_artist_tie, cmp_song_tie, follow_successor,
+    for_each_counted_play, for_each_grouped_play, hydrate_album_art_and_artists, intern_title_key,
+    is_unbound_song_identity, load_artist_images, load_bound_songs_meta, load_entity_successors,
+    load_heard_album_targets, load_heard_artists, load_live_recording_ids,
     load_recording_fallback_covers, load_scrobble_subject_keys, obs_title, parse_date_range,
-    parse_when, resolve_heard_albums_for_songs, resolve_heard_albums_index, revision,
-    scrobble_subject_title,
+    parse_when, resolve_heard_albums_for_songs, resolve_heard_albums_index,
+    resolve_unbound_song_slot, revision, scrobble_subject_title, unbound_artist_subject,
+    unbound_song_subject,
 };
 use crate::{Error, Id, Today};
 
@@ -83,31 +83,10 @@ pub(crate) const SEARCH_RECORDING_CREDITS_SQL: &str = concat!(
     "WHERE r.id IN (SELECT value FROM json_each(?1))"
 );
 
-/// Keyed lookup for artistless unbound plays (`primary_artist IS NULL`) during
-/// winner hydration.
-pub(crate) const SEARCH_UNBOUND_PLAYS_BY_IDS: &str = concat!(
-    "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
-    "pe.local_hour AS local_hour, pe.local_dow AS local_dow, ",
-    "pe.heard_album_id AS heard_album_id, pe.source_item_id AS source_item_id, ",
-    "si.item_kind AS item_kind, si.provider_key AS pkey ",
-    "FROM play_event pe ",
-    "LEFT JOIN source_item si ON si.id = pe.source_item_id ",
-    "WHERE pe.id IN (SELECT value FROM json_each(?1))"
-);
-
 const NO_IDX: u32 = u32::MAX;
 const AMBIGUOUS_SONG: u32 = u32::MAX - 1;
 const AMBIGUOUS_PACKED: u64 = u64::MAX;
 const ARTIST_SEEK_HID_LIMIT: usize = 64;
-
-#[cfg(feature = "test-helpers")]
-static SEARCH_INDEX_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Total number of `HistorySearchIndex` builds performed in this process.
-#[cfg(feature = "test-helpers")]
-pub fn search_index_build_count() -> u64 {
-    SEARCH_INDEX_BUILD_COUNT.load(Ordering::SeqCst)
-}
 
 #[inline]
 fn pack_song_key(artist_slot: u32, title_key_id: u32) -> u64 {
@@ -490,7 +469,6 @@ pub(crate) struct HistorySearchIndex {
     slot_artist_is_unbound: IdMap<bool>,
     title_keys: PackedStrings,
     recording_predecessors: FastHashMap<i64, Vec<i64>>,
-    artistless_pes: FastHashMap<u32, Vec<i64>>,
 }
 
 /// Cancellation trigger for an off-path History search index warm-up build.
@@ -605,11 +583,6 @@ impl HistorySearchIndex {
                 .values()
                 .map(|v| v.capacity() * std::mem::size_of::<i64>())
                 .sum::<usize>()
-            + self
-                .artistless_pes
-                .values()
-                .map(|v| v.capacity() * std::mem::size_of::<i64>())
-                .sum::<usize>()
     }
 
     #[inline]
@@ -626,8 +599,6 @@ impl HistorySearchIndex {
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, Error> {
         check_warm_cancelled(cancel)?;
-        #[cfg(feature = "test-helpers")]
-        SEARCH_INDEX_BUILD_COUNT.fetch_add(1, Ordering::SeqCst);
 
         let heard_artists =
             load_heard_artists(connection).map_err(|e| map_interrupted(e, cancel))?;
@@ -677,13 +648,13 @@ impl HistorySearchIndex {
         raw_artists.sort_by(|a, b| {
             Reverse(a.4)
                 .cmp(&Reverse(b.4))
-                .then_with(|| a.2.cmp(&b.2))
-                .then(a.3.cmp(&b.3))
+                .then_with(|| cmp_artist_tie(&a.2, a.3, &b.2, b.3))
         });
         let artist_tie_ranks = compute_tie_ranks(raw_artists.len(), |i, j| {
-            let a = raw_artists.get(i);
-            let b = raw_artists.get(j);
-            a.map(|x| (&x.2, x.3)).cmp(&b.map(|x| (&x.2, x.3)))
+            match (raw_artists.get(i), raw_artists.get(j)) {
+                (Some(a), Some(b)) => cmp_artist_tie(&a.2, a.3, &b.2, b.3),
+                _ => std::cmp::Ordering::Equal,
+            }
         });
         let (mut artist_wb, mut artist_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
         let mut artist_hid_pairs: Vec<(i64, u32)> = Vec::new();
@@ -795,17 +766,17 @@ impl HistorySearchIndex {
             }
         }
         raw_albums.sort_by(|a, b| {
-            Reverse(a.plays)
-                .cmp(&Reverse(b.plays))
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.artist_key.cmp(&b.artist_key))
-                .then(a.tie.cmp(&b.tie))
+            Reverse(a.plays).cmp(&Reverse(b.plays)).then_with(|| {
+                cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+            })
         });
         let album_tie_ranks = compute_tie_ranks(raw_albums.len(), |i, j| {
-            let a = raw_albums.get(i);
-            let b = raw_albums.get(j);
-            a.map(|x| (&x.key, &x.artist_key, x.tie))
-                .cmp(&b.map(|x| (&x.key, &x.artist_key, x.tie)))
+            match (raw_albums.get(i), raw_albums.get(j)) {
+                (Some(a), Some(b)) => {
+                    cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+                }
+                _ => std::cmp::Ordering::Equal,
+            }
         });
         let (mut album_wb, mut album_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
         let mut album_hid_pairs: Vec<(i64, u32)> = Vec::new();
@@ -882,7 +853,6 @@ impl HistorySearchIndex {
             FastHashMap::with_capacity_and_hasher(title_keys_vec.len(), Default::default());
         let mut item_song: FastHashMap<i64, u64> = FastHashMap::default();
         let mut fallback_plays: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
-        let mut artistless_raw: Vec<(u64, i64)> = Vec::new();
         check_warm_cancelled(cancel)?;
         {
             let mut stmt = connection
@@ -905,13 +875,20 @@ impl HistorySearchIndex {
                     if let Some(sid) = item_id
                         && let Some(title_key_id) = subjects.get(sid, NO_TITLE_KEY)
                     {
-                        let (artist_slot, artist_row) =
-                            resolve_artist_slot(&row_to_artist_slot, primary_artist);
-                        let packed = pack_song_key(artist_slot, title_key_id);
-                        record_unbound_hit(&mut unbound_counts, packed, artist_row);
-                        record_item_song(&mut item_song, sid, packed);
-                        if artist_slot == 0 {
-                            artistless_raw.push((packed, pe_id));
+                        let tkey = title_keys_vec
+                            .get(title_key_id as usize)
+                            .map_or("", String::as_str);
+                        if let Some((artist_slot, artist_row)) = resolve_unbound_song_slot(
+                            &row_to_artist_slot,
+                            &heard_artists,
+                            primary_artist,
+                            tkey,
+                        ) {
+                            let packed = pack_song_key(artist_slot, title_key_id);
+                            record_unbound_hit(&mut unbound_counts, packed, Some(artist_row));
+                            record_item_song(&mut item_song, sid, packed);
+                        } else {
+                            item_song.insert(sid, AMBIGUOUS_PACKED);
                         }
                     } else {
                         fallback_plays.push((pe_id, item_id, primary_artist));
@@ -928,12 +905,12 @@ impl HistorySearchIndex {
             key_to_id: &mut key_to_id,
             unbound_counts: &mut unbound_counts,
             item_song: &mut item_song,
-            artistless_raw: &mut artistless_raw,
         };
         let fallback_pe_songs = resolve_fallback_unbound_plays(
             connection,
             &fallback_plays,
             &row_to_artist_slot,
+            &heard_artists,
             &mut unbound_state,
         )?;
 
@@ -982,15 +959,19 @@ impl HistorySearchIndex {
                 .artist_row
                 .and_then(|(_, hid)| heard_artists.get(&hid))
                 .unwrap_or(&empty_artist);
+            let tkey = title_keys_vec
+                .get(title_key_id as usize)
+                .cloned()
+                .unwrap_or_default();
+            if !is_unbound_song_identity(&artist.key, &tkey) {
+                continue;
+            }
             raw_songs.push(RawSong {
                 kind: SongRef::Unbound {
                     artist_slot,
                     title_key_id,
                 },
-                title_key: title_keys_vec
-                    .get(title_key_id as usize)
-                    .cloned()
-                    .unwrap_or_default(),
+                title_key: tkey,
                 artist_key: artist.key.clone(),
                 title_raw: None,
                 artist_name: artist.name.clone(),
@@ -1000,17 +981,29 @@ impl HistorySearchIndex {
             });
         }
         raw_songs.sort_by(|a, b| {
-            Reverse(a.plays)
-                .cmp(&Reverse(b.plays))
-                .then_with(|| a.title_key.cmp(&b.title_key))
-                .then_with(|| a.artist_key.cmp(&b.artist_key))
-                .then(a.tie.cmp(&b.tie))
+            Reverse(a.plays).cmp(&Reverse(b.plays)).then_with(|| {
+                cmp_song_tie(
+                    &a.title_key,
+                    &a.artist_key,
+                    a.tie,
+                    &b.title_key,
+                    &b.artist_key,
+                    b.tie,
+                )
+            })
         });
         let song_tie_ranks = compute_tie_ranks(raw_songs.len(), |i, j| {
-            let a = raw_songs.get(i);
-            let b = raw_songs.get(j);
-            a.map(|x| (&x.title_key, &x.artist_key, x.tie))
-                .cmp(&b.map(|x| (&x.title_key, &x.artist_key, x.tie)))
+            match (raw_songs.get(i), raw_songs.get(j)) {
+                (Some(a), Some(b)) => cmp_song_tie(
+                    &a.title_key,
+                    &a.artist_key,
+                    a.tie,
+                    &b.title_key,
+                    &b.artist_key,
+                    b.tie,
+                ),
+                _ => std::cmp::Ordering::Equal,
+            }
         });
 
         let (mut song_wb, mut song_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
@@ -1081,23 +1074,16 @@ impl HistorySearchIndex {
             populate_ambiguous_scrobble_pes(
                 connection,
                 listener,
-                &ambiguous_items,
-                &subjects,
-                &row_to_artist_slot,
-                &packed_to_song_idx,
+                &AmbiguousScrobbleCtx {
+                    ambiguous_items: &ambiguous_items,
+                    subjects: &subjects,
+                    title_keys: &title_keys_vec,
+                    row_to_artist_slot: &row_to_artist_slot,
+                    heard_artists: &heard_artists,
+                    packed_to_song_idx: &packed_to_song_idx,
+                },
                 &mut ambiguous_pe_to_song,
             )?;
-        }
-
-        let mut artistless_pes: FastHashMap<u32, Vec<i64>> = FastHashMap::default();
-        for (packed, pe_id) in artistless_raw {
-            if let Some(&sidx) = packed_to_song_idx.get(&packed) {
-                artistless_pes.entry(sidx).or_default().push(pe_id);
-            }
-        }
-        for pes in artistless_pes.values_mut() {
-            pes.sort_unstable();
-            pes.dedup();
         }
 
         Ok(Self {
@@ -1121,7 +1107,6 @@ impl HistorySearchIndex {
             slot_artist_is_unbound,
             title_keys: PackedStrings::from_vecs(&title_keys_vec),
             recording_predecessors,
-            artistless_pes,
         })
     }
 }
@@ -1200,13 +1185,13 @@ struct UnboundBuildState<'a> {
     key_to_id: &'a mut FastHashMap<String, u32>,
     unbound_counts: &'a mut FastHashMap<u64, UnboundCount>,
     item_song: &'a mut FastHashMap<i64, u64>,
-    artistless_raw: &'a mut Vec<(u64, i64)>,
 }
 
 fn resolve_fallback_unbound_plays(
     connection: &Connection,
     fallback_plays: &[(i64, Option<i64>, Option<i64>)],
     row_to_artist_slot: &IdMap<(u32, bool)>,
+    heard_artists: &HashMap<i64, ResolvedHeardArtist>,
     state: &mut UnboundBuildState<'_>,
 ) -> Result<Vec<(i64, Option<i64>, u64)>, Error> {
     let mut out = Vec::new();
@@ -1240,7 +1225,15 @@ fn resolve_fallback_unbound_plays(
                 .map(|(k, r)| obs_title(connection, k, r, &mut queued_titles))
                 .transpose()?
                 .flatten();
-            let Some(tkey) = title.map(|t| title_key(&t)).filter(|k| !k.is_empty()) else {
+            let Some(tkey) = title.map(|t| title_key(&t)) else {
+                if let Some(sid) = item_id {
+                    state.item_song.insert(sid, AMBIGUOUS_PACKED);
+                }
+                continue;
+            };
+            let Some((artist_slot, artist_row)) =
+                resolve_unbound_song_slot(row_to_artist_slot, heard_artists, primary_artist, &tkey)
+            else {
                 if let Some(sid) = item_id {
                     state.item_song.insert(sid, AMBIGUOUS_PACKED);
                 }
@@ -1250,16 +1243,12 @@ fn resolve_fallback_unbound_plays(
             if title_key_id == NO_TITLE_KEY {
                 continue;
             }
-            let (artist_slot, artist_row) = resolve_artist_slot(row_to_artist_slot, primary_artist);
             let packed = pack_song_key(artist_slot, title_key_id);
-            record_unbound_hit(state.unbound_counts, packed, artist_row);
+            record_unbound_hit(state.unbound_counts, packed, Some(artist_row));
             if let Some(sid) = item_id {
                 record_item_song(state.item_song, sid, packed);
             }
             out.push((pe_id, item_id, packed));
-            if artist_slot == 0 {
-                state.artistless_raw.push((packed, pe_id));
-            }
         }
         for &(pe_id, item_id, _) in chunk {
             if !seen.contains(&pe_id)
@@ -1272,13 +1261,19 @@ fn resolve_fallback_unbound_plays(
     Ok(out)
 }
 
+struct AmbiguousScrobbleCtx<'a> {
+    ambiguous_items: &'a FastHashSet<i64>,
+    subjects: &'a IdMap<u32>,
+    title_keys: &'a [String],
+    row_to_artist_slot: &'a IdMap<(u32, bool)>,
+    heard_artists: &'a HashMap<i64, ResolvedHeardArtist>,
+    packed_to_song_idx: &'a FastHashMap<u64, u32>,
+}
+
 fn populate_ambiguous_scrobble_pes(
     connection: &Connection,
     listener: i64,
-    ambiguous_items: &FastHashSet<i64>,
-    subjects: &IdMap<u32>,
-    row_to_artist_slot: &IdMap<(u32, bool)>,
-    packed_to_song_idx: &FastHashMap<u64, u32>,
+    ctx: &AmbiguousScrobbleCtx<'_>,
     out: &mut FastHashMap<i64, u32>,
 ) -> Result<(), Error> {
     let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
@@ -1295,12 +1290,21 @@ fn populate_ambiguous_scrobble_pes(
         |row, pe_id| Ok(Some((pe_id, row.get::<_, Option<i64>>(c_item)?))),
         |(pe_id, item_id), primary_artist| {
             if let Some(sid) = item_id
-                && ambiguous_items.contains(&sid)
-                && let Some(title_key_id) = subjects.get(sid, NO_TITLE_KEY)
+                && ctx.ambiguous_items.contains(&sid)
+                && let Some(title_key_id) = ctx.subjects.get(sid, NO_TITLE_KEY)
             {
-                let (artist_slot, _) = resolve_artist_slot(row_to_artist_slot, primary_artist);
-                if let Some(&sidx) =
-                    packed_to_song_idx.get(&pack_song_key(artist_slot, title_key_id))
+                let tkey = ctx
+                    .title_keys
+                    .get(title_key_id as usize)
+                    .map_or("", String::as_str);
+                if let Some((artist_slot, _)) = resolve_unbound_song_slot(
+                    ctx.row_to_artist_slot,
+                    ctx.heard_artists,
+                    primary_artist,
+                    tkey,
+                ) && let Some(&sidx) = ctx
+                    .packed_to_song_idx
+                    .get(&pack_song_key(artist_slot, title_key_id))
                 {
                     out.insert(pe_id, sidx);
                 }
@@ -1320,21 +1324,6 @@ fn compute_tie_ranks(len: usize, cmp: impl Fn(usize, usize) -> std::cmp::Orderin
         }
     }
     ranks
-}
-
-#[inline]
-fn resolve_artist_slot(
-    row_to_artist_slot: &IdMap<(u32, bool)>,
-    primary_artist: Option<i64>,
-) -> (u32, Option<(bool, i64)>) {
-    match primary_artist.and_then(|hid| {
-        row_to_artist_slot
-            .get(hid, NO_ARTIST_SLOT)
-            .map(|(slot, is_unbound)| (slot, (is_unbound, hid)))
-    }) {
-        Some((slot, row)) => (slot, Some(row)),
-        None => (0, None),
-    }
 }
 
 fn record_unbound_hit(
@@ -1870,7 +1859,6 @@ fn hydrate_song_winners(
     let mut bound_cids: Vec<i64> = Vec::new();
     let mut unbound_song_to_slot: FastHashMap<u32, usize> = FastHashMap::default();
     let mut needed_slots: BTreeSet<u32> = BTreeSet::new();
-    let mut artistless_slots: Vec<(u32, usize)> = Vec::new();
     for (slot, &e) in winners.iter().enumerate() {
         let Some(entry) = index.songs.get(e as usize) else {
             continue;
@@ -1887,9 +1875,7 @@ fn hydrate_song_winners(
             }
             SongRef::Unbound { artist_slot, .. } => {
                 unbound_song_to_slot.insert(e, slot);
-                if artist_slot == 0 {
-                    artistless_slots.push((e, slot));
-                } else {
+                if artist_slot != 0 {
                     needed_slots.insert(artist_slot);
                 }
             }
@@ -2004,65 +1990,7 @@ fn hydrate_song_winners(
         }
     }
 
-    // 3. Artistless unbound winners via PK seek (`SEARCH_UNBOUND_PLAYS_BY_IDS`).
-    if !artistless_slots.is_empty() {
-        let mut pe_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
-        let mut pe_ids: Vec<i64> = Vec::new();
-        for (e, slot) in artistless_slots {
-            if let Some(pes) = index.artistless_pes.get(&e) {
-                for &pe_id in pes {
-                    pe_to_slot.insert(pe_id, slot);
-                    pe_ids.push(pe_id);
-                }
-            }
-        }
-        pe_ids.sort_unstable();
-        if !pe_ids.is_empty() {
-            let json = serde_json::to_string(&pe_ids)?;
-            let mut stmt = connection.prepare_cached(SEARCH_UNBOUND_PLAYS_BY_IDS)?;
-            let c_pe = stmt.column_index("pe_id")?;
-            let c_date = stmt.column_index("local_date")?;
-            let c_at = stmt.column_index("at_ms")?;
-            let c_dow = stmt.column_index("local_dow")?;
-            let c_hour = stmt.column_index("local_hour")?;
-            let c_album = stmt.column_index("heard_album_id")?;
-            let c_ikind = stmt.column_index("item_kind")?;
-            let c_pkey = stmt.column_index("pkey")?;
-            let mut rows = stmt.query([&json])?;
-            while let Some(row) = rows.next()? {
-                let pe_id: i64 = row.get(c_pe)?;
-                let Some(&slot) = pe_to_slot.get(&pe_id) else {
-                    continue;
-                };
-                let at_ms: Option<i64> = row.get(c_at)?;
-                let local_date: Option<i64> = row.get(c_date)?;
-                let dow = if need_when { row.get(c_dow)? } else { None };
-                let hour = if need_when { row.get(c_hour)? } else { None };
-                let disp = classify_for_hydration(filter, at_ms, local_date, dow, hour);
-                let scrobble_title = if disp.is_some() {
-                    scrobble_title_from_row(row, c_ikind, c_pkey)?
-                } else {
-                    None
-                };
-                state.record_unbound(
-                    index,
-                    filter,
-                    UnboundHydrationPlay {
-                        pe_id,
-                        slot,
-                        at_ms,
-                        local_date,
-                        disp,
-                        album_id: row.get(c_album)?,
-                        primary: None,
-                        scrobble_title,
-                    },
-                );
-            }
-        }
-    }
-
-    // 4. Resolve non-`scrobble_subject` title spellings only for winning plays.
+    // 3. Resolve non-`scrobble_subject` title spellings only for winning plays.
     if !state.fallback_title_pes.is_empty() {
         let mut pe_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
         let mut pe_ids: Vec<i64> = Vec::with_capacity(state.fallback_title_pes.len());
@@ -2157,10 +2085,8 @@ fn hydrate_song_winners(
                 }
                 let artist_subject = if let Some(id) = meta.artist_id {
                     Some(HistorySubject::artist_id(id))
-                } else if !meta.artist_key.is_empty() {
-                    Some(HistorySubject::artist_key(meta.artist_key.clone()))
                 } else {
-                    None
+                    unbound_artist_subject(&meta.artist_key)
                 };
                 out.push(HeardSong {
                     subject: HistorySubject::song_recording(meta.recording_id),
@@ -2183,11 +2109,13 @@ fn hydrate_song_winners(
                     .get(slot)
                     .map(best_spelling)
                     .unwrap_or_default();
+                let Some(subject) =
+                    unbound_song_subject(&artist.key, index.title_keys.get(title_key_id))
+                else {
+                    continue;
+                };
                 out.push(HeardSong {
-                    subject: HistorySubject::song_keys(
-                        artist.key.clone(),
-                        index.title_keys.get(title_key_id).to_owned(),
-                    ),
+                    subject,
                     artist_subject: artist.subject(),
                     title,
                     artist_name: artist.name,

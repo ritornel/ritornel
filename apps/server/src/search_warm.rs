@@ -1,17 +1,18 @@
 //! Background keep-warm loop for the in-memory History search index.
 //!
 //! A hub where nobody has searched never builds the index. Once at least one
-//! listener has called `history.search` in this server run, every committed
-//! write that invalidates search schedules one off-path rebuild after a short
-//! quiet window so bursts of writes (imports, scans, rebuilds) coalesce into a
-//! single build. Builds run under a read-only WAL snapshot (never holding a
-//! write lock), yield while a scan or history rebuild is running, share the
-//! single-flight build lock with interactive `history.search`, and cancel
-//! immediately via SQLite interrupt on server shutdown.
+//! listener has called `history.search`, committed writes that invalidate
+//! search schedule one off-path rebuild after a short quiet window so bursts of
+//! writes (imports, scans, rebuilds) coalesce into a single build. Keep-warm
+//! lapses automatically after [`IDLE_LAPSE`] (30 minutes) without a search and
+//! resumes on the next search. Builds run under a read-only WAL snapshot (never
+//! holding a write lock), yield while a scan or history rebuild is running,
+//! share the single-flight build lock with interactive `history.search`, and
+//! cancel immediately via SQLite interrupt on server shutdown.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ritornel_engine::SearchWarmCancel;
 use tokio::sync::Notify;
@@ -22,6 +23,10 @@ use crate::dispatch::Core;
 /// Quiet window after a search-invalidating commit before starting an off-path
 /// search index rebuild.
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Duration with no `history.search` call after which background keep-warm
+/// lapses until the next search restarts it.
+pub(crate) const IDLE_LAPSE: Duration = Duration::from_secs(30 * 60);
 
 /// Fallback poll interval while yielding to an active scan or history rebuild.
 const YIELD_POLL: Duration = Duration::from_millis(250);
@@ -35,6 +40,8 @@ pub(crate) struct SearchWarmer {
     dirty_gen: AtomicU64,
     notify: Notify,
     debounce_ms: AtomicU64,
+    #[cfg(test)]
+    idle_clock_offset_ms: AtomicU64,
     #[cfg(test)]
     before_build: std::sync::Mutex<Option<WarmHook>>,
     #[cfg(test)]
@@ -63,6 +70,8 @@ impl SearchWarmer {
             notify: Notify::new(),
             debounce_ms: AtomicU64::new(u64::try_from(debounce.as_millis()).unwrap_or(u64::MAX)),
             #[cfg(test)]
+            idle_clock_offset_ms: AtomicU64::new(0),
+            #[cfg(test)]
             before_build: std::sync::Mutex::new(None),
             #[cfg(test)]
             after_build: std::sync::Mutex::new(None),
@@ -71,6 +80,24 @@ impl SearchWarmer {
 
     fn debounce(&self) -> Duration {
         Duration::from_millis(self.debounce_ms.load(Ordering::Acquire))
+    }
+
+    #[cfg(not(test))]
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    fn now(&self) -> Instant {
+        Instant::now() + Duration::from_millis(self.idle_clock_offset_ms.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_clock_offset(&self, offset: Duration) {
+        self.idle_clock_offset_ms.store(
+            u64::try_from(offset.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     #[cfg(test)]
@@ -135,11 +162,12 @@ enum Ready {
 }
 
 fn check_ready(core: &Core) -> Ready {
+    let now = core.search_warmer().now();
     let Some(ready) = core.with_stores(|stores| {
         let Some(library) = core.library_in(stores) else {
             return Ready::Idle;
         };
-        let used = library.search_cache().used_listeners();
+        let used = library.search_cache().active_listeners_at(now, IDLE_LAPSE);
         if used.is_empty() {
             return Ready::Idle;
         }
@@ -663,6 +691,71 @@ mod tests {
             .expect("keep-warm did not resume after scan finished")
             .unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        core.begin_shutdown();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keep_warm_lapses_after_idle_window_and_restarts_on_next_search() {
+        let (core, _scratch, library, listener) = hub_core();
+        let warmer = core.search_warmer();
+        warmer.set_debounce(Duration::from_millis(10));
+        let account = library
+            .history()
+            .ensure_service_account("lastfm", "warm-lapse", None)
+            .unwrap();
+        seed_scrobble(&library, account, T0, "Lapse Band", "Track One");
+        assert_eq!(search(&library, listener, "lapse").artists.len(), 1);
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_hook = Arc::clone(&builds);
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        warmer.set_before_build(Some(Arc::new(move || {
+            builds_hook.fetch_add(1, Ordering::SeqCst);
+        })));
+        warmer.set_after_build(Some(Arc::new(move || {
+            let _ = done_tx.send(());
+        })));
+        let task = tokio::spawn(super::run(Arc::clone(&core)));
+
+        // Edge 1: strictly inside the 30-minute idle lapse window (29m59s)
+        // still keeps the index warm on an invalidating write.
+        warmer.set_idle_clock_offset(super::IDLE_LAPSE - Duration::from_secs(1));
+        seed_scrobble(&library, account, T0 + 120_000, "Lapse Band", "Track Two");
+        tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("build within idle lapse window did not run")
+            .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(library.search_cache().has_used_listeners());
+
+        // Edge 2: at/past the 30-minute idle lapse window (30m00s) keep-warm
+        // lapses and prunes the idle listener without rebuilding.
+        warmer.set_idle_clock_offset(super::IDLE_LAPSE);
+        seed_scrobble(&library, account, T0 + 240_000, "Lapse Band", "Track Three");
+        // sleep: proving no background warm build fires once the lapse elapses.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "keep-warm must stop rebuilding once IDLE_LAPSE has elapsed"
+        );
+        assert!(
+            !library.search_cache().has_used_listeners(),
+            "lapsed listener must be pruned from active keep-warm listeners"
+        );
+
+        // Next interactive search restarts keep-warm so subsequent invalidating
+        // writes rebuild off-path again.
+        warmer.set_idle_clock_offset(Duration::ZERO);
+        assert_eq!(search(&library, listener, "lapse").songs.len(), 3);
+        seed_scrobble(&library, account, T0 + 360_000, "Lapse Band", "Track Four");
+        tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("keep-warm did not restart after a fresh search")
+            .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
 
         core.begin_shutdown();
         task.await.unwrap();

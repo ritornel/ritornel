@@ -3256,3 +3256,375 @@ fn imported_size() {
         matched.plays, matched.matched_plays,
     );
 }
+
+#[test]
+#[ignore = "slow: 250,000 plays; measures serialized JSON response sizes"]
+fn response_sizes() {
+    const PLAYS: usize = 250_000;
+    let invented = library(860);
+    let store = &invented.store;
+    let account = store
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let listener = store.history().default_listener().unwrap().unwrap();
+    zone(store, listener);
+    let _took = import(store, account, PLAYS);
+
+    let today = Today {
+        now_ms: NOW,
+        year: 2026,
+        month: 4,
+        date: 20260410,
+    };
+    let year_scope = ritornel_contract::HistoryScope {
+        from_date: Some("2025-04-11".to_owned()),
+        to_date: Some("2026-04-10".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    };
+    let artist = favourite(store);
+    let heavy_bound_album_subj = store
+        .history()
+        .heard_albums(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(50),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap()
+        .albums
+        .into_iter()
+        .find(|a| a.release_group_id.is_some())
+        .and_then(|a| a.subject)
+        .unwrap();
+    let heavy_unbound_subj = store
+        .history()
+        .heard_artists(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(50),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap()
+        .artists
+        .into_iter()
+        .find(|a| a.artist_id.is_none())
+        .and_then(|a| a.subject)
+        .unwrap();
+
+    fn json_len<T: serde::Serialize>(v: &T) -> usize {
+        serde_json::to_vec(v).unwrap().len()
+    }
+    let layer_cells = |s: &ritornel_contract::HistorySpan| -> usize {
+        s.buckets.iter().map(|b| b.layers.len()).sum()
+    };
+    let span_for = |subj: ritornel_contract::HistorySubject,
+                    by: ritornel_contract::SpanGranularity| {
+        store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope: Some(ritornel_contract::HistoryScope {
+                        subject: Some(subj),
+                        ..ritornel_contract::HistoryScope::default()
+                    }),
+                    by,
+                    top_kind: None,
+                    top_limit: None,
+                    layers: None,
+                },
+                today,
+            )
+            .unwrap()
+    };
+
+    // (a) Unrestricted daily spans (all time & 1 year, plain & first_played_year cohorts).
+    let all_day_plain = store
+        .history()
+        .history_span(
+            listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: None,
+            },
+            today,
+        )
+        .unwrap();
+    let all_day_cohorts = store
+        .history()
+        .history_span(
+            listener,
+            ritornel_contract::HistorySpanParams {
+                scope: None,
+                by: ritornel_contract::SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+            },
+            today,
+        )
+        .unwrap();
+    let year_day_plain = store
+        .history()
+        .history_span(
+            listener,
+            ritornel_contract::HistorySpanParams {
+                scope: Some(year_scope.clone()),
+                by: ritornel_contract::SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: None,
+            },
+            today,
+        )
+        .unwrap();
+    let year_day_cohorts = store
+        .history()
+        .history_span(
+            listener,
+            ritornel_contract::HistorySpanParams {
+                scope: Some(year_scope),
+                by: ritornel_contract::SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+            },
+            today,
+        )
+        .unwrap();
+
+    // (b) Automatic artist and album layers on the 250k fixture.
+    let bound_art_day = span_for(
+        ritornel_contract::HistorySubject::artist_id(artist.into()),
+        ritornel_contract::SpanGranularity::Day,
+    );
+    let bound_art_month = span_for(
+        ritornel_contract::HistorySubject::artist_id(artist.into()),
+        ritornel_contract::SpanGranularity::Month,
+    );
+    let unbound_art_day = span_for(
+        heavy_unbound_subj.clone(),
+        ritornel_contract::SpanGranularity::Day,
+    );
+    let unbound_art_month = span_for(
+        heavy_unbound_subj,
+        ritornel_contract::SpanGranularity::Month,
+    );
+    let bound_alb_day = span_for(
+        heavy_bound_album_subj.clone(),
+        ritornel_contract::SpanGranularity::Day,
+    );
+    let bound_alb_month = span_for(
+        heavy_bound_album_subj,
+        ritornel_contract::SpanGranularity::Month,
+    );
+
+    // (c) Songs with many album appearances on the 250k fixture.
+    let songs_100 = store
+        .history()
+        .heard_songs(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(100),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let songs_1000 = store
+        .history()
+        .heard_songs(
+            listener,
+            ritornel_contract::HeardListParams {
+                limit: Some(1000),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let (max_albs, max_song_bytes) = songs_1000
+        .songs
+        .iter()
+        .map(|s| (s.albums.len(), json_len(s)))
+        .max()
+        .unwrap_or((0, 0));
+
+    // Stress cases: (1) a 50-album prolific artist played across 365 days,
+    // (2) a 60-track box-set album played across 200 days, and (3) a single
+    // song heard across 50 compilation albums.
+    let stress_account = store
+        .history()
+        .ensure_service_account("lastfm", "size-stress", None)
+        .unwrap();
+    let mut stress_records: Vec<ImportRecord> = Vec::new();
+    for day in 0..365i64 {
+        for slot in 0..3i64 {
+            let alb = (day * 3 + slot) % 50;
+            stress_records.push(ImportRecord {
+                source_key: format!("prolific-{day}-{slot}").into_bytes(),
+                played_at_ms: NOW - (day + 1) * 86_400_000 + slot * 600_000,
+                track: TrackText {
+                    artist: "Prolific Discography Artist".to_owned(),
+                    album: Some(format!("Discography Release Vol. {alb:02}")),
+                    title: format!("Cut {:02}", (day + slot) % 12),
+                },
+                ids: Identifiers::default(),
+                payload_json: "{}".to_owned(),
+            });
+        }
+    }
+    for day in 0..200i64 {
+        for slot in 0..4i64 {
+            let tr = (day * 4 + slot) % 60;
+            stress_records.push(ImportRecord {
+                source_key: format!("boxset-{day}-{slot}").into_bytes(),
+                played_at_ms: NOW - (day + 1) * 86_400_000 + (slot + 5) * 600_000,
+                track: TrackText {
+                    artist: "Box Set Composer".to_owned(),
+                    album: Some("Complete Works Anthology".to_owned()),
+                    title: format!("Anthology Movement {tr:02}"),
+                },
+                ids: Identifiers::default(),
+                payload_json: "{}".to_owned(),
+            });
+        }
+    }
+    for i in 0..50u64 {
+        stress_records.push(ImportRecord {
+            source_key: format!("size-comp-{i}").into_bytes(),
+            played_at_ms: NOW - (i as i64 + 1) * 3_600_000,
+            track: TrackText {
+                artist: "Compilation Heavy Artist".to_owned(),
+                album: Some(format!("Greatest Hits & Compilations Vol. {i:02}")),
+                title: "Ubiquitous Classic".to_owned(),
+            },
+            ids: Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        });
+    }
+    store
+        .history()
+        .ingest(Observations::Imports {
+            account: stress_account,
+            batch: &Batch {
+                records: stress_records,
+                span: Span {
+                    from_ms: NOW - 400 * 86_400_000,
+                    to_ms: NOW,
+                },
+                cursor: r#"{"readBefore":1}"#.to_owned(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    let prolific_art_day = span_for(
+        ritornel_contract::HistorySubject::artist_key("prolific discography artist".to_owned()),
+        ritornel_contract::SpanGranularity::Day,
+    );
+    let boxset_alb_day = span_for(
+        ritornel_contract::HistorySubject::album_keys(
+            "box set composer".to_owned(),
+            "complete works anthology".to_owned(),
+        ),
+        ritornel_contract::SpanGranularity::Day,
+    );
+    let comp_song_page = store
+        .history()
+        .heard_songs(
+            listener,
+            ritornel_contract::HeardListParams {
+                scope: Some(ritornel_contract::HistoryScope {
+                    subject: Some(ritornel_contract::HistorySubject::artist_key(
+                        "compilation heavy artist".to_owned(),
+                    )),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
+                limit: Some(10),
+                ..ritornel_contract::HeardListParams::default()
+            },
+            today,
+        )
+        .unwrap();
+    let comp_song_row = &comp_song_page.songs[0];
+
+    eprintln!(
+        "response sizes (JSON bytes; transport MAX_MESSAGE_BYTES = 1,048,576):\n\
+         (a) daily spans:\n\
+           all-time by=day plain:        {} buckets, {} bytes\n\
+           all-time by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
+           1-year   by=day plain:        {} buckets, {} bytes\n\
+           1-year   by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
+         (b) automatic artist/album layers:\n\
+           heavy bound artist   by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound artist   by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy unbound artist by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy unbound artist by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound album    by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound album    by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           50-album artist/365d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           60-song boxset/200d  by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+         (c) songs with many album appearances:\n\
+           250k fixture songs(100):  {} bytes; songs(1000): {} bytes\n\
+           250k fixture max albums/song: {}, max HeardSong row: {} bytes\n\
+           50-album song row: {} albums, {} bytes",
+        all_day_plain.buckets.len(),
+        json_len(&all_day_plain),
+        all_day_cohorts.buckets.len(),
+        all_day_cohorts.series.len(),
+        layer_cells(&all_day_cohorts),
+        json_len(&all_day_cohorts),
+        year_day_plain.buckets.len(),
+        json_len(&year_day_plain),
+        year_day_cohorts.buckets.len(),
+        year_day_cohorts.series.len(),
+        layer_cells(&year_day_cohorts),
+        json_len(&year_day_cohorts),
+        bound_art_day.buckets.len(),
+        bound_art_day.series.len(),
+        layer_cells(&bound_art_day),
+        json_len(&bound_art_day),
+        bound_art_month.buckets.len(),
+        bound_art_month.series.len(),
+        layer_cells(&bound_art_month),
+        json_len(&bound_art_month),
+        unbound_art_day.buckets.len(),
+        unbound_art_day.series.len(),
+        layer_cells(&unbound_art_day),
+        json_len(&unbound_art_day),
+        unbound_art_month.buckets.len(),
+        unbound_art_month.series.len(),
+        layer_cells(&unbound_art_month),
+        json_len(&unbound_art_month),
+        bound_alb_day.buckets.len(),
+        bound_alb_day.series.len(),
+        layer_cells(&bound_alb_day),
+        json_len(&bound_alb_day),
+        bound_alb_month.buckets.len(),
+        bound_alb_month.series.len(),
+        layer_cells(&bound_alb_month),
+        json_len(&bound_alb_month),
+        prolific_art_day.buckets.len(),
+        prolific_art_day.series.len(),
+        layer_cells(&prolific_art_day),
+        json_len(&prolific_art_day),
+        boxset_alb_day.buckets.len(),
+        boxset_alb_day.series.len(),
+        layer_cells(&boxset_alb_day),
+        json_len(&boxset_alb_day),
+        json_len(&songs_100),
+        json_len(&songs_1000),
+        max_albs,
+        max_song_bytes,
+        comp_song_row.albums.len(),
+        json_len(comp_song_row),
+    );
+}

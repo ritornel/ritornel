@@ -12,11 +12,12 @@
 //! none of it.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
@@ -788,7 +789,7 @@ pub struct SearchCacheSlot {
     entries: RwLock<HashMap<i64, SearchCacheEntry>>,
     build_gate: BuildGate,
     tracker: Mutex<SearchStampTracker>,
-    used_listeners: Mutex<BTreeSet<i64>>,
+    used_listeners: Mutex<BTreeMap<i64, Instant>>,
     builds: AtomicU64,
 }
 
@@ -812,7 +813,7 @@ impl SearchCacheSlot {
                 search_epoch: 0,
                 commit_failed: false,
             }),
-            used_listeners: Mutex::new(BTreeSet::new()),
+            used_listeners: Mutex::new(BTreeMap::new()),
             builds: AtomicU64::new(0),
         }
     }
@@ -930,26 +931,35 @@ impl SearchCacheSlot {
         )
     }
 
-    /// Records that `listener` has run `history.search` in this server run.
+    /// Records that `listener` has run `history.search` now (restarting or
+    /// extending its keep-warm window).
     pub fn mark_used(&self, listener: i64) {
         if let Ok(mut used) = self.used_listeners.lock() {
-            used.insert(listener);
+            used.insert(listener, Instant::now());
         }
     }
 
-    /// Whether any listener has run `history.search` in this server run.
+    /// Whether any listener currently has an active keep-warm entry.
     pub fn has_used_listeners(&self) -> bool {
         self.used_listeners
             .lock()
             .is_ok_and(|used| !used.is_empty())
     }
 
-    /// Snapshot of listener row IDs that have run `history.search` in this run.
-    pub fn used_listeners(&self) -> Vec<i64> {
-        self.used_listeners
-            .lock()
-            .map(|used| used.iter().copied().collect())
-            .unwrap_or_default()
+    /// Returns listeners whose last `history.search` call lies strictly within
+    /// `max_idle` of now, pruning listeners whose keep-warm window has lapsed.
+    pub fn active_listeners(&self, max_idle: Duration) -> Vec<i64> {
+        self.active_listeners_at(Instant::now(), max_idle)
+    }
+
+    /// Like [`Self::active_listeners`], evaluated against an explicit `now`
+    /// instant so tests can exercise both lapse edges deterministically.
+    pub fn active_listeners_at(&self, now: Instant, max_idle: Duration) -> Vec<i64> {
+        let Ok(mut used) = self.used_listeners.lock() else {
+            return Vec::new();
+        };
+        used.retain(|_, last| now.saturating_duration_since(*last) < max_idle);
+        used.keys().copied().collect()
     }
 
     /// Returns the cached index for `(listener, stamp)`, or builds it once

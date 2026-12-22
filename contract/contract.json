@@ -6107,7 +6107,7 @@
           "type": "object"
         },
         "HeardSong": {
-          "description": "One song heard, ranked by recording when bound or by `(artistKey, titleKey)` when unbound.",
+          "description": "One song heard, ranked by recording when bound or by `(artistKey, titleKey)` when unbound. Unbound plays with an empty artist key or empty title key stay in listening totals (`history.stream`, `history.span`, `history.plays`, `history.sessions`, `history.session`) and are omitted here.",
           "properties": {
             "albums": {
               "description": "Albums this song was heard from, ordered by plays descending.",
@@ -6122,7 +6122,7 @@
             },
             "artistSubject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for the song's primary artist, when known, accepted verbatim as `scope.subject`."
+              "description": "Canonical History reference for the song's primary artist, when known, accepted verbatim as `scope.subject`. Omitted when no primary artist subject is known."
             },
             "days": {
               "description": "Distinct local listening dates (`YYYY-MM-DD`) on which this item was played within the queried period (dated plays only). Left out by servers before contract 20.",
@@ -6132,14 +6132,14 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership. Omitted when `imageId` is absent, close to grey, or not yet measured."
             },
             "firstPlayedDate": {
               "description": "The local date of the first play in scope, as `YYYY-MM-DD`, when one has a date. When `scope.subject` is set, this date is narrowed to the subject (while lifetime filters such as `came_back` evaluate the entity's own plays across all time, so clients must not re-derive filters from this field).",
               "type": "string"
             },
             "imageId": {
-              "description": "Cover art for this song (from one of its albums), when the hub has one. Says nothing about whether the song is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "description": "Cover art for this song (from one of its albums), when the hub has one. Says nothing about whether the song is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Omitted when none is available.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -6485,11 +6485,11 @@
             },
             "newer": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `after` to load newer plays, when more exist."
+              "description": "Cursor to pass as `after` to load newer plays. Omitted when no newer plays exist in scope."
             },
             "older": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `before` to load older plays, when more exist."
+              "description": "Cursor to pass as `before` to load older plays. Omitted when no older plays exist in scope."
             },
             "plays": {
               "description": "Plays in chronological order (oldest first).",
@@ -6568,7 +6568,7 @@
           "type": "object"
         },
         "HistorySearchResults": {
-          "description": "The result of `history.search`: matching artists, albums, and songs that have at least one counted play in scope, ordered within each kind with exact normalised name matches first and then by plays in scope descending.",
+          "description": "The result of `history.search`: matching artists, albums, and songs that have at least one counted play in scope, ordered within each kind with exact normalised name matches first, then plays in scope descending and the shared History tie order (normalised name or title key, then artist key for albums and songs, then canonical tie ID). Unbound songs with an empty artist or title key (and unbound artists or albums with an empty key) are not subjects and are omitted.",
           "properties": {
             "albums": {
               "description": "Matching albums with at least one counted play in scope, exact title matches first, then plays descending.",
@@ -6641,10 +6641,10 @@
           "type": "object"
         },
         "HistorySession": {
-          "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (either each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays starting at the session start when within [`MAX_SESSION_WALK`] plays, or from the earliest play reached by the backward walk—or `aroundPlayId`—when reached past [`MAX_SESSION_WALK`]).",
+          "description": "One listening session returned by `history.sessions`, carrying its header and nested plays (either each matching play with up to [`SESSION_MATCH_CONTEXT`] neighbours on either side when `scope.subject` is set; or, when `scope.subject` is omitted, up to [`MAX_SESSION_PLAYS`] plays starting at the session start when within [`MAX_SESSION_WALK`] plays, or from the earliest play reached by the backward walk—or `aroundPlayId`—when reached past [`MAX_SESSION_WALK`]).\n\n**Over-long sessions (> 4,097 plays):** Each expansion walks at most [`MAX_SESSION_WALK`] (4,096) plays in each direction from its anchor and omits `playCount`, `matchedCount`, and any unreached side's bounds (`omittedBefore`/`omittedAfter` absent means unknown, while `0` means closed). In such a session a client cannot infer from `older`/`newer` cursors that it has seen every match, because overlapping ±4,096 expansions are suppressed during paging (which can hide a second match 4,097–8,192 plays away, while matches 8,193+ plays apart appear as separate entries).",
           "properties": {
             "endedAtMs": {
-              "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`; `None` for an undated play or when the session end lies beyond [`MAX_SESSION_WALK`] plays).",
+              "description": "Estimated end instant of the last play in the session (following the session-gap rule: `playedAtMs + playedMs`, falling back to `durationMs`, then `playedAtMs`). Omitted for an undated single-play session or when the session end lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "int64",
               "type": "integer"
             },
@@ -6686,16 +6686,16 @@
               "x-ritornel-id-prefix": "play"
             },
             "startedAtMs": {
-              "description": "Start instant of the first play in the session (`None` for an undated single-play session or when the session start lies beyond [`MAX_SESSION_WALK`] plays).",
+              "description": "Start instant of the first play in the session. Omitted for an undated single-play session or when the session start lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "int64",
               "type": "integer"
             },
             "startedDate": {
-              "description": "Local calendar date (`YYYY-MM-DD`) of the session's first play in its own zone, when the session start is known and has a local date. Clients use this directly to file sessions and label \"continued from …\" across midnight and daylight-saving transitions even when leading plays are omitted.",
+              "description": "Local calendar date (`YYYY-MM-DD`) of the session's first play in its own zone. Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays or the first play has no local date. Clients use this directly to file sessions and label \"continued from …\" across midnight and daylight-saving transitions even when leading plays are omitted.",
               "type": "string"
             },
             "startedUtcOffsetMinutes": {
-              "description": "UTC offset in minutes of the session's first play in its own zone (same convention as [`Play::utc_offset_minutes`]), when the session start is known and has a zone. Allows formatting `startedAtMs` in the start play's offset across daylight-saving transitions when leading plays are omitted.",
+              "description": "UTC offset in minutes of the session's first play in its own zone (same convention as [`Play::utc_offset_minutes`]). Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays or the first play has no zone. Allows formatting `startedAtMs` in the start play's offset across daylight-saving transitions when leading plays are omitted.",
               "format": "int32",
               "type": "integer"
             }
@@ -6706,10 +6706,10 @@
           "type": "object"
         },
         "HistorySessionPage": {
-          "description": "The result of `history.session`.",
+          "description": "The result of `history.session`.\n\nSessions of any length page cleanly to both true ends via `olderPlayId` and `newerPlayId`. When a session extends beyond [`MAX_SESSION_WALK`] (4,096) plays in either direction from the requested anchor, unreached bounds and totals (`playCount`, `matchedCount`, `omittedBefore`, `omittedAfter`) are omitted rather than guessed (absent means unknown; `0` means closed).",
           "properties": {
             "endedAtMs": {
-              "description": "Estimated end instant of the session when the session end is known.",
+              "description": "Estimated end instant of the session when the session end is known. Omitted for an undated single-play session, on `beforePlayId` pages, on `afterPlayId` pages stopped by `untilPlayId`, or when the session end lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "int64",
               "type": "integer"
             },
@@ -6720,19 +6720,19 @@
               "type": "integer"
             },
             "matchedCount": {
-              "description": "Total plays of `subject` in the session when `subject` was given and the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on anchor pages or when truncated).",
+              "description": "Total plays of `subject` in the session when `subject` was given and the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open). Omitted when `subject` was omitted, on anchor pages, or when either end lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "newerPlayId": {
-              "description": "Play ID to pass as `afterPlayId` (keeping `untilPlayId` when paging a bounded gap) to load later plays in the requested span, when more exist.",
+              "description": "Play ID to pass as `afterPlayId` (keeping `untilPlayId` when paging a bounded gap) to load later plays in the requested span. Omitted when no later plays remain in the requested span.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "play"
             },
             "olderPlayId": {
-              "description": "Play ID to pass as `beforePlayId` (keeping `untilPlayId` when paging a bounded gap) to load earlier plays in the requested span, when more exist.",
+              "description": "Play ID to pass as `beforePlayId` (keeping `untilPlayId` when paging a bounded gap) to load earlier plays in the requested span. Omitted when no earlier plays remain in the requested span.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "play"
@@ -6750,7 +6750,7 @@
               "type": "integer"
             },
             "playCount": {
-              "description": "Total plays in the session when the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open; omitted on anchor pages or when truncated by [`MAX_SESSION_WALK`]).",
+              "description": "Total plays in the session when the complete session fits within [`MAX_SESSION_WALK`] plays (present on the initial open). Omitted on anchor pages or when either end lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -6763,22 +6763,22 @@
               "type": "array"
             },
             "sessionStartPlayId": {
-              "description": "The `playId` of the play that started this listening session, when within [`MAX_SESSION_WALK`] plays of session start; omitted beyond.",
+              "description": "The `playId` of the play that started this listening session, when within [`MAX_SESSION_WALK`] plays of session start. Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "play"
             },
             "startedAtMs": {
-              "description": "Start instant of the session when the session start is known.",
+              "description": "Start instant of the session when the session start is known. Omitted for an undated single-play session or when the session start lies beyond [`MAX_SESSION_WALK`] plays.",
               "format": "int64",
               "type": "integer"
             },
             "startedDate": {
-              "description": "Local calendar date (`YYYY-MM-DD`) of the session's first play in its own zone, when the session start is known and has a local date.",
+              "description": "Local calendar date (`YYYY-MM-DD`) of the session's first play in its own zone. Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays or the first play has no local date.",
               "type": "string"
             },
             "startedUtcOffsetMinutes": {
-              "description": "UTC offset in minutes of the session's first play in its own zone, when the session start is known and has a zone.",
+              "description": "UTC offset in minutes of the session's first play in its own zone. Omitted when the session start lies beyond [`MAX_SESSION_WALK`] plays or the first play has no zone.",
               "format": "int32",
               "type": "integer"
             }
@@ -6840,7 +6840,7 @@
               "type": "boolean"
             },
             "omittedBefore": {
-              "description": "Exact count of plays in this session omitted between the previous returned match window and this play in `history.sessions`. Only present for gaps between windows (never set on the first row of a session; plays omitted before the first returned row live on `HistorySession.omittedBefore`).",
+              "description": "Exact count of plays in this session omitted between the previous returned match window and this play in `history.sessions`. Omitted when no plays were skipped immediately before this row, and always omitted on the first row of a session (leading omitted plays live on `HistorySession.omittedBefore`).",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -6911,7 +6911,7 @@
           "type": "object"
         },
         "HistorySessions": {
-          "description": "The result of `history.sessions`.",
+          "description": "The result of `history.sessions`.\n\nFor any session longer than `MAX_SESSION_WALK + 1` (4,097) plays, a client cannot infer from `older`/`newer` cursors that it has seen every match in that session: each expansion walks at most [`MAX_SESSION_WALK`] (4,096) plays in each direction and overlapping expansions are suppressed during paging (hiding a second match 4,097–8,192 plays away).",
           "properties": {
             "libraryRevision": {
               "description": "The library revision this was read at.",
@@ -6921,11 +6921,11 @@
             },
             "newer": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `after` (without date bounds) to load newer sessions for the same subject, when more exist across all dates."
+              "description": "Cursor to pass as `after` (without date bounds) to load newer sessions for the same subject. Omitted when no newer sessions exist across all dates."
             },
             "older": {
               "$ref": "#/$defs/fromServer/$defs/PlayCursor",
-              "description": "Cursor to pass as `before` (without date bounds) to load older sessions for the same subject, when more exist across all dates."
+              "description": "Cursor to pass as `before` (without date bounds) to load older sessions for the same subject. Omitted when no older sessions exist across all dates."
             },
             "sessions": {
               "description": "Listening sessions in chronological order (oldest first), each carrying its own header and nested plays.",
@@ -6962,11 +6962,11 @@
               "type": "integer"
             },
             "firstPlayedDate": {
-              "description": "Earliest local date (`YYYY-MM-DD`) among dated plays in the span.",
+              "description": "Earliest local date (`YYYY-MM-DD`) among dated plays in the span. Omitted when there are no dated plays in the span.",
               "type": "string"
             },
             "lastPlayedDate": {
-              "description": "Latest local date (`YYYY-MM-DD`) among dated plays in the span.",
+              "description": "Latest local date (`YYYY-MM-DD`) among dated plays in the span. Omitted when there are no dated plays in the span.",
               "type": "string"
             },
             "libraryRevision": {
@@ -7014,7 +7014,7 @@
           "type": "object"
         },
         "HistoryStream": {
-          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays with an eligible local date in that month (instant at or before now). The chart runs through the server's current month or the first month of listening if later. Artists are resolved through `heard_artist` links, and each play contributes once to its first-credited artist's first-heard layer.",
+          "description": "The result of `history.stream`: the listener's whole history as the History tab draws it, a stream across the months in layers by the year each artist was first heard (\"History tab and Lean back\" in docs/internals/desktop.md).\n\nEach month shown includes all counted, non-excluded plays with an eligible local date in that month (instant at or before now). The chart runs through the later of the server's current month and the latest month holding an eligible play (for example, when a listener in an east-of-UTC zone has plays in the next calendar month while the server's clock is still in the previous month). Artists are resolved through `heard_artist` links, and each play contributes once to its first-credited artist's first-heard layer.",
           "properties": {
             "artistRefs": {
               "description": "Canonical History reference for each entry in [`Self::artists`], in the same order (`null` for unattributed plays), accepted verbatim as `scope.subject`. Left out by servers before contract 20.",
@@ -7087,19 +7087,19 @@
           "type": "object"
         },
         "HistorySubject": {
-          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both.",
+          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both. Unbound songs with an empty artist or title key (and unbound artists or albums with an empty key) cannot be addressed and are never emitted as subjects anywhere, though their plays remain in listening totals.",
           "oneOf": [
             {
               "description": "One artist, by library `artistId` or heard `key` (never both).",
               "properties": {
                 "artistId": {
-                  "description": "The library's artist.",
+                  "description": "The library's artist. Omitted for unbound artists.",
                   "pattern": "^artist_[0-9a-f]{32}$",
                   "type": "string",
                   "x-ritornel-id-prefix": "artist"
                 },
                 "key": {
-                  "description": "An artist heard, by their name's key.",
+                  "description": "An artist heard, by their name's key. Omitted for library artists.",
                   "type": "string"
                 },
                 "type": {
@@ -7116,16 +7116,16 @@
               "description": "One album, by library `ref` or by `(artistKey, key)` (never both).",
               "properties": {
                 "artistKey": {
-                  "description": "An album heard: its artist's key.",
+                  "description": "An album heard: its artist's key. Omitted for library albums.",
                   "type": "string"
                 },
                 "key": {
-                  "description": "An album heard: its own key, under its artist.",
+                  "description": "An album heard: its own key, under its artist. Omitted for library albums.",
                   "type": "string"
                 },
                 "ref": {
                   "$ref": "#/$defs/fromServer/$defs/AlbumRef",
-                  "description": "The library's album."
+                  "description": "The library's album. Omitted for unbound albums."
                 },
                 "type": {
                   "const": "album",
@@ -7141,17 +7141,17 @@
               "description": "One song, by library `recordingId` or by `(artistKey, titleKey)` (never both).",
               "properties": {
                 "artistKey": {
-                  "description": "An unbound song heard: its artist's key.",
+                  "description": "An unbound song heard: its artist's key. Omitted for library songs.",
                   "type": "string"
                 },
                 "recordingId": {
-                  "description": "The library's recording.",
+                  "description": "The library's recording. Omitted for unbound songs.",
                   "pattern": "^recording_[0-9a-f]{32}$",
                   "type": "string",
                   "x-ritornel-id-prefix": "recording"
                 },
                 "titleKey": {
-                  "description": "An unbound song heard: its normalized title key.",
+                  "description": "An unbound song heard: its normalized title key. Omitted for library songs.",
                   "type": "string"
                 },
                 "type": {
@@ -11737,7 +11737,7 @@
             },
             "albumSubject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for this play's album, accepted verbatim as `scope.subject`. Left out when no album is known or by servers before contract 20."
+              "description": "Canonical History reference for this play's album, accepted verbatim as `scope.subject`. Left out when no album is known or when an unbound album has an empty artist or title key, and by servers before contract 20."
             },
             "artist": {
               "description": "The artist credit.",
@@ -11745,7 +11745,7 @@
             },
             "artistSubject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for this play's primary (first-credited) artist, accepted verbatim as `scope.subject`. Left out when unattributed or by servers before contract 20."
+              "description": "Canonical History reference for this play's primary (first-credited) artist, accepted verbatim as `scope.subject`. Left out when unattributed or when an unbound artist key is empty, and by servers before contract 20."
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
@@ -11765,7 +11765,7 @@
             },
             "songSubject": {
               "$ref": "#/$defs/fromServer/$defs/HistorySubject",
-              "description": "Canonical History reference for this play's song, accepted verbatim as `scope.subject`. Left out when the play has no title or by servers before contract 20."
+              "description": "Canonical History reference for this play's song, accepted verbatim as `scope.subject`. Left out when the play has no title, when an unbound play has an empty artist or title key (such plays stay in listening totals while not being song subjects), or by servers before contract 20."
             },
             "title": {
               "description": "The title.",
@@ -14378,7 +14378,7 @@
           "description": "One album a song in `history.songs` was heard from (\"also heard on\").",
           "properties": {
             "artistName": {
-              "description": "Display name of this album's credited artist, when known (present even on compilations and re-credited records whose `artistSubject` is omitted).",
+              "description": "Display name of this album's credited artist, when known (present even on compilations and re-credited records whose `artistSubject` is omitted). Omitted when no artist name is known.",
               "type": "string"
             },
             "artistSubject": {
@@ -14387,10 +14387,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership. Omitted when `imageId` is absent, close to grey, or not yet measured."
             },
             "imageId": {
-              "description": "Cover art for this album, when the hub has one. Says nothing about whether the album is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "description": "Cover art for this album, when the hub has one. Says nothing about whether the album is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Omitted when none is available.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14613,17 +14613,27 @@
               "type": "integer"
             },
             "firstPlayedAtMs": {
-              "description": "UTC instant (Unix milliseconds) of the earliest counted, dated play in this bucket within `scope`. Present on every non-empty bucket.",
+              "description": "UTC instant (Unix milliseconds) of the earliest counted, dated play in this bucket within `scope`. Always present on every non-empty bucket returned by `history.span` (only omitted if a bucket has no dated play).",
               "format": "int64",
+              "type": "integer"
+            },
+            "firstUtcOffsetMinutes": {
+              "description": "UTC offset in minutes of the earliest counted, dated play in this bucket in its own recorded zone (same convention as [`Play::utc_offset_minutes`] and [`HistorySession::started_utc_offset_minutes`]). Present whenever that play has a recorded zone (which holds for every dated play produced by ingestion or derivation, since `local_date_ymd` and `utc_offset_minutes` are populated together); omitted only if a bucket has no dated play, if a legacy or synthetic dated row carries no offset, or by servers before this field was added.",
+              "format": "int32",
               "type": "integer"
             },
             "lastPlayedAtMs": {
-              "description": "UTC instant (Unix milliseconds) of the latest counted, dated play in this bucket within `scope`. Present on every non-empty bucket.",
+              "description": "UTC instant (Unix milliseconds) of the latest counted, dated play in this bucket within `scope`. Always present on every non-empty bucket returned by `history.span` (only omitted if a bucket has no dated play).",
               "format": "int64",
               "type": "integer"
             },
+            "lastUtcOffsetMinutes": {
+              "description": "UTC offset in minutes of the latest counted, dated play in this bucket in its own recorded zone (same convention as [`Play::utc_offset_minutes`] and [`HistorySession::started_utc_offset_minutes`]). Present whenever that play has a recorded zone (which holds for every dated play produced by ingestion or derivation, since `local_date_ymd` and `utc_offset_minutes` are populated together); omitted only if a bucket has no dated play, if a legacy or synthetic dated row carries no offset, or by servers before this field was added.",
+              "format": "int32",
+              "type": "integer"
+            },
             "layers": {
-              "description": "Breakdown by [`HistorySpan::series`] when the query has an artist or album subject, or `layers: \"first_played_year\"` for all music (empty otherwise). For an artist subject, plays with no album contribute to `plays` and are omitted from `layers`.",
+              "description": "Breakdown by [`HistorySpan::series`] when the query has an artist or album subject, or `layers: \"first_played_year\"` for all music (empty otherwise). For an artist subject, plays with no album contribute to `plays` and are omitted from `layers`; for an album subject, unidentifiable unbound songs (empty artist or title key) likewise stay in `plays` and are omitted from `layers`.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/SpanLayerPlays"
               },
@@ -14640,7 +14650,7 @@
               "type": "integer"
             },
             "top": {
-              "description": "Top subjects in this bucket when `topKind` was requested (at most `topLimit`, default 3), ordered by plays descending. Omitted when `topKind` was not requested.",
+              "description": "Top subjects in this bucket when `topKind` was requested (at most `topLimit`, default 3), ordered by plays descending and then the shared History tie order (normalised name/title key, then artist key for albums and songs, then canonical tie ID). Omitted when `topKind` was not requested.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/SpanTopItem"
               },
@@ -14687,10 +14697,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership. Omitted when `imageId` is absent, close to grey, or not yet measured."
             },
             "imageId": {
-              "description": "Cover art for this series, when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "description": "Cover art for this series, when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Omitted when none is available or for all-music cohort series.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14729,10 +14739,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership. Omitted when `imageId` is absent, close to grey, or not yet measured."
             },
             "imageId": {
-              "description": "Picture for this item (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "description": "Picture for this item (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Omitted when no picture is available.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14748,7 +14758,7 @@
               "type": "integer"
             },
             "portrait": {
-              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted otherwise.",
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted when `imageId` is absent or for albums and songs.",
               "type": "boolean"
             },
             "subject": {
@@ -14908,10 +14918,10 @@
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
-              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership. Omitted when `imageId` is absent, close to grey, or not yet measured."
             },
             "imageId": {
-              "description": "Picture for this subject (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "description": "Picture for this subject (for artists, the artist's portrait or else a record cover standing in for one; for albums, a cover; for songs, a cover from one of its albums), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture. Omitted when none is available.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "image"
@@ -14921,7 +14931,7 @@
               "type": "string"
             },
             "portrait": {
-              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted otherwise.",
+              "description": "For artists with an `imageId`: `true` if `imageId` is an artist portrait, `false` if it is a record cover standing in for one. Says nothing about library membership. Omitted when `imageId` is absent or for albums and songs.",
               "type": "boolean"
             },
             "subject": {
@@ -18495,11 +18505,11 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or `gone_quiet`).",
+              "description": "Optional lifetime-aware filter (`new`, `came_back`, `only_then`, or `gone_quiet`). Omit for no lifetime filter.",
               "x-ritornel-since": 20
             },
             "limit": {
-              "description": "How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when `seriesBy` is set). [`DEFAULT_HEARD`] when left out.",
+              "description": "How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when `seriesBy` is set). [`DEFAULT_HEARD`] when left out. For `history.songs` (new in contract 20), `0` is refused as `invalid`; for pre-contract-20 `history.artists` and `history.albums`, `0` is accepted and returns an empty page with `total`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18536,7 +18546,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song).",
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song). Omit for all music across all time.",
               "x-ritornel-since": 20
             },
             "seriesBy": {
@@ -18548,14 +18558,14 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional per-row sparkline bucket granularity (`year`, `month`, `day`, `day_hour`, or `hour`). Requires `limit <= MAX_SERIES_LIMIT` (100); `day` requires `scope.fromDate` and `scope.toDate` spanning at most [`MAX_SERIES_DAYS`] (366) calendar days; `day_hour` requires `scope.fromDate` and `scope.toDate` spanning at most [`MAX_SPAN_DAY_HOUR_DAYS`] (64) calendar days.",
+              "description": "Optional per-row sparkline bucket granularity (`year`, `month`, `day`, `day_hour`, or `hour`). Omit to omit `Heard.series`. Requires `limit <= MAX_SERIES_LIMIT` (100); `day` requires `scope.fromDate` and `scope.toDate` spanning at most [`MAX_SERIES_DAYS`] (366) calendar days; `day_hour` requires `scope.fromDate` and `scope.toDate` spanning at most [`MAX_SPAN_DAY_HOUR_DAYS`] (64) calendar days.",
               "x-ritornel-since": 20
             }
           },
           "type": "object"
         },
         "HeardOrder": {
-          "description": "How `history.artists`, `history.albums`, and `history.songs` order what they list.",
+          "description": "How `history.artists`, `history.albums`, and `history.songs` order what they list. Ties break in one canonical order everywhere (ranked lists, `history.span` top items, and `history.search`): normalised name or title key ascending, then normalised artist key ascending (for albums and songs), then canonical tie ID ascending (`artist.id`/`release_group.id`/`recording.id` for library entities, `-heard_artist.id`/`-heard_album.id`/`-1` for unbound entities).",
           "oneOf": [
             {
               "const": "plays",
@@ -18713,7 +18723,7 @@
               "description": "Whether to rank the nearest counted, non-excluded songs played after (`next`) or before (`previous`) the target song in the same listening session."
             },
             "limit": {
-              "description": "How many to give, at most [`MAX_HEARD`]. [`DEFAULT_HEARD`] when left out.",
+              "description": "How many to give (1 to [`MAX_HEARD`], default [`DEFAULT_HEARD`] when omitted; `0` is refused as `invalid`).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18722,7 +18732,7 @@
               ]
             },
             "offset": {
-              "description": "How many to pass over first. None when left out.",
+              "description": "How many to pass over first. `0` when omitted.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18765,10 +18775,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`)."
+              "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`). Omit on the initial landing page."
             },
             "aroundPlayId": {
-              "description": "Open a chronological window centered on this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
+              "description": "Open a chronological window centered on this play. Omit for a standard newest-first or scoped listing. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18785,10 +18795,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`)."
+              "description": "Load plays strictly older than this cursor (cannot be combined with `after` or `aroundPlayId`). Omit on the initial landing page."
             },
             "limit": {
-              "description": "How many plays to return (default 50, max [`MAX_PLAYS`]).",
+              "description": "How many plays to return (1 to [`MAX_PLAYS`], default 50 when omitted; `0` is refused as `invalid`).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18805,7 +18815,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song). Omit for all plays across all time."
             }
           },
           "type": "object"
@@ -18847,7 +18857,7 @@
               "description": "Only plays after this one, newest first: the `next` of the page before."
             },
             "limit": {
-              "description": "How many plays, at most 500. The default is 20.",
+              "description": "How many plays, at most 500. The default is 20; pre-contract-20 behaviour clamps `0` to `1`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18860,10 +18870,10 @@
         },
         "HistoryScope": {
           "additionalProperties": false,
-          "description": "Shared time and music scope for History reads (`history.artists`, `history.albums`, `history.songs`, `history.span`, and `history.plays`).",
+          "description": "Shared time and music scope for History reads (`history.artists`, `history.albums`, `history.songs`, `history.neighbors`, `history.search`, `history.span`, `history.plays`, and `history.sessions`).",
           "properties": {
             "fromDate": {
-              "description": "First local date to include, as `YYYY-MM-DD` (inclusive).",
+              "description": "First local date to include, as `YYYY-MM-DD` (inclusive). Omit for no lower date bound.",
               "type": [
                 "string",
                 "null"
@@ -18878,10 +18888,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Narrow to one artist, album, or song."
+              "description": "Narrow to one artist, album, or song. Omit for all music."
             },
             "toDate": {
-              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive).",
+              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive). Omit for no upper date bound.",
               "type": [
                 "string",
                 "null"
@@ -18896,7 +18906,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Narrow by local weekday and/or hour of day."
+              "description": "Narrow by local weekday and/or hour of day. Omit to include all weekdays and hours."
             }
           },
           "type": "object"
@@ -18906,7 +18916,7 @@
           "description": "The params of `history.search`.",
           "properties": {
             "limit": {
-              "description": "Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default [`DEFAULT_HISTORY_SEARCH`]).",
+              "description": "Maximum results per kind (1 to [`MAX_HISTORY_SEARCH`], default [`DEFAULT_HISTORY_SEARCH`] when omitted; `0` is refused as `invalid`).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18927,7 +18937,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and play counts to that period. `scope.subject` is not allowed and is refused as `invalid`."
+              "description": "Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and play counts to that period. Omit for all time. `scope.subject` is not allowed and is refused as `invalid`."
             }
           },
           "required": [
@@ -18940,7 +18950,7 @@
           "description": "The params of `history.session`.\n\nExactly one of `playId`, `beforePlayId`, or `afterPlayId` is required: `playId` opens the session, while `beforePlayId` or `afterPlayId` pages exclusively from any play in its session (without needing a server-issued cursor, so clients can expand leading, middle, or trailing gaps in place). Optional `untilPlayId` bounds a `beforePlayId` or `afterPlayId` walk to an exclusive far-side edge play (for example, the opposite side of a collapsed middle gap) without overlapping already-shown windows; `untilPlayId` cannot be combined with `playId`. Sending `playId` together with an anchor, sending none of them, or sending both `beforePlayId` and `afterPlayId` is `invalid`.",
           "properties": {
             "afterPlayId": {
-              "description": "Exclusive lower anchor: load up to `limit` plays strictly after this play in its listening session (cannot be combined with `playId` or `beforePlayId`). May be any loaded play in the session or a previous page's `newerPlayId`.",
+              "description": "Exclusive lower anchor: load up to `limit` plays strictly after this play in its listening session (cannot be combined with `playId` or `beforePlayId`). Omit unless paging forward from an anchor. May be any loaded play in the session or a previous page's `newerPlayId`.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18949,7 +18959,7 @@
               "x-ritornel-id-prefix": "play"
             },
             "beforePlayId": {
-              "description": "Exclusive upper anchor: load up to `limit` plays strictly before this play in its listening session (cannot be combined with `playId` or `afterPlayId`). May be any loaded play in the session or a previous page's `olderPlayId`.",
+              "description": "Exclusive upper anchor: load up to `limit` plays strictly before this play in its listening session (cannot be combined with `playId` or `afterPlayId`). Omit unless paging backward from an anchor. May be any loaded play in the session or a previous page's `olderPlayId`.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18958,7 +18968,7 @@
               "x-ritornel-id-prefix": "play"
             },
             "limit": {
-              "description": "How many plays to return on this page (default [`MAX_PLAYS`], max [`MAX_PLAYS`]).",
+              "description": "How many plays to return on this page (1 to [`MAX_PLAYS`], default [`MAX_PLAYS`] when omitted; `0` is refused as `invalid`).",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -18984,10 +18994,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional subject used to flag `matched` on each play in the session (same meaning as in `history.sessions`)."
+              "description": "Optional subject used to flag `matched` on each play in the session (same meaning as in `history.sessions`). Omit to omit `matched` and `matchedCount`."
             },
             "untilPlayId": {
-              "description": "Optional exclusive far-side stop anchor when expanding a middle gap with `beforePlayId` or `afterPlayId` (cannot be combined with `playId`). With `afterPlayId`, must lie strictly after `afterPlayId` and stops before `untilPlayId`; with `beforePlayId`, must lie strictly before `beforePlayId` and stops after `untilPlayId`. Never crosses a session boundary even if `untilPlayId` belongs to another session.",
+              "description": "Optional exclusive far-side stop anchor when expanding a middle gap with `beforePlayId` or `afterPlayId` (cannot be combined with `playId`). Omit for an unbounded walk to the session end. With `afterPlayId`, must lie strictly after `afterPlayId` and stops before `untilPlayId`; with `beforePlayId`, must lie strictly before `beforePlayId` and stops after `untilPlayId`. Never crosses a session boundary even if `untilPlayId` belongs to another session.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -19000,7 +19010,7 @@
         },
         "HistorySessionsParams": {
           "additionalProperties": false,
-          "description": "The params of `history.sessions`.",
+          "description": "The params of `history.sessions`.\n\nSessions of at most `MAX_SESSION_WALK + 1` (4,097) plays are exact. In a longer session, each expansion walks at most [`MAX_SESSION_WALK`] (4,096) plays in each direction, and overlapping expansions are suppressed during paging so a client cannot infer from `older`/`newer` cursors that it has seen every match in that session.",
           "properties": {
             "after": {
               "anyOf": [
@@ -19011,10 +19021,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load sessions strictly newer than this cursor (cannot be combined with `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`)."
+              "description": "Load sessions strictly newer than this cursor (cannot be combined with `before`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`). Omit on the initial landing page."
             },
             "aroundPlayId": {
-              "description": "Center on the session containing this play. Cannot be combined with `scope.fromDate`, `scope.toDate`, `before`, or `after`.",
+              "description": "Center on the session containing this play. Omit for a standard newest-first or date-range landing. Cannot be combined with `scope.fromDate`, `scope.toDate`, `before`, or `after`.",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -19031,10 +19041,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Load sessions strictly older than this cursor (cannot be combined with `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`)."
+              "description": "Load sessions strictly older than this cursor (cannot be combined with `after`, `aroundPlayId`, `scope.fromDate`, or `scope.toDate`). Omit on the initial landing page."
             },
             "limit": {
-              "description": "How many sessions to return (default [`DEFAULT_SESSIONS`], max [`MAX_SESSIONS`]). Responses also stop on a session boundary at [`MAX_PLAYS`] total plays while always returning at least one session.",
+              "description": "How many sessions to return (1 to [`MAX_SESSIONS`], default [`DEFAULT_SESSIONS`] when omitted; `0` is refused as `invalid`). Responses also stop on a session boundary at [`MAX_PLAYS`] total plays while always returning at least one session.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -19051,7 +19061,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Shared time and music scope. When `subject` is set, returns sessions containing it with ±[`SESSION_MATCH_CONTEXT`] neighbours around each match and `matched` flagged on every play; when `subject` is omitted, returns whole sessions in scope with their leading plays up to [`MAX_SESSION_PLAYS`] and `matched`/`matchedCount` omitted. `fromDate` and `toDate` pick the landing range and cannot be combined with `before`, `after`, or `aroundPlayId`; returned `older`/`newer` cursors always page across all dates (even when the landing range is empty)."
+              "description": "Shared time and music scope. Omit for all music across all dates. When `subject` is set, returns sessions containing it with ±[`SESSION_MATCH_CONTEXT`] neighbours around each match and `matched` flagged on every play; when `subject` is omitted, returns whole sessions in scope with their leading plays up to [`MAX_SESSION_PLAYS`] and `matched`/`matchedCount` omitted. `fromDate` and `toDate` pick the landing range and cannot be combined with `before`, `after`, or `aroundPlayId`; returned `older`/`newer` cursors always page across all dates (even when the landing range is empty)."
             }
           },
           "type": "object"
@@ -19073,7 +19083,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional layer breakdown for all-music spans (`first_played_year`). Refused as `invalid` when `scope.subject` is present."
+              "description": "Optional layer breakdown for all-music spans (`first_played_year`). Omit for no layer breakdown; refused as `invalid` when `scope.subject` is present."
             },
             "scope": {
               "anyOf": [
@@ -19084,7 +19094,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song)."
+              "description": "Shared time and music scope (dates, time-of-week, and optional artist, album, or song). Omit for all music across all time."
             },
             "topKind": {
               "anyOf": [
@@ -19095,10 +19105,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional per-bucket top subjects (`artists`, `albums`, or `songs`). For `by: \"day\"`, `by: \"month\"`, and `by: \"day_hour\"`, both `fromDate` and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar buckets (64 days, 64 months, or 2 calendar days = 48 hours respectively, independent of the data). For `by: \"year\"` and `by: \"hour\"`, date bounds are optional. Requesting the same kind as `scope.subject` is defined (for example, `topKind: \"artists\"` under an artist subject returns that artist plus co-credited artists)."
+              "description": "Optional per-bucket top subjects (`artists`, `albums`, or `songs`). Omit to omit `SpanBucket.top`. For `by: \"day\"`, `by: \"month\"`, and `by: \"day_hour\"`, both `fromDate` and `toDate` are required and must span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar buckets (64 days, 64 months, or 2 calendar days = 48 hours respectively, independent of the data). For `by: \"year\"` and `by: \"hour\"`, date bounds are optional. Requesting the same kind as `scope.subject` is defined (for example, `topKind: \"artists\"` under an artist subject returns that artist plus co-credited artists)."
             },
             "topLimit": {
-              "description": "How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`], default [`DEFAULT_SPAN_TOP`]). Requires `topKind`.",
+              "description": "How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`], default [`DEFAULT_SPAN_TOP`] when omitted; `0` is refused as `invalid`). Requires `topKind`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -19113,14 +19123,14 @@
           "type": "object"
         },
         "HistorySubject": {
-          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both.",
+          "description": "Canonical reference to an artist, album, or song in History.\n\nReturned by History reads and accepted verbatim as `scope.subject`. When emitted by the server, only the authoritative identifier is set (library ID or `ref` when linked to the library; opaque heard key(s) only when unbound), never both. Unbound songs with an empty artist or title key (and unbound artists or albums with an empty key) cannot be addressed and are never emitted as subjects anywhere, though their plays remain in listening totals.",
           "oneOf": [
             {
               "additionalProperties": false,
               "description": "One artist, by library `artistId` or heard `key` (never both).",
               "properties": {
                 "artistId": {
-                  "description": "The library's artist.",
+                  "description": "The library's artist. Omitted for unbound artists.",
                   "pattern": "^artist_[0-9a-f]{32}$",
                   "type": [
                     "string",
@@ -19129,7 +19139,7 @@
                   "x-ritornel-id-prefix": "artist"
                 },
                 "key": {
-                  "description": "An artist heard, by their name's key.",
+                  "description": "An artist heard, by their name's key. Omitted for library artists.",
                   "type": [
                     "string",
                     "null"
@@ -19150,14 +19160,14 @@
               "description": "One album, by library `ref` or by `(artistKey, key)` (never both).",
               "properties": {
                 "artistKey": {
-                  "description": "An album heard: its artist's key.",
+                  "description": "An album heard: its artist's key. Omitted for library albums.",
                   "type": [
                     "string",
                     "null"
                   ]
                 },
                 "key": {
-                  "description": "An album heard: its own key, under its artist.",
+                  "description": "An album heard: its own key, under its artist. Omitted for library albums.",
                   "type": [
                     "string",
                     "null"
@@ -19172,7 +19182,7 @@
                       "type": "null"
                     }
                   ],
-                  "description": "The library's album."
+                  "description": "The library's album. Omitted for unbound albums."
                 },
                 "type": {
                   "const": "album",
@@ -19189,14 +19199,14 @@
               "description": "One song, by library `recordingId` or by `(artistKey, titleKey)` (never both).",
               "properties": {
                 "artistKey": {
-                  "description": "An unbound song heard: its artist's key.",
+                  "description": "An unbound song heard: its artist's key. Omitted for library songs.",
                   "type": [
                     "string",
                     "null"
                   ]
                 },
                 "recordingId": {
-                  "description": "The library's recording.",
+                  "description": "The library's recording. Omitted for unbound songs.",
                   "pattern": "^recording_[0-9a-f]{32}$",
                   "type": [
                     "string",
@@ -19205,7 +19215,7 @@
                   "x-ritornel-id-prefix": "recording"
                 },
                 "titleKey": {
-                  "description": "An unbound song heard: its normalized title key.",
+                  "description": "An unbound song heard: its normalized title key. Omitted for library songs.",
                   "type": [
                     "string",
                     "null"
@@ -19228,7 +19238,7 @@
           "description": "Local weekday and hour-of-day filter evaluated in each play's own zone.",
           "properties": {
             "fromHour": {
-              "description": "First local hour (`0..=23`, inclusive). Must be paired with `toHour`. When `fromHour > toHour`, wraps past midnight.",
+              "description": "First local hour (`0..=23`, inclusive). Must be paired with `toHour`; omit both for every hour of the day. When `fromHour > toHour`, wraps past midnight.",
               "format": "uint8",
               "maximum": 255,
               "minimum": 0,
@@ -19238,7 +19248,7 @@
               ]
             },
             "toHour": {
-              "description": "Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`.",
+              "description": "Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`; omit both for every hour of the day.",
               "format": "uint8",
               "maximum": 255,
               "minimum": 0,

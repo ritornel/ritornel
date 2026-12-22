@@ -1925,7 +1925,23 @@ fn lifetime_songs_top_k_paging_matches_full_list_across_all_orders_and_ties() {
         assert_eq!(full.songs.len(), 8);
 
         for offset in 0..=9 {
-            for limit in [0, 1, 2, 3, 5] {
+            assert!(
+                matches!(
+                    rig.history().heard_songs(
+                        rig.listener,
+                        HeardListParams {
+                            order: Some(order),
+                            offset: Some(offset),
+                            limit: Some(0),
+                            ..HeardListParams::default()
+                        },
+                        rig.today(),
+                    ),
+                    Err(crate::Error::Invalid(_))
+                ),
+                "history.songs must refuse limit: 0 (order={order:?} offset={offset})"
+            );
+            for limit in [1, 2, 3, 5] {
                 let paged = rig
                     .history()
                     .heard_songs(

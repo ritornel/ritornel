@@ -1258,9 +1258,15 @@ fn compute_first_marks(
     let mut artist_checks: Vec<ArtistFirstCheck> = Vec::new();
     let mut check_ha_ids: BTreeSet<i64> = BTreeSet::new();
     for &(idx, pe_id, at_ms, _, uuid) in &eligible {
-        let Some(&(_, ha_id, canonical_artist, _)) = primary_by_play.get(&pe_id) else {
+        let Some(&(_, ha_id, canonical_artist, ref artist_key)) = primary_by_play.get(&pe_id)
+        else {
             continue;
         };
+        if canonical_artist.is_none()
+            && !crate::history_heard::is_unbound_artist_identity(artist_key)
+        {
+            continue;
+        }
         let akey = match canonical_artist {
             Some(cid) => PrimaryArtistKey::Library(cid),
             None => PrimaryArtistKey::Unbound(ha_id),
@@ -1332,8 +1338,7 @@ fn compute_first_marks(
         else {
             continue;
         };
-        if akey.is_empty()
-            || tkey.is_empty()
+        if !crate::history_heard::is_unbound_song_identity(akey, tkey)
             || !seen_unbound_songs.insert((akey.clone(), tkey.clone()))
         {
             continue;
@@ -3081,6 +3086,9 @@ fn read_sessions(
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let scope = params.scope.as_ref();
+    if params.limit == Some(0) {
+        return Err(Error::Invalid("limit must be at least 1"));
+    }
     if params.before.is_some() && params.after.is_some() {
         return Err(Error::Invalid("give before or after, not both"));
     }
@@ -3334,6 +3342,9 @@ fn read_session(
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
+    if params.limit == Some(0) {
+        return Err(Error::Invalid("limit must be at least 1"));
+    }
     if params.before_play_id.is_some() && params.after_play_id.is_some() {
         return Err(Error::Invalid("give beforePlayId or afterPlayId, not both"));
     }
@@ -3869,6 +3880,9 @@ fn read_plays(
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let scope = params.scope.as_ref();
+    if params.limit == Some(0) {
+        return Err(Error::Invalid("limit must be at least 1"));
+    }
     let has_time_filter =
         scope.is_some_and(|s| s.from_date.is_some() || s.to_date.is_some() || s.when.is_some());
     if params.before.is_some() && params.after.is_some() {

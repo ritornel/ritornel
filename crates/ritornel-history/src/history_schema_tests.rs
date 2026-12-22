@@ -967,11 +967,6 @@ fn history_reads_use_indexes_without_full_scans_or_temp_btrees() {
             "INTEGER PRIMARY KEY",
         ),
         (
-            "SEARCH_UNBOUND_PLAYS_BY_IDS",
-            crate::history_search::SEARCH_UNBOUND_PLAYS_BY_IDS,
-            "INTEGER PRIMARY KEY",
-        ),
-        (
             "SPAN_DATED_PLAYS_WITH_ARTISTS_SQL",
             crate::history_span::SPAN_DATED_PLAYS_WITH_ARTISTS_SQL,
             "counted_date",
