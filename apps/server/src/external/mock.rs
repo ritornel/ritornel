@@ -51,6 +51,7 @@ pub(crate) struct Firmware {
     pub(crate) bad_info: bool,
     pub(crate) generic: bool,
     pub(crate) play_gate: Option<Arc<PlayGate>>,
+    pub(crate) volume_gate: Option<Arc<PlayGate>>,
 }
 #[derive(Default)]
 pub(crate) struct PlayGate {
@@ -145,12 +146,22 @@ async fn soap(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    let gate = f.lock().unwrap().play_gate.clone();
+    let (gate, volume_gate) = {
+        let f = f.lock().unwrap();
+        (f.play_gate.clone(), f.volume_gate.clone())
+    };
+    let soap_action = headers["soapaction"].to_str().unwrap();
     if let Some(gate) = &gate
-        && headers["soapaction"].to_str().unwrap().ends_with("#Play\"")
+        && soap_action.ends_with("#Play\"")
     {
         gate.entered.notify_one();
         gate.release.notified().await;
+    }
+    if let Some(vgate) = &volume_gate
+        && soap_action.ends_with("#GetVolume\"")
+    {
+        vgate.entered.notify_one();
+        vgate.release.notified().await;
     }
     let doc = Document::parse(&body).unwrap();
     let action = doc

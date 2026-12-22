@@ -154,8 +154,12 @@ fn client() -> Http {
     Client::builder(TokioExecutor::new()).build_http()
 }
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(8);
+// Zero is unprobed. Once GetInfoEx succeeds, a later fault can only trigger
+// a single standard poll, including when two requests overlap.
+const DIALECT_STANDARD_ONLY: u8 = 1;
+const DIALECT_EXTENDED: u8 = 2;
 
 async fn read(http: &Http, request: Request<Body>, timeout: Duration) -> Result<String, Error> {
     tokio::time::timeout(timeout, async {
@@ -303,6 +307,7 @@ pub(crate) struct Info {
     pub spotify_active: bool,
     pub slave: bool,
     pub slave_list: String,
+    pub extended: bool,
 }
 impl fmt::Debug for Info {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -347,7 +352,15 @@ impl Info {
             spotify_active: take("SpotifyActive") == "1",
             slave: take("SlaveFlag") == "1",
             slave_list: take("SlaveList"),
+            extended: false,
         }
+    }
+    /// Positive check for gating retried startup pauses on extended renderers:
+    /// requires `PlayMedium` to normalise to `THIRD-DLNA` (`Linkplay2020/wiim`,
+    /// `src/wiim/consts.py`), matching [`input_name`]. Unrecognised or empty
+    /// values fail closed.
+    pub(crate) fn is_dlna_medium(&self) -> bool {
+        normalised_tag(&self.medium) == "thirddlna"
     }
     pub(crate) fn external_source(&self) -> Option<String> {
         if let Some(name) = input_name(&self.medium).or_else(|| input_name(&self.track_source)) {
@@ -375,13 +388,14 @@ pub(super) fn source_label(value: &str) -> Option<&str> {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')))
     .then_some(value)
 }
-fn input_name(value: &str) -> Option<&'static str> {
-    match value
+fn normalised_tag(value: &str) -> String {
+    value
         .trim()
         .to_ascii_lowercase()
         .replace([' ', '_', '-'], "")
-        .as_str()
-    {
+}
+fn input_name(value: &str) -> Option<&'static str> {
+    match normalised_tag(value).as_str() {
         "airplay" | "airplay2" => Some("AirPlay"),
         "bluetooth" | "bt" => Some("Bluetooth"),
         "linein" | "aux" | "lineinput" => Some("Line In"),
@@ -521,8 +535,13 @@ impl Upnp {
     pub(crate) async fn play(&self) -> Result<(), Error> {
         self.action(AV, "Play", &[("Speed", "1")]).await.map(drop)
     }
-    pub(crate) async fn pause(&self) -> Result<(), Error> {
-        self.action(AV, "Pause", &[]).await.map(drop)
+    pub(crate) async fn pause(&self, timeout: Duration) -> Result<(), Error> {
+        self.action_with_timeout(AV, "Pause", &[], timeout)
+            .await
+            .map(drop)
+    }
+    pub(crate) fn uses_extended(&self) -> bool {
+        self.dialect.load(std::sync::atomic::Ordering::Relaxed) == DIALECT_EXTENDED
     }
     pub(crate) async fn stop(&self) -> Result<(), Error> {
         self.action(AV, "Stop", &[]).await.map(drop)
@@ -534,30 +553,40 @@ impl Upnp {
     }
     pub(crate) async fn info(&self) -> Result<Info, Error> {
         use std::sync::atomic::Ordering::Relaxed;
-        // Zero is unprobed. Once GetInfoEx succeeds, a later fault can only
-        // trigger a single standard poll, including when two requests overlap.
-        const STANDARD_ONLY: u8 = 1;
-        const EXTENDED: u8 = 2;
-        if self.dialect.load(Relaxed) != STANDARD_ONLY {
+        if self.dialect.load(Relaxed) != DIALECT_STANDARD_ONLY {
             match self.action(AV, "GetInfoEx", &[]).await {
                 Ok(fields) => {
-                    self.dialect.store(EXTENDED, Relaxed);
-                    return Ok(Info::from_fields(fields));
+                    self.dialect.store(DIALECT_EXTENDED, Relaxed);
+                    let mut info = Info::from_fields(fields);
+                    info.extended = true;
+                    return Ok(info);
                 }
                 Err(Error::Fault) => {
-                    self.dialect.fetch_max(STANDARD_ONLY, Relaxed);
+                    self.dialect.fetch_max(DIALECT_STANDARD_ONLY, Relaxed);
                 }
                 Err(e) => return Err(e),
             }
         }
+        // Read volume and mute before transport and position so ownership
+        // evidence is the last thing read before a follow-up Pause.
+        let vol = match self.volume().await {
+            Ok(v) => Some(v),
+            Err(Error::Unreachable) => return Err(Error::Unreachable),
+            Err(_) => None,
+        };
+        let muted = match self.muted().await {
+            Ok(m) => Some(m),
+            Err(Error::Unreachable) => return Err(Error::Unreachable),
+            Err(_) => None,
+        };
         let mut fields = self.action(AV, "GetTransportInfo", &[]).await?;
         fields.extend(self.action(AV, "GetPositionInfo", &[]).await?);
         let mut info = Info::from_fields(fields);
         if info.uri.is_empty() || info.uri == "NOT_IMPLEMENTED" {
             info.uri = self.media_uri().await?.unwrap_or_default();
         }
-        info.volume = self.volume().await.ok();
-        info.muted = self.muted().await.ok();
+        info.volume = vol;
+        info.muted = muted;
         Ok(info)
     }
     pub(crate) async fn media_uri(&self) -> Result<Option<String>, Error> {

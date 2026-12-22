@@ -40,6 +40,7 @@ pub(crate) struct Timing {
     pub poll_grace: Duration,
     pub control_settle: Duration,
     pub carry_settle: Duration,
+    pub control_timeout: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
@@ -51,6 +52,7 @@ impl Default for Timing {
             carry_settle: Duration::from_millis(2500),
             startup: Duration::from_secs(5),
             seek_settle: Duration::from_secs(3),
+            control_timeout: upnp::DEFAULT_TIMEOUT,
         }
     }
 }

@@ -3,7 +3,7 @@
 use super::*;
 
 impl Action {
-    async fn send(&self, upnp: &Upnp) -> Result<(), upnp::Error> {
+    async fn send(&self, upnp: &Upnp, control_timeout: Duration) -> Result<(), upnp::Error> {
         match self {
             Self::Uri {
                 next,
@@ -11,7 +11,7 @@ impl Action {
                 metadata,
             } => upnp.set_uri(*next, uri, metadata).await,
             Self::Play => upnp.play().await,
-            Self::Pause => upnp.pause().await,
+            Self::Pause => upnp.pause(control_timeout).await,
             Self::Stop => upnp.stop().await,
             Self::Seek { ms, clear_next } => {
                 if *clear_next && let Err(error) = upnp.set_uri(true, "", "").await {
@@ -51,6 +51,10 @@ impl Actor {
             .map(|d| d.control.clone())
     }
     pub(super) async fn control(&mut self, command: Command) {
+        self.control_at(command, Instant::now).await;
+    }
+
+    pub(super) async fn control_at(&mut self, command: Command, now: impl Fn() -> Instant) {
         if matches!(command.action, Action::Volume) {
             let Some(device) = self.connection() else {
                 lock(&self.shared).forget_volume();
@@ -73,7 +77,7 @@ impl Actor {
         }
         self.serial = command.serial;
         let device = self.connection();
-        {
+        let control_timeout = {
             let mut s = lock(&self.shared);
             if !matches!(command.action, Action::Stop) && s.epoch != command.epoch {
                 return;
@@ -98,9 +102,10 @@ impl Actor {
                     return;
                 }
             }
-        }
+            s.timing.control_timeout
+        };
         let result = match device {
-            Some(upnp) => command.action.send(&upnp).await,
+            Some(upnp) => command.action.send(&upnp, control_timeout).await,
             None => Err(upnp::Error::Unreachable),
         };
         let mut s = lock(&self.shared);
@@ -112,11 +117,11 @@ impl Actor {
                 let settle = s.timing.control_settle;
                 let buffering = s.timing.buffering;
                 let want = matches!(command.action, Action::Play);
-                let now = Instant::now();
+                let at = now();
                 let current_command = s.serial == command.serial;
                 if let Some(session) = s.loaded_mut() {
                     if result.is_ok() && session.transport.value == Some(want) {
-                        session.transport.command(want, now + settle);
+                        session.transport.command(want, at + settle);
                     }
                     if let LoadedStage::Starting {
                         activated,
@@ -128,7 +133,7 @@ impl Actor {
                         if want {
                             *activated = true;
                             if session.transport.value != Some(false) {
-                                deadline.get_or_insert(now);
+                                deadline.get_or_insert(at);
                             }
                         } else if result.is_err()
                             && *activated
@@ -137,14 +142,14 @@ impl Actor {
                         {
                             *pause_retry = Some(PendingPause {
                                 remaining: state::MAX_PAUSE_RETRIES,
-                                until: now + buffering,
+                                until: at + buffering,
                             });
                         }
                     }
                 }
             }
             Action::Seek { .. } => {
-                s.finish_seek(Some(command.serial), result.is_ok(), Instant::now());
+                s.finish_seek(Some(command.serial), result.is_ok(), now());
             }
             Action::Uri {
                 next: true, uri, ..
@@ -245,7 +250,8 @@ impl Actor {
                 s.observe_volume(&info, instant);
                 return;
             }
-            let follow_up = s.observe(&info, instant);
+            let extended_capable = device.as_ref().is_some_and(Upnp::uses_extended);
+            let follow_up = s.observe(&info, instant, extended_capable);
             let next = s.take_deferred_next();
             (follow_up, next, s.epoch)
         };
@@ -260,17 +266,20 @@ impl Actor {
                     tracing::debug!(%error, "renderer declined the initial seek");
                 }
             }
-            (Some(ObserveAction::RetryPause), Some(device)) => match device.pause().await {
-                Ok(()) => {
-                    let mut s = lock(&self.shared);
-                    if s.serial == self.serial {
-                        s.pause_retry_accepted(now());
+            (Some(ObserveAction::RetryPause), Some(device)) => {
+                let timeout = lock(&self.shared).timing.control_timeout;
+                match device.pause(timeout).await {
+                    Ok(()) => {
+                        let mut s = lock(&self.shared);
+                        if s.serial == self.serial {
+                            s.pause_retry_accepted(now());
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "renderer declined retried startup pause");
                     }
                 }
-                Err(error) => {
-                    tracing::debug!(%error, "renderer declined retried startup pause");
-                }
-            },
+            }
             _ => {}
         }
         if let Some(action) = next {

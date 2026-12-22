@@ -238,6 +238,8 @@ pub(super) struct LoadedSession {
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
     pub(super) relocated_from: Option<String>,
+    /// Whether this session has observed an extended (`GetInfoEx`) read.
+    pub(super) seen_extended: bool,
 }
 
 impl LoadedSession {
@@ -256,6 +258,7 @@ impl LoadedSession {
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
+            seen_extended: false,
         }
     }
 
@@ -581,16 +584,25 @@ impl State {
         }
     }
 
-    pub(super) fn observe(&mut self, info: &upnp::Info, now: Instant) -> Option<ObserveAction> {
+    pub(super) fn observe(
+        &mut self,
+        info: &upnp::Info,
+        now: Instant,
+        extended_capable: bool,
+    ) -> Option<ObserveAction> {
         let at = self.now();
         let playing = info.state == "PLAYING";
         let paused = info.state == "PAUSED_PLAYBACK";
-        if let Some(s) = self.loaded_mut()
-            && let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
-            && let Some(retry) = *pause_retry
-            && (now >= retry.until || (s.current.uri == info.uri && paused))
-        {
-            *pause_retry = None;
+        if let Some(s) = self.loaded_mut() {
+            if info.extended || extended_capable {
+                s.seen_extended = true;
+            }
+            if let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
+                && let Some(retry) = *pause_retry
+                && (now >= retry.until || (s.current.uri == info.uri && paused))
+            {
+                *pause_retry = None;
+            }
         }
         let s = self.loaded()?;
         let owned = s.current.uri == info.uri;
@@ -638,6 +650,13 @@ impl State {
             && let Some(retry) = pause_retry
         {
             if retry.remaining > 0 {
+                // On an extended renderer, require positive DLNA evidence from
+                // an extended read in this same poll before sending a retried
+                // Pause; a failed extended read or unrecognised medium holds
+                // the retry armed without spending a count.
+                if s.seen_extended && !(info.extended && info.is_dlna_medium()) {
+                    return None;
+                }
                 retry.remaining -= 1;
                 return Some(ObserveAction::RetryPause);
             }
