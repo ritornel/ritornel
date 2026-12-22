@@ -14,11 +14,13 @@
 //! Every step here waits on a disk or works the processor, so none of it
 //! runs on an async worker. The server runs it on threads of its own.
 //!
-//! A cover's colour ([`Covers::color`]) is worked out from the same decoded
-//! picture, when a cover is first made, and kept beside the covers as
-//! `{imageId}.color`: the dominant hue of the picture. A page asks for it with
-//! the artist or the album it draws, before any cover of it may have been
-//! made, and then it is worked out there and kept the same way.
+//! A cover's colour ([`Covers::color`]) is worked out from the hash-verified
+//! original picture, kept in `library.db` (`image.dominant_color`), and cached
+//! beside the covers as `{imageId}.color`: the dominant hue of the picture,
+//! `"none"` for a grey picture, or `"failed"` for bytes that cannot be decoded.
+//! A background pass fills missing colours after start-up and after scans or
+//! portrait imports; page open keeps the same measurement path as a fallback.
+//! Previously stored colours and `.color` files stay as they are.
 
 use std::fmt;
 use std::io::Write as _;
@@ -116,6 +118,32 @@ pub struct Rendered {
     pub timings: Timings,
 }
 
+/// What the cover cache knows about a picture's dominant colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedColor {
+    /// A dominant colour was measured.
+    Color(DominantColor),
+    /// The picture was decoded and is close to grey all over.
+    None,
+    /// The picture's hash-verified bytes could not be decoded.
+    Failed,
+}
+
+/// Result of measuring a picture's dominant colour without writing to `library.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorOutcome {
+    /// Already stored in `library.db`.
+    AlreadyStored(DominantColor),
+    /// Measured (or read from the cover cache) and ready to store in `library.db`.
+    Measured(DominantColor),
+    /// Decoded and close to grey all over (nothing to store in `library.db`).
+    None,
+    /// Source bytes matched the stored hash, but could not be decoded.
+    Failed,
+    /// No readable source file currently holds the picture's bytes.
+    NotFound,
+}
+
 /// The cover cache: `covers/` and `tmp/` under the cache root.
 #[derive(Debug, Clone)]
 pub struct Covers {
@@ -187,64 +215,84 @@ impl Covers {
         self.covers.join(format!("{art}.color"))
     }
 
-    /// The colour of `art`, if the cache has worked it out: `Some(None)`
-    /// for a picture that is close to grey. Requires the trailing newline
-    /// written by [`Self::store_color`] so a truncated prefix (such as
-    /// `"212 8"` from `"212 80\n"`) is never mistaken for a valid colour.
-    pub fn cached_color(&self, art: Id) -> Option<Option<DominantColor>> {
+    /// What the cache has recorded for `art`'s colour. Requires the trailing
+    /// newline written by `store_color` and [`Self::mark_color_failed`]
+    /// so a truncated prefix (such as `"212 8"` from `"212 80\n"`) is never
+    /// mistaken for a valid colour.
+    pub fn cached_color_state(&self, art: Id) -> Option<CachedColor> {
         let text = std::fs::read_to_string(self.color_path(art)).ok()?;
         let line = text.strip_suffix('\n')?;
         let mut parts = line.split(' ');
         match (parts.next(), parts.next(), parts.next()) {
-            (Some("none"), None, None) => Some(None),
+            (Some("none"), None, None) => Some(CachedColor::None),
+            (Some("failed"), None, None) => Some(CachedColor::Failed),
             (Some(hue), Some(saturation), None) => {
                 let hue: u16 = hue.parse().ok()?;
                 let saturation: u8 = saturation.parse().ok()?;
-                (hue < 360 && saturation <= 100).then_some(Some(DominantColor { hue, saturation }))
+                (hue < 360 && saturation <= 100)
+                    .then_some(CachedColor::Color(DominantColor { hue, saturation }))
             }
             _ => None,
         }
     }
 
-    /// The colour of `art` if it is quick to have: from the cache, or else
-    /// worked out from the smallest cover of it the cache has, which is
-    /// never larger than the largest of [`IMAGE_SIZES`], and kept. `None` when
-    /// it would take its source, read and decoded whole, which
-    /// [`Covers::color_from`] does off the caller's way.
-    pub fn quick_color(&self, art: Id) -> Option<Option<DominantColor>> {
-        if let Some(known) = self.cached_color(art) {
-            return Some(known);
-        }
-        // A colour is taken from a few pixels, so any size will do.
-        let made = IMAGE_SIZES
-            .iter()
-            .find_map(|size| self.cached(art, *size))?;
-        let decoded = decode(&made).ok()?;
-        let color = color_of(&decoded);
-        self.store_color(art, color);
-        Some(color)
+    /// The colour of `art`, if the cache has worked it out: `Some(None)` for a
+    /// picture that is close to grey or could not be decoded.
+    pub fn cached_color(&self, art: Id) -> Option<Option<DominantColor>> {
+        self.cached_color_state(art).map(|state| match state {
+            CachedColor::Color(color) => Some(color),
+            CachedColor::None | CachedColor::Failed => None,
+        })
     }
 
-    /// The colour of `art`: from the cache, or else worked out from the
-    /// smallest cover of it the cache has, or from its source, and kept.
-    /// `Ok(None)` for a picture that is close to grey all over.
+    /// Resolves `art`'s dominant colour from `library.db`, its cached `.color`
+    /// file, or the hash-verified original picture without writing to
+    /// `library.db`.
+    pub fn measure_color(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        art: Id,
+    ) -> Result<ColorOutcome, CoverError> {
+        if let Some(color) = library.image_color(art)? {
+            return Ok(ColorOutcome::AlreadyStored(color));
+        }
+        match self.cached_color_state(art) {
+            Some(CachedColor::Color(color)) => return Ok(ColorOutcome::Measured(color)),
+            Some(CachedColor::None) => return Ok(ColorOutcome::None),
+            Some(CachedColor::Failed) => return Ok(ColorOutcome::Failed),
+            None => {}
+        }
+        match self.color_from(art, &servers.roots()?, &library.picture_sources(art)?) {
+            Ok(Some(color)) => Ok(ColorOutcome::Measured(color)),
+            Ok(None) => Ok(ColorOutcome::None),
+            Err(CoverError::NotFound) => Ok(ColorOutcome::NotFound),
+            Err(CoverError::Failed(_)) => Ok(ColorOutcome::Failed),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The colour of `art`: from `library.db`, the `.color` cache, or its
+    /// hash-verified source, and kept. `Ok(None)` for a picture that is close
+    /// to grey all over.
     pub fn color(
         &self,
         library: &Catalog,
         servers: &ServerStore,
         art: Id,
     ) -> Result<Option<DominantColor>, CoverError> {
-        if let Some(color) = library.image_color(art)? {
-            return Ok(Some(color));
+        match self.measure_color(library, servers, art)? {
+            ColorOutcome::AlreadyStored(color) => Ok(Some(color)),
+            ColorOutcome::Measured(color) => {
+                library.remember_image_color(art, color)?;
+                Ok(Some(color))
+            }
+            ColorOutcome::None => Ok(None),
+            ColorOutcome::NotFound => Err(CoverError::NotFound),
+            ColorOutcome::Failed => Err(CoverError::Failed(
+                "the picture could not be decoded".to_owned(),
+            )),
         }
-        let color = match self.quick_color(art) {
-            Some(known) => known,
-            None => self.color_from(art, &servers.roots()?, &library.picture_sources(art)?)?,
-        };
-        if let Some(color) = color {
-            library.remember_image_color(art, color)?;
-        }
-        Ok(color)
     }
 
     /// The colour of `art`, worked out from the first of `sources` that
@@ -257,19 +305,30 @@ impl Covers {
         roots: &[(String, String)],
         sources: &[Source],
     ) -> Result<Option<DominantColor>, CoverError> {
-        if let Some(known) = self.cached_color(art) {
-            return Ok(known);
+        match self.cached_color_state(art) {
+            Some(CachedColor::Color(color)) => return Ok(Some(color)),
+            Some(CachedColor::None) => return Ok(None),
+            Some(CachedColor::Failed) => {
+                return Err(CoverError::Failed(
+                    "the picture could not be decoded".to_owned(),
+                ));
+            }
+            None => {}
         }
         let bytes = sources
             .iter()
             .find_map(|source| read_source(roots, source))
             .ok_or(CoverError::NotFound)?;
-        let decoded = decode(&bytes).map_err(|error| {
-            CoverError::Failed(format!("the picture could not be decoded: {error}"))
-        })?;
-        let color = color_of(&decoded);
-        self.store_color(art, color);
-        Ok(color)
+        match color_of_bytes(&bytes) {
+            Ok(color) => {
+                self.store_color(art, color);
+                Ok(color)
+            }
+            Err(error) => {
+                self.mark_color_failed(art);
+                Err(error)
+            }
+        }
     }
 
     /// Keeps a colour worked out. A cache that cannot be written loses
@@ -280,6 +339,16 @@ impl Covers {
             None => "none\n".to_owned(),
         };
         let _ = self.store_file(&self.color_path(art), text.as_bytes());
+    }
+
+    /// Remembers in the cover cache that `art`'s hash-verified bytes could not
+    /// be decoded, so future passes and page opens do not retry it forever.
+    ///
+    /// This marker is permanent until the cover cache is cleared, so a picture
+    /// marked by a build without its decoder stays uncoloured after an upgrade
+    /// that adds the decoder.
+    pub fn mark_color_failed(&self, art: Id) {
+        let _ = self.store_file(&self.color_path(art), b"failed\n");
     }
 
     /// Makes the cover `art` at `size` from its source, keeps it in the
@@ -321,9 +390,9 @@ impl Covers {
             CoverError::Failed(format!("the cover could not be written: {error}"))
         })?;
         timings.resize_us = micros(started);
-        // The colour, from the scaled picture, the first time.
+        // The colour, from the decoded picture, the first time.
         if self.cached_color(art).is_none() {
-            self.store_color(art, color_of(&scaled));
+            self.store_color(art, color_of(&decoded));
         }
         let started = std::time::Instant::now();
         self.store(art, size, &bytes)?;
@@ -447,6 +516,22 @@ fn hls(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     ((hue / 6.0).rem_euclid(1.0), lightness, saturation)
 }
 
+/// Packs a [`DominantColor`] into the `image.dominant_color` integer encoding:
+/// hue in degrees above the low byte, saturation (0–100) in the low byte.
+pub const fn pack_color(color: DominantColor) -> i64 {
+    ((color.hue as i64) << 8) | (color.saturation as i64)
+}
+
+/// Computes the dominant colour of encoded image bytes using the same bounded
+/// decode and sampling as [`Covers::color`]. Returns `Ok(None)` for a picture
+/// that is close to grey all over.
+pub fn color_of_bytes(bytes: &[u8]) -> Result<Option<DominantColor>, CoverError> {
+    let decoded = decode(bytes).map_err(|error| {
+        CoverError::Failed(format!("the picture could not be decoded: {error}"))
+    })?;
+    Ok(color_of(&decoded))
+}
+
 /// The picture `bytes` hold, in whichever format they are. One whose header
 /// says it is larger than a cover is, is refused before it is decoded: a few
 /// bytes can claim any size.
@@ -514,8 +599,62 @@ impl Catalog {
         })
     }
 
+    /// Returns up to `limit` live pictures with `id > after_id` that still lack
+    /// a stored `dominant_color`, ordered by `id`. Only pictures referenced by
+    /// a live artist portrait or a current, non-retired, non-missing source
+    /// item are returned.
+    pub fn images_without_color(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, Id)>, Error> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT p.id, p.public_uuid
+                 FROM image p
+                 WHERE p.id > ?1
+                   AND p.dominant_color IS NULL
+                   AND (
+                     EXISTS (SELECT 1 FROM artist_image ap WHERE ap.image_id = p.id)
+                     OR EXISTS (
+                       SELECT 1
+                       FROM revision_image rp
+                       JOIN source_item_revision sr ON sr.id = rp.revision_id
+                       JOIN source_item si
+                         ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
+                       WHERE rp.image_id = p.id
+                         AND si.retired_at_ms IS NULL
+                         AND si.missing_since_ms IS NULL
+                     )
+                   )
+                 ORDER BY p.id
+                 LIMIT ?2",
+            )?;
+            let mut rows = statement.query((after_id, limit))?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get("id")?;
+                let uuid: [u8; 16] = row.get("public_uuid")?;
+                pending.push((id, Id::from_bytes(uuid)));
+            }
+            Ok(pending)
+        })
+    }
+
     /// Stores a measured color once, stamping the image with its library revision.
     fn remember_image_color(&self, art: Id, color: DominantColor) -> Result<(), Error> {
+        let _ = self.remember_image_colors(vec![(art, color)])?;
+        Ok(())
+    }
+
+    /// Stores a batch of measured colours in one library transaction, skipping
+    /// any image that already has a stored colour. Returns the number of rows
+    /// updated.
+    pub fn remember_image_colors(&self, colors: Vec<(Id, DominantColor)>) -> Result<usize, Error> {
+        if colors.is_empty() {
+            return Ok(0);
+        }
         let request = crate::WriteRequest {
             method: "image.color",
             command: None,
@@ -523,21 +662,26 @@ impl Catalog {
         };
         let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         match self.write(scoped, move |write| {
-            let changed = write.connection().execute(
-                "UPDATE image SET dominant_color = (?2 << 8) | ?3, rev = ?4
+            let rev = write.rev();
+            let mut statement = write.connection().prepare_cached(
+                "UPDATE image SET dominant_color = ?2, rev = ?3
                  WHERE public_uuid = ?1 AND dominant_color IS NULL",
-                (art.as_bytes(), color.hue, color.saturation, write.rev()),
             )?;
+            let mut changed = 0usize;
+            for (art, color) in colors {
+                changed += statement.execute((art.as_bytes(), pack_color(color), rev))?;
+            }
             if changed == 0 {
                 return Err(Error::Unchanged);
             }
-            Ok(String::new())
+            Ok(changed.to_string())
         }) {
-            Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),
+            Ok(written) => Ok(written.result_json.parse::<usize>().unwrap_or(0)),
+            Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(0),
             Err(Error::Sqlite(e))
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) =>
             {
-                Ok(())
+                Ok(0)
             }
             Err(error) => Err(error),
         }
@@ -649,25 +793,5 @@ mod tests {
             None
         );
         assert_eq!(color_of_pixels(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn scaled_cover_keeps_dominant_hue_on_multicolor_artwork() {
-        let mut img = image::RgbImage::new(512, 512);
-        for (x, y, pixel) in img.enumerate_pixels_mut() {
-            *pixel = if y < 320 {
-                image::Rgb([35, 95, 205])
-            } else if x < 256 {
-                image::Rgb([130, 130, 132])
-            } else {
-                image::Rgb([225, 140, 45])
-            };
-        }
-        let decoded = image::DynamicImage::ImageRgb8(img);
-        let direct = super::color_of(&decoded).expect("direct colour");
-        let scaled = ritornel_audio::cover::scale_image(std::borrow::Cow::Borrowed(&decoded), 256);
-        let after_scale = super::color_of(&scaled).expect("scaled colour");
-        assert_eq!(after_scale.hue, direct.hue);
-        assert!(after_scale.saturation.abs_diff(direct.saturation) <= 2);
     }
 }

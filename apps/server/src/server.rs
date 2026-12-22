@@ -441,6 +441,7 @@ impl Server {
         background.spawn(crate::dispatch::follow_devices(Arc::clone(&core)));
         background.spawn(crate::awake::check(Arc::clone(&core)));
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
+        background.spawn(Arc::clone(&core).run_color_fill());
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(
@@ -2279,6 +2280,1614 @@ mod tests {
 
             drop(client);
             server.stop().await.unwrap();
+        });
+    }
+
+    fn encode_rgb_png(width: u32, height: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffff_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.extend_from_slice(kind);
+            body.extend_from_slice(payload);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+            out
+        }
+        let mut raw = Vec::with_capacity(rows.iter().map(Vec::len).sum());
+        for row in rows {
+            raw.extend_from_slice(row);
+        }
+        let mut s1 = 1_u32;
+        let mut s2 = 0_u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = vec![0x78, 0x01];
+        let mut offset = 0_usize;
+        while offset < raw.len() {
+            let take = (raw.len() - offset).min(usize::from(u16::MAX));
+            let is_last = offset + take == raw.len();
+            let len = take as u16;
+            let nlen = !len;
+            zlib.push(u8::from(is_last));
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&nlen.to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + take]);
+            offset += take;
+        }
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &zlib));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        png
+    }
+
+    fn solid_png(rgb: [u8; 3], side: u8) -> Vec<u8> {
+        let side_usize = usize::from(side);
+        let row: Vec<u8> = std::iter::once(0)
+            .chain(std::iter::repeat_n(rgb, side_usize).flatten())
+            .collect();
+        let rows = vec![row; side_usize];
+        encode_rgb_png(u32::from(side), u32::from(side), &rows)
+    }
+
+    fn split_red_blue_png(side: u32) -> Vec<u8> {
+        let half = (side / 2) as usize;
+        let rest = (side as usize) - half;
+        let red_row: Vec<u8> = std::iter::once(0)
+            .chain(std::iter::repeat_n([255, 0, 0], side as usize).flatten())
+            .collect();
+        let blue_row: Vec<u8> = std::iter::once(0)
+            .chain(std::iter::repeat_n([0, 0, 255], side as usize).flatten())
+            .collect();
+        let mut rows = Vec::with_capacity(side as usize);
+        rows.extend(std::iter::repeat_n(red_row, half));
+        rows.extend(std::iter::repeat_n(blue_row, rest));
+        encode_rgb_png(side, side, &rows)
+    }
+
+    fn write_tiny_wav(path: &std::path::Path) {
+        let frames = 160_u32;
+        let data_bytes = frames * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&32_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    fn image_colors_in(db_path: &std::path::Path) -> Vec<(Id, Option<(u16, u8)>)> {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT public_uuid, dominant_color FROM image ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| {
+            let id = Id::from_bytes(row.get::<_, [u8; 16]>(0)?);
+            let packed: Option<i64> = row.get(1)?;
+            Ok((id, packed.map(|v| ((v >> 8) as u16, (v & 255) as u8))))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    async fn wait_for_fill_condition(
+        passes: &mut tokio::sync::watch::Receiver<u64>,
+        mut ready: impl FnMut() -> bool,
+    ) {
+        loop {
+            if ready() {
+                return;
+            }
+            passes
+                .changed()
+                .await
+                .expect("color_fill_passes channel closed");
+        }
+    }
+
+    #[test]
+    fn background_color_fill_runs_after_scan_replace_and_skips_corrupt() {
+        use ritornel_contract::methods::{LibraryCreate, LibraryScan, SourcesAdd};
+        use ritornel_contract::{
+            Event, LibraryCreateParams, ScanStartParams, SourcesAddParams, Topic,
+        };
+
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(music.join("Album A")).unwrap();
+        std::fs::create_dir_all(music.join("Corrupt")).unwrap();
+        std::fs::create_dir_all(music.join("Grey")).unwrap();
+        write_tiny_wav(&music.join("Album A/01.wav"));
+        write_tiny_wav(&music.join("Corrupt/01.wav"));
+        write_tiny_wav(&music.join("Grey/01.wav"));
+        std::fs::write(music.join("Album A/cover.png"), solid_png([210, 40, 40], 4)).unwrap();
+        std::fs::write(music.join("Corrupt/cover.jpg"), b"not-an-image").unwrap();
+        std::fs::write(music.join("Grey/cover.png"), solid_png([120, 120, 122], 4)).unwrap();
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
+            let mut client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let key = || ritornel_client::idempotency_key().unwrap();
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    command_id: key().into(),
+                })
+                .await
+                .unwrap();
+            let source = client
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    command_id: key().into(),
+                    name: "music".to_owned(),
+                    path: music.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap()
+                .source;
+            client.subscribe(&[Topic::Jobs]).await.unwrap();
+
+            let wait_scan = async |client: &mut ritornel_client::Client, source_id| {
+                let scan = client
+                    .call::<LibraryScan>(&ScanStartParams {
+                        command_id: key().into(),
+                        source_id,
+                    })
+                    .await
+                    .unwrap()
+                    .job;
+                loop {
+                    if let Some(Ok(Event::Jobs(e))) = client.next_event().await
+                        && e.job.job_id == scan.job_id
+                        && e.job.state.ended()
+                    {
+                        assert_eq!(e.job.state, ritornel_contract::JobState::Succeeded);
+                        break;
+                    }
+                }
+            };
+
+            wait_scan(&mut client, source.source_id).await;
+
+            // Red cover has its colour stored without opening any page; corrupt
+            // and grey covers stay NULL and are cached as failed / none so
+            // neither loops on subsequent passes. Wait for the markers rather
+            // than any pass increment, because `library.create` also wakes an
+            // empty-library pass that can finish concurrently.
+            let lib_db = data_dir.join("library.db");
+            let covers_dir = data_dir.join("cache/covers");
+            let rows = image_colors_in(&lib_db);
+            assert_eq!(rows.len(), 3);
+            let coloured: Vec<_> = rows.iter().filter(|(_, c)| c.is_some()).collect();
+            let uncoloured: Vec<_> = rows.iter().filter(|(_, c)| c.is_none()).collect();
+            assert_eq!(coloured.len(), 1);
+            assert_eq!(uncoloured.len(), 2);
+            let red_hue = coloured[0].1.unwrap().0;
+            assert!(red_hue <= 15 || red_hue >= 345, "red_hue={red_hue}");
+            wait_for_fill_condition(&mut passes, || {
+                uncoloured
+                    .iter()
+                    .all(|(id, _)| covers_dir.join(format!("{id}.color")).is_file())
+            })
+            .await;
+            let mut markers: Vec<String> = uncoloured
+                .iter()
+                .map(|(id, _)| {
+                    std::fs::read_to_string(covers_dir.join(format!("{id}.color"))).unwrap()
+                })
+                .collect();
+            markers.sort();
+            assert_eq!(markers, ["failed\n", "none\n"]);
+
+            // A second pass sees the cached markers and commits no new revisions.
+            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            let before = *passes.borrow_and_update();
+            server.core().wake_color_fill();
+            passes.wait_for(|&n| n > before).await.unwrap();
+            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rev_after, rev_before);
+
+            // Replace Album A's cover with a larger blue PNG so walk sees the
+            // size change immediately, and rescan: new image row gets blue.
+            std::fs::write(music.join("Album A/cover.png"), solid_png([40, 80, 215], 8)).unwrap();
+            wait_scan(&mut client, source.source_id).await;
+            let rows = image_colors_in(&lib_db);
+            assert_eq!(rows.len(), 4);
+            let blue_hue = rows[3].1.expect("replaced cover colour stored").0;
+            assert!((210..=240).contains(&blue_hue), "blue_hue={blue_hue}");
+
+            drop(client);
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn startup_color_fill_resumes_after_shutdown_and_fills_imported_portraits() {
+        use ritornel_contract::methods::{ArtistsList, ImagesImport};
+        use ritornel_contract::{ImportImagesParams, ListParams};
+
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let request = ritornel_engine::WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            request,
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 6,
+            seed: 7,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (100, 140),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        // Wipe stored colours to simulate a pre-existing library at startup.
+        rusqlite::Connection::open(data_dir.join("library.db"))
+            .unwrap()
+            .execute_batch("UPDATE image SET dominant_color = NULL;")
+            .unwrap();
+        let expected_count = image_colors_in(&data_dir.join("library.db")).len();
+        assert!(expected_count >= 3);
+
+        watched(move || async move {
+            // Start and immediately stop: startup returns before backfill runs,
+            // and shutdown interrupts cleanly.
+            let first = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(*first.core().color_fill_passes().borrow(), 0);
+            let scan_guard = first.core().enter_scan();
+            assert!(first.core().is_scanning());
+            drop(scan_guard);
+            assert!(!first.core().is_scanning());
+            first.stop().await.unwrap();
+
+            // Restart on the same data directory: background pass completes and
+            // fills every remaining cover without any page being opened.
+            let second = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = second.core().color_fill_passes();
+            let lib_db = data_dir.join("library.db");
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some())
+            })
+            .await;
+            let filled = image_colors_in(&lib_db);
+            assert_eq!(filled.len(), expected_count);
+            assert!(
+                filled.iter().all(|(_, c)| c.is_some()),
+                "every cover must gain a colour after restart: {filled:?}"
+            );
+
+            // Import a green artist portrait (which leaves `dominant_color`
+            // NULL and wakes the background fill) and confirm the pass fills
+            // its colour without opening `artists.get`.
+            let (out, incoming) = second.connect_in_memory(TokenRole::Owner);
+            let client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+            let artists = client
+                .call::<ArtistsList>(&ListParams {
+                    limit: Some(10),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            let artist_name = artists
+                .items
+                .iter()
+                .find_map(|a| a.name.as_deref())
+                .expect("invented library has named artists");
+            let portraits = scratch.path().join("portraits");
+            let dir = portraits.join("by-name").join(artist_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                portraits.join("index.json"),
+                r#"{"format": 1, "artists": []}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("portrait.png"), solid_png([40, 195, 65], 6)).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                r#"{"format": 1, "chosen": {"portrait": {"file": "portrait.png", "by": "owner"}}}"#,
+            )
+            .unwrap();
+            client
+                .call::<ImagesImport>(&ImportImagesParams {
+                    command_id: ritornel_client::idempotency_key().unwrap().into(),
+                    name: "portraits".to_owned(),
+                    path: portraits.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap();
+            wait_for_fill_condition(&mut passes, || {
+                let rows = image_colors_in(&lib_db);
+                rows.len() == expected_count + 1 && rows.last().and_then(|(_, c)| *c).is_some()
+            })
+            .await;
+            let after_import = image_colors_in(&lib_db);
+            assert_eq!(after_import.len(), expected_count + 1);
+            let green_hue = after_import
+                .last()
+                .and_then(|(_, c)| *c)
+                .expect("imported portrait colour stored")
+                .0;
+            assert!((110..=150).contains(&green_hue), "green_hue={green_hue}");
+
+            drop(client);
+            second.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn background_color_fill_yields_while_scan_is_active() {
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let request = ritornel_engine::WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            request,
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 6,
+            seed: 19,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 96),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            let mut yields = server.core().color_fill_yields();
+            // Let the startup pass finish on the already-coloured library so
+            // the fill loop is parked waiting for a wake.
+            passes.wait_for(|&n| n >= 1).await.unwrap();
+
+            let lib_db = data_dir.join("library.db");
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+
+            // Hold an active scan guard and wake the fill: it must yield
+            // immediately without filling any picture or completing a pass.
+            let before_passes = *passes.borrow();
+            let before_yields = *yields.borrow();
+            let scan_guard = server.core().enter_scan();
+            server.core().wake_color_fill();
+            yields.wait_for(|&n| n > before_yields).await.unwrap();
+            assert_eq!(*passes.borrow(), before_passes);
+            assert!(
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_none()),
+                "fill must not write colours while a scan is active"
+            );
+
+            // Dropping the scan guard automatically wakes the fill, which now
+            // runs to completion and populates every picture.
+            drop(scan_guard);
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some())
+            })
+            .await;
+            assert!(
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some()),
+                "fill must populate every picture once the scan finishes"
+            );
+
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn split_red_blue_png_agrees_across_scan_import_fill_page_open_and_render() {
+        use ritornel_contract::methods::{
+            AlbumsGet, AlbumsList, ArtistsList, ImagesImport, LibraryCreate, LibraryScan,
+            SourcesAdd,
+        };
+        use ritornel_contract::{
+            AlbumGetParams, Event, ImportImagesParams, LibraryCreateParams, ListParams,
+            ScanStartParams, SourcesAddParams, Topic,
+        };
+
+        let png = split_red_blue_png(480);
+        let expected = ritornel_engine::covers::color_of_bytes(&png)
+            .unwrap()
+            .expect("split red/blue PNG has a dominant colour");
+        let scaled_64 =
+            ritornel_engine::covers::scale(&ritornel_engine::covers::decode(&png).unwrap(), 64)
+                .unwrap();
+        let scaled_color = ritornel_engine::covers::color_of_bytes(&scaled_64).unwrap();
+        assert_ne!(
+            scaled_color,
+            Some(expected),
+            "fixture must diverge on 64 px JPEG to prove the scaled shortcut is gone"
+        );
+        let expected_pair = (expected.hue, expected.saturation);
+
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(music.join("Split Album")).unwrap();
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/b.flac");
+        std::fs::copy(fixture, music.join("Split Album/01.flac")).unwrap();
+        std::fs::write(music.join("Split Album/cover.png"), &png).unwrap();
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
+            let mut client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let key = || ritornel_client::idempotency_key().unwrap();
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    command_id: key().into(),
+                })
+                .await
+                .unwrap();
+            let source = client
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    command_id: key().into(),
+                    name: "music".to_owned(),
+                    path: music.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap()
+                .source;
+            client.subscribe(&[Topic::Jobs]).await.unwrap();
+            let scan = client
+                .call::<LibraryScan>(&ScanStartParams {
+                    command_id: key().into(),
+                    source_id: source.source_id,
+                })
+                .await
+                .unwrap()
+                .job;
+            loop {
+                if let Some(Ok(Event::Jobs(e))) = client.next_event().await
+                    && e.job.job_id == scan.job_id
+                    && e.job.state.ended()
+                {
+                    assert_eq!(e.job.state, ritornel_contract::JobState::Succeeded);
+                    break;
+                }
+            }
+
+            // 1. Scan path stores the exact original colour.
+            let lib_db = data_dir.join("library.db");
+            let rows = image_colors_in(&lib_db);
+            assert_eq!(rows.len(), 1);
+            let art = rows[0].0;
+            assert_eq!(rows[0].1, Some(expected_pair), "scan path disagreed");
+
+            // 2. Render path stores the exact original colour in `.color` (even
+            // when rendering at 64 px).
+            let covers = ritornel_engine::covers::Covers::new(&data_dir.join("cache")).unwrap();
+            let rendered = server
+                .core()
+                .with_library(|srv, lib| covers.render(lib, srv, art, 64))
+                .unwrap()
+                .unwrap();
+            assert!(ritornel_engine::covers::Covers::is_complete_jpeg(
+                &rendered.bytes
+            ));
+            assert_eq!(
+                covers.cached_color(art),
+                Some(Some(expected)),
+                "render path disagreed"
+            );
+
+            // 3. Background fill path stores the exact original colour even
+            // when `{art}-64.jpg` is already cached and `{art}.color` is absent.
+            drop(client);
+            server.stop().await.unwrap();
+            std::fs::remove_file(data_dir.join("cache/covers").join(format!("{art}.color")))
+                .unwrap();
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db)
+                    .first()
+                    .and_then(|(_, c)| *c)
+                    .is_some()
+            })
+            .await;
+            assert_eq!(
+                image_colors_in(&lib_db)[0].1,
+                Some(expected_pair),
+                "background fill path disagreed"
+            );
+            assert_eq!(covers.cached_color(art), Some(Some(expected)));
+
+            // 4. Page-open fallback path stores the exact original colour even
+            // when `{art}-64.jpg` is cached and `{art}.color` is absent.
+            let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
+            let client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+            std::fs::remove_file(data_dir.join("cache/covers").join(format!("{art}.color")))
+                .unwrap();
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            let albums = client
+                .call::<AlbumsList>(&ListParams {
+                    limit: Some(5),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            let first_album = albums.items[0].album;
+            let mut page_colors = server.core().page_color_jobs();
+            let before_page_colors = *page_colors.borrow();
+            let first_page = client
+                .call::<AlbumsGet>(&AlbumGetParams { album: first_album })
+                .await
+                .unwrap();
+            assert_eq!(
+                first_page.dominant_color, None,
+                "first page open must not derive colour from cached 64 px JPEG"
+            );
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                page_colors.wait_for(|&n| n > before_page_colors),
+            )
+            .await
+            .expect("page-open fallback must run submit_color")
+            .unwrap();
+            assert_eq!(
+                image_colors_in(&lib_db)[0].1,
+                Some(expected_pair),
+                "page-open fallback stored wrong colour"
+            );
+            let page = client
+                .call::<AlbumsGet>(&AlbumGetParams { album: first_album })
+                .await
+                .unwrap();
+            assert_eq!(page.dominant_color, Some(expected));
+
+            // 5. Portrait import path on a fresh library stores the exact same
+            // colour from the same PNG bytes.
+            let portrait_dir = scratch.path().join("portrait-hub");
+            std::fs::create_dir_all(&portrait_dir).unwrap();
+            let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+            let servers = ServerStore::open(
+                &portrait_dir.join("server.db"),
+                clock.clone(),
+                entropy.clone(),
+            )
+            .unwrap();
+            let (identity, _) = servers.ensure_identity("desk").unwrap();
+            let (library, _) = ritornel_engine::LibraryStore::create(
+                &portrait_dir.join("library.db"),
+                &identity,
+                ritornel_engine::WriteRequest {
+                    method: "library.create",
+                    command: None,
+                    client: None,
+                },
+                |_| String::new(),
+                clock.clone(),
+                entropy.clone(),
+            )
+            .unwrap();
+            servers.claim_library(library.library_id()).unwrap();
+            let plan = ritornel_engine::invent::Plan {
+                albums: 1,
+                seed: 3,
+                root: scratch.path().join("portrait-music"),
+                now_ms: 1_794_780_000_000,
+                cover_sides: (64, 64),
+            };
+            ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+            library.close().unwrap();
+            servers.close().unwrap();
+
+            let p_server = Server::start_run(
+                HeldDir::take(portrait_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let (p_out, p_in) = p_server.connect_in_memory(TokenRole::Owner);
+            let p_client = ritornel_client::Client::over_memory(p_out, p_in);
+            p_client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+            let artists = p_client
+                .call::<ArtistsList>(&ListParams {
+                    limit: Some(5),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            let artist_name = artists
+                .items
+                .iter()
+                .find_map(|a| a.name.as_deref())
+                .expect("artist name");
+            let portraits = scratch.path().join("portraits");
+            let dir = portraits.join("by-name").join(artist_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                portraits.join("index.json"),
+                r#"{"format": 1, "artists": []}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("portrait.png"), &png).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                r#"{"format": 1, "chosen": {"portrait": {"file": "portrait.png", "by": "owner"}}}"#,
+            )
+            .unwrap();
+            let mut p_passes = p_server.core().color_fill_passes();
+            p_client
+                .call::<ImagesImport>(&ImportImagesParams {
+                    command_id: key().into(),
+                    name: "portraits".to_owned(),
+                    path: portraits.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap();
+            let read_portrait_color = || -> Option<i64> {
+                rusqlite::Connection::open(portrait_dir.join("library.db"))
+                    .unwrap()
+                    .query_row(
+                        "SELECT p.dominant_color FROM artist_image ap
+                         JOIN image p ON p.id = ap.image_id",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            wait_for_fill_condition(&mut p_passes, || read_portrait_color().is_some()).await;
+            assert_eq!(
+                read_portrait_color(),
+                Some(ritornel_engine::covers::pack_color(expected)),
+                "portrait import path disagreed"
+            );
+
+            drop(p_client);
+            p_server.stop().await.unwrap();
+            drop(client);
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn background_color_fill_commits_rarely_while_paging_wall_and_remote_query_succeed() {
+        use ritornel_contract::methods::{
+            AlbumsList, LinkInvite, LinkManage, PlaybackPlay, QueueWindow, TracksList,
+        };
+        use ritornel_contract::{
+            ErrorCode, LinkInviteParams, LinkManageParams, ListParams, PlaySource,
+            PlaybackPlayParams, QueryCollection, QueueWindowParams, SecretUrl, SortKey,
+        };
+
+        let scratch = Scratch::new();
+        let hub_dir = scratch.path().join("hub");
+        let desk_dir = scratch.path().join("desk");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        std::fs::create_dir_all(&desk_dir).unwrap();
+
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&hub_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("hub").unwrap();
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &hub_dir.join("library.db"),
+            &identity,
+            ritornel_engine::WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        // ~200 albums gives ~200 distinct covers (13+ fill pages of 16) and
+        // > 1,500 tracks (multiple `MAX_PAGE_ROWS` remote query pages).
+        let plan = ritornel_engine::invent::Plan {
+            albums: 200,
+            seed: 42,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 64),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        let total_images = image_colors_in(&hub_dir.join("library.db")).len();
+        assert!(
+            total_images >= 150,
+            "expected hundreds of covers, got {total_images}"
+        );
+
+        watched(move || async move {
+            let hub = Server::start_run(
+                HeldDir::take(hub_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let desk = Server::start_run(
+                HeldDir::take(desk_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run {
+                    playback: crate::PlaybackRun {
+                        output: Some(crate::Output::Null { speed: 100 }),
+                        ..crate::PlaybackRun::default()
+                    },
+                    ..Run::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let hello = || {
+                json!({
+                    "name": "test",
+                    "kind": "cli",
+                    "version": "1",
+                    "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                    "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                })
+            };
+            let (h_out, h_in) = hub.connect_in_memory(TokenRole::Owner);
+            let hub_client = ritornel_client::Client::over_memory(h_out, h_in);
+            hub_client.call_raw("server.hello", hello()).await.unwrap();
+            let (d_out, d_in) = desk.connect_in_memory(TokenRole::Owner);
+            let desk_client = ritornel_client::Client::over_memory(d_out, d_in);
+            desk_client.call_raw("server.hello", hello()).await.unwrap();
+
+            let key = || ritornel_client::idempotency_key().unwrap();
+            let link = hub_client
+                .call::<LinkInvite>(&LinkInviteParams {
+                    routes: vec![hub.endpoint().to_string()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .link
+                .into_inner();
+            let join_params = LinkManageParams::Join {
+                command_id: key().into(),
+                link: SecretUrl::new(link),
+            };
+            loop {
+                match desk_client.call::<LinkManage>(&join_params).await {
+                    Err(ritornel_client::Error::Call(late))
+                        if late.kind() == ErrorCode::Unavailable
+                            && late.message.ends_with("it did not answer in time") => {}
+                    answer => {
+                        answer.unwrap();
+                        break;
+                    }
+                }
+            }
+
+            // Pick a track on a later page so `query_from_hub` must paginate
+            // across multiple `tracks.list` pages sorted by Plays.
+            let sample_tracks = hub_client
+                .call::<TracksList>(&ListParams {
+                    sort: Some(SortKey::Plays),
+                    offset: 600,
+                    limit: Some(1),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            assert!(
+                sample_tracks.total > 600,
+                "need > 600 tracks for multi-page remote query, got {}",
+                sample_tracks.total
+            );
+            let target_track = sample_tracks.items[0].track_id;
+
+            // Wait for the empty startup pass, then wipe all stored colours so
+            // the background fill sweeps all ~200 images concurrently with the
+            // plays-sorted wall paging and remote playback query.
+            let mut passes = hub.core().color_fill_passes();
+            passes.wait_for(|&n| n >= 1).await.unwrap();
+            let lib_db = hub_dir.join("library.db");
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            let color_commits = || -> i64 {
+                rusqlite::Connection::open(&lib_db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM library_revision WHERE method = 'image.color'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            let commits_before = color_commits();
+            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            let started = std::time::Instant::now();
+            hub.core().wake_color_fill();
+
+            // Concurrently page the plays-sorted album wall and execute a
+            // remote plays-sorted playback query from the satellite.
+            let wall_future = async {
+                let mut retries = 0_usize;
+                'wall: loop {
+                    let mut offset = 0_u64;
+                    let mut snap: Option<u64> = None;
+                    loop {
+                        let page = hub_client
+                            .call::<AlbumsList>(&ListParams {
+                                sort: Some(SortKey::Plays),
+                                offset,
+                                limit: Some(25),
+                                ..ListParams::default()
+                            })
+                            .await
+                            .unwrap();
+                        if snap.is_some_and(|rev| page.library_revision != rev) {
+                            retries += 1;
+                            assert!(retries <= 2, "wall discarded too many times: {retries}");
+                            continue 'wall;
+                        }
+                        snap.get_or_insert(page.library_revision);
+                        offset += page.items.len() as u64;
+                        if offset >= page.total || page.items.is_empty() {
+                            break 'wall;
+                        }
+                    }
+                }
+            };
+            let remote_future = async {
+                desk_client
+                    .call::<PlaybackPlay>(&PlaybackPlayParams {
+                        player_id: None,
+                        command_id: key().into(),
+                        source: PlaySource::Query {
+                            collection: QueryCollection::Tracks,
+                            sort: Some(SortKey::Plays),
+                            filter: None,
+                            text: None,
+                            start_track_id: Some(target_track),
+                        },
+                        start: None,
+                        context: None,
+                        shuffle: Some(false),
+                    })
+                    .await
+                    .unwrap();
+                let window = desk_client
+                    .call::<QueueWindow>(&QueueWindowParams {
+                        player_id: None,
+                        offset: 0,
+                        limit: Some(10),
+                        order: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(window.total, sample_tracks.total);
+            };
+            tokio::join!(wall_future, remote_future);
+
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some())
+            })
+            .await;
+            let elapsed = started.elapsed();
+
+            let filled = image_colors_in(&lib_db);
+            assert_eq!(filled.len(), total_images);
+            assert!(
+                filled.iter().all(|(_, c)| c.is_some()),
+                "every cover must be filled"
+            );
+            let added_commits = color_commits() - commits_before;
+            let max_expected_commits = 1 + i64::try_from(elapsed.as_secs() / 10).unwrap_or(0) + 1;
+            assert!(
+                added_commits >= 1 && added_commits <= max_expected_commits,
+                "expected <= {max_expected_commits} image.color commits in {elapsed:?}, \
+                 got {added_commits}"
+            );
+            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            let rev_delta = rev_after - rev_before;
+            assert!(
+                rev_delta <= max_expected_commits + 2,
+                "library_revision moved too many times ({rev_delta}) during fill"
+            );
+
+            drop(desk_client);
+            drop(hub_client);
+            desk.stop().await.unwrap();
+            hub.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn auto_import_unchanged_portrait_folder_wakes_fill_silently() {
+        use ritornel_contract::methods::{ArtistsList, ImagesImport};
+        use ritornel_contract::{AutoTrigger, ImportImagesParams, ListParams, Topic};
+
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            ritornel_engine::WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 2,
+            seed: 23,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 64),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        let red_png = solid_png([210, 35, 35], 8);
+        let expected = ritornel_engine::covers::color_of_bytes(&red_png)
+            .unwrap()
+            .unwrap();
+        let expected_packed = ritornel_engine::covers::pack_color(expected);
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            passes.wait_for(|&n| n >= 1).await.unwrap();
+
+            let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
+            let mut client = ritornel_client::Client::over_memory(out, incoming);
+            client
+                .call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "test",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+            let artists = client
+                .call::<ArtistsList>(&ListParams {
+                    limit: Some(5),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            let artist_name = artists
+                .items
+                .iter()
+                .find_map(|a| a.name.as_deref())
+                .expect("artist name");
+            let portraits = scratch.path().join("portraits");
+            let dir = portraits.join("by-name").join(artist_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                portraits.join("index.json"),
+                r#"{"format": 1, "artists": []}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("portrait.png"), &red_png).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                r#"{"format": 1, "chosen": {"portrait": {"file": "portrait.png", "by": "owner"}}}"#,
+            )
+            .unwrap();
+            client
+                .call::<ImagesImport>(&ImportImagesParams {
+                    command_id: ritornel_client::idempotency_key().unwrap().into(),
+                    name: "portraits".to_owned(),
+                    path: portraits.to_str().unwrap().to_owned(),
+                })
+                .await
+                .unwrap();
+
+            let lib_db = data_dir.join("library.db");
+            let portrait_row = || -> (Id, Option<i64>) {
+                rusqlite::Connection::open(&lib_db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT p.public_uuid, p.dominant_color
+                         FROM artist_image ap
+                         JOIN image p ON p.id = ap.image_id",
+                        [],
+                        |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            wait_for_fill_condition(&mut passes, || portrait_row().1.is_some()).await;
+            let (portrait_art, initial_color) = portrait_row();
+            assert_eq!(initial_color, Some(expected_packed));
+
+            // Simulate a portrait whose source folder was offline at startup:
+            // clear its stored colour and cached `.color` file, then run
+            // `auto_import` on the unchanged folder.
+            std::fs::remove_file(
+                data_dir
+                    .join("cache/covers")
+                    .join(format!("{portrait_art}.color")),
+            )
+            .unwrap();
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            let catalog_revs = || -> (i64, i64) {
+                rusqlite::Connection::open(&lib_db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT catalog_revision, projected_catalog_revision FROM library_meta",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            let before_revs = catalog_revs();
+            client.subscribe(&[Topic::Library]).await.unwrap();
+            let folder = crate::watch::Folder {
+                name: "portraits".to_owned(),
+                path: portraits,
+                source: None,
+            };
+            let run = server.core().auto_import(&folder, AutoTrigger::Returned);
+            assert_eq!(run.state, ritornel_contract::JobState::Succeeded);
+
+            // `auto_import` must wake the background fill even when nothing in
+            // the folder changed, restoring the colour without moving the
+            // catalogue watermarks or sending any library event.
+            wait_for_fill_condition(&mut passes, || portrait_row().1.is_some()).await;
+            assert_eq!(portrait_row().1, Some(expected_packed));
+            assert_eq!(catalog_revs(), before_revs);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), client.next_event())
+                    .await
+                    .is_err(),
+                "unchanged portrait refresh + colour fill must emit no library event"
+            );
+
+            drop(client);
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn startup_color_fill_commits_cached_color_files_without_reading_sources() {
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        let music_root = scratch.path().join("music");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            ritornel_engine::WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 5,
+            seed: 31,
+            root: music_root.clone(),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 64),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        let lib_db = data_dir.join("library.db");
+        let expected = image_colors_in(&lib_db);
+        assert!(expected.len() >= 3);
+        assert!(expected.iter().all(|(_, c)| c.is_some()));
+
+        // Pre-populate `.color` files on disk, wipe `dominant_color = NULL`,
+        // and delete the entire music root so decoding from sources is
+        // impossible: startup fill must commit every colour from `.color` alone.
+        let covers_dir = data_dir.join("cache/covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        for (art, color) in &expected {
+            let (hue, sat) = color.unwrap();
+            std::fs::write(
+                covers_dir.join(format!("{art}.color")),
+                format!("{hue} {sat}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir_all(&music_root).unwrap();
+        rusqlite::Connection::open(&lib_db)
+            .unwrap()
+            .execute_batch("UPDATE image SET dominant_color = NULL;")
+            .unwrap();
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some())
+            })
+            .await;
+            assert_eq!(image_colors_in(&lib_db), expected);
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn background_color_fill_marks_worker_panic_failed_and_skips_it() {
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            ritornel_engine::WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 4,
+            seed: 41,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 64),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        let lib_db = data_dir.join("library.db");
+        let rows = image_colors_in(&lib_db);
+        assert!(rows.len() >= 3);
+        let bad_art = rows[0].0;
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            passes.wait_for(|&n| n >= 1).await.unwrap();
+
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            server
+                .core()
+                .set_color_fill_hook(Some(crate::dispatch::ColorFillHook::PanicOn(bad_art)));
+            server.core().wake_color_fill();
+
+            let failed_marker = data_dir
+                .join("cache/covers")
+                .join(format!("{bad_art}.color"));
+            wait_for_fill_condition(&mut passes, || {
+                failed_marker.is_file()
+                    && image_colors_in(&lib_db)
+                        .iter()
+                        .filter(|(id, _)| *id != bad_art)
+                        .all(|(_, c)| c.is_some())
+            })
+            .await;
+            assert_eq!(std::fs::read_to_string(&failed_marker).unwrap(), "failed\n");
+            let after = image_colors_in(&lib_db);
+            assert_eq!(after[0].1, None);
+            assert!(after[1..].iter().all(|(_, c)| c.is_some()));
+
+            // Second pass sees the `failed` marker and skips without panicking
+            // or advancing `library_meta.rev`.
+            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            let before = *passes.borrow_and_update();
+            server.core().wake_color_fill();
+            passes.wait_for(|&n| n > before).await.unwrap();
+            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rev_after, rev_before);
+
+            server.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn background_color_fill_yields_mid_page_and_flushes_on_scan_or_shutdown() {
+        let scratch = Scratch::new();
+        let data_dir = scratch.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers =
+            ServerStore::open(&data_dir.join("server.db"), clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &data_dir.join("library.db"),
+            &identity,
+            ritornel_engine::WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 6,
+            seed: 53,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (64, 64),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        servers.close().unwrap();
+
+        let lib_db = data_dir.join("library.db");
+        let total = image_colors_in(&lib_db).len();
+        assert!(
+            (4..=16).contains(&total),
+            "need one page of images, got {total}"
+        );
+
+        watched(move || async move {
+            let server = Server::start_run(
+                HeldDir::take(data_dir.clone()).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run::default(),
+            )
+            .await
+            .unwrap();
+            let mut passes = server.core().color_fill_passes();
+            let mut yields = server.core().color_fill_yields();
+            passes.wait_for(|&n| n >= 1).await.unwrap();
+
+            // 1. Mid-page scan yield: after the first picture in the page is
+            // measured, a scan starts; the fill must yield before picture 2 and
+            // flush the 1 accumulated colour to `library.db`.
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            server.core().set_color_fill_hook(Some(
+                crate::dispatch::ColorFillHook::ScanAfterFirst { fired: false },
+            ));
+            let before_yields = *yields.borrow_and_update();
+            server.core().wake_color_fill();
+            yields.wait_for(|&n| n > before_yields).await.unwrap();
+            let decoded_files = std::fs::read_dir(data_dir.join("cache/covers"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".color"))
+                .count();
+            assert_eq!(
+                decoded_files, 1,
+                "mid-page scan check must stop after the first picture"
+            );
+            let flushed_in_db = image_colors_in(&lib_db)
+                .into_iter()
+                .filter(|(_, c)| c.is_some())
+                .count();
+            assert_eq!(
+                flushed_in_db, 1,
+                "mid-page scan yield must flush the 1 measured colour to library.db"
+            );
+            server.core().set_color_fill_hook(None);
+            server.core().release_test_scan();
+            wait_for_fill_condition(&mut passes, || {
+                image_colors_in(&lib_db).iter().all(|(_, c)| c.is_some())
+            })
+            .await;
+
+            // 2. Flush on shutdown: clear `.color` cache and `dominant_color`,
+            // trigger shutdown right after picture 1 is measured, and confirm
+            // `stop()` flushes picture 1 into `library.db` before closing.
+            for entry in std::fs::read_dir(data_dir.join("cache/covers")).unwrap() {
+                let _ = std::fs::remove_file(entry.unwrap().path());
+            }
+            rusqlite::Connection::open(&lib_db)
+                .unwrap()
+                .execute_batch("UPDATE image SET dominant_color = NULL;")
+                .unwrap();
+            let mut shutdown = server.core().shutdown_signal();
+            server.core().set_color_fill_hook(Some(
+                crate::dispatch::ColorFillHook::ShutdownAfterFirst { fired: false },
+            ));
+            server.core().wake_color_fill();
+            shutdown.wait_for(|&stopping| stopping).await.unwrap();
+            server.stop().await.unwrap();
+
+            let colored_after_shutdown = image_colors_in(&lib_db)
+                .into_iter()
+                .filter(|(_, c)| c.is_some())
+                .count();
+            assert_eq!(
+                colored_after_shutdown, 1,
+                "shutdown must flush the 1 measured colour before closing"
+            );
         });
     }
 }

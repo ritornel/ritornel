@@ -2,13 +2,154 @@
 pub use ritornel_audio::audio_end;
 test_helper! { use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE}; }
 use ritornel_audio::{failed, io_failed, picture, probe};
+use ritornel_contract::DominantColor;
 use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, ReadError};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
+
+/// Maximum number of pictures decoded concurrently for dominant colour during a
+/// scan. Caps concurrent decoded image buffers regardless of scan worker count.
+pub(crate) const MAX_SCAN_COLOR_DECODES: usize = 2;
+
+/// Shared picture-colour state held for the duration of a scan.
+///
+/// Reserving a hash under `seen` with `None` before decoding ensures at most
+/// one worker measures any given picture hash, while `active`/`available` caps
+/// how many distinct pictures decode concurrently.
+#[derive(Debug)]
+pub(crate) struct ScanColors {
+    seen: Mutex<HashMap<String, Option<DominantColor>>>,
+    active: Mutex<usize>,
+    available: Condvar,
+    max_concurrent: usize,
+    #[cfg(test)]
+    decodes: AtomicUsize,
+    #[cfg(test)]
+    panic_on_decode: bool,
+}
+
+impl ScanColors {
+    /// Creates an empty scan colour tracker.
+    pub(crate) fn new() -> Self {
+        Self {
+            seen: Mutex::new(HashMap::new()),
+            active: Mutex::new(0),
+            available: Condvar::new(),
+            max_concurrent: MAX_SCAN_COLOR_DECODES,
+            #[cfg(test)]
+            decodes: AtomicUsize::new(0),
+            #[cfg(test)]
+            panic_on_decode: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn panicking() -> Self {
+        let mut colors = Self::new();
+        colors.panic_on_decode = true;
+        colors
+    }
+
+    /// Marks hashes that already have a stored colour in `library.db` so the
+    /// scan skips re-decoding them.
+    pub(crate) fn seed_known(&mut self, hashes: impl IntoIterator<Item = String>) {
+        if let Ok(seen) = self.seen.get_mut() {
+            for hash in hashes {
+                seen.entry(hash).or_insert(None);
+            }
+        }
+    }
+
+    /// Reserves `hash` under the lock and decodes `bytes` once if no worker has
+    /// claimed or measured it yet. Other workers encountering the same hash
+    /// return immediately without decoding. Any decoder panic is contained so
+    /// the track scans normally without a colour.
+    pub(crate) fn measure_if_unseen(&self, hash: &str, bytes: &[u8]) {
+        {
+            let Ok(mut seen) = self.seen.lock() else {
+                return;
+            };
+            if seen.contains_key(hash) {
+                return;
+            }
+            seen.insert(hash.to_owned(), None);
+        }
+        let permit = self.acquire_permit();
+        #[cfg(test)]
+        self.decodes.fetch_add(1, Ordering::Relaxed);
+        let color = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.panic_on_decode {
+                panic!("injected colour decoder panic");
+            }
+            crate::covers::color_of_bytes(bytes).ok().flatten()
+        }))
+        .ok()
+        .flatten();
+        drop(permit);
+        if let Some(color) = color
+            && let Ok(mut seen) = self.seen.lock()
+        {
+            seen.insert(hash.to_owned(), Some(color));
+        }
+    }
+
+    /// Copies the recorded colour entries for `hashes` under a single lock.
+    pub(crate) fn copy_for<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, Option<DominantColor>> {
+        let Ok(seen) = self.seen.lock() else {
+            return HashMap::new();
+        };
+        let mut needed = HashMap::new();
+        for hash in hashes {
+            if let Some(&color) = seen.get(hash) {
+                needed.insert(hash.to_owned(), color);
+            }
+        }
+        needed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_count(&self) -> usize {
+        self.decodes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, hash: &str) -> Option<Option<DominantColor>> {
+        self.seen.lock().ok()?.get(hash).copied()
+    }
+
+    fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
+        let mut active = self.active.lock().ok()?;
+        while *active >= self.max_concurrent {
+            active = self.available.wait(active).ok()?;
+        }
+        *active += 1;
+        Some(DecodePermit { colors: self })
+    }
+}
+
+struct DecodePermit<'a> {
+    colors: &'a ScanColors,
+}
+
+impl Drop for DecodePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.colors.active.lock() {
+            *active = active.saturating_sub(1);
+            self.colors.available.notify_one();
+        }
+    }
+}
 
 /// The file names, without their extension, of a folder's own image.
 const FOLDER_IMAGE_STEMS: [&str; 3] = ["cover", "folder", "front"];
@@ -137,20 +278,44 @@ pub(crate) enum FolderImageRead {
 /// it, as [`read_under`](crate::walk::read_under) reads it. One larger than
 /// [`MAX_PICTURE_BYTES`] is [`FolderImageRead::Absent`], as a picture that
 /// large in a file is, and no more of it than that is read.
+#[cfg(test)]
 pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> FolderImageRead {
-    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES)
+    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, None)
 }
 
-/// [`read_folder_image`], with `cap` as the largest image kept.
-fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImageRead {
+/// Reads a folder's own image at `rel` under `root` up to [`MAX_PICTURE_BYTES`],
+/// recording its dominant colour in `colors` the first time a hash is seen.
+pub(crate) fn read_folder_image_with_color(
+    root: &Path,
+    rel: &str,
+    mtime_ms: i64,
+    colors: &ScanColors,
+) -> FolderImageRead {
+    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, Some(colors))
+}
+
+/// [`read_folder_image_with_color`], with `cap` as the largest image kept.
+fn folder_image(
+    root: &Path,
+    rel: &str,
+    mtime_ms: i64,
+    cap: usize,
+    colors: Option<&ScanColors>,
+) -> FolderImageRead {
     let name = crate::walk::file_name(rel);
     match crate::walk::read_under(root, rel, cap as u64) {
         Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
-        Ok(bytes) => FolderImageRead::Read(FolderImage {
-            name: name.to_owned(),
-            mtime_ms,
-            picture: picture(&bytes, None, None, None),
-        }),
+        Ok(bytes) => {
+            let pic = picture(&bytes, None, None, None);
+            if let Some(colors) = colors {
+                colors.measure_if_unseen(&pic.hash, &bytes);
+            }
+            FolderImageRead::Read(FolderImage {
+                name: name.to_owned(),
+                mtime_ms,
+                picture: pic,
+            })
+        }
         Err(error)
             if crate::platform::entry_missing(&error)
                 || crate::platform::met_a_link(&error)
@@ -172,7 +337,12 @@ fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> FolderImag
 /// file is opened once, and the tags and the hash are both read from that
 /// open file, so a file replaced while it is read cannot give one revision
 /// the tags of one file and the audio of another.
-fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadError> {
+fn read_audio(
+    root: &Path,
+    rel: &str,
+    payload: &mut Payload,
+    colors: Option<&ScanColors>,
+) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
         .extension()
@@ -188,7 +358,12 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     let file = Arc::new(file);
     let mut format = probe(Box::new(Bounded::of(&file, total)), &hint)?;
     payload.container = Some(format.format_info().short_name.to_owned());
-    (payload.tags, payload.pictures) = ritornel_audio::metadata(format.as_mut());
+    (payload.tags, payload.pictures) =
+        ritornel_audio::metadata_with_visuals(format.as_mut(), &mut |hash, bytes| {
+            if let Some(colors) = colors {
+                colors.measure_if_unseen(hash, bytes);
+            }
+        });
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
     // file, so a tag stored after the last frame is hidden from them.
@@ -214,41 +389,67 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     }
 }
 
-test_helper! {
-    /// Reads one file under a root and returns its payload. A file that cannot
-    /// be read as audio still has a payload, with the error in it; one read in
-    /// part has both the error and the hash of what was read. `size` and
-    /// `mtime_ms` are the walk's, and stand only if the file cannot be opened.
-    fn read_file(
-        root: &Path,
-        rel_path: &str,
-        size: u64,
-        mtime_ms: i64,
-        folder_images: Vec<FolderImage>,
-    ) -> Payload {
-        let mut payload = Payload {
-            v: PAYLOAD_VERSION,
-            path: rel_path.to_owned(),
-            size,
-            mtime_ms,
-            container: None,
-            audio: None,
-            tags: Vec::new(),
-            pictures: Vec::new(),
-            folder_images,
-            error: None,
-        };
-        payload.error = caught(&mut payload, |payload| read_audio(root, rel_path, payload)).err();
-        if payload
-            .error
-            .as_ref()
-            .is_some_and(|error| error.kind == UNAVAILABLE)
-        {
-            // What was read before the system said no is not the file's audio.
-            payload.audio = None;
-        }
-        payload
+/// Reads one file under a root and returns its payload. A file that cannot be
+/// read as audio still has a payload, with the error in it; one read in part
+/// has both the error and the hash of what was read. `size` and `mtime_ms` are
+/// the walk's, and stand only if the file cannot be opened.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn read_file(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+) -> Payload {
+    read_file_inner(root, rel_path, size, mtime_ms, folder_images, None)
+}
+
+/// Reads one file under a root and returns its payload, recording dominant
+/// colours of unseen embedded pictures in `colors` keyed by hex BLAKE3 hash.
+pub(crate) fn read_file_with_colors(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+    colors: &ScanColors,
+) -> Payload {
+    read_file_inner(root, rel_path, size, mtime_ms, folder_images, Some(colors))
+}
+
+fn read_file_inner(
+    root: &Path,
+    rel_path: &str,
+    size: u64,
+    mtime_ms: i64,
+    folder_images: Vec<FolderImage>,
+    colors: Option<&ScanColors>,
+) -> Payload {
+    let mut payload = Payload {
+        v: PAYLOAD_VERSION,
+        path: rel_path.to_owned(),
+        size,
+        mtime_ms,
+        container: None,
+        audio: None,
+        tags: Vec::new(),
+        pictures: Vec::new(),
+        folder_images,
+        error: None,
+    };
+    payload.error = caught(&mut payload, |payload| {
+        read_audio(root, rel_path, payload, colors)
+    })
+    .err();
+    if payload
+        .error
+        .as_ref()
+        .is_some_and(|error| error.kind == UNAVAILABLE)
+    {
+        // What was read before the system said no is not the file's audio.
+        payload.audio = None;
     }
+    payload
 }
 
 /// Runs `read` on `payload`, and takes a panic in it, as a decoder may
@@ -318,7 +519,9 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
-        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16) else {
+        let colors = ScanColors::new();
+        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&colors))
+        else {
             panic!("at the cap, it is kept");
         };
         assert_eq!((kept.name.as_str(), kept.mtime_ms), ("cover.png", 5));
@@ -328,7 +531,7 @@ mod tests {
             blake3::hash(&[7; 16]).to_hex().to_string()
         );
         assert_eq!(
-            folder_image(root, "cover.png", 5, 15),
+            folder_image(root, "cover.png", 5, 15, None),
             FolderImageRead::Absent
         );
         // The cap a scan reads with is the one embedded pictures have.
@@ -404,5 +607,83 @@ mod tests {
         ] {
             assert!(!is_folder_image(name), "{name}");
         }
+    }
+
+    #[test]
+    fn shared_embedded_picture_across_many_workers_decodes_once() {
+        let fixtures = crate::fixtures();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let flac = std::fs::read(fixtures.join("a.flac")).unwrap();
+        let track_count = 48_usize;
+        let workers = 16_usize;
+        for i in 0..track_count {
+            std::fs::write(root.join(format!("track-{i:02}.flac")), &flac).unwrap();
+        }
+        let shared_colors = ScanColors::new();
+        let next = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(workers);
+        let hashes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (shared_colors, next, barrier, hashes) =
+                    (&shared_colors, &next, &barrier, &hashes);
+                scope.spawn(move || {
+                    barrier.wait();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= track_count {
+                            break;
+                        }
+                        let payload = read_file_with_colors(
+                            root,
+                            &format!("track-{i:02}.flac"),
+                            0,
+                            0,
+                            Vec::new(),
+                            shared_colors,
+                        );
+                        assert!(payload.error.is_none(), "{:?}", payload.error);
+                        assert_eq!(payload.pictures.len(), 1);
+                        hashes
+                            .lock()
+                            .unwrap()
+                            .push(payload.pictures[0].hash.clone());
+                    }
+                });
+            }
+        });
+        assert_eq!(shared_colors.decode_count(), 1);
+        let hashes = hashes.into_inner().unwrap();
+        assert_eq!(hashes.len(), track_count);
+        let pic_hash = &hashes[0];
+        assert!(hashes.iter().all(|h| h == pic_hash));
+        assert!(
+            shared_colors.get(pic_hash).is_some_and(|c| c.is_some()),
+            "colour must be published before the batch joins"
+        );
+    }
+
+    #[test]
+    fn a_decoder_panic_while_measuring_color_keeps_track_intact() {
+        let fixtures = crate::fixtures();
+        let normal = read_file(&fixtures, "a.flac", 0, 0, Vec::new());
+        assert!(normal.error.is_none(), "{:?}", normal.error);
+        assert_eq!(normal.pictures.len(), 1);
+
+        let colors = ScanColors::panicking();
+        let first = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(first.audio, normal.audio);
+        assert_eq!(first.tags, normal.tags);
+        assert_eq!(first.pictures, normal.pictures);
+        assert_eq!(colors.decode_count(), 1);
+        assert_eq!(colors.get(&first.pictures[0].hash), Some(None));
+
+        // A second track sharing that picture skips the panicking decode too.
+        let second = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(second.audio, normal.audio);
+        assert_eq!(colors.decode_count(), 1);
     }
 }

@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use ritornel_contract::ScanSummary;
+use ritornel_contract::{DominantColor, ScanSummary};
 use ritornel_domain::layout;
 use ritornel_domain::payload::{FolderImage, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
@@ -43,7 +43,10 @@ use ritornel_store::ops::unsigned;
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{Job, Progress, step_command};
-use crate::media::{FolderImageRead, UNAVAILABLE, read_file, read_folder_image};
+use crate::media::{
+    FolderImageRead, MAX_SCAN_COLOR_DECODES, ScanColors, UNAVAILABLE, read_file_with_colors,
+    read_folder_image_with_color,
+};
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, file_name, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
@@ -350,6 +353,9 @@ pub struct ScanRun {
     sidecar_queue: Vec<Seen>,
     /// What to record of the sidecars.
     sidecar_ops: Vec<SidecarOp>,
+    /// Dominant colours measured (or already stored) for picture hashes seen
+    /// in this scan, so repeated covers across tracks decode at most once.
+    picture_colors: ScanColors,
     failed: Vec<(String, &'static str, String)>,
     label: Option<String>,
     cancel: Option<crate::JobCancel>,
@@ -382,50 +388,33 @@ fn resolve_folder_images(reads: &[FolderImageRead], prior: &[FolderImage]) -> Ve
         .collect()
 }
 
-/// Reads and caches a folder's walked images once for the scan. Returns
-/// `false` if the scan was asked to stop before finishing the folder.
-fn ensure_folder_images(
-    root: &Path,
-    walked: Option<&Walked>,
-    folder: &str,
-    images: &mut HashMap<String, Vec<FolderImageRead>>,
-    failed: &mut Vec<(String, &'static str, String)>,
-    stop: &AtomicBool,
-) -> bool {
-    if images.contains_key(folder) {
-        return true;
-    }
-    let found = walked
-        .and_then(|walked| walked.images.get(folder))
-        .map_or(&[][..], Vec::as_slice);
-    let mut reads = Vec::with_capacity(found.len());
-    for image in found {
-        if stop.load(Ordering::Relaxed) {
-            return false;
+/// Returns the unique unseen folder paths touched by `files`, in order of
+/// first appearance.
+fn unseen_folders(files: &[Seen], images: &HashMap<String, Vec<FolderImageRead>>) -> Vec<String> {
+    let mut unseen = Vec::new();
+    let mut seen = HashSet::new();
+    for file in files {
+        let folder = folder_of(&file.path);
+        if !images.contains_key(folder) && seen.insert(folder) {
+            unseen.push(folder.to_owned());
         }
-        let outcome = read_folder_image(root, &image.path, image.mtime_ms);
-        if let FolderImageRead::Unavailable { message, .. } = &outcome {
-            let error = ritornel_domain::payload::ReadError {
-                kind: UNAVAILABLE.to_owned(),
-                message: message.clone(),
-            };
-            if let Ok(detail) = serde_json::to_string(&error) {
-                failed.push((image.path.clone(), "skipped", detail));
-            }
-        }
-        reads.push(outcome);
     }
-    images.insert(folder.to_owned(), reads);
-    true
+    unseen
+}
+
+/// Shared scan inputs for reading audio files on worker threads.
+struct ReadBatchCtx<'a> {
+    root: &'a Path,
+    images: &'a HashMap<String, Vec<FolderImageRead>>,
+    known: &'a HashMap<String, Known>,
+    picture_colors: &'a ScanColors,
 }
 
 /// Reads files on several threads, and tells `read` of each as it is done.
 /// `None` if it was asked to stop.
 fn read_batch(
-    root: &Path,
+    ctx: &ReadBatchCtx<'_>,
     files: &[Seen],
-    images: &HashMap<String, Vec<FolderImageRead>>,
-    known: &HashMap<String, Known>,
     threads: usize,
     stop: &AtomicBool,
     read: &mut dyn FnMut(&Payload),
@@ -434,6 +423,8 @@ fn read_batch(
     let threads = threads.clamp(1, files.len().max(1));
     let (send, done) = mpsc::sync_channel(threads);
     let mut payloads: Vec<(usize, Payload)> = Vec::with_capacity(files.len());
+    let (root, images, known, shared_colors) =
+        (ctx.root, ctx.images, ctx.known, ctx.picture_colors);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let (send, next) = (send.clone(), &next);
@@ -451,7 +442,14 @@ fn read_batch(
                         .get(folder_of(&file.path))
                         .map(|reads| resolve_folder_images(reads, prior))
                         .unwrap_or_default();
-                    let payload = read_file(root, &file.path, file.size, file.mtime_ms, folder);
+                    let payload = read_file_with_colors(
+                        root,
+                        &file.path,
+                        file.size,
+                        file.mtime_ms,
+                        folder,
+                        shared_colors,
+                    );
                     if send.send((index, payload)).is_err() {
                         break;
                     }
@@ -472,6 +470,34 @@ fn read_batch(
     Some(payloads.into_iter().map(|(_, payload)| payload).collect())
 }
 
+/// Extracts only the picture colours referenced by `ops` for one commit step.
+fn colors_for(all: &ScanColors, ops: &[RecordOp]) -> HashMap<String, Option<DominantColor>> {
+    let mut hashes: Vec<&str> = Vec::new();
+    for op in ops {
+        match op {
+            RecordOp::New(payload)
+            | RecordOp::Update { payload, .. }
+            | RecordOp::Move { payload, .. }
+            | RecordOp::Retire { payload, .. } => {
+                for pic in payload
+                    .pictures
+                    .iter()
+                    .chain(payload.folder_images.iter().map(|image| &image.picture))
+                {
+                    hashes.push(pic.hash.as_str());
+                }
+            }
+            RecordOp::UpdateFolderImages { folder_images, .. } => {
+                for image in folder_images {
+                    hashes.push(image.picture.hash.as_str());
+                }
+            }
+            RecordOp::Displace(_) => {}
+        }
+    }
+    all.copy_for(hashes)
+}
+
 /// Reads again what is not held of the files in the first of `groups`, as
 /// many as one step records: whole groups, of no more files than a batch,
 /// or one larger. A group one of whose files can no longer be read, or is
@@ -479,10 +505,8 @@ fn read_batch(
 /// in `failed`. It returns how many groups, or `None` if it was asked to
 /// stop.
 fn fill(
-    root: &Path,
+    ctx: &ReadBatchCtx<'_>,
     groups: &mut VecDeque<Group>,
-    images: &HashMap<String, Vec<FolderImageRead>>,
-    known: &HashMap<String, Known>,
     settings: ScanSettings,
     stop: &AtomicBool,
     failed: &mut Vec<(String, &'static str, String)>,
@@ -503,15 +527,7 @@ fn fill(
     if files.is_empty() {
         return Some(batch);
     }
-    let read = read_batch(
-        root,
-        &files,
-        images,
-        known,
-        settings.threads,
-        stop,
-        &mut |_| {},
-    )?;
+    let read = read_batch(ctx, &files, settings.threads, stop, &mut |_| {})?;
     let mut read = read.into_iter();
     for group in groups.iter_mut().take(batch) {
         for (arrival, _) in &mut group.arrived {
@@ -636,6 +652,7 @@ impl ScanRun {
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),
+            picture_colors: ScanColors::new(),
             failed: Vec::new(),
             label: None,
             cancel: None,
@@ -678,21 +695,15 @@ impl ScanRun {
             }
             Phase::Read => {
                 let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
+                let folders = unseen_folders(
+                    self.queue.get(self.cursor..end).unwrap_or(&[]),
+                    &self.images,
+                );
+                if !folders.is_empty() && !self.ensure_folder_images(&folders, stop) {
+                    return Ok(false);
+                }
                 let files = self.queue.get(self.cursor..end).unwrap_or(&[]);
                 self.label = files.first().map(|file| file.path.clone());
-                // A folder's own images are read once for all its files.
-                for file in files {
-                    if !ensure_folder_images(
-                        &self.root,
-                        self.walked.as_ref(),
-                        folder_of(&file.path),
-                        &mut self.images,
-                        &mut self.failed,
-                        stop,
-                    ) {
-                        return Ok(false);
-                    }
-                }
                 let mut progress = self.progress();
                 let mut read = |payload: &Payload| {
                     progress.done += 1;
@@ -700,15 +711,13 @@ impl ScanRun {
                     progress.label = Some(payload.path.clone());
                     tick(progress.clone());
                 };
-                let batch = read_batch(
-                    &self.root,
-                    files,
-                    &self.images,
-                    &self.known,
-                    self.settings.threads,
-                    stop,
-                    &mut read,
-                );
+                let ctx = ReadBatchCtx {
+                    root: &self.root,
+                    images: &self.images,
+                    known: &self.known,
+                    picture_colors: &self.picture_colors,
+                };
+                let batch = read_batch(&ctx, files, self.settings.threads, stop, &mut read);
                 let Some(batch) = batch else {
                     return Ok(false);
                 };
@@ -717,20 +726,15 @@ impl ScanRun {
             Phase::Covers => {
                 let end = (self.cover_cursor + self.settings.batch_files.max(1))
                     .min(self.cover_queue.len());
+                let folders = unseen_folders(
+                    self.cover_queue.get(self.cover_cursor..end).unwrap_or(&[]),
+                    &self.images,
+                );
+                if !folders.is_empty() && !self.ensure_folder_images(&folders, stop) {
+                    return Ok(false);
+                }
                 let files = self.cover_queue.get(self.cover_cursor..end).unwrap_or(&[]);
                 self.label = files.first().map(|file| file.path.clone());
-                for file in files {
-                    if !ensure_folder_images(
-                        &self.root,
-                        self.walked.as_ref(),
-                        folder_of(&file.path),
-                        &mut self.images,
-                        &mut self.failed,
-                        stop,
-                    ) {
-                        return Ok(false);
-                    }
-                }
                 let mut progress = self.progress();
                 let mut batch = Vec::with_capacity(files.len());
                 for file in files {
@@ -762,10 +766,13 @@ impl ScanRun {
                     Phase::Moves => &mut self.moves,
                     _ => &mut self.judged,
                 };
-                let (root, images, known, failed) =
-                    (&self.root, &self.images, &self.known, &mut self.failed);
-                let Some(batch) = fill(root, groups, images, known, self.settings, stop, failed)
-                else {
+                let ctx = ReadBatchCtx {
+                    root: &self.root,
+                    images: &self.images,
+                    known: &self.known,
+                    picture_colors: &self.picture_colors,
+                };
+                let Some(batch) = fill(&ctx, groups, self.settings, stop, &mut self.failed) else {
                     return Ok(false);
                 };
                 self.recording = batch;
@@ -793,6 +800,101 @@ impl ScanRun {
             self.verify_root()?;
         }
         Ok(!stop.load(Ordering::Relaxed))
+    }
+
+    /// Reads and caches walked folder images for `folders`, using bounded
+    /// concurrency and shared colour deduplication. Returns `false` if the scan
+    /// was asked to stop before finishing.
+    fn ensure_folder_images(&mut self, folders: &[String], stop: &AtomicBool) -> bool {
+        let mut jobs: Vec<(usize, usize, String, i64)> = Vec::new();
+        let mut counts = Vec::with_capacity(folders.len());
+        for (folder_idx, folder) in folders.iter().enumerate() {
+            let found = self
+                .walked
+                .as_ref()
+                .and_then(|walked| walked.images.get(folder.as_str()))
+                .map_or(&[][..], Vec::as_slice);
+            counts.push(found.len());
+            for (img_idx, image) in found.iter().enumerate() {
+                jobs.push((folder_idx, img_idx, image.path.clone(), image.mtime_ms));
+            }
+        }
+        if jobs.is_empty() {
+            for folder in folders {
+                self.images.insert(folder.clone(), Vec::new());
+            }
+            return true;
+        }
+        let shared_colors = &self.picture_colors;
+        let workers = self
+            .settings
+            .threads
+            .min(MAX_SCAN_COLOR_DECODES)
+            .clamp(1, jobs.len());
+        let next = AtomicUsize::new(0);
+        let root = &self.root;
+        let mut outcomes: Vec<(usize, usize, String, FolderImageRead)> =
+            Vec::with_capacity(jobs.len());
+        if workers == 1 {
+            for (folder_idx, img_idx, path, mtime_ms) in jobs {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let outcome = read_folder_image_with_color(root, &path, mtime_ms, shared_colors);
+                outcomes.push((folder_idx, img_idx, path, outcome));
+            }
+        } else {
+            let (send, done) = mpsc::sync_channel(workers);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let (send, next, jobs) = (send.clone(), &next, &jobs);
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((folder_idx, img_idx, path, mtime_ms)) =
+                                jobs.get(idx).filter(|_| !stop.load(Ordering::Relaxed))
+                            else {
+                                break;
+                            };
+                            let outcome =
+                                read_folder_image_with_color(root, path, *mtime_ms, shared_colors);
+                            if send
+                                .send((*folder_idx, *img_idx, path.clone(), outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(send);
+                outcomes.extend(done);
+            });
+            if stop.load(Ordering::Relaxed) || outcomes.len() != jobs.len() {
+                return false;
+            }
+            outcomes.sort_by_key(|(folder_idx, img_idx, _, _)| (*folder_idx, *img_idx));
+        }
+        let mut by_folder: Vec<Vec<FolderImageRead>> =
+            counts.into_iter().map(Vec::with_capacity).collect();
+        for (folder_idx, _, path, outcome) in outcomes {
+            if let FolderImageRead::Unavailable { message, .. } = &outcome {
+                let error = ritornel_domain::payload::ReadError {
+                    kind: UNAVAILABLE.to_owned(),
+                    message: message.clone(),
+                };
+                if let Ok(detail) = serde_json::to_string(&error) {
+                    self.failed.push((path, "skipped", detail));
+                }
+            }
+            if let Some(slot) = by_folder.get_mut(folder_idx) {
+                slot.push(outcome);
+            }
+        }
+        for (folder, reads) in folders.iter().zip(by_folder) {
+            self.images.insert(folder.clone(), reads);
+        }
+        true
     }
 
     /// For a confirmed move within the same folder, re-resolves `folder_images`
@@ -893,10 +995,12 @@ impl ScanRun {
                     self.verify_root()?;
                     let request = self.next_step();
                     let receipt = stored(before, self.summary, true)?;
+                    let colors = colors_for(&self.picture_colors, &ops);
                     library.record_with(
                         request,
                         self.source.row,
                         ops,
+                        colors,
                         receipt,
                         self.cancel.clone(),
                     )?;
@@ -1000,6 +1104,8 @@ impl ScanRun {
             return Err(Error::Corrupt("a scan with no walk"));
         };
         self.known = library.known_items(self.source.row)?;
+        self.picture_colors
+            .seed_known(library.colored_image_hashes()?);
         let mut present: HashSet<&str> = HashSet::with_capacity(walked.files.len());
         let mut unchanged = 0;
         for file in &walked.files {
@@ -1174,7 +1280,15 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(self.summary, counted, true)?;
-        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
+        let colors = colors_for(&self.picture_colors, &ops);
+        library.record_with(
+            request,
+            self.source.row,
+            ops,
+            colors,
+            receipt,
+            self.cancel.clone(),
+        )?;
         self.summary = counted;
         self.committed()
     }
@@ -1212,7 +1326,15 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(self.summary, counted, true)?;
-        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
+        let colors = colors_for(&self.picture_colors, &ops);
+        library.record_with(
+            request,
+            self.source.row,
+            ops,
+            colors,
+            receipt,
+            self.cancel.clone(),
+        )?;
         self.summary = counted;
         self.committed()
     }
@@ -1374,7 +1496,15 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(before, self.summary, true)?;
-        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
+        let colors = colors_for(&self.picture_colors, &ops);
+        library.record_with(
+            request,
+            self.source.row,
+            ops,
+            colors,
+            receipt,
+            self.cancel.clone(),
+        )?;
         self.committed()
     }
 
@@ -1630,7 +1760,7 @@ mod tests {
     fn what_a_payload_holds_counts_every_string_of_its_tags() {
         let payload = |tag: Tag| Payload {
             tags: vec![tag],
-            ..read_file(Path::new("/nonexistent-root"), "a.flac", 1, 1, Vec::new())
+            ..crate::media::read_file(Path::new("/nonexistent-root"), "a.flac", 1, 1, Vec::new())
         };
         let tag = |sub: usize, values: usize| Tag {
             key: "TXXX".to_owned(),
@@ -1643,5 +1773,109 @@ mod tests {
         assert_eq!(weight(&payload(tag(1 << 20, 0))), plain + (1 << 20));
         let values = 1000 * size_of::<String>();
         assert_eq!(weight(&payload(tag(0, 1000))), plain + values);
+    }
+
+    #[test]
+    fn rescan_does_not_redecode_already_colored_pictures() {
+        use ritornel_store::{LibraryStore, NewJob, OsEntropy, SystemClock};
+        use std::sync::Arc;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(music.join("Alb")).unwrap();
+        let flac = std::fs::read(crate::fixtures().join("a.flac")).unwrap();
+        std::fs::write(music.join("Alb/01.flac"), &flac).unwrap();
+        let cover_img = image::RgbImage::from_pixel(16, 16, image::Rgb([205, 40, 40]));
+        let cover = crate::covers::scale(&image::DynamicImage::ImageRgb8(cover_img), 64).unwrap();
+        std::fs::write(music.join("Alb/cover.jpg"), &cover).unwrap();
+
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let server = ServerStore::open(
+            &scratch.path().join("server.db"),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (store, _) = LibraryStore::create(
+            &scratch.path().join("library.db"),
+            &identity,
+            WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock,
+            entropy,
+        )
+        .unwrap();
+        server.claim_library(store.library_id()).unwrap();
+        let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false));
+        library
+            .add_source(
+                WriteRequest {
+                    method: "sources.add",
+                    command: None,
+                    client: None,
+                },
+                "music",
+                |_, _| String::new(),
+            )
+            .unwrap();
+        let source_id = library.sources().unwrap()[0].public_id;
+        server.add_root("music", music.to_str().unwrap()).unwrap();
+
+        let run_once = |cmd_byte: u8| -> usize {
+            let (job, _) = server
+                .start_job(
+                    Command {
+                        id: ritornel_store::Id::from_bytes([cmd_byte; 16]),
+                        fingerprint: Fingerprint::of("scan", &[cmd_byte]),
+                    },
+                    "scan",
+                    NewJob {
+                        kind: "scan",
+                        dedupe_key: "music".to_owned(),
+                        target_kind: "source",
+                        target: source_id,
+                        params_json: "{}".to_owned(),
+                        session: None,
+                    },
+                )
+                .unwrap();
+            let claimed = server
+                .claim_job(ritornel_store::Id::from_bytes([cmd_byte + 10; 16]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.id, job.id);
+            let stop = AtomicBool::new(false);
+            let mut run =
+                ScanRun::open(claimed, &server, &library, ScanSettings::default()).unwrap();
+            loop {
+                assert!(run.prepare(&stop, &mut |_| {}).unwrap());
+                if run.commit(&library).unwrap().is_some() {
+                    break;
+                }
+            }
+            server
+                .finish_job(job.id, ritornel_contract::JobState::Succeeded, None)
+                .unwrap();
+            run.picture_colors.decode_count()
+        };
+
+        // First scan decodes both the embedded picture and the folder cover.
+        assert_eq!(run_once(1), 2);
+
+        // Add a second track sharing the same embedded picture and folder cover
+        // in a new folder with the same cover bytes: `seed_known` must skip
+        // decoding both already-coloured pictures.
+        std::fs::create_dir_all(music.join("Alb2")).unwrap();
+        std::fs::write(music.join("Alb2/02.flac"), &flac).unwrap();
+        std::fs::write(music.join("Alb2/cover.jpg"), &cover).unwrap();
+        assert_eq!(run_once(2), 0);
+
+        library.close().unwrap();
+        server.close().unwrap();
     }
 }

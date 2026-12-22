@@ -379,13 +379,33 @@ fn tag(block: &str, tag: &symphonia::core::meta::Tag) -> Tag {
 /// Every tag and picture the reader has, across every block of metadata
 /// the file holds, each tag with the block it came from.
 pub fn metadata(format: &mut dyn FormatReader) -> (Vec<Tag>, Vec<Picture>) {
+    metadata_with_visuals(format, &mut |_, _| {})
+}
+
+/// As [`metadata`], invoking `on_visual` with each embedded picture's hex
+/// BLAKE3 hash and raw bytes before the bytes are dropped.
+pub fn metadata_with_visuals(
+    format: &mut dyn FormatReader,
+    on_visual: &mut dyn FnMut(&str, &[u8]),
+) -> (Vec<Tag>, Vec<Picture>) {
     let mut pictures = Vec::new();
-    let tags = read_tags(format, Some(&mut pictures));
+    let tags = read_tags(
+        format,
+        Some(VisualSink {
+            pictures: &mut pictures,
+            on_visual,
+        }),
+    );
     (tags, pictures)
 }
 
+struct VisualSink<'a> {
+    pictures: &'a mut Vec<Picture>,
+    on_visual: &'a mut dyn FnMut(&str, &[u8]),
+}
+
 /// Playback needs only the tags. Scanning also hashes embedded artwork.
-fn read_tags(format: &mut dyn FormatReader, mut pictures: Option<&mut Vec<Picture>>) -> Vec<Tag> {
+fn read_tags(format: &mut dyn FormatReader, mut visuals: Option<VisualSink<'_>>) -> Vec<Tag> {
     let mut tags = Vec::new();
     let mut log = format.metadata();
     loop {
@@ -408,8 +428,12 @@ fn read_tags(format: &mut dyn FormatReader, mut pictures: Option<&mut Vec<Pictur
                         .filter_map(|frame| frame.first())
                         .map(|read| tag(block, read)),
                 );
-                if let Some(pictures) = pictures.as_deref_mut() {
-                    pictures.extend(container.visuals.iter().map(visual));
+                if let Some(sink) = visuals.as_mut() {
+                    for found in &container.visuals {
+                        let pic = visual(found);
+                        (sink.on_visual)(&pic.hash, &found.data);
+                        sink.pictures.push(pic);
+                    }
                 }
             }
         }

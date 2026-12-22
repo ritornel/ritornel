@@ -396,7 +396,7 @@ fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
             ),
             "{art}"
         );
-        assert_eq!(cache.quick_color(art), None);
+        assert_eq!(cache.cached_color(art), None);
     }
 }
 
@@ -433,6 +433,8 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
     let library = library(10);
     let covers = covers(&library);
     let arts = arts(&library);
+    // Clear stored colours to test the lazy fallback path.
+    write(&library, "UPDATE image SET dominant_color = NULL");
     // Asked for before any cover of it was made: from its source.
     let first = arts[0];
     assert_eq!(covers.cached_color(first), None);
@@ -468,6 +470,7 @@ fn a_colour_kept_tells_library_subscribers_nothing() {
     let library = library(5);
     let covers = covers(&library);
     let art = arts(&library)[0];
+    write(&library, "UPDATE image SET dominant_color = NULL");
     let told = crate::testing::told(&library.store);
     covers.color(&library.store, &library.servers, art).unwrap();
     // A page shows its cover's colour from its next read.
@@ -479,40 +482,43 @@ fn released_library_still_serves_cover_colour() {
     let library = library(5);
     let covers = covers(&library);
     let art = arts(&library)[0];
-    write(&library, "UPDATE library_meta SET hub_server_id = NULL");
+    write(
+        &library,
+        "UPDATE image SET dominant_color = NULL;
+         UPDATE library_meta SET hub_server_id = NULL;",
+    );
     let color = covers.color(&library.store, &library.servers, art).unwrap();
     assert!(color.is_some());
     assert_eq!(library.store.image_color(art).unwrap(), None);
 }
 
 #[test]
-fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source() {
+fn a_cached_colour_comes_only_from_the_color_file_never_a_scaled_jpeg() {
     let library = library(10);
     let covers = covers(&library);
     let art = arts(&library)[0];
-    // Nothing made yet: it would take the source, so there is none quickly.
-    assert_eq!(covers.quick_color(art), None);
+    // Nothing cached yet.
     assert_eq!(covers.cached_color(art), None);
-    // A cover made, with its colour lost: worked out from the cover alone.
+    // Rendering a cover stores the colour measured from the hash-verified
+    // original; deleting the `.color` file leaves `cached_color` empty even
+    // though the 64 px JPEG is still on disk.
     covers
         .render(&library.store, &library.servers, art, 64)
         .unwrap();
-    assert!(
-        covers.cached_color(art).is_some(),
-        "kept when the cover was made"
-    );
+    let from_render = covers
+        .cached_color(art)
+        .expect("kept when the cover was made");
+    assert!(from_render.is_some(), "a painted cover has a colour");
     let cache = library.scratch.path().join("cache/covers");
     std::fs::remove_file(cache.join(format!("{art}.color"))).unwrap();
-    let quick = covers.quick_color(art).expect("from the cover made");
-    assert!(quick.is_some(), "a painted cover has a colour");
-    assert_eq!(covers.cached_color(art), Some(quick));
+    assert_eq!(covers.cached_color(art), None);
     // From its source, by what the library says of it, as a cover thread
     // works it out.
     let other = arts(&library)[1];
     let sources = library.store.picture_sources(other).unwrap();
     let roots = library.servers.roots().unwrap();
     let color = covers.color_from(other, &roots, &sources).unwrap();
-    assert_eq!(covers.quick_color(other), Some(color));
+    assert_eq!(covers.cached_color(other), Some(color));
     assert!(matches!(
         covers.color_from(other, &roots, &[]),
         Ok(found) if found == color
@@ -581,6 +587,7 @@ fn truncated_color_file_is_rejected_and_never_persisted_to_library() {
 
     // With a truncated "212 8" on disk, Covers::color must recompute from the
     // source instead of persisting saturation 8 into library.db.
+    write(&library, "UPDATE image SET dominant_color = NULL");
     std::fs::write(&color_path, "212 8").unwrap();
     let real = covers.color(&library.store, &library.servers, art).unwrap();
     assert!(real.is_some());
@@ -604,5 +611,251 @@ fn encode_jpeg_handles_rgb8_and_rgba8_inputs() {
         assert!(Covers::is_complete_jpeg(&bytes));
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!(decoded.width().max(decoded.height()), 64);
+    }
+}
+
+fn solid_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(48, 48, image::Rgb(rgb));
+    crate::covers::scale(&image::DynamicImage::ImageRgb8(img), 64).unwrap()
+}
+
+fn all_images(
+    library: &crate::LibraryStore,
+) -> Vec<(Id, Option<ritornel_contract::DominantColor>)> {
+    library
+        .read(|db| {
+            let mut stmt =
+                db.prepare("SELECT public_uuid, dominant_color FROM image ORDER BY id")?;
+            let rows = stmt.query_map([], |row| {
+                let id = Id::from_bytes(row.get::<_, [u8; 16]>(0)?);
+                let packed: Option<i64> = row.get(1)?;
+                let color = packed.map(|value| ritornel_contract::DominantColor {
+                    hue: (value >> 8) as u16,
+                    saturation: (value & 255) as u8,
+                });
+                Ok((id, color))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn scan_populates_embedded_and_folder_colors_inline_and_on_replace() {
+    let mut rig = Rig::new();
+    // `a.flac` has an embedded coloured 8x8 PNG; `b.flac` gets a folder cover.
+    rig.put("Embedded/01.flac", "a.flac");
+    rig.put("Album A/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    std::fs::write(root.join("Album A/cover.jpg"), solid_jpeg([205, 40, 40])).unwrap();
+    rig.scan();
+
+    // Scan populates dominant_color inline for both embedded and folder
+    // pictures without any background fill or page open.
+    let by_kind: Vec<(Id, String, Option<ritornel_contract::DominantColor>)> = rig
+        .library
+        .read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT p.public_uuid, rp.source_kind, p.dominant_color
+                 FROM image p
+                 JOIN revision_image rp ON rp.image_id = p.id
+                 ORDER BY rp.source_kind",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id = Id::from_bytes(row.get::<_, [u8; 16]>(0)?);
+                let kind: String = row.get(1)?;
+                let packed: Option<i64> = row.get(2)?;
+                let color = packed.map(|value| ritornel_contract::DominantColor {
+                    hue: (value >> 8) as u16,
+                    saturation: (value & 255) as u8,
+                });
+                Ok((id, kind, color))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(by_kind.len(), 2);
+    assert_eq!(by_kind[0].1, "embedded");
+    assert_eq!(by_kind[1].1, "folder_image");
+    let embedded_art = by_kind[0].0;
+    let embedded_color = by_kind[0]
+        .2
+        .expect("embedded picture colour must be stored inline on scan");
+    let red = by_kind[1]
+        .2
+        .expect("folder cover colour must be stored inline on scan");
+    assert!(red.hue <= 15 || red.hue >= 345, "{red:?}");
+
+    // Confirm the embedded colour matches the hash-verified original.
+    let cache = Covers::new(&root.join("../cache")).unwrap();
+    let sources = rig.library.picture_sources(embedded_art).unwrap();
+    let roots = rig.server.roots().unwrap();
+    assert_eq!(
+        cache.color_from(embedded_art, &roots, &sources).unwrap(),
+        Some(embedded_color)
+    );
+
+    // A second album added later gets its colour inline on rescan.
+    rig.put("Album B/01.flac", "b.flac");
+    std::fs::write(root.join("Album B/cover.jpg"), solid_jpeg([40, 80, 210])).unwrap();
+    rig.scan();
+    let second = all_images(&rig.library);
+    assert_eq!(second.len(), 3);
+    let blue = second[2].1.expect("blue cover colour stored on rescan");
+    assert!((210..=240).contains(&blue.hue), "{blue:?}");
+
+    // Replacing a cover creates a new image row and stores its new colour.
+    std::fs::write(root.join("Album A/cover.jpg"), solid_jpeg([45, 195, 65])).unwrap();
+    rig.scan();
+    let after = all_images(&rig.library);
+    assert_eq!(after.len(), 4);
+    let green = after[3].1.expect("green replacement cover colour stored");
+    assert!((110..=150).contains(&green.hue), "{green:?}");
+    assert_ne!(green.hue, red.hue);
+}
+
+#[test]
+fn remember_image_colors_never_overwrites_existing_color_and_emits_no_invalidation() {
+    let library = library(6);
+    let rows = all_images(&library.store);
+    assert!(
+        rows.len() >= 3,
+        "need at least 3 images, got {}",
+        rows.len()
+    );
+    let (first_art, first_color) = (rows[0].0, rows[0].1.expect("invented colour"));
+    let sentinel = ritornel_contract::DominantColor {
+        hue: (first_color.hue + 180) % 360,
+        saturation: 99,
+    };
+
+    // Trying to overwrite an already-stored colour is a no-op (IS NULL guard).
+    let updated = library
+        .store
+        .remember_image_colors(vec![(first_art, sentinel)])
+        .unwrap();
+    assert_eq!(updated, 0);
+    assert_eq!(
+        library.store.image_color(first_art).unwrap(),
+        Some(first_color)
+    );
+
+    // Writing a multi-image batch updates every NULL row, stamps `image.rev`
+    // with the write's own revision, and emits no library invalidation event.
+    write(&library, "UPDATE image SET dominant_color = NULL");
+    let batch: Vec<_> = rows
+        .iter()
+        .take(3)
+        .map(|(art, color)| (*art, color.unwrap()))
+        .collect();
+    let rev_before = library.store.meta().unwrap().revision;
+    let told = crate::testing::told(&library.store);
+    let updated = library.store.remember_image_colors(batch.clone()).unwrap();
+    let rev_after = library.store.meta().unwrap().revision;
+    assert_eq!(updated, 3);
+    assert_eq!(rev_after, rev_before + 1);
+    assert_eq!(told.since(), [("image.color", vec![])]);
+    for (art, expected) in batch {
+        assert_eq!(library.store.image_color(art).unwrap(), Some(expected));
+        let row_rev: i64 = library
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT rev FROM image WHERE public_uuid = ?1",
+                    [art.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(row_rev, rev_after);
+    }
+}
+
+#[test]
+fn images_without_color_skips_retired_and_missing_files() {
+    let mut rig = Rig::new();
+    rig.put("Active/01.flac", "b.flac");
+    rig.put("Missing/01.flac", "b.flac");
+    rig.put("Retired/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    std::fs::write(root.join("Active/cover.jpg"), solid_jpeg([205, 40, 40])).unwrap();
+    std::fs::write(root.join("Missing/cover.jpg"), solid_jpeg([40, 205, 40])).unwrap();
+    std::fs::write(root.join("Retired/cover.jpg"), solid_jpeg([40, 40, 205])).unwrap();
+    rig.scan();
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
+            |write| {
+                let conn = write.connection();
+                conn.execute("UPDATE image SET dominant_color = NULL", [])?;
+                conn.execute(
+                    "UPDATE source_item SET missing_since_ms = 1
+                     WHERE provider_key LIKE 'Missing/%'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE source_item SET retired_at_ms = 1
+                     WHERE provider_key LIKE 'Retired/%'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let active_art: Id = rig
+        .library
+        .read(|db| {
+            let uuid: [u8; 16] = db.query_row(
+                "SELECT p.public_uuid
+                 FROM image p
+                 JOIN revision_image rp ON rp.image_id = p.id
+                 JOIN source_item_revision sr ON sr.id = rp.revision_id
+                 JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
+                 WHERE si.provider_key LIKE 'Active/%'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(Id::from_bytes(uuid))
+        })
+        .unwrap();
+
+    let pending = rig.library.images_without_color(0, 16).unwrap();
+    let ids: Vec<Id> = pending.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, vec![active_art]);
+}
+
+#[test]
+fn eager_invent_and_lazy_color_paths_agree_and_invent_is_deterministic() {
+    let first = library(8);
+    let second = library(8);
+    let first_colors = all_images(&first.store);
+    let second_colors = all_images(&second.store);
+    assert!(!first_colors.is_empty());
+    assert!(
+        first_colors.iter().all(|(_, color)| color.is_some()),
+        "invented covers must have dominant_color stored"
+    );
+    // Same seed produces the exact same sequence of colours.
+    let only_colors = |rows: &[(Id, Option<ritornel_contract::DominantColor>)]| {
+        rows.iter().map(|(_, c)| *c).collect::<Vec<_>>()
+    };
+    assert_eq!(only_colors(&first_colors), only_colors(&second_colors));
+
+    // Clearing dominant_color and running the lazy Covers::color path gives
+    // the exact same colour for every cover.
+    write(&first, "UPDATE image SET dominant_color = NULL");
+    let lazy_cache = covers(&first);
+    for (art, expected) in &first_colors {
+        let lazy = lazy_cache
+            .color(&first.store, &first.servers, *art)
+            .unwrap();
+        assert_eq!(lazy, *expected, "lazy disagreed with invent for {art}");
     }
 }

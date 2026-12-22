@@ -5,7 +5,9 @@
 //! `resolver_task`.
 
 use ritornel_store::WriteScope;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use ritornel_contract::DominantColor;
 
 use ritornel_domain::payload::{FolderImage, Payload, Picture};
 use rusqlite::OptionalExtension;
@@ -139,11 +141,18 @@ fn signed(number: u64) -> i64 {
 /// The rows a recording writes through.
 struct Recorder<'a> {
     write: &'a Write<'a>,
+    picture_colors: &'a HashMap<String, Option<DominantColor>>,
 }
 
 impl<'a> Recorder<'a> {
-    fn new(write: &'a Write<'a>) -> Self {
-        Self { write }
+    fn new(
+        write: &'a Write<'a>,
+        picture_colors: &'a HashMap<String, Option<DominantColor>>,
+    ) -> Self {
+        Self {
+            write,
+            picture_colors,
+        }
     }
 
     /// The asset with this audio, made if the library has not seen it.
@@ -199,22 +208,38 @@ impl<'a> Recorder<'a> {
 
     fn picture(&self, picture: &Picture) -> Result<i64, Error> {
         let (connection, hash) = (self.write.connection(), unhex(&picture.hash, HASH_BYTES)?);
+        let color = self
+            .picture_colors
+            .get(&picture.hash)
+            .copied()
+            .flatten()
+            .map(crate::covers::pack_color);
         let existing: Option<i64> = connection
             .prepare_cached("SELECT id FROM image WHERE content_hash = ?1")?
             .query_row([&hash], |row| row.get(0))
             .optional()?;
         if let Some(row) = existing {
+            if let Some(packed) = color {
+                connection
+                    .prepare_cached(
+                        "UPDATE image SET dominant_color = ?2, rev = ?3
+                         WHERE id = ?1 AND dominant_color IS NULL",
+                    )?
+                    .execute((row, packed, self.write.rev()))?;
+            }
             return Ok(row);
         }
         connection
             .prepare_cached(
                 "INSERT INTO image
-                  (public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                  (public_uuid, content_hash, dominant_color, mime_type, width, height,
+                   size_bytes, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute((
                 self.write.new_id()?.as_bytes(),
                 &hash,
+                color,
                 &picture.mime,
                 picture.width,
                 picture.height,
@@ -537,6 +562,24 @@ impl Catalog {
         })
     }
 
+    /// Hex content hashes of images that already have a stored `dominant_color`,
+    /// so a rescan does not re-decode pictures whose colour is already known.
+    pub(crate) fn colored_image_hashes(&self) -> Result<HashSet<String>, Error> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT lower(hex(content_hash)) AS hash FROM image
+                 WHERE dominant_color IS NOT NULL",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut hashes = HashSet::new();
+            while let Some(row) = rows.next()? {
+                let hash: String = row.get("hash")?;
+                hashes.insert(hash);
+            }
+            Ok(hashes)
+        })
+    }
+
     /// Records what a scan read, in one transaction, with `receipt` as the
     /// write's stored result.
     #[cfg(feature = "test-helpers")]
@@ -547,7 +590,7 @@ impl Catalog {
         ops: Vec<RecordOp>,
         receipt: String,
     ) -> Result<Written, Error> {
-        self.record_with(request, source, ops, receipt, None)
+        self.record_with(request, source, ops, HashMap::new(), receipt, None)
     }
 
     pub(crate) fn record_with(
@@ -555,13 +598,14 @@ impl Catalog {
         request: WriteRequest,
         source: i64,
         ops: Vec<RecordOp>,
+        picture_colors: HashMap<String, Option<DominantColor>>,
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
         let find_names_again = self.find_names_again;
         let scoped = request.scoped(WriteScope::ItemsOnly, InvalidationSet::NONE);
         self.write_guarded(scoped, cancel, move |write| {
-            let recorder = Recorder::new(write);
+            let recorder = Recorder::new(write, &picture_colors);
             let retire = |item: &i64| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = ?2, rev = ?3 WHERE id = ?1",
