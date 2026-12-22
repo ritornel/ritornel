@@ -1,17 +1,18 @@
-//! The listener's whole history as the History tab draws it: the plays of
-//! each month, in layers by the year each artist was first heard ("History
-//! tab and Lean back" in docs/internals/desktop.md).
+//! Legacy `history.stream`: the listener's whole history as a dense monthly
+//! river, in layers by the year each artist was first heard. Kept for older
+//! clients and superseded in contract 20 by `history.span` (`by: "month"`,
+//! `layers: "artist_first_played_year"`).
 //!
 //! Each displayed month includes all counted, non-excluded plays with an
 //! eligible local date in that month (instant at or before now, via
-//! `ritornel_domain::history::classify_play`). Artists come from `heard_artist`
-//! links so every river artist carries an addressable reference
-//! (`artistRefs`), while each play contributes once to one layer so the layers
-//! of a month always sum to that month's total.
+//! `ritornel_domain::history::classify_play`). Artists resolve through
+//! `heard_artist` links, and each play contributes once to its first-credited
+//! artist's first-heard layer so the layers of a month always sum to that
+//! month's total.
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::{ArtistId, HistoryStream, HistorySubject, StreamLayer};
+use ritornel_contract::{HistoryStream, StreamLayer};
 use ritornel_domain::history::{PlayDisposition, classify_play};
 use ritornel_domain::normalize::{artist_key, artist_spelling};
 use ritornel_store::HistorySnapshotToken;
@@ -51,17 +52,14 @@ pub(crate) enum RiverArtistKey {
     Nobody,
 }
 
-/// Stored metadata for one river artist; [`HistorySubject`] is built lazily
-/// only for the few artists that actually appear in a month's top 3.
+/// Stored display name for one river artist.
 #[derive(Default)]
 pub(crate) struct RiverArtistEntry {
     pub(crate) name: String,
-    pub(crate) artist_id: Option<ArtistId>,
-    pub(crate) key: String,
 }
 
 /// Shared artist registration state built in deterministic `heard_artist.id`
-/// order, used by both `history.stream` and `history.span(layers: first_played_year)`.
+/// order, used by both `history.stream` and `history.span(layers: artist_first_played_year)`.
 pub(crate) struct RiverArtistRegistry {
     pub(crate) index_by_key: FastHashMap<RiverArtistKey, u32>,
     pub(crate) entries: Vec<RiverArtistEntry>,
@@ -98,8 +96,6 @@ pub(crate) fn register_river_artists(
                 let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
                 entries.push(RiverArtistEntry {
                     name: info.name.clone(),
-                    artist_id: info.artist_id,
-                    key: info.key.clone(),
                 });
                 first_month.push(i64::MAX);
                 idx_to_hids.push(Vec::new());
@@ -118,18 +114,6 @@ pub(crate) fn register_river_artists(
         first_month,
         ha_to_idx: IdMap::from_pairs(ha_pairs, NO_ARTIST),
         idx_to_hids,
-    }
-}
-
-impl RiverArtistEntry {
-    fn subject(&self) -> Option<HistorySubject> {
-        if let Some(id) = self.artist_id {
-            Some(HistorySubject::artist_id(id))
-        } else if !self.key.is_empty() {
-            Some(HistorySubject::artist_key(self.key.clone()))
-        } else {
-            None
-        }
     }
 }
 
@@ -231,7 +215,6 @@ pub(crate) fn fallback_unlinked_plays(
     )?;
     let mut credit_artists = connection.prepare_cached(
         "SELECT coalesce(sa.successor_id, acn.artist_id) AS cid,
-                ca.public_uuid AS cuuid,
                 ca.display_name AS cname
          FROM artist_credit_name acn
          LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
@@ -274,28 +257,23 @@ pub(crate) fn fallback_unlinked_plays(
         let Some(credit_id) = credit_id else {
             continue;
         };
-        let library_artists: Vec<(i64, [u8; 16], String)> = credit_artists
+        let library_artists: Vec<(i64, String)> = credit_artists
             .query_map([credit_id], |r| {
                 Ok((
                     r.get("cid")?,
-                    r.get("cuuid")?,
                     r.get::<_, Option<String>>("cname")?.unwrap_or_default(),
                 ))
             })?
             .collect::<Result<_, _>>()?;
         if !library_artists.is_empty() {
             let mut chosen = None;
-            for (cid, cuuid, name) in library_artists {
+            for (cid, name) in library_artists {
                 let idx = intern_artist(
                     index_by_key,
                     entries,
                     first_month,
                     RiverArtistKey::Library(cid),
-                    RiverArtistEntry {
-                        name,
-                        artist_id: Some(Id::from_bytes(cuuid).into()),
-                        key: String::new(),
-                    },
+                    RiverArtistEntry { name },
                     month,
                 );
                 if chosen.is_none() {
@@ -333,18 +311,12 @@ pub(crate) fn fallback_unlinked_plays(
                         key_id,
                         RiverArtistEntry {
                             name: info.name.clone(),
-                            artist_id: info.artist_id,
-                            key: info.key.clone(),
                         },
                     )
                 }
                 None => (
-                    RiverArtistKey::Fallback(key.clone()),
-                    RiverArtistEntry {
-                        name: spelling,
-                        artist_id: None,
-                        key,
-                    },
+                    RiverArtistKey::Fallback(key),
+                    RiverArtistEntry { name: spelling },
                 ),
             };
             let idx = intern_artist(
@@ -470,7 +442,6 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             total: Vec::new(),
             layers: Vec::new(),
             artists: Vec::new(),
-            artist_refs: Some(Vec::new()),
             days_left_out: 0,
             library_revision,
         });
@@ -521,10 +492,9 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         }
     }
 
-    // Only the artists a layer names are sent, each once, with parallel refs.
+    // Only the artists a layer names are sent, each once.
     let mut sent: FastHashMap<u32, u32> = FastHashMap::default();
     let mut artists: Vec<String> = Vec::new();
-    let mut artist_refs: Vec<Option<HistorySubject>> = Vec::new();
     let layers = layers
         .into_iter()
         .map(|(year, (plays, most))| StreamLayer {
@@ -550,12 +520,11 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                         .take(NAMED)
                         .map(|(_, artist)| {
                             *sent.entry(artist).or_insert_with(|| {
-                                let (name, artist_ref) = entries
+                                let name = entries
                                     .get(artist as usize)
-                                    .map(|e| (e.name.clone(), e.subject()))
+                                    .map(|e| e.name.clone())
                                     .unwrap_or_default();
                                 artists.push(name);
-                                artist_refs.push(artist_ref);
                                 u32::try_from(artists.len() - 1).unwrap_or(0)
                             })
                         })
@@ -575,7 +544,6 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         total,
         layers,
         artists,
-        artist_refs: Some(artist_refs),
         days_left_out: 0,
         library_revision,
     })

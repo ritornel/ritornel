@@ -82,8 +82,11 @@
 # guards, 30-minute search keep-warm lapse, and SpanBucket first/last UTC offsets) raise it to
 # 213,448 (+260);
 # response-size bounds (366-day by="day" span guard, MAX_SONGS=500 limit, and 10-album
-# SongAlbum cap with HeardSong.albumCount) raise it to 213,502 (+54).
-max_shipped_loc = 213502
+# SongAlbum cap with HeardSong.albumCount) raise it to 213,502 (+54);
+# History v20 span/stream design polish (HistorySpan.todayDate, explicit SpanLayers,
+# optional SubjectSummary.subject, grouped SpanTopParams, and legacy history.stream
+# minus artistRefs) raises it to 213,514 (+12).
+max_shipped_loc = 213514
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -151,8 +154,9 @@ max_rpcs = 123
 # +3 for HistorySpan.about and history.search (SubjectSummary, HistorySearchParams,
 # HistorySearchResults);
 # +1 for all-music history.span cohort layers (SpanLayers);
-# +1 for exact per-kind search match totals (HistorySearchTotals).
-max_wire_types = 535
+# +1 for exact per-kind search match totals (HistorySearchTotals);
+# +1 for grouped history.span top params (SpanTopParams).
+max_wire_types = 536
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -203,8 +207,9 @@ shipped = true
 # `day-hour` granularity and `--layers first-played-year` raise it to 8,692 (+9);
 # `history search` total count headings raise it to 8,711 (+19);
 # `history span` Previous day / Next day output raises it to 8,729 (+18);
-# `history session` play-id paging flags (`--before`/`--after`/`--until`) and start date output raise it to 8,754 (+25).
-max_loc = 8754
+# `history session` play-id paging flags (`--before`/`--after`/`--until`) and start date output raise it to 8,754 (+25);
+# explicit `history span --layers` values and grouped `SpanTopParams` raise it to 8,758 (+4).
+max_loc = 8758
 
 [crates."apps/server"]
 baseline_loc = 37911

@@ -5591,6 +5591,13 @@ export type HistorySessionsParams = {
 
 /**
  * The result of `history.span`.
+ *
+ * For the all-time monthly river (`by: "month"`, `layers:
+ * "artist_first_played_year"`), a client lays out every calendar month from
+ * the first listening month (`buckets[0].period`) through the later of the
+ * hub's current month (`todayDate.slice(0, 7)`) and the latest eligible play's
+ * month (`buckets[buckets.length - 1].period`), filling absent months with
+ * zero plays (when `buckets` is empty, there is no dated history to draw).
  */
 export type HistorySpan = {
   /**
@@ -5599,6 +5606,13 @@ export type HistorySpan = {
    * is absent or names an unknown unbound key.
    */
   about?: SubjectSummary,
+  /**
+   * The hub's current local calendar date (`YYYY-MM-DD`), so a client can
+   * lay out a dense calendar axis (such as the all-time monthly river from
+   * the first listening month through the later of the hub's current month
+   * and the latest eligible play's month) without a separate call.
+   */
+  todayDate: string,
   /**
    * Total counted plays in the span (includes `undated` when no date bound
    * or `when` filter is set).
@@ -5646,12 +5660,11 @@ export type HistorySpan = {
    */
   buckets: Array<SpanBucket>,
   /**
-   * Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays
-   * descending for artist/album subjects (uncapped; with daily spans
-   * bounded to 366 days, automatic artist and album layers stay small), or
-   * chronologically by cohort year ascending for all-music
-   * `layers: "first_played_year"`. Empty when there is no subject and no
-   * `layers`, or for a song subject.
+   * Sub-series referenced by [`SpanBucket::layers`] when `layers` was
+   * requested: ordered by total plays descending for `albums` / `songs`
+   * (uncapped; with daily spans bounded to 366 days, album and song layers
+   * stay small), or chronologically by cohort year ascending for
+   * `artist_first_played_year`. Empty whenever `layers` was omitted.
    */
   series: Array<SpanSeries>,
   /**
@@ -5679,38 +5692,32 @@ export type HistorySpanParams = {
    */
   by: SpanGranularity,
   /**
-   * Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
-   * Omit to omit `SpanBucket.top`. For `by: "day"`, `by: "month"`, and
-   * `by: "day_hour"`, both `fromDate` and `toDate` are required and must
-   * span at most [`MAX_SPAN_TOP_BUCKETS`] (64) calendar buckets (64 days,
-   * 64 months, or 2 calendar days = 48 hours respectively, independent of
-   * the data). For `by: "year"` and `by: "hour"`, date bounds are optional.
-   * Requesting the same kind as `scope.subject` is defined (for example,
-   * `topKind: "artists"` under an artist subject returns that artist plus
-   * co-credited artists).
+   * Optional per-bucket top subjects (`{ kind, limit? }`). Omit to omit
+   * `SpanBucket.top`. For `by: "day"`, `by: "month"`, and `by: "day_hour"`,
+   * both `fromDate` and `toDate` are required and must span at most
+   * [`MAX_SPAN_TOP_BUCKETS`] (64) calendar buckets (64 days, 64 months, or
+   * 2 calendar days = 48 hours respectively, independent of the data). For
+   * `by: "year"` and `by: "hour"`, date bounds are optional.
    */
-  topKind?: SpanTopKind,
+  top?: SpanTopParams,
   /**
-   * How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`],
-   * default [`DEFAULT_SPAN_TOP`] when omitted; `0` is refused as `invalid`).
-   * Requires `topKind`.
-   */
-  topLimit?: number,
-  /**
-   * Optional layer breakdown for all-music spans (`first_played_year`).
-   * Omit for no layer breakdown; refused as `invalid` when `scope.subject`
-   * is present. Artist and album subjects emit their album/song layers
-   * automatically without a series cap (with daily spans bounded to 366
-   * days, automatic layers stay small).
+   * Optional stacked layer breakdown. Omit for totals only (`series` and
+   * `bucket.layers` empty) for every selection. Valid combinations:
+   * `artist_first_played_year` with no `scope.subject`; `albums` with an
+   * artist `scope.subject`; `songs` with an album `scope.subject`. Any
+   * other combination (including any `layers` with a song subject) is
+   * refused as `invalid`.
    */
   layers?: SpanLayers,
 };
 
 /**
- * The result of `history.stream`: the listener's whole history as the
- * History tab draws it, a stream across the months in layers by the year
- * each artist was first heard ("History tab and Lean back" in
- * docs/internals/desktop.md).
+ * Legacy result of `history.stream`: the listener's whole history as a dense
+ * monthly river in layers by the year each artist was first heard.
+ *
+ * Kept for older clients and superseded in contract 20 by `history.span` with
+ * `by: "month"` and `layers: "artist_first_played_year"`; new clients should
+ * not call `history.stream`.
  *
  * Each month shown includes all counted, non-excluded plays with an eligible
  * local date in that month (instant at or before now). The chart runs through
@@ -5741,12 +5748,6 @@ export type HistoryStream = {
    * The artists the layers name.
    */
   artists: Array<string>,
-  /**
-   * Canonical History reference for each entry in [`Self::artists`], in the
-   * same order (`null` for unattributed plays), accepted verbatim as
-   * `scope.subject`. Left out by servers before contract 20.
-   */
-  artistRefs?: Array<HistorySubject | null>,
   /**
    * Always zero because no day is omitted for its play count.
    * Retained for clients that require this field.
@@ -11933,19 +11934,20 @@ export type SpanBucket = {
    */
   lastUtcOffsetMinutes?: number,
   /**
-   * Breakdown by [`HistorySpan::series`] when the query has an artist or
-   * album subject, or `layers: "first_played_year"` for all music (empty
-   * otherwise). For an artist subject, plays with no album contribute to
-   * `plays` and are omitted from `layers`; for an album subject, unidentifiable
-   * unbound songs (empty artist or title key) likewise stay in `plays` and
-   * are omitted from `layers`.
+   * Breakdown by [`HistorySpan::series`] when `layers` was requested (empty
+   * whenever `layers` was omitted). For `layers: "artist_first_played_year"`,
+   * each play credited to several artists is placed once in its
+   * first-credited (primary) artist's cohort so layers sum to `plays`; for
+   * `layers: "albums"`, plays with no album stay in `plays` without a layer;
+   * for `layers: "songs"`, unidentifiable unbound songs (empty artist or
+   * title key) stay in `plays` without a layer.
    */
   layers: Array<SpanLayerPlays>,
   /**
-   * Top subjects in this bucket when `topKind` was requested (at most
-   * `topLimit`, default 3), ordered by plays descending and then the shared
+   * Top subjects in this bucket when `top` was requested (at most
+   * `top.limit`, default 3), ordered by plays descending and then the shared
    * History tie order (normalised name/title key, then artist key for albums
-   * and songs, then canonical tie ID). Omitted when `topKind` was not
+   * and songs, then canonical tie ID). Omitted when `top` was not
    * requested.
    */
   top?: Array<SpanTopItem>,
@@ -11971,29 +11973,32 @@ export type SpanLayerPlays = {
 };
 
 /**
- * Optional series breakdown for all-music `history.span` reads (when
- * `scope.subject` is absent).
+ * Optional stacked layer breakdown for `history.span`. Omitting `layers`
+ * returns totals only (`series` and each bucket's `layers` are empty) for
+ * every selection. Any combination of `layers` and `scope.subject` other than
+ * the one listed on each variant is refused as `invalid`.
  */
-export type SpanLayers = "first_played_year";
+export type SpanLayers = "artist_first_played_year" | "albums" | "songs";
 
 /**
- * One sub-series of a [`HistorySpan`]: a record of an artist, a song of an
- * album, or an artist first-played-year cohort (`layers: "first_played_year"`).
+ * One sub-series of a [`HistorySpan`]: an album (`layers: "albums"`), a song
+ * (`layers: "songs"`), or an artist first-played-year cohort
+ * (`layers: "artist_first_played_year"`).
  */
 export type SpanSeries = {
   /**
    * Canonical History reference, accepted verbatim as `scope.subject`.
-   * Omitted for all-music cohort series (`layers: "first_played_year"`).
+   * Omitted for all-music cohort series (`layers: "artist_first_played_year"`).
    */
   subject?: HistorySubject,
   /**
    * Display name of the record or song, or the four-digit cohort year
-   * (`YYYY`) for `layers: "first_played_year"`.
+   * (`YYYY`) for `layers: "artist_first_played_year"`.
    */
   name: string,
   /**
    * Four-digit cohort year for all-music cohort series
-   * (`layers: "first_played_year"`). Omitted for album and song series.
+   * (`layers: "artist_first_played_year"`). Omitted for album and song series.
    */
   cohortYear?: number,
   /**
@@ -12071,6 +12076,25 @@ export type SpanTopItem = {
  * Which kind of subject fills each bucket's `top` list on `history.span`.
  */
 export type SpanTopKind = "artists" | "albums" | "songs";
+
+/**
+ * Per-bucket top-subjects request on `history.span`.
+ */
+export type SpanTopParams = {
+  /**
+   * Which kind of subject fills each bucket's `top` list (`artists`,
+   * `albums`, or `songs`). Requesting the same kind as `scope.subject` is
+   * defined (for example, `kind: "artists"` under an artist subject returns
+   * that artist plus co-credited artists).
+   */
+  kind: SpanTopKind,
+  /**
+   * How many top subjects to return per bucket (1 to [`MAX_SPAN_TOP`] (5),
+   * default [`DEFAULT_SPAN_TOP`] (3) when omitted; `0` and values above
+   * [`MAX_SPAN_TOP`] are refused as `invalid`).
+   */
+  limit?: number,
+};
 
 /**
  * One row of Spotify's extended streaming history, as Ritornel keeps it.
@@ -12218,16 +12242,18 @@ export type StreamLayer = {
 export type StreamTier = "start" | "during" | "renamed" | (string & {});
 
 /**
- * Description of the subject scoped to `history.span` (`HistorySpan.about`),
- * present whenever `scope.subject` is given and resolves to a known artist,
- * album, or song.
+ * Description of the selection scoped to `history.span` (`HistorySpan.about`),
+ * present whenever `scope.subject` is given and resolves.
  */
 export type SubjectSummary = {
   /**
    * Canonical History reference for the resolved subject (follows merges
-   * and library links), accepted verbatim as `scope.subject`.
+   * and library links), accepted verbatim as `scope.subject`. Present for
+   * artist, album, and song subjects; optional so non-music selections can
+   * be described by name, picture, colour, and breadcrumbs without a music
+   * identity.
    */
-  subject: HistorySubject,
+  subject?: HistorySubject,
   /**
    * Display name of the artist, album, or song (canonical library name when
    * linked; most-played spelling when unbound).

@@ -34,7 +34,7 @@ use crate::history_stream::{
 };
 use crate::{Error, Id, Today};
 
-/// Lightweight all-time scan for `history.span` (`scope: None`, no `topKind`,
+/// Lightweight all-time scan for `history.span` (`scope: None`, no `top`,
 /// `by != hour`), seeking `play_event_counted` and reading only date and instant.
 pub(crate) const SPAN_ALL_PLAYS_SQL: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
@@ -52,7 +52,7 @@ pub(crate) const SPAN_ALL_PLAYS_HOUR_SQL: &str = concat!(
 );
 
 /// Single-pass all-time scan for `history.span` with `by: "hour"` and
-/// `topKind: "artists"`, seeking `play_event_counted` and joining
+/// `top: { kind: "artists" }`, seeking `play_event_counted` and joining
 /// `play_event_artist` via its covering unique index so rows for the same
 /// `pe.id` arrive together.
 pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
@@ -65,7 +65,7 @@ pub(crate) const SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL: &str = concat!(
 );
 
 /// Date-bounded all-music scan for `history.span` with `layers:
-/// "first_played_year"`, driving `counted_date` into `play_event_artist`'s
+/// "artist_first_played_year"`, driving `counted_date` into `play_event_artist`'s
 /// covering unique index so rows for the same `pe.id` arrive consecutively.
 pub(crate) const SPAN_DATED_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
@@ -79,10 +79,10 @@ pub(crate) const SPAN_DATED_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
     "AND pe.local_date_ymd >= ?2 AND pe.local_date_ymd <= ?3"
 );
 
-/// All-time scan for `history.span` with `layers: "first_played_year"` (when
-/// neither `fromDate` nor `toDate` is set), preserving undated/zoneless rows
-/// for `HistorySpan.plays`/`undated` while computing exact first-played-year
-/// cohorts in one pass.
+/// All-time scan for `history.span` with `layers: "artist_first_played_year"`
+/// (when neither `fromDate` nor `toDate` is set), preserving undated/zoneless
+/// rows for `HistorySpan.plays`/`undated` while computing exact
+/// first-played-year cohorts in one pass.
 pub(crate) const SPAN_ALL_PLAYS_WITH_ARTISTS_SQL: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_dow AS local_dow, pe.local_hour AS local_hour, ",
@@ -890,6 +890,7 @@ fn resolve_top_songs(
 
 struct SpanFinish {
     about: Option<SubjectSummary>,
+    today_date: String,
     scoped_album_art: Option<(ImageId, Option<DominantColor>)>,
     adjacent: (Option<i64>, Option<i64>),
 }
@@ -902,6 +903,7 @@ fn finalize_span(
     by: SpanGranularity,
     SpanFinish {
         about,
+        today_date,
         scoped_album_art,
         adjacent,
     }: SpanFinish,
@@ -1136,6 +1138,7 @@ fn finalize_span(
     };
     Ok(HistorySpan {
         about,
+        today_date,
         plays: acc.plays,
         days: total_days,
         first_played_date: acc.first.map(date),
@@ -1452,7 +1455,7 @@ impl CohortTargets<'_> {
     }
 }
 
-/// Populates all-music `layers: "first_played_year"` cohorts onto `targets.acc`
+/// Populates all-music `layers: "artist_first_played_year"` cohorts onto `targets.acc`
 /// (and optionally populates `acc`, `top_artists`, and `top_albums` in the
 /// same pass when `targets.populate_acc` is `true`).
 fn populate_all_music_cohorts(
@@ -1770,13 +1773,11 @@ fn read_span(
     params: &HistorySpanParams,
     today: Today,
 ) -> Result<HistorySpan, Error> {
-    if params.top_limit.is_some() && params.top_kind.is_none() {
-        return Err(Error::Invalid("topLimit requires topKind"));
-    }
-    let top_limit = match params.top_limit {
-        Some(0) => return Err(Error::Invalid("topLimit must be between 1 and 5")),
+    let top_kind = params.top.map(|t| t.kind);
+    let top_limit = match params.top.and_then(|t| t.limit) {
+        Some(0) => return Err(Error::Invalid("top.limit must be between 1 and 5")),
         Some(n) if n > MAX_SPAN_TOP => {
-            return Err(Error::Invalid("topLimit must be between 1 and 5"));
+            return Err(Error::Invalid("top.limit must be between 1 and 5"));
         }
         Some(n) => n as usize,
         None => DEFAULT_SPAN_TOP as usize,
@@ -1786,10 +1787,27 @@ fn read_span(
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
     let scope = params.scope.as_ref();
-    if params.layers.is_some() && scope.and_then(|s| s.subject.as_ref()).is_some() {
-        return Err(Error::Invalid(
-            "layers cannot be combined with scope.subject",
-        ));
+    let scope_subject = scope.and_then(|s| s.subject.as_ref());
+    match (params.layers, scope_subject) {
+        (None, _) => {}
+        (Some(SpanLayers::ArtistFirstPlayedYear), None) => {}
+        (Some(SpanLayers::ArtistFirstPlayedYear), Some(_)) => {
+            return Err(Error::Invalid(
+                "layers 'artist_first_played_year' is only valid without scope.subject",
+            ));
+        }
+        (Some(SpanLayers::Albums), Some(HistorySubject::Artist { .. })) => {}
+        (Some(SpanLayers::Albums), _) => {
+            return Err(Error::Invalid(
+                "layers 'albums' requires an artist scope.subject",
+            ));
+        }
+        (Some(SpanLayers::Songs), Some(HistorySubject::Album { .. })) => {}
+        (Some(SpanLayers::Songs), _) => {
+            return Err(Error::Invalid(
+                "layers 'songs' requires an album scope.subject",
+            ));
+        }
     }
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
@@ -1797,6 +1815,7 @@ fn read_span(
     )?;
     let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let by = params.by;
+    let today_date = date(today.date);
 
     // Request-only date guard for `day`: requires both date bounds spanning at
     // most 366 inclusive calendar days (matching `MAX_SERIES_DAYS`).
@@ -1831,10 +1850,10 @@ fn read_span(
         }
     }
 
-    // Request-only bucket guard for `topKind`: `day`, `month`, and `day_hour`
+    // Request-only bucket guard for `top`: `day`, `month`, and `day_hour`
     // require date bounds spanning at most 64 calendar buckets; `year` and
     // `hour` always pass, independent of how many days or months have plays.
-    if params.top_kind.is_some() {
+    if top_kind.is_some() {
         match by {
             SpanGranularity::Day => {
                 let span_ok = match (from, to) {
@@ -1844,7 +1863,7 @@ fn read_span(
                 };
                 if !span_ok {
                     return Err(Error::Invalid(concat!(
-                        "topKind on day buckets requires fromDate and toDate ",
+                        "top on day buckets requires fromDate and toDate ",
                         "spanning at most 64 calendar days"
                     )));
                 }
@@ -1858,7 +1877,7 @@ fn read_span(
                 };
                 if !span_ok {
                     return Err(Error::Invalid(concat!(
-                        "topKind on month buckets requires fromDate and toDate ",
+                        "top on month buckets requires fromDate and toDate ",
                         "spanning at most 64 calendar months"
                     )));
                 }
@@ -1871,7 +1890,7 @@ fn read_span(
                 };
                 if !span_ok {
                     return Err(Error::Invalid(concat!(
-                        "topKind on day_hour buckets requires fromDate and toDate ",
+                        "top on day_hour buckets requires fromDate and toDate ",
                         "spanning at most 2 calendar days (64 buckets)"
                     )));
                 }
@@ -1879,7 +1898,9 @@ fn read_span(
             SpanGranularity::Year | SpanGranularity::Hour => {}
         }
     }
-    let want_cohorts = params.layers == Some(SpanLayers::FirstPlayedYear);
+    let want_cohorts = params.layers == Some(SpanLayers::ArtistFirstPlayedYear);
+    let want_album_layers = params.layers == Some(SpanLayers::Albums);
+    let want_song_layers = params.layers == Some(SpanLayers::Songs);
 
     let filter = CountedFilter {
         from,
@@ -1887,14 +1908,10 @@ fn read_span(
         when,
         today,
     };
-    let resolved_subject = scope
-        .and_then(|s| s.subject.as_ref())
+    let resolved_subject = scope_subject
         .map(|s| resolve_subject(connection, s))
         .transpose()?;
-    let about = match (
-        scope.and_then(|s| s.subject.as_ref()),
-        resolved_subject.as_ref(),
-    ) {
+    let about = match (scope_subject, resolved_subject.as_ref()) {
         (Some(subj), Some(resolved)) => {
             describe_subject(connection, listener, subj, resolved, today)?
         }
@@ -1903,6 +1920,7 @@ fn read_span(
     if matches!(resolved_subject, Some(ResolvedSubject::Empty)) {
         return Ok(HistorySpan {
             about,
+            today_date,
             plays: 0,
             days: 0,
             first_played_date: None,
@@ -1938,10 +1956,12 @@ fn read_span(
         None
     };
 
-    if params.top_kind == Some(SpanTopKind::Songs) {
+    if top_kind == Some(SpanTopKind::Songs) {
         let mut interner = SongInterner::new(connection)?;
-        let is_artist_subject = matches!(resolved_subject, Some(ResolvedSubject::Artists(_)));
-        let is_album_subject = matches!(resolved_subject, Some(ResolvedSubject::Albums(_)));
+        let is_artist_subject =
+            want_album_layers && matches!(resolved_subject, Some(ResolvedSubject::Artists(_)));
+        let is_album_subject =
+            want_song_layers && matches!(resolved_subject, Some(ResolvedSubject::Albums(_)));
         struct UnboundLayerHit {
             key: i64,
             artist_row: Option<(bool, i64)>,
@@ -2156,6 +2176,7 @@ fn read_span(
             by,
             SpanFinish {
                 about,
+                today_date,
                 scoped_album_art,
                 adjacent,
             },
@@ -2165,8 +2186,8 @@ fn read_span(
 
     let mut top_artists: FastHashMap<i64, FastHashMap<i64, u64>> = FastHashMap::default();
     let mut top_albums: FastHashMap<i64, FastHashMap<i64, u64>> = FastHashMap::default();
-    let want_top_artists = params.top_kind == Some(SpanTopKind::Artists);
-    let want_top_albums = params.top_kind == Some(SpanTopKind::Albums);
+    let want_top_artists = top_kind == Some(SpanTopKind::Artists);
+    let want_top_albums = top_kind == Some(SpanTopKind::Albums);
 
     match resolved_subject.as_ref() {
         None if want_cohorts => {
@@ -2321,12 +2342,17 @@ fn read_span(
                 PlayScope::Artists(ha_ids),
                 filter,
                 |play| {
+                    let layer = if want_album_layers {
+                        play.heard_album_id.map(LayerKey::HeardAlbum)
+                    } else {
+                        None
+                    };
                     let key = acc.add(
                         play.disposition,
                         play.local_hour,
                         play.utc_offset_minutes,
                         by,
-                        play.heard_album_id.map(LayerKey::HeardAlbum),
+                        layer,
                     );
                     if let Some(key) = key {
                         if want_top_albums && let Some(aid) = play.heard_album_id {
@@ -2353,7 +2379,9 @@ fn read_span(
                 PlayScope::Albums(ha_ids),
                 filter,
                 |play| {
-                    let layer = if !matches!(play.disposition, PlayDisposition::Dated { .. }) {
+                    let layer = if !want_song_layers
+                        || !matches!(play.disposition, PlayDisposition::Dated { .. })
+                    {
                         None
                     } else if let Some(rec) = play.recording_id {
                         Some(LayerKey::Recording(canonical_recording(
@@ -2465,7 +2493,7 @@ fn read_span(
         Some(ResolvedSubject::Empty) => unreachable!(),
     }
 
-    let top = match params.top_kind {
+    let top = match top_kind {
         None => TopAcc::None,
         Some(SpanTopKind::Artists) => TopAcc::Artists(top_artists),
         Some(SpanTopKind::Albums) => TopAcc::Albums(top_albums),
@@ -2479,6 +2507,7 @@ fn read_span(
         by,
         SpanFinish {
             about,
+            today_date,
             scoped_album_art,
             adjacent,
         },

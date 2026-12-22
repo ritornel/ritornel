@@ -153,6 +153,7 @@ static HISTORY_SESSION_PARAMS: Shape = Object(&[
 
 static HISTORY_SPAN_PARAMS: Shape = Object(&[
     ("scope", &Nullable(&HISTORY_SCOPE)),
+    ("top", &Nullable(&OBJECT)),
 ]);
 
 static HISTORY_SUBJECT: Shape = Tagged("type", &[

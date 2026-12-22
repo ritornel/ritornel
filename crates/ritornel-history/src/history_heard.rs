@@ -2809,7 +2809,7 @@ pub(crate) fn describe_subject(
                         return Ok(None);
                     };
                     return Ok(Some(SubjectSummary {
-                        subject: HistorySubject::artist_key(nkey),
+                        subject: Some(HistorySubject::artist_key(nkey)),
                         name,
                         artist_name: None,
                         artist_subject: None,
@@ -2840,7 +2840,7 @@ pub(crate) fn describe_subject(
             };
             let img = load_artist_images(connection, &[cid])?.remove(&cid);
             Ok(Some(SubjectSummary {
-                subject: HistorySubject::artist_id(uuid),
+                subject: Some(HistorySubject::artist_id(uuid)),
                 name,
                 artist_name: None,
                 artist_subject: None,
@@ -2858,7 +2858,7 @@ pub(crate) fn describe_subject(
         } => {
             if let Some(row) = album_for_subject(connection, listener, resolved, today)? {
                 return Ok(Some(SubjectSummary {
-                    subject: row.subject.unwrap_or_else(|| subject.clone()),
+                    subject: Some(row.subject.unwrap_or_else(|| subject.clone())),
                     name: row.name,
                     artist_name: (!row.artist_name.is_empty()).then_some(row.artist_name),
                     artist_subject: row.artist_subject,
@@ -2888,7 +2888,7 @@ pub(crate) fn describe_subject(
                         Some(gid)
                     } else if let Some((_, info)) = meta.iter().min_by_key(|&(&hid, _)| hid) {
                         return Ok(Some(SubjectSummary {
-                            subject: info.subject(),
+                            subject: Some(info.subject()),
                             name: info.name.clone(),
                             artist_name: (!info.artist_name.is_empty())
                                 .then(|| info.artist_name.clone()),
@@ -2924,7 +2924,7 @@ pub(crate) fn describe_subject(
                 return Ok(None);
             };
             Ok(Some(SubjectSummary {
-                subject: HistorySubject::album_group(h.release_group_id),
+                subject: Some(HistorySubject::album_group(h.release_group_id)),
                 name: h.name,
                 artist_name: (!h.artist_name.is_empty()).then_some(h.artist_name),
                 artist_subject: h.artist_subject,
@@ -2954,7 +2954,7 @@ pub(crate) fn describe_subject(
                     }
                 }
                 return Ok(Some(SubjectSummary {
-                    subject: song.subject,
+                    subject: Some(song.subject),
                     name: song.title,
                     artist_name: (!song.artist_name.is_empty()).then_some(song.artist_name),
                     artist_subject: song.artist_subject,
@@ -2995,7 +2995,7 @@ pub(crate) fn describe_subject(
                 dominant_color = color;
             }
             Ok(Some(SubjectSummary {
-                subject: HistorySubject::song_recording(meta.recording_id),
+                subject: Some(HistorySubject::song_recording(meta.recording_id)),
                 name: meta.title,
                 artist_name: (!meta.artist_name.is_empty()).then_some(meta.artist_name),
                 artist_subject,

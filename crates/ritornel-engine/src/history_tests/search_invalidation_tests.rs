@@ -1279,8 +1279,7 @@ fn no_ingest_path_can_store_local_date_without_local_hour() {
             HistorySpanParams {
                 by: SpanGranularity::Day,
                 scope: Some(scope.clone()),
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             TODAY,
@@ -1292,8 +1291,7 @@ fn no_ingest_path_can_store_local_date_without_local_hour() {
             HistorySpanParams {
                 by: SpanGranularity::DayHour,
                 scope: Some(scope),
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             TODAY,

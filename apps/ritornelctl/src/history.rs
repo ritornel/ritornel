@@ -26,8 +26,8 @@ use ritornel_client::contract::{
     HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
     HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams,
     NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
-    RecordingId, SetTimeZonesParams, SpanGranularity, SpanLayers, SpanTopKind, TimeZonePeriod,
-    TimeZonePeriods, Weekday,
+    RecordingId, SetTimeZonesParams, SpanGranularity, SpanLayers, SpanTopKind, SpanTopParams,
+    TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -1280,15 +1280,20 @@ pub(crate) fn history(
                 Some("hour") => SpanGranularity::Hour,
                 _ => SpanGranularity::Month,
             };
-            let top_kind = match args.top.as_deref() {
+            let top = match args.top.as_deref() {
                 Some("artists") => Some(SpanTopKind::Artists),
                 Some("albums") => Some(SpanTopKind::Albums),
                 Some("songs") => Some(SpanTopKind::Songs),
                 _ => None,
-            };
-            let top_limit = args.top_limit;
+            }
+            .map(|kind| SpanTopParams {
+                kind,
+                limit: args.top_limit,
+            });
             let layers = match args.layers.as_deref() {
-                Some("first-played-year") => Some(SpanLayers::FirstPlayedYear),
+                Some("artist-first-played-year") => Some(SpanLayers::ArtistFirstPlayedYear),
+                Some("albums") => Some(SpanLayers::Albums),
+                Some("songs") => Some(SpanLayers::Songs),
                 _ => None,
             };
             let found = server::ask(&args.server, env, async |client| {
@@ -1305,8 +1310,7 @@ pub(crate) fn history(
                 let params = HistorySpanParams {
                     scope,
                     by,
-                    top_kind,
-                    top_limit,
+                    top,
                     layers,
                 };
                 client.call::<HistorySpanCall>(&params).await.map(Ok)
@@ -1990,6 +1994,7 @@ mod tests {
             days: 1,
             first_played_date: Some("2025-01-02".to_owned()),
             last_played_date: Some("2025-01-02".to_owned()),
+            today_date: "2026-11-15".to_owned(),
             previous_date: Some("2024-12-31".to_owned()),
             next_date: Some("2025-01-05".to_owned()),
             undated: 0,

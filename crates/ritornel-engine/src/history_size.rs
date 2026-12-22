@@ -1211,9 +1211,14 @@ fn imported_size() {
     let month_span_params = ritornel_contract::HistorySpanParams {
         scope: None,
         by: ritornel_contract::SpanGranularity::Month,
-        top_kind: None,
-        top_limit: None,
+        top: None,
         layers: None,
+    };
+    let month_span_cohorts_params = ritornel_contract::HistorySpanParams {
+        scope: None,
+        by: ritornel_contract::SpanGranularity::Month,
+        top: None,
+        layers: Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     };
     let all_time_span_month = slowest(3, || {
         assert!(
@@ -1225,6 +1230,14 @@ fn imported_size() {
                 .len()
                 > 200
         );
+    });
+    let all_time_span_month_cohorts = slowest(3, || {
+        let res = store
+            .history()
+            .history_span(listener, month_span_cohorts_params.clone(), today)
+            .unwrap();
+        assert!(res.buckets.len() > 200);
+        assert!(!res.series.is_empty());
     });
     let mut distinct_artists = 0u64;
     let all_time_artists_6 = slowest(3, || {
@@ -1376,8 +1389,7 @@ fn imported_size() {
                     ritornel_contract::HistorySpanParams {
                         scope: None,
                         by: ritornel_contract::SpanGranularity::Month,
-                        top_kind: None,
-                        top_limit: None,
+                        top: None,
                         layers: None,
                     },
                     today,
@@ -1893,8 +1905,10 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Songs,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -1929,8 +1943,7 @@ fn imported_size() {
                     ritornel_contract::HistorySpanParams {
                         scope: None,
                         by: ritornel_contract::SpanGranularity::Hour,
-                        top_kind: None,
-                        top_limit: None,
+                        top: None,
                         layers: None,
                     },
                     today,
@@ -1949,8 +1962,10 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: None,
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -1971,8 +1986,10 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Month,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -1992,8 +2009,10 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -2012,8 +2031,10 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Albums),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Albums,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -2034,8 +2055,10 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Songs,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -2051,8 +2074,10 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: None,
                     by: ritornel_contract::SpanGranularity::Hour,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -2069,8 +2094,10 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: None,
                     by: ritornel_contract::SpanGranularity::Hour,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Songs),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Songs,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 today,
@@ -2493,8 +2520,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2517,8 +2543,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2537,8 +2562,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2557,8 +2581,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Year,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2579,8 +2602,7 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(month_scope.clone()),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2601,8 +2623,7 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(month_scope.clone()),
                     by: ritornel_contract::SpanGranularity::DayHour,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2623,9 +2644,8 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::DayHour,
-                    top_kind: None,
-                    top_limit: None,
-                    layers: None,
+                    top: None,
+                    layers: Some(ritornel_contract::SpanLayers::Albums),
                 },
                 today,
             )
@@ -2641,9 +2661,8 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(month_scope.clone()),
                     by: ritornel_contract::SpanGranularity::DayHour,
-                    top_kind: None,
-                    top_limit: None,
-                    layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+                    top: None,
+                    layers: Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
                 },
                 today,
             )
@@ -2664,8 +2683,7 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(year_scope.clone()),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2681,9 +2699,8 @@ fn imported_size() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(year_scope.clone()),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
-                    layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+                    top: None,
+                    layers: Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
                 },
                 today,
             )
@@ -2703,8 +2720,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2726,8 +2742,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2749,8 +2764,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2778,8 +2792,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2805,8 +2818,7 @@ fn imported_size() {
                         ..ritornel_contract::HistoryScope::default()
                     }),
                     by: ritornel_contract::SpanGranularity::Day,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 today,
@@ -2824,8 +2836,8 @@ fn imported_size() {
          an album's page: {album_page:?}\n\
          Lean back's facts: {lean_back:?}\n\
          the History tab's stream: {stream:?}\n\
-         all-time overview (stream / span-month / artists-6 / albums-6 / songs-6): \
-         {stream:?} / {all_time_span_month:?} / {all_time_artists_6:?} / \
+         all-time overview (stream / span-month / span-month-cohorts / artists-6 / albums-6 / songs-6): \
+         {stream:?} / {all_time_span_month:?} / {all_time_span_month_cohorts:?} / {all_time_artists_6:?} / \
          {all_time_albums_6:?} / {all_time_songs_6:?}\n\
          all-time five (serial sum / 5-thread concurrent): \
          {five_serial_sum:?} / {five_parallel:?}\n\
@@ -2907,6 +2919,10 @@ fn imported_size() {
     assert!(
         all_time_span_month.as_millis() < 300,
         "all-time history.span (month) too slow: {all_time_span_month:?}"
+    );
+    assert!(
+        all_time_span_month_cohorts.as_millis() < 300,
+        "all-time history.span (month, artist_first_played_year) too slow: {all_time_span_month_cohorts:?}"
     );
     assert!(
         all_time_artists_6.as_millis() < 300,
@@ -3336,7 +3352,8 @@ fn response_sizes() {
     };
     let span_for = |subj: ritornel_contract::HistorySubject,
                     by: ritornel_contract::SpanGranularity,
-                    dated: Option<&ritornel_contract::HistoryScope>| {
+                    dated: Option<&ritornel_contract::HistoryScope>,
+                    layers: Option<ritornel_contract::SpanLayers>| {
         let mut scope = dated.cloned().unwrap_or_default();
         scope.subject = Some(subj);
         store
@@ -3346,9 +3363,8 @@ fn response_sizes() {
                 ritornel_contract::HistorySpanParams {
                     scope: Some(scope),
                     by,
-                    top_kind: None,
-                    top_limit: None,
-                    layers: None,
+                    top: None,
+                    layers,
                 },
                 today,
             )
@@ -3365,8 +3381,7 @@ fn response_sizes() {
                 ritornel_contract::HistorySpanParams {
                     scope,
                     by,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers,
                 },
                 today,
@@ -3384,25 +3399,26 @@ fn response_sizes() {
     let year_day_cohorts = span_all(
         Some(year_scope.clone()),
         ritornel_contract::SpanGranularity::Day,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
+    let stream_resp = store.history().history_stream(listener, today).unwrap();
     let all_month_plain = span_all(None, ritornel_contract::SpanGranularity::Month, None);
     let all_month_cohorts = span_all(
         None,
         ritornel_contract::SpanGranularity::Month,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
     let all_year_plain = span_all(None, ritornel_contract::SpanGranularity::Year, None);
     let all_year_cohorts = span_all(
         None,
         ritornel_contract::SpanGranularity::Year,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
     let all_hour_plain = span_all(None, ritornel_contract::SpanGranularity::Hour, None);
     let all_hour_cohorts = span_all(
         None,
         ritornel_contract::SpanGranularity::Hour,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
     let dh64_plain = span_all(
         Some(day_hour_64_scope.clone()),
@@ -3412,7 +3428,7 @@ fn response_sizes() {
     let dh64_cohorts = span_all(
         Some(day_hour_64_scope.clone()),
         ritornel_contract::SpanGranularity::DayHour,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
     let dh31_plain = span_all(
         Some(day_hour_31_scope.clone()),
@@ -3422,7 +3438,7 @@ fn response_sizes() {
     let dh31_cohorts = span_all(
         Some(day_hour_31_scope),
         ritornel_contract::SpanGranularity::DayHour,
-        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+        Some(ritornel_contract::SpanLayers::ArtistFirstPlayedYear),
     );
     let songs_500 = store
         .history()
@@ -3447,37 +3463,43 @@ fn response_sizes() {
         )
         .unwrap();
 
-    // (b) Automatic artist and album layers on the 250k fixture (366-day max
-    // for `by: "day"`, all-time for `by: "month"`).
+    // (b) Explicit artist (`albums`) and album (`songs`) layers on the 250k fixture
+    // (366-day max for `by: "day"`, all-time for `by: "month"`).
     let bound_art_day = span_for(
         ritornel_contract::HistorySubject::artist_id(artist.into()),
         ritornel_contract::SpanGranularity::Day,
         Some(&year_scope),
+        Some(ritornel_contract::SpanLayers::Albums),
     );
     let bound_art_month = span_for(
         ritornel_contract::HistorySubject::artist_id(artist.into()),
         ritornel_contract::SpanGranularity::Month,
         None,
+        Some(ritornel_contract::SpanLayers::Albums),
     );
     let unbound_art_day = span_for(
         heavy_unbound_subj.clone(),
         ritornel_contract::SpanGranularity::Day,
         Some(&year_scope),
+        Some(ritornel_contract::SpanLayers::Albums),
     );
     let unbound_art_month = span_for(
         heavy_unbound_subj,
         ritornel_contract::SpanGranularity::Month,
         None,
+        Some(ritornel_contract::SpanLayers::Albums),
     );
     let bound_alb_day = span_for(
         heavy_bound_album_subj.clone(),
         ritornel_contract::SpanGranularity::Day,
         Some(&year_scope),
+        Some(ritornel_contract::SpanLayers::Songs),
     );
     let bound_alb_month = span_for(
         heavy_bound_album_subj,
         ritornel_contract::SpanGranularity::Month,
         None,
+        Some(ritornel_contract::SpanLayers::Songs),
     );
 
     // (c) Songs with many album appearances on the 250k fixture (max permitted limit = 500).
@@ -3572,6 +3594,7 @@ fn response_sizes() {
         ritornel_contract::HistorySubject::artist_key("prolific discography artist".to_owned()),
         ritornel_contract::SpanGranularity::Day,
         Some(&year_scope),
+        Some(ritornel_contract::SpanLayers::Albums),
     );
     let boxset_alb_day = span_for(
         ritornel_contract::HistorySubject::album_keys(
@@ -3580,6 +3603,7 @@ fn response_sizes() {
         ),
         ritornel_contract::SpanGranularity::Day,
         Some(&year_scope),
+        Some(ritornel_contract::SpanLayers::Songs),
     );
     let comp_song_page = store
         .history()
@@ -3603,6 +3627,7 @@ fn response_sizes() {
     eprintln!(
         "response sizes (JSON bytes; transport MAX_MESSAGE_BYTES = 1,048,576; quarter = 262,144):\n\
          (a) spans at maximum permitted range:\n\
+           legacy history.stream:    {} months, {} layers, {} bytes\n\
            366d by=day plain:        {} buckets, {} bytes\n\
            366d by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
            all  by=month plain:      {} buckets, {} bytes\n\
@@ -3615,7 +3640,7 @@ fn response_sizes() {
            64d  by=day_hour cohorts: {} buckets, {} series, {} layer cells, {} bytes\n\
            31d  by=day_hour plain:   {} buckets, {} bytes\n\
            31d  by=day_hour cohorts: {} buckets, {} series, {} layer cells, {} bytes\n\
-         (b) automatic artist/album layers:\n\
+         (b) explicit artist/album layers:\n\
            heavy bound artist   366d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
            heavy bound artist   all  by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
            heavy unbound artist 366d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
@@ -3628,6 +3653,9 @@ fn response_sizes() {
            250k fixture songs(100):  {} bytes; songs(250): {} bytes; songs(500): {} bytes\n\
            250k fixture max albums/song: {}, max HeardSong row: {} bytes\n\
            50-album song row: {} albums (albumCount={:?}), {} bytes",
+        stream_resp.months,
+        stream_resp.layers.len(),
+        json_len(&stream_resp),
         year_day_plain.buckets.len(),
         json_len(&year_day_plain),
         year_day_cohorts.buckets.len(),

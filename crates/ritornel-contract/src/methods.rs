@@ -608,9 +608,11 @@ methods! {
     HistoryRecording: "history.recording", Query, needs: [LibraryRead],
     RecordingHistoryParams => RecordingHistory, on_satellite: Forward;
 
-    /// `history.stream`: the listener's whole history as the History tab
-    /// draws it: every month's plays, in layers by the year each artist
-    /// was first heard.
+    /// Legacy `history.stream`: the listener's whole history as a dense
+    /// monthly river in layers by the year each artist was first heard. Kept
+    /// for older clients and superseded in contract 20 by `history.span` with
+    /// `by: "month"` and `layers: "artist_first_played_year"`; new clients
+    /// should not call it.
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
 

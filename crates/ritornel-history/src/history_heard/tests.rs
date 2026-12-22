@@ -2344,15 +2344,15 @@ fn history_stream_order_is_deterministic_for_tied_namesakes_across_33_calls() {
         .history()
         .history_stream(rig.listener, rig.today())
         .unwrap();
-    assert_eq!(first.artist_refs.as_ref().map(Vec::len), Some(2));
+    assert_eq!(first.artists.len(), 2);
     for call in 1..33 {
         let again = rig
             .history()
             .history_stream(rig.listener, rig.today())
             .unwrap();
         assert_eq!(
-            again.artist_refs, first.artist_refs,
-            "artist_refs changed on call {call}"
+            again.artists, first.artists,
+            "artists changed on call {call}"
         );
         assert_eq!(again.layers, first.layers, "layers changed on call {call}");
     }
@@ -2676,8 +2676,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
             ritornel_contract::HistorySpanParams {
                 scope: None,
                 by: ritornel_contract::SpanGranularity::Month,
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             rig.today(),
@@ -2706,8 +2705,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
             ritornel_contract::HistorySpanParams {
                 scope: None,
                 by: ritornel_contract::SpanGranularity::Year,
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             rig.today(),
@@ -2732,8 +2730,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
                     ..ritornel_contract::HistoryScope::default()
                 }),
                 by: ritornel_contract::SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             rig.today(),
@@ -2750,8 +2747,7 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
             ritornel_contract::HistorySpanParams {
                 scope: None,
                 by: ritornel_contract::SpanGranularity::Hour,
-                top_kind: None,
-                top_limit: None,
+                top: None,
                 layers: None,
             },
             rig.today(),
@@ -3008,8 +3004,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                 ritornel_contract::HistorySpanParams {
                     scope: None,
                     by,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 rig.today(),
@@ -3022,8 +3017,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                 ritornel_contract::HistorySpanParams {
                     scope: Some(wide.clone()),
                     by,
-                    top_kind: None,
-                    top_limit: None,
+                    top: None,
                     layers: None,
                 },
                 rig.today(),
@@ -3042,8 +3036,10 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                 ritornel_contract::HistorySpanParams {
                     scope: None,
                     by,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 rig.today(),
@@ -3056,8 +3052,10 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
                 ritornel_contract::HistorySpanParams {
                     scope: Some(wide.clone()),
                     by,
-                    top_kind: Some(ritornel_contract::SpanTopKind::Artists),
-                    top_limit: Some(3),
+                    top: Some(ritornel_contract::SpanTopParams {
+                        kind: ritornel_contract::SpanTopKind::Artists,
+                        limit: Some(3),
+                    }),
                     layers: None,
                 },
                 rig.today(),
@@ -4141,9 +4139,8 @@ fn span_cohorts_follow_merges_guest_first_year_and_unlinked_plays_matching_strea
             HistorySpanParams {
                 scope: None,
                 by: SpanGranularity::Month,
-                top_kind: None,
-                top_limit: None,
-                layers: Some(SpanLayers::FirstPlayedYear),
+                top: None,
+                layers: Some(SpanLayers::ArtistFirstPlayedYear),
             },
             rig.today(),
         )
@@ -4159,9 +4156,8 @@ fn span_cohorts_follow_merges_guest_first_year_and_unlinked_plays_matching_strea
                     ..HistoryScope::default()
                 }),
                 by: SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
-                layers: Some(SpanLayers::FirstPlayedYear),
+                top: None,
+                layers: Some(SpanLayers::ArtistFirstPlayedYear),
             },
             rig.today(),
         )

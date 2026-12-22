@@ -111,7 +111,7 @@ pub use history::{
     PeriodPlays, Phrase, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays,
     RecordPlayed, RecordingHistory, RecordingHistoryParams, SESSION_MATCH_CONTEXT, SongAlbum,
     SpanBucket, SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
-    StreamLayer, SubjectSummary, Weekday, YearPlays, YearSpan,
+    SpanTopParams, StreamLayer, SubjectSummary, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
