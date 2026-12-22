@@ -276,6 +276,7 @@ impl UpnpBackend {
             heard_ms: 0,
             began: false,
             sampled: None,
+            eof_clock: None,
         };
         let action = track.set_uri(next);
         Ok((track, format, action))
@@ -412,6 +413,9 @@ impl Renderer for UpnpBackend {
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
             session.transport.command(false, Instant::now() + settle);
+            if let Some(eof) = &mut session.current.eof_clock {
+                eof.freeze();
+            }
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
             if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
@@ -485,6 +489,7 @@ impl Renderer for UpnpBackend {
             session.current.heard_ms = 0;
             session.current.began = false;
             session.current.sampled = None;
+            session.current.eof_clock = None;
             let seek_now = match &mut session.stage {
                 LoadedStage::Starting { restart_at, .. } => {
                     if let Some(restart) = restart_at {
@@ -539,7 +544,15 @@ impl Renderer for UpnpBackend {
         }
     }
     fn close(&mut self) -> bool {
-        self.unload();
+        let mut s = lock(&self.shared);
+        // Preserve an unreported fault so Player::tick delivers it instead of
+        // silently resetting the session on idle close.
+        if matches!(s.phase, TrackPhase::Faulted { .. }) {
+            return false;
+        }
+        // Idle close runs only when paused or unloaded: release server state
+        // and stream leases without sending any SOAP command to the speaker.
+        s.reset();
         true
     }
     fn drain(&mut self) -> Vec<Event> {
