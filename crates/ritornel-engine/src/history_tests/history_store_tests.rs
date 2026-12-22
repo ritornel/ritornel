@@ -745,7 +745,7 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
 }
 
 #[test]
-fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
+fn stream_uses_the_play_local_month_even_before_the_hub_reaches_it() {
     let at = library();
     at.send(&at.listen(1, 0, T0, 200_000), PlayRule::CURRENT);
     // November 30 at 23:30 UTC is already December in Berlin.
@@ -754,6 +754,11 @@ fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
     late.zone_name = Some("Europe/Berlin".into());
     at.send(&late, PlayRule::CURRENT);
     let history = at.library.history();
+    let before_play = crate::Today {
+        now_ms: start - MINUTE,
+        date: 20261130,
+        ..TODAY
+    };
     let november = crate::Today {
         now_ms: start + 10 * MINUTE,
         date: 20261130,
@@ -773,7 +778,8 @@ fn stream_uses_the_play_local_month_when_the_hub_reaches_it() {
         1
     );
     let totals = |day| history.history_stream(at.listener, day).unwrap().total;
-    assert_eq!(totals(november), [1]);
+    assert_eq!(totals(before_play), [1]);
+    assert_eq!(totals(november), [1, 1]);
     assert_eq!(totals(december), [1, 1]);
 }
 

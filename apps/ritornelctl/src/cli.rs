@@ -615,6 +615,20 @@ pub(crate) enum HistoryCommand {
     Artists(HeardArgs),
     /// List albums you have heard.
     Albums(HeardArgs),
+    /// List songs you have heard.
+    Songs(HeardArgs),
+    /// Show play counts and buckets over a date span.
+    Span(SpanArgs),
+    /// Show chronological plays with session boundaries.
+    Plays(PlaysArgs),
+    /// List listening sessions, whole or around one artist, album, or song.
+    Sessions(SessionsArgs),
+    /// Open one listening session in full from any play inside it.
+    Session(SessionArgs),
+    /// List songs played immediately next or before a song in listening sessions.
+    Neighbors(NeighborsArgs),
+    /// Search heard artists, albums, and songs with at least one counted play.
+    Search(HistorySearchArgs),
     /// Show plays on this date across the years.
     OnThisDay(DayArgs),
     /// Rebuild plays from recorded listens.
@@ -667,13 +681,212 @@ pub(crate) struct OfArgs {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct WhenArgs {
+    /// First local date to include, as YYYY-MM-DD.
+    #[arg(long, value_name = "date")]
+    pub(crate) from: Option<String>,
+    /// Last local date to include, as YYYY-MM-DD.
+    #[arg(long, value_name = "date")]
+    pub(crate) to: Option<String>,
+    /// Local weekdays: comma-separated names (sun..sat), `weekend`, or `weekday`.
+    #[arg(long, value_name = "days")]
+    pub(crate) weekdays: Option<String>,
+    /// Local hour range `from-to` in 0..=23 (wraps past midnight when from > to).
+    #[arg(long, value_name = "from-to")]
+    pub(crate) hours: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct HeardArgs {
-    /// The order: plays, first or last.
-    #[arg(long, value_parser = ["plays", "first", "last"], value_name = "by")]
+    /// The order: plays, first, last, or days.
+    #[arg(long, value_parser = ["plays", "first", "last", "days"], value_name = "by")]
     pub(crate) by: Option<String>,
+    /// Lifetime filter: new or came-back (both need `--from`), only-then
+    /// (needs `--from` or `--to`), or gone-quiet.
+    #[arg(
+        long,
+        value_parser = ["new", "came-back", "only-then", "gone-quiet"],
+        value_name = "filter"
+    )]
+    pub(crate) filter: Option<String>,
+    /// Add each row's plays over time to `--json` output, by year, month, day,
+    /// day-hour, or hour (day and day-hour need `--from` and `--to`).
+    #[arg(
+        long,
+        value_parser = ["year", "month", "day", "day-hour", "hour"],
+        value_name = "by"
+    )]
+    pub(crate) series_by: Option<String>,
     /// How many.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
+    /// How many to skip first.
+    #[arg(long, value_name = "n")]
+    pub(crate) offset: Option<u32>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SubjectArgs {
+    /// Scope to one artist, by ID, name, or heard key.
+    #[arg(long, conflicts_with_all = ["album", "song"], value_name = "artist")]
+    pub(crate) artist: Option<String>,
+    /// Scope to one album, by ID, name, or `artistKey::albumKey`.
+    #[arg(long, conflicts_with_all = ["artist", "song"], value_name = "album")]
+    pub(crate) album: Option<String>,
+    /// Scope to one song, by recording ID or `artistKey::titleKey`.
+    #[arg(long, conflicts_with_all = ["artist", "album"], value_name = "song")]
+    pub(crate) song: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SpanArgs {
+    /// Bucket granularity: year, month (the default), day, day-hour, or hour
+    /// (day and day-hour need `--from` and `--to`).
+    #[arg(long, value_parser = ["year", "month", "day", "day-hour", "hour"], value_name = "by")]
+    pub(crate) by: Option<String>,
+    /// Include the top subjects per bucket: artists, albums, or songs (needs
+    /// `--from` and `--to`, unless by year or hour).
+    #[arg(long, value_parser = ["artists", "albums", "songs"], value_name = "kind")]
+    pub(crate) top: Option<String>,
+    /// How many top subjects per bucket (1 to 5, default 3; requires `--top`).
+    #[arg(
+        long,
+        requires = "top",
+        value_parser = clap::value_parser!(u32).range(1..=5),
+        value_name = "n"
+    )]
+    pub(crate) top_limit: Option<u32>,
+    /// Split buckets into stacked layers: artist-first-played-year (all music),
+    /// albums (artist), or songs (album).
+    #[arg(
+        long,
+        value_parser = ["artist-first-played-year", "albums", "songs"],
+        value_name = "layers"
+    )]
+    pub(crate) layers: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct PlaysArgs {
+    /// Center on one play by its PlayId (not with dates or a cursor).
+    #[arg(long, value_name = "play_id")]
+    pub(crate) around: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`, or
+    /// `undated:<play_id>`).
+    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    pub(crate) before: Option<String>,
+    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`, or
+    /// `undated:<play_id>`).
+    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    pub(crate) after: Option<String>,
+    /// How many plays (1 to 500, default 50).
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SessionsArgs {
+    /// Center on the session containing this PlayId (not with dates or a
+    /// cursor).
+    #[arg(long, value_name = "play_id")]
+    pub(crate) around: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Cursor from a previous page's `Older:` line (`<at_ms>:<play_id>`, or
+    /// `undated:<play_id>`).
+    #[arg(long, conflicts_with = "after", value_name = "cursor")]
+    pub(crate) before: Option<String>,
+    /// Cursor from a previous page's `Newer:` line (`<at_ms>:<play_id>`, or
+    /// `undated:<play_id>`).
+    #[arg(long, conflicts_with = "before", value_name = "cursor")]
+    pub(crate) after: Option<String>,
+    /// How many sessions (1 to 50, default 20).
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SessionArgs {
+    /// Any PlayId belonging to the listening session to open (omit when using
+    /// `--before` or `--after`).
+    #[arg(value_name = "play_id", conflicts_with_all = ["before", "after", "until"])]
+    pub(crate) play_id: Option<String>,
+    #[command(flatten)]
+    pub(crate) subject: SubjectArgs,
+    /// Exclusive upper anchor PlayId (any play in the session or a previous
+    /// page's `Older:` PlayId).
+    #[arg(long, conflicts_with = "after", value_name = "play_id")]
+    pub(crate) before: Option<String>,
+    /// Exclusive lower anchor PlayId (any play in the session or a previous
+    /// page's `Newer:` PlayId).
+    #[arg(long, conflicts_with = "before", value_name = "play_id")]
+    pub(crate) after: Option<String>,
+    /// Optional exclusive far-side stop PlayId when expanding a middle gap
+    /// with `--before` or `--after`.
+    #[arg(long, value_name = "play_id")]
+    pub(crate) until: Option<String>,
+    /// How many plays on this page (1 to 500, the default).
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct NeighborsArgs {
+    /// Target song, by recording ID (`recording_...`) or `artistKey::titleKey`.
+    #[arg(long, value_name = "song")]
+    pub(crate) song: String,
+    /// Direction within the session: next or previous.
+    #[arg(long, value_parser = ["next", "previous"], value_name = "dir", default_value = "next")]
+    pub(crate) direction: String,
+    /// The order: transitions, first, last, or days.
+    #[arg(long, value_parser = ["transitions", "first", "last", "days"], value_name = "by")]
+    pub(crate) by: Option<String>,
+    /// How many (1 to 500, default 100).
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    /// How many to skip first.
+    #[arg(long, value_name = "n")]
+    pub(crate) offset: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct HistorySearchArgs {
+    /// Text to search for.
+    #[arg(value_name = "query")]
+    pub(crate) query: String,
+    /// Maximum results per kind (1 to 20, default 5).
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) when: WhenArgs,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1896,6 +2109,50 @@ mod tests {
             (
                 &["ops", "logs", "--limit", "501"],
                 "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "songs", "--limit", "501"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "plays", "--limit", "0"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "plays", "--limit", "501"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "sessions", "--limit", "0"],
+                "--limit must be between 1 and 50",
+            ),
+            (
+                &["history", "sessions", "--limit", "51"],
+                "--limit must be between 1 and 50",
+            ),
+            (
+                &["history", "session", "play_1", "--limit", "0"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "session", "play_1", "--limit", "501"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "neighbors", "--song", "a::b", "--limit", "0"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "neighbors", "--song", "a::b", "--limit", "501"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["history", "search", "a", "--limit", "0"],
+                "--limit must be between 1 and 20",
+            ),
+            (
+                &["history", "search", "a", "--limit", "21"],
+                "--limit must be between 1 and 20",
             ),
             (
                 &["ops", "logs", "--level", "verbose"],

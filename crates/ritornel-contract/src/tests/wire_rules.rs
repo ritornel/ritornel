@@ -1123,7 +1123,9 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         HardwareKind,
         HealthProblemKind,
         HealthStatus,
+        HeardFilter,
         HeardOrder,
+        HistorySubject,
         ImportAction,
         ImportProblem,
         InspectedEntity,
@@ -1142,6 +1144,8 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         MetadataField,
         MetadataTarget,
         Mp3,
+        NeighborDirection,
+        NeighborOrder,
         ObservationTaken,
         OpsDb,
         OpsEntityParams,
@@ -1174,6 +1178,9 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         SkipDirection,
         SortKey,
         SourceKind,
+        SpanGranularity,
+        SpanLayers,
+        SpanTopKind,
         StreamTier,
         SyncActionErrorCode,
         SyncActionKind,
@@ -1194,7 +1201,8 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         TranscodeRunParams,
         Vbr,
         WatchState,
-        WatchedKind
+        WatchedKind,
+        Weekday
     ];
     // An open enum params take is closed in `toServer`: a server refuses a
     // word it does not know there, as `open_params.rs` proves of each.

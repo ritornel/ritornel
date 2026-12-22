@@ -937,7 +937,9 @@ impl LibraryStore {
         if new.layout.trim().is_empty() {
             return Err(Error::Invalid("sync target layout cannot be empty"));
         }
-        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = asked
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let id = write.new_id()?;
             let player = new.kind == DeviceKind::Portable;
@@ -979,7 +981,9 @@ impl LibraryStore {
         target: Id,
         changes: TargetChanges,
     ) -> Result<Written, Error> {
-        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = asked
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
@@ -1106,7 +1110,9 @@ impl LibraryStore {
         name: Option<String>,
         identity: NewIdentity,
     ) -> Result<Written, Error> {
-        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = asked
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
@@ -2042,7 +2048,9 @@ impl LibraryStore {
     /// Ends a target: its epoch and the records of its files. What it
     /// played, its logs and its runs stay. The result is its ID.
     pub fn forget_sync_target(&self, asked: WriteRequest, target: Id) -> Result<Written, Error> {
-        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = asked
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
@@ -2126,7 +2134,9 @@ impl LibraryStore {
             return Ok(None);
         }
         let (skips, cleared) = (skips.to_vec(), cleared_actions.to_vec());
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         let written = self.write(scoped, move |write| {
             let db = write.connection();
             let row = used_row(db, target)?;
@@ -2223,7 +2233,8 @@ impl LibraryStore {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked(),
             move |write| {
                 body(write)?;
                 Ok(String::new())

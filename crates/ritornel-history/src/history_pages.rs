@@ -42,7 +42,7 @@ const RECORDS: usize = 6;
 /// first local date of a history is among its plays within this long of
 /// the first in time, and its last among those within this long of the
 /// last.
-const ZONES_APART_MS: i64 = 26 * 3_600_000;
+pub(crate) const ZONES_APART_MS: i64 = 26 * 3_600_000;
 
 pub(crate) const MONTHS: [&str; 12] = [
     "January",

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use ritornel_engine::{Id, OsEntropy, ServerStore, SystemClock};
+use ritornel_engine::{Id, LibraryStore, OsEntropy, ServerStore, SystemClock};
 
 use crate::Bounds;
 use crate::data_dir::DataDir;
@@ -23,6 +23,37 @@ pub(crate) const PNG: [u8; 70] = [
 /// A core on a database in memory, and the directory it reports on.
 pub(crate) fn core() -> (Arc<Core>, Scratch) {
     core_with(CoreServices::default())
+}
+
+/// Makes the core a hub, as a client's `library.create` does.
+pub(crate) fn create_library(core: &Core) -> Arc<LibraryStore> {
+    use ritornel_contract::{
+        CONTRACT_VERSION, CommandId, Frame, MIN_CONTRACT_VERSION, Request, RequestId,
+    };
+    use serde_json::json;
+    let session = core
+        .open_session(crate::session::SessionGrant::OWNER)
+        .unwrap();
+    let hello = json!({
+        "name": "test", "kind": "cli", "version": "1.2.3",
+        "contractVersion": CONTRACT_VERSION,
+        "minContractVersion": MIN_CONTRACT_VERSION,
+    });
+    let create = json!({ "commandId": CommandId::from(Id::from_bytes([1; 16])) });
+    for (method, params) in [("server.hello", hello), ("library.create", create)] {
+        let request = Frame::Request(Request {
+            id: RequestId::Number(1),
+            method: method.to_owned(),
+            params: Some(params),
+        });
+        let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+            panic!("a request gets a response");
+        };
+        response.outcome.unwrap();
+    }
+    core.with_stores(|stores| core.library_in(stores))
+        .flatten()
+        .unwrap()
 }
 
 /// Gives the core a player on the null output, which opens nothing
