@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use ritornel_contract::{
-    DEFAULT_HEARD, HeardSongs, HistoryNeighborsParams, HistorySubject, MAX_HEARD,
+    DEFAULT_HEARD, HeardSongs, HistoryNeighborsParams, HistorySubject, MAX_SONGS,
     NeighborDirection, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, SessionPlay, starts_session};
@@ -335,8 +335,10 @@ fn neighbors(
     params: &HistoryNeighborsParams,
     today: Today,
 ) -> Result<HeardSongs, Error> {
-    if params.limit == Some(0) {
-        return Err(Error::Invalid("limit must be at least 1"));
+    if let Some(limit) = params.limit
+        && (limit == 0 || limit > MAX_SONGS)
+    {
+        return Err(Error::Invalid("limit must be between 1 and 500"));
     }
     let (from, to) = parse_date_range(
         params.scope.from_date.as_deref(),
@@ -571,7 +573,7 @@ fn neighbors(
 
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
-    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
+    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_SONGS) as usize;
     let (window, strictly_before, total) =
         select_song_candidates(bound, unbound, order, offset, limit);
     if window.is_empty() {

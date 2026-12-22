@@ -6318,6 +6318,7 @@ public struct HeardArtists: Codable, Hashable, Sendable {
 }
 
 public struct HeardSong: Codable, Hashable, Sendable {
+    public var albumCount: Int64?
     public var albums: [SongAlbum]
     public var artistName: String
     public var artistSubject: HistorySubject?
@@ -6334,7 +6335,8 @@ public struct HeardSong: Codable, Hashable, Sendable {
     public var series: [PeriodPlays]?
     public var subject: HistorySubject
     public var title: String
-    public init(albums: [SongAlbum], artistName: String, artistSubject: HistorySubject? = nil, days: Int64? = nil, dominantColor: DominantColor? = nil, firstPlayedDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, lastPlayedBeforeScope: String? = nil, lastPlayedDate: String? = nil, lifetimeFirstPlayedDate: String? = nil, lifetimeLastPlayedDate: String? = nil, lifetimePlays: Int64? = nil, plays: Int64, series: [PeriodPlays]? = nil, subject: HistorySubject, title: String) {
+    public init(albumCount: Int64? = nil, albums: [SongAlbum], artistName: String, artistSubject: HistorySubject? = nil, days: Int64? = nil, dominantColor: DominantColor? = nil, firstPlayedDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, lastPlayedBeforeScope: String? = nil, lastPlayedDate: String? = nil, lifetimeFirstPlayedDate: String? = nil, lifetimeLastPlayedDate: String? = nil, lifetimePlays: Int64? = nil, plays: Int64, series: [PeriodPlays]? = nil, subject: HistorySubject, title: String) {
+        self.albumCount = albumCount
         self.albums = albums
         self.artistName = artistName
         self.artistSubject = artistSubject

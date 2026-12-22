@@ -2726,7 +2726,11 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
         .history_span(
             rig.listener,
             ritornel_contract::HistorySpanParams {
-                scope: None,
+                scope: Some(ritornel_contract::HistoryScope {
+                    from_date: Some("2024-01-01".to_owned()),
+                    to_date: Some("2024-12-31".to_owned()),
+                    ..ritornel_contract::HistoryScope::default()
+                }),
                 by: ritornel_contract::SpanGranularity::Day,
                 top_kind: None,
                 top_limit: None,
@@ -2735,9 +2739,9 @@ fn span_day_masks_preserve_1st_28th_29th_30th_and_31st_across_leap_and_non_leap_
             rig.today(),
         )
         .unwrap();
-    assert_eq!(day_span.buckets.len(), 14);
+    assert_eq!(day_span.buckets.len(), 12);
     assert!(day_span.buckets.iter().all(|b| b.days == 1));
-    assert_eq!(day_span.days, 14);
+    assert_eq!(day_span.days, 12);
 
     let hour_span = rig
         .history()
@@ -2991,11 +2995,10 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
         }
     }
     // Check all-time span fast paths against wide-range span across all
-    // granularities and `topKind: Artists`.
+    // unbounded granularities and `topKind: Artists`.
     for by in [
         ritornel_contract::SpanGranularity::Year,
         ritornel_contract::SpanGranularity::Month,
-        ritornel_contract::SpanGranularity::Day,
         ritornel_contract::SpanGranularity::Hour,
     ] {
         let all = rig

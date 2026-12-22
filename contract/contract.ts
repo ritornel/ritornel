@@ -4388,11 +4388,13 @@ export type HeardListParams = {
    */
   order?: HeardOrder,
   /**
-   * How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when
-   * `seriesBy` is set). [`DEFAULT_HEARD`] when left out. For `history.songs`
-   * (new in contract 20), `0` is refused as `invalid`; for pre-contract-20
-   * `history.artists` and `history.albums`, `0` is accepted and returns an
-   * empty page with `total`.
+   * How many to give. [`DEFAULT_HEARD`] (100) when left out. For
+   * pre-contract-20 `history.artists` and `history.albums`, at most
+   * [`MAX_HEARD`] (1,000, clamped) and `0` is accepted returning an empty
+   * page with `total`. For `history.songs` (contract 20), 1 to
+   * [`MAX_SONGS`] (500); `0` and values above [`MAX_SONGS`] are refused as
+   * `invalid`. When `seriesBy` is set on any list, values above
+   * [`MAX_SERIES_LIMIT`] (100) are refused as `invalid`.
    */
   limit?: number,
   /**
@@ -4472,9 +4474,21 @@ export type HeardSong = {
    */
   dominantColor?: DominantColor,
   /**
-   * Albums this song was heard from, ordered by plays descending.
+   * Up to [`MAX_SONG_ALBUMS`] (10) most-played albums this song was heard
+   * from in scope, ordered by plays descending and then the shared album
+   * tie order (normalised album title key ascending, then normalised artist
+   * key ascending, then canonical tie ID). The same cap applies wherever
+   * [`SongAlbum`] lists appear (`history.songs`, `history.neighbors`,
+   * `history.search`).
    */
   albums: Array<SongAlbum>,
+  /**
+   * Total number of distinct albums this song was heard from in scope when
+   * more than [`MAX_SONG_ALBUMS`] (10) existed and some were left out of
+   * `albums`. Omitted when all albums fit in `albums` or by servers before
+   * this field was added.
+   */
+  albumCount?: number,
   /**
    * The plays.
    */
@@ -4730,8 +4744,9 @@ export type HistoryNeighborsParams = {
    */
   order?: HeardOrder,
   /**
-   * How many to give (1 to [`MAX_HEARD`], default [`DEFAULT_HEARD`] when
-   * omitted; `0` is refused as `invalid`).
+   * How many to give (1 to [`MAX_SONGS`] (500), default [`DEFAULT_HEARD`]
+   * when omitted; `0` and values above [`MAX_SONGS`] are refused as
+   * `invalid`).
    */
   limit?: number,
   /**
@@ -5632,9 +5647,11 @@ export type HistorySpan = {
   buckets: Array<SpanBucket>,
   /**
    * Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays
-   * descending for artist/album subjects, or chronologically by cohort year
-   * ascending for all-music `layers: "first_played_year"`. Empty when there
-   * is no subject and no `layers`, or for a song subject.
+   * descending for artist/album subjects (uncapped; with daily spans
+   * bounded to 366 days, automatic artist and album layers stay small), or
+   * chronologically by cohort year ascending for all-music
+   * `layers: "first_played_year"`. Empty when there is no subject and no
+   * `layers`, or for a song subject.
    */
   series: Array<SpanSeries>,
   /**
@@ -5654,6 +5671,11 @@ export type HistorySpanParams = {
   scope?: HistoryScope,
   /**
    * Bucket granularity: `year`, `month`, `day`, `day_hour`, or `hour`.
+   * Request-only date guards (refused as `invalid` otherwise): `day`
+   * requires both `scope.fromDate` and `scope.toDate` spanning at most
+   * [`MAX_SPAN_DAYS`] (366) inclusive calendar days; `day_hour` requires
+   * both spanning at most [`MAX_SPAN_DAY_HOUR_DAYS`] (64) inclusive
+   * calendar days; `year`, `month`, and `hour` require no date bounds.
    */
   by: SpanGranularity,
   /**
@@ -5677,7 +5699,9 @@ export type HistorySpanParams = {
   /**
    * Optional layer breakdown for all-music spans (`first_played_year`).
    * Omit for no layer breakdown; refused as `invalid` when `scope.subject`
-   * is present.
+   * is present. Artist and album subjects emit their album/song layers
+   * automatically without a series cap (with daily spans bounded to 366
+   * days, automatic layers stay small).
    */
   layers?: SpanLayers,
 };

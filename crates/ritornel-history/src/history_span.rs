@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use ritornel_contract::{
     DEFAULT_SPAN_TOP, DominantColor, HistorySpan, HistorySpanParams, HistorySubject, ImageId,
-    MAX_SPAN_DAY_HOUR_DAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId, SpanBucket,
-    SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
+    MAX_SPAN_DAY_HOUR_DAYS, MAX_SPAN_DAYS, MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, RecordingId,
+    SpanBucket, SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
     SubjectSummary,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
@@ -836,10 +836,8 @@ fn resolve_top_songs(
     for (period_key, rows) in ranked_per_bucket {
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
-            let albums = build_song_albums(&row.albums, &song_album_meta);
-            let art = albums
-                .iter()
-                .find_map(|a| a.image_id.map(|img| (img, a.dominant_color)))
+            let art = build_song_albums(&row.albums, &song_album_meta)
+                .cover
                 .or(scoped_album_art);
             if art.is_none()
                 && let Some(rid) = row.bound_rid
@@ -1799,6 +1797,23 @@ fn read_span(
     )?;
     let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
     let by = params.by;
+
+    // Request-only date guard for `day`: requires both date bounds spanning at
+    // most 366 inclusive calendar days (matching `MAX_SERIES_DAYS`).
+    if by == SpanGranularity::Day {
+        let span_ok = match (from, to) {
+            (Some(f), Some(t)) => {
+                inclusive_calendar_days(f, t).is_some_and(|d| d <= i64::from(MAX_SPAN_DAYS))
+            }
+            _ => false,
+        };
+        if !span_ok {
+            return Err(Error::Invalid(concat!(
+                "by 'day' requires fromDate and toDate ",
+                "spanning at most 366 calendar days"
+            )));
+        }
+    }
 
     // Request-only date guard for `day_hour`: requires both date bounds
     // spanning at most 64 inclusive calendar days (up to 1,536 sparse cells).

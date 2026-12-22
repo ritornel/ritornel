@@ -660,11 +660,13 @@ pub struct HeardListParams {
     /// The order. Played most first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<HeardOrder>,
-    /// How many to give, at most [`MAX_HEARD`] (or [`MAX_SERIES_LIMIT`] when
-    /// `seriesBy` is set). [`DEFAULT_HEARD`] when left out. For `history.songs`
-    /// (new in contract 20), `0` is refused as `invalid`; for pre-contract-20
-    /// `history.artists` and `history.albums`, `0` is accepted and returns an
-    /// empty page with `total`.
+    /// How many to give. [`DEFAULT_HEARD`] (100) when left out. For
+    /// pre-contract-20 `history.artists` and `history.albums`, at most
+    /// [`MAX_HEARD`] (1,000, clamped) and `0` is accepted returning an empty
+    /// page with `total`. For `history.songs` (contract 20), 1 to
+    /// [`MAX_SONGS`] (500); `0` and values above [`MAX_SONGS`] are refused as
+    /// `invalid`. When `seriesBy` is set on any list, values above
+    /// [`MAX_SERIES_LIMIT`] (100) are refused as `invalid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// How many to pass over first. None when left out.
@@ -694,8 +696,18 @@ pub struct HeardListParams {
 /// How many artists or albums a History list gives when not told.
 pub const DEFAULT_HEARD: u32 = 100;
 
-/// The most a History list gives in one call.
+/// The most `history.artists` or `history.albums` gives in one call.
 pub const MAX_HEARD: u32 = 1000;
+
+/// The most `history.songs` or `history.neighbors` gives in one call (matching
+/// [`MAX_PLAYS`]; values above this are refused as `invalid`).
+pub const MAX_SONGS: u32 = 500;
+
+/// Maximum number of [`SongAlbum`] entries returned per [`HeardSong`] (across
+/// `history.songs`, `history.neighbors`, and `history.search`). When a song
+/// was heard from more albums in scope, the top ten by plays (ties broken by
+/// the shared album tie order) are kept and `albumCount` carries the total.
+pub const MAX_SONG_ALBUMS: u32 = 10;
 
 /// When an artist or an album was first and last heard, and how often:
 /// the plays that count and are not excluded.
@@ -1152,7 +1164,9 @@ pub enum SpanGranularity {
     Year,
     /// One bucket per calendar month (`YYYY-MM`).
     Month,
-    /// One bucket per calendar day (`YYYY-MM-DD`).
+    /// One bucket per calendar day (`YYYY-MM-DD`). Requires `scope.fromDate`
+    /// and `scope.toDate` spanning at most [`MAX_SPAN_DAYS`] (366) inclusive
+    /// calendar days (refused as `invalid` otherwise).
     Day,
     /// One bucket per local calendar day and wall-clock hour
     /// (`YYYY-MM-DDTHH`, `00`..`23` in each play's own zone). Requires
@@ -1172,6 +1186,9 @@ pub const MAX_SPAN_TOP: u32 = 5;
 /// Maximum number of buckets allowed when `topKind` is requested on
 /// `history.span`.
 pub const MAX_SPAN_TOP_BUCKETS: u32 = 64;
+/// Maximum number of inclusive calendar days allowed when `by` is `day` on
+/// `history.span` (matching [`MAX_SERIES_DAYS`]).
+pub const MAX_SPAN_DAYS: u32 = 366;
 /// Maximum number of inclusive calendar days allowed when `by` (or `seriesBy`)
 /// is `day_hour` (`YYYY-MM-DDTHH`, at most 64 × 24 = 1,536 sparse cells).
 pub const MAX_SPAN_DAY_HOUR_DAYS: u32 = 64;
@@ -1211,6 +1228,11 @@ pub struct HistorySpanParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<HistoryScope>,
     /// Bucket granularity: `year`, `month`, `day`, `day_hour`, or `hour`.
+    /// Request-only date guards (refused as `invalid` otherwise): `day`
+    /// requires both `scope.fromDate` and `scope.toDate` spanning at most
+    /// [`MAX_SPAN_DAYS`] (366) inclusive calendar days; `day_hour` requires
+    /// both spanning at most [`MAX_SPAN_DAY_HOUR_DAYS`] (64) inclusive
+    /// calendar days; `year`, `month`, and `hour` require no date bounds.
     pub by: SpanGranularity,
     /// Optional per-bucket top subjects (`artists`, `albums`, or `songs`).
     /// Omit to omit `SpanBucket.top`. For `by: "day"`, `by: "month"`, and
@@ -1230,7 +1252,9 @@ pub struct HistorySpanParams {
     pub top_limit: Option<u32>,
     /// Optional layer breakdown for all-music spans (`first_played_year`).
     /// Omit for no layer breakdown; refused as `invalid` when `scope.subject`
-    /// is present.
+    /// is present. Artist and album subjects emit their album/song layers
+    /// automatically without a series cap (with daily spans bounded to 366
+    /// days, automatic layers stay small).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<SpanLayers>,
 }
@@ -1499,9 +1523,11 @@ pub struct HistorySpan {
     /// order.
     pub buckets: Vec<SpanBucket>,
     /// Sub-series referenced by [`SpanBucket::layers`]: ordered by total plays
-    /// descending for artist/album subjects, or chronologically by cohort year
-    /// ascending for all-music `layers: "first_played_year"`. Empty when there
-    /// is no subject and no `layers`, or for a song subject.
+    /// descending for artist/album subjects (uncapped; with daily spans
+    /// bounded to 366 days, automatic artist and album layers stay small), or
+    /// chronologically by cohort year ascending for all-music
+    /// `layers: "first_played_year"`. Empty when there is no subject and no
+    /// `layers`, or for a song subject.
     pub series: Vec<SpanSeries>,
     /// The library revision this was read at.
     pub library_revision: u64,
@@ -1583,8 +1609,20 @@ pub struct HeardSong {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub dominant_color: Option<DominantColor>,
-    /// Albums this song was heard from, ordered by plays descending.
+    /// Up to [`MAX_SONG_ALBUMS`] (10) most-played albums this song was heard
+    /// from in scope, ordered by plays descending and then the shared album
+    /// tie order (normalised album title key ascending, then normalised artist
+    /// key ascending, then canonical tie ID). The same cap applies wherever
+    /// [`SongAlbum`] lists appear (`history.songs`, `history.neighbors`,
+    /// `history.search`).
     pub albums: Vec<SongAlbum>,
+    /// Total number of distinct albums this song was heard from in scope when
+    /// more than [`MAX_SONG_ALBUMS`] (10) existed and some were left out of
+    /// `albums`. Omitted when all albums fit in `albums` or by servers before
+    /// this field was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub album_count: Option<u64>,
     /// How often and when.
     #[serde(flatten)]
     pub heard: Heard,
@@ -2099,8 +2137,9 @@ pub struct HistoryNeighborsParams {
     /// The order. Most transitions (`plays`) first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<HeardOrder>,
-    /// How many to give (1 to [`MAX_HEARD`], default [`DEFAULT_HEARD`] when
-    /// omitted; `0` is refused as `invalid`).
+    /// How many to give (1 to [`MAX_SONGS`] (500), default [`DEFAULT_HEARD`]
+    /// when omitted; `0` and values above [`MAX_SONGS`] are refused as
+    /// `invalid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// How many to pass over first. `0` when omitted.

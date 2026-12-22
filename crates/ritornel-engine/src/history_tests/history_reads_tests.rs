@@ -876,7 +876,7 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
             listener,
             HistorySpanParams {
                 scope: None,
-                by: SpanGranularity::Day,
+                by: SpanGranularity::Month,
                 top_kind: None,
                 top_limit: None,
                 layers: None,
@@ -887,7 +887,27 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
     assert_eq!(life.plays, 10);
     assert_eq!(life.undated, 3);
     assert_eq!(life.days, 4);
-    let periods: Vec<(&str, u64)> = life
+    let day_life = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    from_date: Some("2026-01-01".into()),
+                    to_date: Some("2026-12-31".into()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Day,
+                top_kind: None,
+                top_limit: None,
+                layers: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(day_life.plays, 7);
+    assert_eq!(day_life.undated, 0);
+    assert_eq!(day_life.days, 4);
+    let periods: Vec<(&str, u64)> = day_life
         .buckets
         .iter()
         .map(|b| (b.period.as_str(), b.plays))
@@ -2754,7 +2774,11 @@ fn history_span_supports_year_hour_and_bucket_days() {
         .history_span(
             listener,
             HistorySpanParams {
-                scope: None,
+                scope: Some(HistoryScope {
+                    from_date: Some("2025-07-01".into()),
+                    to_date: Some("2026-06-30".into()),
+                    ..HistoryScope::default()
+                }),
                 by: SpanGranularity::Day,
                 top_kind: None,
                 top_limit: None,
@@ -12505,7 +12529,7 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
                     subject: Some(HistorySubject::artist_id(a_main)),
                     ..HistoryScope::default()
                 }),
-                by: SpanGranularity::Day,
+                by: SpanGranularity::Month,
                 top_kind: None,
                 top_limit: None,
                 layers: Some(SpanLayers::FirstPlayedYear),
@@ -14069,6 +14093,11 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
                 to: Option<&str>,
                 subject: Option<HistorySubject>,
                 when: Option<HistoryWhen>| {
+        let by = if from.is_some() && to.is_some() {
+            SpanGranularity::Day
+        } else {
+            SpanGranularity::Month
+        };
         history
             .history_span(
                 listener,
@@ -14079,7 +14108,7 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
                         subject,
                         when,
                     }),
-                    by: SpanGranularity::Day,
+                    by,
                     top_kind: None,
                     top_limit: None,
                     layers: None,
@@ -16011,11 +16040,16 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
         assert_eq!(local_hhmm(nov02_eve, -300), (17, 20));
     };
 
+    let year_2025 = HistoryScope {
+        from_date: Some("2025-01-01".to_owned()),
+        to_date: Some("2025-12-31".to_owned()),
+        ..HistoryScope::default()
+    };
     let all_day = history
         .history_span(
             listener,
             HistorySpanParams {
-                scope: None,
+                scope: Some(year_2025.clone()),
                 by: SpanGranularity::Day,
                 top_kind: None,
                 top_limit: None,
@@ -16024,14 +16058,14 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
             TODAY,
         )
         .unwrap();
-    assert_day_buckets(&all_day, "all-time day");
+    assert_day_buckets(&all_day, "dated day");
 
-    let all_day_cohorts = history
+    let all_month_cohorts = history
         .history_span(
             listener,
             HistorySpanParams {
                 scope: None,
-                by: SpanGranularity::Day,
+                by: SpanGranularity::Month,
                 top_kind: None,
                 top_limit: None,
                 layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
@@ -16039,17 +16073,21 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
             TODAY,
         )
         .unwrap();
-    assert_day_buckets(&all_day_cohorts, "all-time day cohorts");
+    assert_eq!(all_month_cohorts.buckets.len(), 3);
+    assert_eq!(
+        all_month_cohorts.buckets[0].first_utc_offset_minutes,
+        Some(-300)
+    );
+    assert_eq!(
+        all_month_cohorts.buckets[0].last_utc_offset_minutes,
+        Some(-240)
+    );
 
     let dated_day_cohorts = history
         .history_span(
             listener,
             HistorySpanParams {
-                scope: Some(HistoryScope {
-                    from_date: Some("2025-01-01".to_owned()),
-                    to_date: Some("2025-12-31".to_owned()),
-                    ..HistoryScope::default()
-                }),
+                scope: Some(year_2025.clone()),
                 by: SpanGranularity::Day,
                 top_kind: None,
                 top_limit: None,
@@ -16066,7 +16104,7 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
             HistorySpanParams {
                 scope: Some(HistoryScope {
                     subject: Some(HistorySubject::artist_key("zone band".into())),
-                    ..HistoryScope::default()
+                    ..year_2025.clone()
                 }),
                 by: SpanGranularity::Day,
                 top_kind: None,
@@ -16087,7 +16125,7 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
                         "zone band".into(),
                         "dst lp".into(),
                     )),
-                    ..HistoryScope::default()
+                    ..year_2025.clone()
                 }),
                 by: SpanGranularity::Day,
                 top_kind: None,
@@ -16183,7 +16221,7 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
                         "zone band".into(),
                         "arrival".into(),
                     )),
-                    ..HistoryScope::default()
+                    ..year_2025
                 }),
                 by: SpanGranularity::Day,
                 top_kind: None,
@@ -16225,4 +16263,372 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
     assert_eq!(song_dh.buckets[0].period, "2025-07-15T21");
     assert_eq!(song_dh.buckets[0].first_utc_offset_minutes, Some(60));
     assert_eq!(song_dh.buckets[0].last_utc_offset_minutes, Some(60));
+}
+
+#[test]
+fn history_span_day_bound_and_all_granularity_guards() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    let span = |scope: Option<HistoryScope>, by: SpanGranularity| {
+        history.history_span(
+            listener,
+            HistorySpanParams {
+                scope,
+                by,
+                top_kind: None,
+                top_limit: None,
+                layers: None,
+            },
+            TODAY,
+        )
+    };
+
+    // `by: "day"` refuses missing scope or either missing date bound.
+    for bad in [
+        None,
+        Some(HistoryScope::default()),
+        Some(HistoryScope {
+            from_date: Some("2025-01-01".into()),
+            ..HistoryScope::default()
+        }),
+        Some(HistoryScope {
+            to_date: Some("2025-12-31".into()),
+            ..HistoryScope::default()
+        }),
+        // 367 inclusive days (leap year + 1 day) -> refused even with zero plays.
+        Some(HistoryScope {
+            from_date: Some("2024-01-01".into()),
+            to_date: Some("2025-01-01".into()),
+            ..HistoryScope::default()
+        }),
+        // 367 inclusive days across non-leap boundary -> refused.
+        Some(HistoryScope {
+            from_date: Some("2025-04-09".into()),
+            to_date: Some("2026-04-10".into()),
+            ..HistoryScope::default()
+        }),
+    ] {
+        let err = span(bad.clone(), SpanGranularity::Day).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Invalid(_)),
+            "expected Invalid for by=day scope={bad:?}, got {err:?}"
+        );
+    }
+
+    // 366 inclusive days (leap year and cross-year) -> accepted.
+    for good in [
+        ("2024-01-01", "2024-12-31"),
+        ("2025-04-10", "2026-04-10"),
+        ("2026-04-10", "2026-04-10"),
+    ] {
+        span(
+            Some(HistoryScope {
+                from_date: Some(good.0.into()),
+                to_date: Some(good.1.into()),
+                ..HistoryScope::default()
+            }),
+            SpanGranularity::Day,
+        )
+        .unwrap();
+    }
+
+    // `year`, `month`, and `hour` remain unbounded.
+    for by in [
+        SpanGranularity::Year,
+        SpanGranularity::Month,
+        SpanGranularity::Hour,
+    ] {
+        span(None, by).unwrap();
+    }
+
+    // `seriesBy: "day"` enforces the same 366-day request-only bound across all
+    // three ranked lists (`artists`, `albums`, `songs`).
+    let bad_series_scope = Some(HistoryScope {
+        from_date: Some("2024-01-01".into()),
+        to_date: Some("2025-01-01".into()),
+        ..HistoryScope::default()
+    });
+    let good_series_scope = Some(HistoryScope {
+        from_date: Some("2024-01-01".into()),
+        to_date: Some("2024-12-31".into()),
+        ..HistoryScope::default()
+    });
+    for scope in [None, bad_series_scope] {
+        let p = HeardListParams {
+            scope,
+            series_by: Some(SpanGranularity::Day),
+            limit: Some(10),
+            ..HeardListParams::default()
+        };
+        assert!(matches!(
+            history.heard_artists(listener, p.clone(), TODAY),
+            Err(crate::Error::Invalid(_))
+        ));
+        assert!(matches!(
+            history.heard_albums(listener, p.clone(), TODAY),
+            Err(crate::Error::Invalid(_))
+        ));
+        assert!(matches!(
+            history.heard_songs(listener, p, TODAY),
+            Err(crate::Error::Invalid(_))
+        ));
+    }
+    let ok_p = HeardListParams {
+        scope: good_series_scope,
+        series_by: Some(SpanGranularity::Day),
+        limit: Some(10),
+        ..HeardListParams::default()
+    };
+    history
+        .heard_artists(listener, ok_p.clone(), TODAY)
+        .unwrap();
+    history.heard_albums(listener, ok_p.clone(), TODAY).unwrap();
+    history.heard_songs(listener, ok_p, TODAY).unwrap();
+}
+
+#[test]
+fn history_songs_limit_500_and_song_album_cap_with_shared_tie_order_and_album_count() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    history
+        .set_zone_periods(
+            WriteRequest {
+                method: "history.setTimeZones",
+                command: None,
+                client: None,
+            },
+            listener,
+            None,
+            vec![ZonePeriodRow {
+                from_ms: None,
+                to_ms: None,
+                zone_name: "UTC".into(),
+            }],
+            |c| c.to_string(),
+        )
+        .unwrap();
+    let account = history
+        .ensure_service_account("lastfm", "song-bounds", None)
+        .unwrap();
+
+    // `history.songs` and `history.neighbors` accept limit=500 and refuse
+    // limit=501 as Invalid even with zero plays.
+    let anchor_subj = HistorySubject::song_keys("bound artist".into(), "anchor".into());
+    history
+        .heard_songs(
+            listener,
+            HeardListParams {
+                limit: Some(500),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(matches!(
+        history.heard_songs(
+            listener,
+            HeardListParams {
+                limit: Some(501),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        ),
+        Err(crate::Error::Invalid(_))
+    ));
+    history
+        .history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(anchor_subj.clone()),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: Some(500),
+                offset: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert!(matches!(
+        history.history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(anchor_subj.clone()),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: Some(501),
+                offset: None,
+            },
+            TODAY,
+        ),
+        Err(crate::Error::Invalid(_))
+    ));
+
+    // Seed two songs played after `Anchor` inside the same session so they also
+    // appear identically in `history.neighbors`, `history.songs` (both two-pass
+    // and subject-scoped), and `history.search`:
+    // - "Ten Albums" heard across exactly 10 albums -> `albumCount` omitted.
+    // - "Twelve Albums" heard across 12 albums with tied play counts, including
+    //   accented `"Écho"` vs unaccented `"Fable"` (shared album tie order folds
+    //   `"Écho"` -> `"echo"` < `"fable"`, whereas raw display order would put
+    //   `"Écho"` after `"Zeta"`!).
+    let base = TODAY.now_ms - 4 * DAY;
+    let mut records = Vec::new();
+    let mut idx = 0i64;
+    let mut push_pair = |title: &str, album: &str, plays: usize| {
+        for _ in 0..plays {
+            let t_anchor = base + idx * 10 * MINUTE;
+            let t_song = t_anchor + 3 * MINUTE;
+            records.push(ImportRecord {
+                source_key: format!("anchor-{idx}").into_bytes(),
+                played_at_ms: t_anchor,
+                track: TrackText {
+                    artist: "Bound Artist".into(),
+                    album: Some("Anchor LP".into()),
+                    title: "Anchor".into(),
+                },
+                ids: Identifiers::default(),
+                payload_json: "{}".into(),
+            });
+            records.push(ImportRecord {
+                source_key: format!("song-{idx}").into_bytes(),
+                played_at_ms: t_song,
+                track: TrackText {
+                    artist: "Bound Artist".into(),
+                    album: Some(album.into()),
+                    title: title.into(),
+                },
+                ids: Identifiers::default(),
+                payload_json: "{}".into(),
+            });
+            idx += 1;
+        }
+    };
+
+    for i in 0..10 {
+        push_pair("Ten Albums", &format!("Exact LP {i:02}"), 1);
+    }
+    // 12 albums for "Twelve Albums":
+    // Top 2 by plays: "Top One" (3 plays), "Top Two" (2 plays).
+    // Remaining 10 all tied at 1 play; normalised keys sort:
+    // "alpha", "bravo", "charlie", "delta", "echo" ("Écho"), "fable", "golf",
+    // "hotel" (rank 10 kept), leaving "india" and "zeta" omitted!
+    push_pair("Twelve Albums", "Top One", 3);
+    push_pair("Twelve Albums", "Top Two", 2);
+    for name in [
+        "Zeta", "India", "Écho", "Hotel", "Golf", "Fable", "Delta", "Charlie", "Bravo", "Alpha",
+    ] {
+        push_pair("Twelve Albums", name, 1);
+    }
+    history
+        .ingest(Observations::Imports {
+            account,
+            batch: &Batch {
+                records,
+                span: Span {
+                    from_ms: base - HOUR,
+                    to_ms: base + (idx + 1) * 10 * MINUTE,
+                },
+                cursor: r#"{"readBefore":1}"#.into(),
+            },
+            full: false,
+        })
+        .unwrap();
+
+    let expected_twelve = [
+        ("Top One", 3u64),
+        ("Top Two", 2),
+        ("Alpha", 1),
+        ("Bravo", 1),
+        ("Charlie", 1),
+        ("Delta", 1),
+        ("Écho", 1),
+        ("Fable", 1),
+        ("Golf", 1),
+        ("Hotel", 1),
+    ];
+
+    let check_pair = |songs: &[ritornel_contract::HeardSong], label: &str| {
+        let ten = songs
+            .iter()
+            .find(|s| s.title == "Ten Albums")
+            .unwrap_or_else(|| panic!("{label}: missing Ten Albums"));
+        assert_eq!(ten.albums.len(), 10, "{label}: ten.albums.len");
+        assert_eq!(ten.album_count, None, "{label}: ten.album_count");
+
+        let twelve = songs
+            .iter()
+            .find(|s| s.title == "Twelve Albums")
+            .unwrap_or_else(|| panic!("{label}: missing Twelve Albums"));
+        assert_eq!(twelve.albums.len(), 10, "{label}: twelve.albums.len");
+        assert_eq!(twelve.album_count, Some(12), "{label}: twelve.album_count");
+        let got: Vec<(&str, u64)> = twelve
+            .albums
+            .iter()
+            .map(|a| (a.name.as_str(), a.plays))
+            .collect();
+        assert_eq!(got, expected_twelve, "{label}: shared album tie order");
+    };
+
+    // 1. `history.songs` two-pass all-time path.
+    let songs_all = history
+        .heard_songs(listener, HeardListParams::default(), TODAY)
+        .unwrap();
+    check_pair(&songs_all.songs, "history.songs all-time");
+
+    // 2. `history.songs` subject-scoped path (`hydrate_song_window`).
+    let songs_scoped = history
+        .heard_songs(
+            listener,
+            HeardListParams {
+                scope: Some(HistoryScope {
+                    subject: Some(HistorySubject::artist_key("bound artist".into())),
+                    ..HistoryScope::default()
+                }),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    check_pair(&songs_scoped.songs, "history.songs scoped");
+
+    // 3. `history.neighbors` (same-session next songs).
+    let neigh = history
+        .history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(anchor_subj),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: Some(20),
+                offset: None,
+            },
+            TODAY,
+        )
+        .unwrap();
+    check_pair(&neigh.songs, "history.neighbors");
+
+    // 4. `history.search` (`hydrate_songs`).
+    let found = history
+        .history_search(
+            listener,
+            HistorySearchParams {
+                query: "albums".into(),
+                scope: None,
+                limit: Some(10),
+            },
+            TODAY,
+        )
+        .unwrap();
+    check_pair(&found.songs, "history.search");
 }

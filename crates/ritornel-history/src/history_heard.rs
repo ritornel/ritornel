@@ -72,8 +72,8 @@ use ritornel_contract::{
     ArtistId, CAME_BACK_GAP_YEARS, DEFAULT_HEARD, DominantColor, GONE_QUIET_YEARS, Heard,
     HeardAlbum, HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder,
     HeardSong, HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS,
-    MAX_SERIES_LIMIT, MAX_SPAN_DAY_HOUR_DAYS, ONLY_THEN_MIN_PLAYS, PeriodPlays, ReleaseGroupId,
-    SongAlbum, SpanGranularity, SubjectSummary, TrackId,
+    MAX_SERIES_LIMIT, MAX_SONG_ALBUMS, MAX_SONGS, MAX_SPAN_DAY_HOUR_DAYS, ONLY_THEN_MIN_PLAYS,
+    PeriodPlays, ReleaseGroupId, SongAlbum, SpanGranularity, SubjectSummary, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -6357,13 +6357,30 @@ pub(crate) struct BoundSongMeta {
     pub(crate) title_key: String,
 }
 
-/// Converts per-`heard_album_id` play counts into merged, sorted [`SongAlbum`]s.
+/// Bounded, sorted [`SongAlbum`] slice and optional overflow total for a
+/// [`HeardSong`] row (shared by `history.songs`, `history.neighbors`, and
+/// `history.search`).
+pub(crate) struct BuiltSongAlbums {
+    pub(crate) albums: Vec<SongAlbum>,
+    pub(crate) album_count: Option<u64>,
+    pub(crate) cover: Option<(ImageId, Option<DominantColor>)>,
+}
+
+/// Converts per-`heard_album_id` play counts into merged, sorted
+/// [`SongAlbum`]s capped at [`MAX_SONG_ALBUMS`] (10) under the shared album
+/// tie order, recording `album_count` only when albums were left out.
 pub(crate) fn build_song_albums(
     counts: &SmallCounts<i64>,
     meta: &HashMap<i64, ResolvedAlbum>,
-) -> Vec<SongAlbum> {
-    let mut by_group: BTreeMap<i64, (String, String, SongAlbum)> = BTreeMap::new();
-    let mut out: Vec<(String, String, SongAlbum)> = Vec::new();
+) -> BuiltSongAlbums {
+    struct Entry {
+        key: String,
+        artist_key: String,
+        tie: i64,
+        album: SongAlbum,
+    }
+    let mut by_group: BTreeMap<i64, Entry> = BTreeMap::new();
+    let mut out: Vec<Entry> = Vec::new();
     counts.for_each(|ha_id, plays| {
         let Some(info) = meta.get(&ha_id) else {
             return;
@@ -6371,29 +6388,29 @@ pub(crate) fn build_song_albums(
         if let Some(group) = info.canonical_group {
             by_group
                 .entry(group)
-                .or_insert_with(|| {
-                    (
-                        info.key.clone(),
-                        info.artist_key.clone(),
-                        SongAlbum {
-                            subject: info.subject(),
-                            artist_subject: info.artist_subject.clone(),
-                            artist_name: (!info.artist_name.is_empty())
-                                .then(|| info.artist_name.clone()),
-                            name: info.name.clone(),
-                            image_id: info.image_id,
-                            dominant_color: info.dominant_color,
-                            plays: 0,
-                        },
-                    )
+                .or_insert_with(|| Entry {
+                    key: info.key.clone(),
+                    artist_key: info.artist_key.clone(),
+                    tie: group,
+                    album: SongAlbum {
+                        subject: info.subject(),
+                        artist_subject: info.artist_subject.clone(),
+                        artist_name: (!info.artist_name.is_empty())
+                            .then(|| info.artist_name.clone()),
+                        name: info.name.clone(),
+                        image_id: info.image_id,
+                        dominant_color: info.dominant_color,
+                        plays: 0,
+                    },
                 })
-                .2
+                .album
                 .plays += plays;
         } else {
-            out.push((
-                info.key.clone(),
-                info.artist_key.clone(),
-                SongAlbum {
+            out.push(Entry {
+                key: info.key.clone(),
+                artist_key: info.artist_key.clone(),
+                tie: -ha_id,
+                album: SongAlbum {
                     subject: info.subject(),
                     artist_subject: info.artist_subject.clone(),
                     artist_name: (!info.artist_name.is_empty()).then(|| info.artist_name.clone()),
@@ -6402,18 +6419,28 @@ pub(crate) fn build_song_albums(
                     dominant_color: info.dominant_color,
                     plays,
                 },
-            ));
+            });
         }
     });
     out.extend(by_group.into_values());
     out.sort_by(|a, b| {
-        b.2.plays
-            .cmp(&a.2.plays)
-            .then_with(|| a.2.name.cmp(&b.2.name))
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
+        b.album
+            .plays
+            .cmp(&a.album.plays)
+            .then_with(|| cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
     });
-    out.into_iter().map(|(_, _, album)| album).collect()
+    let cover = out
+        .iter()
+        .find_map(|e| e.album.image_id.map(|img| (img, e.album.dominant_color)));
+    let total = out.len() as u64;
+    let cap = MAX_SONG_ALBUMS as usize;
+    let album_count = (total > u64::from(MAX_SONG_ALBUMS)).then_some(total);
+    out.truncate(cap);
+    BuiltSongAlbums {
+        albums: out.into_iter().map(|e| e.album).collect(),
+        album_count,
+        cover,
+    }
 }
 
 /// Sentinel value for missing entries in [`IdMap<(u32, bool)>`].
@@ -7300,7 +7327,7 @@ fn songs_two_pass(
 ) -> Result<HeardSongs, Error> {
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
-    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
+    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_SONGS) as usize;
     let track_days = order == HeardOrder::Days;
     let dated_scope = filter.dated_only();
     let need_when = filter.when.is_some();
@@ -7699,6 +7726,7 @@ fn songs_two_pass(
                         image_id: None,
                         dominant_color: None,
                         albums: Vec::new(),
+                        album_count: None,
                         heard: Heard::default(),
                     },
                 });
@@ -7736,6 +7764,7 @@ fn songs_two_pass(
                         image_id: None,
                         dominant_color: None,
                         albums: Vec::new(),
+                        album_count: None,
                         heard: Heard::default(),
                     },
                 });
@@ -8026,12 +8055,16 @@ fn songs_two_pass(
             }
             row.item.title = best_spelling(&spellings);
         }
+        let mut cover = None;
         if let Some(ac) = page_albums.get(idx) {
-            row.item.albums = build_song_albums(ac, &album_meta);
+            let built = build_song_albums(ac, &album_meta);
+            row.item.albums = built.albums;
+            row.item.album_count = built.album_count;
+            cover = built.cover;
         }
-        if let Some(first_art) = row.item.albums.iter().find(|a| a.image_id.is_some()) {
-            row.item.image_id = first_art.image_id;
-            row.item.dominant_color = first_art.dominant_color;
+        if let Some((img, color)) = cover {
+            row.item.image_id = Some(img);
+            row.item.dominant_color = color;
         } else if let PageSlotKind::Bound(cid) = row.kind {
             fallback_rids.push(cid);
         }
@@ -8721,8 +8754,10 @@ fn songs(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardSongs, Error> {
-    if params.limit == Some(0) {
-        return Err(Error::Invalid("limit must be at least 1"));
+    if let Some(limit) = params.limit
+        && (limit == 0 || limit > MAX_SONGS)
+    {
+        return Err(Error::Invalid("limit must be between 1 and 500"));
     }
     let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
         return Ok(HeardSongs {
@@ -8828,7 +8863,7 @@ fn songs(
 
     let order = params.order.unwrap_or_default();
     let offset = params.offset.unwrap_or(0) as usize;
-    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_HEARD) as usize;
+    let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_SONGS) as usize;
     let (window, strictly_before, total) =
         select_song_candidates(sink.bound, sink.unbound, order, offset, limit);
     if window.is_empty() {
@@ -8971,6 +9006,7 @@ pub(crate) fn hydrate_song_window(
                             image_id: None,
                             dominant_color: None,
                             albums: Vec::new(),
+                            album_count: None,
                             heard: Heard::default(),
                         },
                         acc.albums,
@@ -9005,6 +9041,7 @@ pub(crate) fn hydrate_song_window(
                             image_id: None,
                             dominant_color: None,
                             albums: Vec::new(),
+                            album_count: None,
                             heard: Heard::default(),
                         },
                         acc.albums,
@@ -9031,10 +9068,12 @@ pub(crate) fn hydrate_song_window(
         .into_iter()
         .map(|entry| {
             let (rid, mut item, album_counts) = entry.item;
-            item.albums = build_song_albums(&album_counts, &album_meta);
-            if let Some(first_art) = item.albums.iter().find(|a| a.image_id.is_some()) {
-                item.image_id = first_art.image_id;
-                item.dominant_color = first_art.dominant_color;
+            let built = build_song_albums(&album_counts, &album_meta);
+            item.albums = built.albums;
+            item.album_count = built.album_count;
+            if let Some((img, color)) = built.cover {
+                item.image_id = Some(img);
+                item.dominant_color = color;
             }
             item.heard = entry.tally.into_heard();
             (rid, item)

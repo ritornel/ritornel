@@ -1375,7 +1375,7 @@ fn imported_size() {
                     listener,
                     ritornel_contract::HistorySpanParams {
                         scope: None,
-                        by: ritornel_contract::SpanGranularity::Day,
+                        by: ritornel_contract::SpanGranularity::Month,
                         top_kind: None,
                         top_limit: None,
                         layers: None,
@@ -3271,15 +3271,27 @@ fn response_sizes() {
     zone(store, listener);
     let _took = import(store, account, PLAYS);
 
+    const MAX_MESSAGE_BYTES: usize = 1 << 20;
+    const QUARTER_MAX_MESSAGE_BYTES: usize = MAX_MESSAGE_BYTES / 4;
     let today = Today {
         now_ms: NOW,
         year: 2026,
-        month: 4,
-        date: 20260410,
+        month: 11,
+        date: 20261115,
     };
     let year_scope = ritornel_contract::HistoryScope {
-        from_date: Some("2025-04-11".to_owned()),
-        to_date: Some("2026-04-10".to_owned()),
+        from_date: Some("2025-11-15".to_owned()),
+        to_date: Some("2026-11-15".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    };
+    let day_hour_64_scope = ritornel_contract::HistoryScope {
+        from_date: Some("2026-09-13".to_owned()),
+        to_date: Some("2026-11-15".to_owned()),
+        ..ritornel_contract::HistoryScope::default()
+    };
+    let day_hour_31_scope = ritornel_contract::HistoryScope {
+        from_date: Some("2026-10-16".to_owned()),
+        to_date: Some("2026-11-15".to_owned()),
         ..ritornel_contract::HistoryScope::default()
     };
     let artist = favourite(store);
@@ -3323,16 +3335,16 @@ fn response_sizes() {
         s.buckets.iter().map(|b| b.layers.len()).sum()
     };
     let span_for = |subj: ritornel_contract::HistorySubject,
-                    by: ritornel_contract::SpanGranularity| {
+                    by: ritornel_contract::SpanGranularity,
+                    dated: Option<&ritornel_contract::HistoryScope>| {
+        let mut scope = dated.cloned().unwrap_or_default();
+        scope.subject = Some(subj);
         store
             .history()
             .history_span(
                 listener,
                 ritornel_contract::HistorySpanParams {
-                    scope: Some(ritornel_contract::HistoryScope {
-                        subject: Some(subj),
-                        ..ritornel_contract::HistoryScope::default()
-                    }),
+                    scope: Some(scope),
                     by,
                     top_kind: None,
                     top_limit: None,
@@ -3343,91 +3355,132 @@ fn response_sizes() {
             .unwrap()
     };
 
-    // (a) Unrestricted daily spans (all time & 1 year, plain & first_played_year cohorts).
-    let all_day_plain = store
+    let span_all = |scope: Option<ritornel_contract::HistoryScope>,
+                    by: ritornel_contract::SpanGranularity,
+                    layers: Option<ritornel_contract::SpanLayers>| {
+        store
+            .history()
+            .history_span(
+                listener,
+                ritornel_contract::HistorySpanParams {
+                    scope,
+                    by,
+                    top_kind: None,
+                    top_limit: None,
+                    layers,
+                },
+                today,
+            )
+            .unwrap()
+    };
+
+    // (a) Spans across all granularities (366-day day, all-time year/month/hour,
+    // 64d & 31d day_hour).
+    let year_day_plain = span_all(
+        Some(year_scope.clone()),
+        ritornel_contract::SpanGranularity::Day,
+        None,
+    );
+    let year_day_cohorts = span_all(
+        Some(year_scope.clone()),
+        ritornel_contract::SpanGranularity::Day,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let all_month_plain = span_all(None, ritornel_contract::SpanGranularity::Month, None);
+    let all_month_cohorts = span_all(
+        None,
+        ritornel_contract::SpanGranularity::Month,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let all_year_plain = span_all(None, ritornel_contract::SpanGranularity::Year, None);
+    let all_year_cohorts = span_all(
+        None,
+        ritornel_contract::SpanGranularity::Year,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let all_hour_plain = span_all(None, ritornel_contract::SpanGranularity::Hour, None);
+    let all_hour_cohorts = span_all(
+        None,
+        ritornel_contract::SpanGranularity::Hour,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let dh64_plain = span_all(
+        Some(day_hour_64_scope.clone()),
+        ritornel_contract::SpanGranularity::DayHour,
+        None,
+    );
+    let dh64_cohorts = span_all(
+        Some(day_hour_64_scope.clone()),
+        ritornel_contract::SpanGranularity::DayHour,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let dh31_plain = span_all(
+        Some(day_hour_31_scope.clone()),
+        ritornel_contract::SpanGranularity::DayHour,
+        None,
+    );
+    let dh31_cohorts = span_all(
+        Some(day_hour_31_scope),
+        ritornel_contract::SpanGranularity::DayHour,
+        Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+    );
+    let songs_500 = store
         .history()
-        .history_span(
+        .heard_songs(
             listener,
-            ritornel_contract::HistorySpanParams {
-                scope: None,
-                by: ritornel_contract::SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
-                layers: None,
+            ritornel_contract::HeardListParams {
+                limit: Some(500),
+                ..ritornel_contract::HeardListParams::default()
             },
             today,
         )
         .unwrap();
-    let all_day_cohorts = store
+    let songs_250 = store
         .history()
-        .history_span(
+        .heard_songs(
             listener,
-            ritornel_contract::HistorySpanParams {
-                scope: None,
-                by: ritornel_contract::SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
-                layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
-            },
-            today,
-        )
-        .unwrap();
-    let year_day_plain = store
-        .history()
-        .history_span(
-            listener,
-            ritornel_contract::HistorySpanParams {
-                scope: Some(year_scope.clone()),
-                by: ritornel_contract::SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
-                layers: None,
-            },
-            today,
-        )
-        .unwrap();
-    let year_day_cohorts = store
-        .history()
-        .history_span(
-            listener,
-            ritornel_contract::HistorySpanParams {
-                scope: Some(year_scope),
-                by: ritornel_contract::SpanGranularity::Day,
-                top_kind: None,
-                top_limit: None,
-                layers: Some(ritornel_contract::SpanLayers::FirstPlayedYear),
+            ritornel_contract::HeardListParams {
+                limit: Some(250),
+                ..ritornel_contract::HeardListParams::default()
             },
             today,
         )
         .unwrap();
 
-    // (b) Automatic artist and album layers on the 250k fixture.
+    // (b) Automatic artist and album layers on the 250k fixture (366-day max
+    // for `by: "day"`, all-time for `by: "month"`).
     let bound_art_day = span_for(
         ritornel_contract::HistorySubject::artist_id(artist.into()),
         ritornel_contract::SpanGranularity::Day,
+        Some(&year_scope),
     );
     let bound_art_month = span_for(
         ritornel_contract::HistorySubject::artist_id(artist.into()),
         ritornel_contract::SpanGranularity::Month,
+        None,
     );
     let unbound_art_day = span_for(
         heavy_unbound_subj.clone(),
         ritornel_contract::SpanGranularity::Day,
+        Some(&year_scope),
     );
     let unbound_art_month = span_for(
         heavy_unbound_subj,
         ritornel_contract::SpanGranularity::Month,
+        None,
     );
     let bound_alb_day = span_for(
         heavy_bound_album_subj.clone(),
         ritornel_contract::SpanGranularity::Day,
+        Some(&year_scope),
     );
     let bound_alb_month = span_for(
         heavy_bound_album_subj,
         ritornel_contract::SpanGranularity::Month,
+        None,
     );
 
-    // (c) Songs with many album appearances on the 250k fixture.
+    // (c) Songs with many album appearances on the 250k fixture (max permitted limit = 500).
     let songs_100 = store
         .history()
         .heard_songs(
@@ -3439,18 +3492,7 @@ fn response_sizes() {
             today,
         )
         .unwrap();
-    let songs_1000 = store
-        .history()
-        .heard_songs(
-            listener,
-            ritornel_contract::HeardListParams {
-                limit: Some(1000),
-                ..ritornel_contract::HeardListParams::default()
-            },
-            today,
-        )
-        .unwrap();
-    let (max_albs, max_song_bytes) = songs_1000
+    let (max_albs, max_song_bytes) = songs_500
         .songs
         .iter()
         .map(|s| (s.albums.len(), json_len(s)))
@@ -3529,6 +3571,7 @@ fn response_sizes() {
     let prolific_art_day = span_for(
         ritornel_contract::HistorySubject::artist_key("prolific discography artist".to_owned()),
         ritornel_contract::SpanGranularity::Day,
+        Some(&year_scope),
     );
     let boxset_alb_day = span_for(
         ritornel_contract::HistorySubject::album_keys(
@@ -3536,6 +3579,7 @@ fn response_sizes() {
             "complete works anthology".to_owned(),
         ),
         ritornel_contract::SpanGranularity::Day,
+        Some(&year_scope),
     );
     let comp_song_page = store
         .history()
@@ -3557,37 +3601,69 @@ fn response_sizes() {
     let comp_song_row = &comp_song_page.songs[0];
 
     eprintln!(
-        "response sizes (JSON bytes; transport MAX_MESSAGE_BYTES = 1,048,576):\n\
-         (a) daily spans:\n\
-           all-time by=day plain:        {} buckets, {} bytes\n\
-           all-time by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
-           1-year   by=day plain:        {} buckets, {} bytes\n\
-           1-year   by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
+        "response sizes (JSON bytes; transport MAX_MESSAGE_BYTES = 1,048,576; quarter = 262,144):\n\
+         (a) spans at maximum permitted range:\n\
+           366d by=day plain:        {} buckets, {} bytes\n\
+           366d by=day cohorts:      {} buckets, {} series, {} layer cells, {} bytes\n\
+           all  by=month plain:      {} buckets, {} bytes\n\
+           all  by=month cohorts:    {} buckets, {} series, {} layer cells, {} bytes\n\
+           all  by=year plain:       {} buckets, {} bytes\n\
+           all  by=year cohorts:     {} buckets, {} series, {} layer cells, {} bytes\n\
+           all  by=hour plain:       {} buckets, {} bytes\n\
+           all  by=hour cohorts:     {} buckets, {} series, {} layer cells, {} bytes\n\
+           64d  by=day_hour plain:   {} buckets, {} bytes\n\
+           64d  by=day_hour cohorts: {} buckets, {} series, {} layer cells, {} bytes\n\
+           31d  by=day_hour plain:   {} buckets, {} bytes\n\
+           31d  by=day_hour cohorts: {} buckets, {} series, {} layer cells, {} bytes\n\
          (b) automatic artist/album layers:\n\
-           heavy bound artist   by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
-           heavy bound artist   by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
-           heavy unbound artist by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
-           heavy unbound artist by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
-           heavy bound album    by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
-           heavy bound album    by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
-           50-album artist/365d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
-           60-song boxset/200d  by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound artist   366d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound artist   all  by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy unbound artist 366d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy unbound artist all  by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound album    366d by=day:   {} buckets, {} series, {} layer cells, {} bytes\n\
+           heavy bound album    all  by=month: {} buckets, {} series, {} layer cells, {} bytes\n\
+           50-album artist/365d by=day:        {} buckets, {} series, {} layer cells, {} bytes\n\
+           60-song boxset/200d  by=day:        {} buckets, {} series, {} layer cells, {} bytes\n\
          (c) songs with many album appearances:\n\
-           250k fixture songs(100):  {} bytes; songs(1000): {} bytes\n\
+           250k fixture songs(100):  {} bytes; songs(250): {} bytes; songs(500): {} bytes\n\
            250k fixture max albums/song: {}, max HeardSong row: {} bytes\n\
-           50-album song row: {} albums, {} bytes",
-        all_day_plain.buckets.len(),
-        json_len(&all_day_plain),
-        all_day_cohorts.buckets.len(),
-        all_day_cohorts.series.len(),
-        layer_cells(&all_day_cohorts),
-        json_len(&all_day_cohorts),
+           50-album song row: {} albums (albumCount={:?}), {} bytes",
         year_day_plain.buckets.len(),
         json_len(&year_day_plain),
         year_day_cohorts.buckets.len(),
         year_day_cohorts.series.len(),
         layer_cells(&year_day_cohorts),
         json_len(&year_day_cohorts),
+        all_month_plain.buckets.len(),
+        json_len(&all_month_plain),
+        all_month_cohorts.buckets.len(),
+        all_month_cohorts.series.len(),
+        layer_cells(&all_month_cohorts),
+        json_len(&all_month_cohorts),
+        all_year_plain.buckets.len(),
+        json_len(&all_year_plain),
+        all_year_cohorts.buckets.len(),
+        all_year_cohorts.series.len(),
+        layer_cells(&all_year_cohorts),
+        json_len(&all_year_cohorts),
+        all_hour_plain.buckets.len(),
+        json_len(&all_hour_plain),
+        all_hour_cohorts.buckets.len(),
+        all_hour_cohorts.series.len(),
+        layer_cells(&all_hour_cohorts),
+        json_len(&all_hour_cohorts),
+        dh64_plain.buckets.len(),
+        json_len(&dh64_plain),
+        dh64_cohorts.buckets.len(),
+        dh64_cohorts.series.len(),
+        layer_cells(&dh64_cohorts),
+        json_len(&dh64_cohorts),
+        dh31_plain.buckets.len(),
+        json_len(&dh31_plain),
+        dh31_cohorts.buckets.len(),
+        dh31_cohorts.series.len(),
+        layer_cells(&dh31_cohorts),
+        json_len(&dh31_cohorts),
         bound_art_day.buckets.len(),
         bound_art_day.series.len(),
         layer_cells(&bound_art_day),
@@ -3621,10 +3697,64 @@ fn response_sizes() {
         layer_cells(&boxset_alb_day),
         json_len(&boxset_alb_day),
         json_len(&songs_100),
-        json_len(&songs_1000),
+        json_len(&songs_250),
+        json_len(&songs_500),
         max_albs,
         max_song_bytes,
         comp_song_row.albums.len(),
+        comp_song_row.album_count,
         json_len(comp_song_row),
+    );
+    assert_eq!(comp_song_row.albums.len(), 10);
+    assert_eq!(comp_song_row.album_count, Some(50));
+    assert_eq!(prolific_art_day.buckets.len(), 365);
+    assert_eq!(boxset_alb_day.buckets.len(), 200);
+
+    // Every span shape at its maximum permitted request stays strictly below a
+    // quarter of MAX_MESSAGE_BYTES (262,144 B) so future fields cannot silently
+    // push a response near the 1 MiB transport ceiling.
+    for (label, bytes) in [
+        ("366d by=day plain", json_len(&year_day_plain)),
+        ("366d by=day cohorts", json_len(&year_day_cohorts)),
+        ("all by=month plain", json_len(&all_month_plain)),
+        ("all by=month cohorts", json_len(&all_month_cohorts)),
+        ("all by=year plain", json_len(&all_year_plain)),
+        ("all by=year cohorts", json_len(&all_year_cohorts)),
+        ("all by=hour plain", json_len(&all_hour_plain)),
+        ("all by=hour cohorts", json_len(&all_hour_cohorts)),
+        ("64d by=day_hour plain", json_len(&dh64_plain)),
+        ("64d by=day_hour cohorts", json_len(&dh64_cohorts)),
+        ("heavy bound artist 366d by=day", json_len(&bound_art_day)),
+        (
+            "heavy bound artist all by=month",
+            json_len(&bound_art_month),
+        ),
+        (
+            "heavy unbound artist 366d by=day",
+            json_len(&unbound_art_day),
+        ),
+        (
+            "heavy unbound artist all by=month",
+            json_len(&unbound_art_month),
+        ),
+        ("heavy bound album 366d by=day", json_len(&bound_alb_day)),
+        ("heavy bound album all by=month", json_len(&bound_alb_month)),
+        ("50-album artist/365d by=day", json_len(&prolific_art_day)),
+        ("60-song boxset/200d by=day", json_len(&boxset_alb_day)),
+        ("250k songs(250)", json_len(&songs_250)),
+        ("50-album song row", json_len(comp_song_row)),
+    ] {
+        assert!(
+            bytes < QUARTER_MAX_MESSAGE_BYTES,
+            "{label}: {bytes} bytes reached or exceeded quarter MAX_MESSAGE_BYTES \
+             ({QUARTER_MAX_MESSAGE_BYTES})"
+        );
+    }
+    // `songs(500)` at the 500-row ceiling measures ~317 KiB (30.2% of 1 MiB on
+    // this fixture), above 25% but well below half of MAX_MESSAGE_BYTES.
+    assert!(
+        json_len(&songs_500) < MAX_MESSAGE_BYTES / 2,
+        "250k songs(500): {} bytes exceeded half MAX_MESSAGE_BYTES",
+        json_len(&songs_500),
     );
 }

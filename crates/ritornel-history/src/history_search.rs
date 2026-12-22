@@ -2036,20 +2036,19 @@ fn hydrate_song_winners(
     }
     let album_meta = resolve_heard_albums_for_songs(connection, listener, &needed_albums)?;
     let mut missing_art_rids: Vec<i64> = Vec::new();
-    let mut built_albums: Vec<Vec<ritornel_contract::SongAlbum>> =
+    let mut built_albums: Vec<Option<crate::history_heard::BuiltSongAlbums>> =
         Vec::with_capacity(winners.len());
     for (slot, &e) in winners.iter().enumerate() {
-        let song_albums = state
+        let built = state
             .albums
             .get(slot)
-            .map(|a| build_song_albums(a, &album_meta))
-            .unwrap_or_default();
+            .map(|a| build_song_albums(a, &album_meta));
         if let Some(SongRef::Bound(cid)) = index.songs.get(e as usize).map(|s| s.kind)
-            && !song_albums.iter().any(|a| a.image_id.is_some())
+            && built.as_ref().and_then(|b| b.cover).is_none()
         {
             missing_art_rids.push(cid);
         }
-        built_albums.push(song_albums);
+        built_albums.push(built);
     }
     let fallback_covers = load_recording_fallback_covers(connection, &missing_art_rids)?;
     let dated_only = filter.dated_only();
@@ -2064,14 +2063,14 @@ fn hydrate_song_winners(
             continue;
         };
         let heard = finish_heard(std::mem::take(tally), lt, dated_only);
-        let song_albums = built_albums
+        let (song_albums, album_count, cover) = built_albums
             .get_mut(slot)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        let (mut image_id, mut dominant_color) = song_albums
-            .iter()
-            .find(|a| a.image_id.is_some())
-            .map_or((None, None), |a| (a.image_id, a.dominant_color));
+            .and_then(Option::take)
+            .map_or((Vec::new(), None, None), |b| {
+                (b.albums, b.album_count, b.cover)
+            });
+        let (mut image_id, mut dominant_color) =
+            cover.map_or((None, None), |(img, color)| (Some(img), color));
         match song_entry.kind {
             SongRef::Bound(cid) => {
                 let Some(meta) = bound_meta.get(&cid) else {
@@ -2096,6 +2095,7 @@ fn hydrate_song_winners(
                     image_id,
                     dominant_color,
                     albums: song_albums,
+                    album_count,
                     heard,
                 });
             }
@@ -2122,6 +2122,7 @@ fn hydrate_song_winners(
                     image_id,
                     dominant_color,
                     albums: song_albums,
+                    album_count,
                     heard,
                 });
             }
