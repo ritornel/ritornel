@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Rgba, SpringConfig, SpringState, point, px};
-use ritornel_contract::{HistoryScope, HistorySpan, HistoryStream};
+use ritornel_contract::{HistoryScope, HistorySpan};
 
 use crate::theme;
 
@@ -675,7 +675,8 @@ fn append_edge(path: &mut PathBuilder, points: impl Iterator<Item = Point<Pixels
     }
 }
 
-/// Calendar-aligned representation of [`HistoryStream`] for the river and time lists.
+/// Calendar-aligned representation of an all-music monthly [`HistorySpan`] for
+/// the river and time lists.
 #[derive(Debug)]
 pub(crate) struct CalendarStream {
     pub first_year: i32,
@@ -686,30 +687,45 @@ pub(crate) struct CalendarStream {
     pub month_totals: Vec<u64>,
     /// Yearly play totals aligned to `first_year ..= last_year`.
     pub year_totals: Vec<u64>,
+    /// Sorted cohort years (`SpanSeries.cohort_year`) matching `flow` bands.
+    #[cfg(test)]
+    pub cohort_years: Vec<i32>,
     /// Precomputed river geometry.
     pub flow: Arc<Flow>,
 }
 
 impl CalendarStream {
-    /// Aligns `stream` onto whole calendar years so each river column is one year
-    /// (`Jan..Dec`). Returns `None` when `stream` has no months, no plays, or no layers.
-    pub(crate) fn from_stream(stream: &HistoryStream) -> Option<Self> {
-        let months = stream.months as usize;
-        if months == 0 || stream.layers.is_empty() {
+    /// Aligns an all-music monthly [`HistorySpan`] (`by: "month"`,
+    /// `layers: "artist_first_played_year"`) onto whole calendar years so each
+    /// river column is one year (`Jan..Dec`). Builds the month axis from
+    /// `buckets[0].period` through the later of `todayDate`'s month and the
+    /// last non-empty bucket's month, filling missing months with zero.
+    /// Returns `None` when the span has no plays or no cohort series.
+    pub(crate) fn from_all_music_span(span: &HistorySpan) -> Option<Self> {
+        let mut parsed: Vec<(i32, &ritornel_contract::SpanBucket)> = span
+            .buckets
+            .iter()
+            .filter(|b| b.plays > 0)
+            .filter_map(|b| Some((parse_month_opt(&b.period)?, b)))
+            .collect();
+        if parsed.is_empty() {
             return None;
         }
-        let start = parse_month(stream.from_month.as_deref().unwrap_or("1970-01"));
-        let end = start + months as i32 - 1;
+        parsed.sort_by_key(|(m, _)| *m);
+        let start = parsed.first()?.0;
+        let last_bucket = parsed.last()?.0;
+        let today_month = parse_month_opt(&span.today_date);
+        let end = today_month.map_or(last_bucket, |tm| last_bucket.max(tm));
         let first_year = start.div_euclid(12);
         let last_year = end.div_euclid(12);
         let years = (last_year - first_year + 1).max(1) as usize;
         let steps = years * 12;
-        let offset = start.rem_euclid(12) as usize;
 
         let mut month_totals = vec![0u64; steps];
-        for (i, &plays) in stream.total.iter().take(months).enumerate() {
-            if let Some(slot) = month_totals.get_mut(offset + i) {
-                *slot = plays;
+        for &(m_idx, bucket) in &parsed {
+            let slot = (m_idx - first_year * 12) as usize;
+            if let Some(cell) = month_totals.get_mut(slot) {
+                *cell += bucket.plays;
             }
         }
         if month_totals.iter().all(|&plays| plays == 0) {
@@ -723,20 +739,31 @@ impl CalendarStream {
             })
             .collect();
 
-        let mut layers: Vec<_> = stream.layers.iter().collect();
-        layers.sort_by_key(|layer| layer.year);
-        let bands: Vec<Vec<f32>> = layers
+        let mut cohort_years: Vec<i32> = span.series.iter().filter_map(|s| s.cohort_year).collect();
+        cohort_years.sort_unstable();
+        cohort_years.dedup();
+        if cohort_years.is_empty() {
+            return None;
+        }
+        let series_to_band: Vec<Option<usize>> = span
+            .series
             .iter()
-            .map(|layer| {
-                let mut row = vec![0f32; steps];
-                for (i, &plays) in layer.plays.iter().take(months).enumerate() {
-                    if let Some(slot) = row.get_mut(offset + i) {
-                        *slot = plays as f32;
-                    }
-                }
-                row
+            .map(|s| {
+                s.cohort_year
+                    .and_then(|y| cohort_years.iter().position(|&cy| cy == y))
             })
             .collect();
+        let mut bands = vec![vec![0f32; steps]; cohort_years.len()];
+        for &(m_idx, bucket) in &parsed {
+            let slot = (m_idx - first_year * 12) as usize;
+            for lp in &bucket.layers {
+                if let Some(Some(band)) = series_to_band.get(lp.series as usize)
+                    && let Some(cell) = bands.get_mut(*band).and_then(|row| row.get_mut(slot))
+                {
+                    *cell += lp.plays as f32;
+                }
+            }
+        }
         let flow = Arc::new(Flow::new(&bands, 12));
 
         Some(Self {
@@ -746,6 +773,8 @@ impl CalendarStream {
             span_label: format_month_index_span(start, end),
             month_totals,
             year_totals,
+            #[cfg(test)]
+            cohort_years,
             flow,
         })
     }
@@ -792,6 +821,48 @@ impl CalendarStream {
     }
 }
 
+/// One non-empty calendar year in the Years list, aggregated from either yearly
+/// (`YYYY`) or monthly (`YYYY-MM`) buckets of `history.span`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct YearRow {
+    pub year: i32,
+    pub plays: u64,
+    pub days: u64,
+}
+
+/// Groups yearly or monthly buckets from `history.span` into oldest-first non-empty years.
+pub(crate) fn group_span_years(span: &HistorySpan) -> Vec<YearRow> {
+    let mut rows: Vec<YearRow> = Vec::new();
+    for bucket in &span.buckets {
+        if bucket.plays == 0 {
+            continue;
+        }
+        let Some(year) = bucket
+            .period
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if let Some(last) = rows.last_mut().filter(|r| r.year == year) {
+            last.plays += bucket.plays;
+            last.days += bucket.days;
+        } else if let Some(existing) = rows.iter_mut().find(|r| r.year == year) {
+            existing.plays += bucket.plays;
+            existing.days += bucket.days;
+        } else {
+            rows.push(YearRow {
+                year,
+                plays: bucket.plays,
+                days: bucket.days,
+            });
+        }
+    }
+    rows.sort_by_key(|r| r.year);
+    rows
+}
+
 /// One non-empty month in a year's Months list, aggregated from `history.span(..., by: Day)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MonthRow {
@@ -808,7 +879,7 @@ pub(crate) fn year_scope(year: i32) -> HistoryScope {
     HistoryScope {
         from_date: Some(format!("{year:04}-01-01")),
         to_date: Some(format!("{year:04}-12-31")),
-        when: None,
+        time_of_week: None,
         subject: None,
     }
 }
@@ -884,10 +955,6 @@ pub(crate) fn format_date_span(first: Option<&str>, last: Option<&str>) -> Optio
     Some(format_month_index_span(start, end))
 }
 
-fn parse_month(from: &str) -> i32 {
-    parse_month_opt(from).unwrap_or(1970 * 12)
-}
-
 fn parse_month_opt(from: &str) -> Option<i32> {
     let mut parts = from.split('-');
     let year = parts.next()?.parse::<i32>().ok()?;
@@ -913,55 +980,332 @@ fn format_month_index_span(start: i32, end: i32) -> String {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
-    use ritornel_contract::{SpanBucket, StreamLayer};
+    use ritornel_contract::{HistoryStream, SpanBucket, SpanLayerPlays, SpanSeries, StreamLayer};
 
     use super::*;
 
-    fn multi_year_stream() -> HistoryStream {
-        let months = 32;
-        let mut l2007 = vec![0u64; months];
-        let mut l2009 = vec![0u64; months];
-        for (i, slot) in l2007.iter_mut().enumerate() {
-            *slot = if i < 8 {
+    fn cohort_series(years: &[i32]) -> Vec<SpanSeries> {
+        years
+            .iter()
+            .map(|&y| SpanSeries {
+                subject: None,
+                name: y.to_string(),
+                cohort_year: Some(y),
+                plays: 0,
+                image_id: None,
+                dominant_color: None,
+            })
+            .collect()
+    }
+
+    fn month_bucket(period: &str, plays: u64, days: u64, layers: Vec<(u32, u64)>) -> SpanBucket {
+        SpanBucket {
+            period: period.to_owned(),
+            plays,
+            days,
+            first_played_at_ms: None,
+            first_utc_offset_minutes: None,
+            last_played_at_ms: None,
+            last_utc_offset_minutes: None,
+            layers: layers
+                .into_iter()
+                .map(|(series, plays)| SpanLayerPlays { series, plays })
+                .collect(),
+            top: None,
+        }
+    }
+
+    /// Legacy `history.stream` shaping kept in tests only to prove the new
+    /// `history.span` river path produces identical calendar layout and curves.
+    fn from_legacy_stream(stream: &HistoryStream) -> Option<CalendarStream> {
+        let months = stream.months as usize;
+        if months == 0 || stream.layers.is_empty() {
+            return None;
+        }
+        let start =
+            parse_month_opt(stream.from_month.as_deref().unwrap_or("1970-01")).unwrap_or(1970 * 12);
+        let end = start + months as i32 - 1;
+        let first_year = start.div_euclid(12);
+        let last_year = end.div_euclid(12);
+        let years = (last_year - first_year + 1).max(1) as usize;
+        let steps = years * 12;
+        let offset = start.rem_euclid(12) as usize;
+
+        let mut month_totals = vec![0u64; steps];
+        for (i, &plays) in stream.total.iter().take(months).enumerate() {
+            if let Some(slot) = month_totals.get_mut(offset + i) {
+                *slot = plays;
+            }
+        }
+        if month_totals.iter().all(|&plays| plays == 0) {
+            return None;
+        }
+        let year_totals: Vec<u64> = (0..years)
+            .map(|y| {
+                month_totals
+                    .get(y * 12..(y + 1) * 12)
+                    .map_or(0, |slice| slice.iter().sum())
+            })
+            .collect();
+        let mut layers: Vec<_> = stream.layers.iter().collect();
+        layers.sort_by_key(|layer| layer.year);
+        let cohort_years: Vec<i32> = layers.iter().map(|layer| layer.year).collect();
+        let bands: Vec<Vec<f32>> = layers
+            .iter()
+            .map(|layer| {
+                let mut row = vec![0f32; steps];
+                for (i, &plays) in layer.plays.iter().take(months).enumerate() {
+                    if let Some(slot) = row.get_mut(offset + i) {
+                        *slot = plays as f32;
+                    }
+                }
+                row
+            })
+            .collect();
+        let flow = Arc::new(Flow::new(&bands, 12));
+        Some(CalendarStream {
+            first_year,
+            last_year,
+            years,
+            span_label: format_month_index_span(start, end),
+            month_totals,
+            year_totals,
+            #[cfg(test)]
+            cohort_years,
+            flow,
+        })
+    }
+
+    /// Feeds one invented history `(year, month, cohort_year, plays)` through
+    /// both legacy `HistoryStream` shaping and new `HistorySpan` shaping.
+    fn shape_both(
+        entries: &[(i32, u32, i32, u64)],
+        today_date: &str,
+    ) -> (Option<CalendarStream>, Option<CalendarStream>) {
+        let mut cohorts: Vec<i32> = entries.iter().filter(|e| e.3 > 0).map(|e| e.2).collect();
+        cohorts.sort_unstable();
+        cohorts.dedup();
+        let today_idx = parse_month_opt(today_date).unwrap();
+
+        let (stream, span) = if cohorts.is_empty() {
+            (
+                HistoryStream {
+                    from_month: None,
+                    months: 0,
+                    total: Vec::new(),
+                    layers: Vec::new(),
+                    artists: Vec::new(),
+                    days_left_out: 0,
+                    library_revision: 1,
+                },
+                HistorySpan {
+                    about: None,
+                    today_date: today_date.to_owned(),
+                    plays: 0,
+                    days: 0,
+                    first_played_date: None,
+                    last_played_date: None,
+                    previous_date: None,
+                    next_date: None,
+                    undated: 0,
+                    buckets: Vec::new(),
+                    series: Vec::new(),
+                    library_revision: 1,
+                },
+            )
+        } else {
+            let start = entries
+                .iter()
+                .filter(|e| e.3 > 0)
+                .map(|e| e.0 * 12 + e.1 as i32 - 1)
+                .min()
+                .unwrap();
+            let last_play = entries
+                .iter()
+                .filter(|e| e.3 > 0)
+                .map(|e| e.0 * 12 + e.1 as i32 - 1)
+                .max()
+                .unwrap();
+            let end = last_play.max(today_idx);
+            let months = (end - start + 1) as usize;
+            let mut total = vec![0u64; months];
+            let mut layer_plays = vec![vec![0u64; months]; cohorts.len()];
+            for &(y, m, cohort, plays) in entries {
+                if plays == 0 {
+                    continue;
+                }
+                let idx = (y * 12 + m as i32 - 1 - start) as usize;
+                let c_idx = cohorts.iter().position(|&c| c == cohort).unwrap();
+                total[idx] += plays;
+                layer_plays[c_idx][idx] += plays;
+            }
+            let from_month = format!(
+                "{:04}-{:02}",
+                start.div_euclid(12),
+                start.rem_euclid(12) + 1
+            );
+            let stream = HistoryStream {
+                from_month: Some(from_month),
+                months: months as u32,
+                total: total.clone(),
+                layers: cohorts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &year)| StreamLayer {
+                        year,
+                        plays: layer_plays[i].clone(),
+                        most: vec![vec![]; months],
+                    })
+                    .collect(),
+                artists: Vec::new(),
+                days_left_out: 0,
+                library_revision: 1,
+            };
+            let mut buckets = Vec::new();
+            for offset in 0..months {
+                if total[offset] == 0 {
+                    continue;
+                }
+                let m_idx = start + offset as i32;
+                let period = format!(
+                    "{:04}-{:02}",
+                    m_idx.div_euclid(12),
+                    m_idx.rem_euclid(12) + 1
+                );
+                let layers: Vec<(u32, u64)> = cohorts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, _)| {
+                        let p = layer_plays[i][offset];
+                        (p > 0).then_some((i as u32, p))
+                    })
+                    .collect();
+                buckets.push(month_bucket(&period, total[offset], 1, layers));
+            }
+            let span = HistorySpan {
+                about: None,
+                today_date: today_date.to_owned(),
+                plays: total.iter().sum(),
+                days: buckets.len() as u64,
+                first_played_date: None,
+                last_played_date: None,
+                previous_date: None,
+                next_date: None,
+                undated: 0,
+                buckets,
+                series: cohort_series(&cohorts),
+                library_revision: 1,
+            };
+            (stream, span)
+        };
+        (
+            from_legacy_stream(&stream),
+            CalendarStream::from_all_music_span(&span),
+        )
+    }
+
+    #[test]
+    fn all_music_span_river_matches_legacy_stream_shaping_across_gaps_empty_and_trailing_today() {
+        // 1. Empty history -> both None.
+        let (old_empty, new_empty) = shape_both(&[], "2026-12-22");
+        assert!(old_empty.is_none());
+        assert!(new_empty.is_none());
+
+        // 2. Multi-year history with multi-month silent gaps AND last play well before todayDate:
+        //    axis must run from first listening month (2019-05) through todayDate's month
+        //    (2026-12).
+        let history = [
+            (2019, 5, 2019, 40),
+            (2019, 6, 2019, 25),
+            // 7-month silent gap (2019-07 .. 2020-01)
+            (2020, 2, 2019, 12),
+            (2020, 2, 2020, 30),
+            // Entire silent year 2021 + half of 2022
+            (2022, 9, 2019, 8),
+            (2022, 9, 2022, 55),
+            // Last play in 2024-03, well before todayDate 2026-12-22
+            (2024, 3, 2020, 14),
+            (2024, 3, 2024, 19),
+        ];
+        let (old_cal, new_cal) = shape_both(&history, "2026-12-22");
+        let (old_cal, new_cal) = (old_cal.unwrap(), new_cal.unwrap());
+        assert_eq!(new_cal.first_year, old_cal.first_year);
+        assert_eq!(new_cal.last_year, old_cal.last_year);
+        assert_eq!(new_cal.last_year, 2026);
+        assert_eq!(new_cal.years, old_cal.years);
+        assert_eq!(new_cal.span_label, old_cal.span_label);
+        assert_eq!(new_cal.span_label, "May 2019 – Dec 2026");
+        assert_eq!(new_cal.month_totals, old_cal.month_totals);
+        assert_eq!(new_cal.year_totals, old_cal.year_totals);
+        assert_eq!(new_cal.cohort_years, old_cal.cohort_years);
+        assert_eq!(new_cal.flow.bands(), old_cal.flow.bands());
+        for open in [0., 0.5, 1.] {
+            let shape = Shape {
+                width: 1100.,
+                height: 132.,
+                column: 3.,
+                open,
+            };
+            let old_poured = old_cal.flow.pour(&shape);
+            let new_poured = new_cal.flow.pour(&shape);
+            assert_eq!(new_poured.xs, old_poured.xs);
+            assert_eq!(new_poured.edges, old_poured.edges);
+        }
+
+        // 3. East-of-UTC listener whose latest play is in the month after todayDate's month:
+        //    axis must extend to the later of todayDate's month and the last bucket's month.
+        let east_history = [(2026, 11, 2026, 10), (2027, 1, 2026, 5)];
+        let (old_east, new_east) = shape_both(&east_history, "2026-12-31");
+        let (old_east, new_east) = (old_east.unwrap(), new_east.unwrap());
+        assert_eq!(new_east.first_year, 2026);
+        assert_eq!(new_east.last_year, 2027);
+        assert_eq!(new_east.span_label, "Nov 2026 – Jan 2027");
+        assert_eq!(new_east.month_totals, old_east.month_totals);
+        assert_eq!(new_east.year_totals, old_east.year_totals);
+    }
+
+    fn multi_year_span() -> HistorySpan {
+        let mut buckets = Vec::new();
+        for i in 0..32_i32 {
+            let m_idx = 2007 * 12 + 4 + i;
+            let period = format!(
+                "{:04}-{:02}",
+                m_idx.div_euclid(12),
+                m_idx.rem_euclid(12) + 1
+            );
+            let p2007 = if i < 8 {
                 40
             } else if i < 20 {
                 15
             } else {
                 25
             };
+            let p2009 = if i >= 20 { 50 } else { 0 };
+            let mut layers = vec![(0, p2007)];
+            if p2009 > 0 {
+                layers.push((1, p2009));
+            }
+            buckets.push(month_bucket(&period, p2007 + p2009, 1, layers));
         }
-        for (i, slot) in l2009.iter_mut().enumerate() {
-            *slot = if i >= 20 { 50 } else { 0 };
-        }
-        let total: Vec<u64> = l2007.iter().zip(&l2009).map(|(a, b)| a + b).collect();
-        HistoryStream {
-            from_month: Some("2007-05".to_owned()),
-            months: months as u32,
-            total,
-            layers: vec![
-                StreamLayer {
-                    year: 2007,
-                    most: vec![vec![0]; months],
-                    plays: l2007,
-                },
-                StreamLayer {
-                    year: 2009,
-                    most: (0..months)
-                        .map(|i| if i >= 20 { vec![1, 2] } else { vec![] })
-                        .collect(),
-                    plays: l2009,
-                },
-            ],
-            artists: ["Alder", "Briony", "Corin"].map(str::to_owned).to_vec(),
-            artist_refs: None,
-            days_left_out: 0,
+        HistorySpan {
+            about: None,
+            today_date: "2009-12-31".into(),
+            plays: buckets.iter().map(|b| b.plays).sum(),
+            days: 32,
+            first_played_date: Some("2007-05-01".into()),
+            last_played_date: Some("2009-12-31".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets,
+            series: cohort_series(&[2007, 2009]),
             library_revision: 7,
         }
     }
 
     #[test]
     fn calendar_stream_aligns_partial_first_year_and_tracks_active_years() {
-        let cal = CalendarStream::from_stream(&multi_year_stream()).unwrap();
+        let cal = CalendarStream::from_all_music_span(&multi_year_span()).unwrap();
         assert_eq!((cal.first_year, cal.last_year, cal.years), (2007, 2009, 3));
         assert_eq!(cal.span_label, "May 2007 – Dec 2009");
         assert_eq!(cal.month_plays(2007, 0), 0);
@@ -974,21 +1318,21 @@ mod tests {
 
     #[test]
     fn single_play_and_single_year_pour_without_nan() {
-        let one = HistoryStream {
-            from_month: Some("2026-06".to_owned()),
-            months: 1,
-            total: vec![1],
-            layers: vec![StreamLayer {
-                year: 2026,
-                plays: vec![1],
-                most: vec![vec![0]],
-            }],
-            artists: vec!["Solo".to_owned()],
-            artist_refs: None,
-            days_left_out: 0,
+        let one = HistorySpan {
+            about: None,
+            today_date: "2026-06-15".into(),
+            plays: 1,
+            days: 1,
+            first_played_date: Some("2026-06-15".into()),
+            last_played_date: Some("2026-06-15".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![month_bucket("2026-06", 1, 1, vec![(0, 1)])],
+            series: cohort_series(&[2026]),
             library_revision: 1,
         };
-        let cal = CalendarStream::from_stream(&one).unwrap();
+        let cal = CalendarStream::from_all_music_span(&one).unwrap();
         assert_eq!(cal.span_label, "Jun 2026");
         assert_eq!(cal.years, 1);
         for open in [0., 0.5, 1.] {
@@ -1016,35 +1360,41 @@ mod tests {
     fn long_history_and_silent_gap_years_pour_cleanly() {
         let years = 20usize;
         let months = years * 12;
-        let mut layers = Vec::new();
-        let mut total = vec![0u64; months];
-        for y in 0..years {
-            if y == 4 || y == 11 {
+        let active_cohorts: Vec<i32> = (0..years)
+            .filter(|&y| y != 4 && y != 11)
+            .map(|y| 2007 + y as i32)
+            .collect();
+        let mut buckets = Vec::new();
+        for m in 0..months {
+            if m / 12 == 4 || m / 12 == 11 {
                 continue;
             }
-            let mut plays = vec![0u64; months];
-            for m in (y * 12)..months {
-                if m / 12 == 4 || m / 12 == 11 {
+            let mut layers = Vec::new();
+            let mut total = 0u64;
+            for (s_idx, &cy) in active_cohorts.iter().enumerate() {
+                let y = (cy - 2007) as usize;
+                if m < y * 12 {
                     continue;
                 }
                 let count = 10 + ((m + y * 3) % 25) as u64;
-                plays[m] = count;
-                total[m] += count;
+                total += count;
+                layers.push((s_idx as u32, count));
             }
-            layers.push(StreamLayer {
-                year: 2007 + y as i32,
-                plays,
-                most: vec![vec![]; months],
-            });
+            let period = format!("{:04}-{:02}", 2007 + m / 12, m % 12 + 1);
+            buckets.push(month_bucket(&period, total, 1, layers));
         }
-        let cal = CalendarStream::from_stream(&HistoryStream {
-            from_month: Some("2007-01".to_owned()),
-            months: months as u32,
-            total,
-            layers,
-            artists: Vec::new(),
-            artist_refs: None,
-            days_left_out: 0,
+        let cal = CalendarStream::from_all_music_span(&HistorySpan {
+            about: None,
+            today_date: "2026-12-31".into(),
+            plays: buckets.iter().map(|b| b.plays).sum(),
+            days: buckets.len() as u64,
+            first_played_date: Some("2007-01-01".into()),
+            last_played_date: Some("2026-12-31".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets,
+            series: cohort_series(&active_cohorts),
             library_revision: 1,
         })
         .unwrap();
@@ -1097,6 +1447,7 @@ mod tests {
     fn group_year_months_aggregates_days_and_leap_february() {
         let span = HistorySpan {
             about: None,
+            today_date: "2024-12-31".into(),
             plays: 25,
             days: 3,
             first_played_date: Some("2024-02-01".into()),
@@ -1105,33 +1456,9 @@ mod tests {
             next_date: None,
             undated: 0,
             buckets: vec![
-                SpanBucket {
-                    period: "2024-02-01".into(),
-                    plays: 5,
-                    days: 1,
-                    first_played_at_ms: None,
-                    last_played_at_ms: None,
-                    layers: Vec::new(),
-                    top: None,
-                },
-                SpanBucket {
-                    period: "2024-02-29".into(),
-                    plays: 8,
-                    days: 1,
-                    first_played_at_ms: None,
-                    last_played_at_ms: None,
-                    layers: Vec::new(),
-                    top: None,
-                },
-                SpanBucket {
-                    period: "2024-11-15".into(),
-                    plays: 12,
-                    days: 1,
-                    first_played_at_ms: None,
-                    last_played_at_ms: None,
-                    layers: Vec::new(),
-                    top: None,
-                },
+                month_bucket("2024-02-01", 5, 1, Vec::new()),
+                month_bucket("2024-02-29", 8, 1, Vec::new()),
+                month_bucket("2024-11-15", 12, 1, Vec::new()),
             ],
             series: Vec::new(),
             library_revision: 1,

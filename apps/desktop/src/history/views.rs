@@ -76,9 +76,7 @@ pub(super) fn render_older_hub_notice(gutter: f32) -> Div {
                 div()
                     .text_size(px(theme::text::NOTICE))
                     .text_color(theme::dim())
-                    .child(
-                        "Update the hub to see top artists, albums, songs, and individual years.",
-                    ),
+                    .child("Update the hub to see your listening history."),
             ),
     )
 }
@@ -914,22 +912,19 @@ fn render_years_section(
     } else {
         content
     };
-    let rows: Vec<Div> = span
-        .buckets
+    let year_rows = super::flow::group_span_years(span);
+    let rows: Vec<Div> = year_rows
         .iter()
-        .filter_map(|bucket| {
-            let year = bucket.period.parse::<i32>().ok()?;
-            if bucket.plays == 0 {
-                return None;
-            }
+        .map(|entry| {
+            let year = entry.year;
             let bars = calendar.map_or([0u64; 12], |cal| cal.year_month_bars(year));
             let row = time_row(
                 ("history-year", year as usize),
                 Some(format!("history-year-{year}")),
                 year.to_string(),
-                plural(bucket.days, "day"),
+                plural(entry.days, "day"),
                 &bars,
-                bucket.plays,
+                entry.plays,
                 palette.chart,
                 col_w,
                 true,
@@ -938,7 +933,7 @@ fn render_years_section(
             .on_click(cx.listener(move |page, _, _, cx| {
                 page.choose_when(HistoryWhen::Year(year), cx);
             }));
-            Some(lined_row(row))
+            lined_row(row)
         })
         .collect();
 
@@ -1352,7 +1347,7 @@ mod tests {
 
     #[test]
     fn placeholder_row_counts_respect_known_totals_and_active_years() {
-        use ritornel_contract::{HistoryStream, StreamLayer};
+        use ritornel_contract::{HistorySpan, SpanBucket, SpanLayerPlays, SpanSeries};
 
         assert_eq!(music_placeholder_rows(true, Some(8)), 8);
         assert_eq!(music_placeholder_rows(true, Some(200)), 60);
@@ -1363,29 +1358,39 @@ mod tests {
         assert_eq!(time_placeholder_rows(HistoryWhen::AllTime, None), 4);
         assert_eq!(time_placeholder_rows(HistoryWhen::Year(2020), None), 12);
 
-        let plays: Vec<u64> = (0..24)
-            .map(|i| match i {
-                1 => 5,
-                7 => 3,
-                16 => 4,
-                _ => 0,
-            })
-            .collect();
-        let stream = HistoryStream {
-            from_month: Some("2020-01".into()),
-            months: 24,
-            total: plays.clone(),
-            layers: vec![StreamLayer {
-                year: 2020,
-                plays,
-                most: vec![vec![]; 24],
+        let mk = |period: &str, plays: u64| SpanBucket {
+            period: period.to_owned(),
+            plays,
+            days: 1,
+            first_played_at_ms: None,
+            first_utc_offset_minutes: None,
+            last_played_at_ms: None,
+            last_utc_offset_minutes: None,
+            layers: vec![SpanLayerPlays { series: 0, plays }],
+            top: None,
+        };
+        let span = HistorySpan {
+            about: None,
+            today_date: "2021-12-31".into(),
+            plays: 12,
+            days: 3,
+            first_played_date: Some("2020-02-01".into()),
+            last_played_date: Some("2021-05-01".into()),
+            previous_date: None,
+            next_date: None,
+            undated: 0,
+            buckets: vec![mk("2020-02", 5), mk("2020-08", 3), mk("2021-05", 4)],
+            series: vec![SpanSeries {
+                subject: None,
+                name: "2020".into(),
+                cohort_year: Some(2020),
+                plays: 100,
+                image_id: None,
+                dominant_color: None,
             }],
-            artists: Vec::new(),
-            artist_refs: None,
-            days_left_out: 0,
             library_revision: 1,
         };
-        let cal = CalendarStream::from_stream(&stream);
+        let cal = CalendarStream::from_all_music_span(&span);
         assert_eq!(
             cal.as_ref()
                 .map(|c| time_placeholder_rows(HistoryWhen::AllTime, Some(c))),

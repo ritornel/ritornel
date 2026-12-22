@@ -93,7 +93,8 @@
 # clock helpers (net of deduplicating unbound identity, titled tie-break, and calendar-day
 # helpers) raise it to 214,810 (+273).
 # desktop History step 1 (all-time and year levels) raises it to 217,841.
-max_shipped_loc = 217841
+# desktop History step 1 (all-time and year levels on history.span) raises it to 218,038.
+max_shipped_loc = 218038
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -193,7 +194,8 @@ shipped = true
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
 # History tab rebuild step 1 (all-time and year levels, shared Library header, accent-shaded river with geometry/axis caching, contract-19 fallback notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,689 lines.
-max_loc = 49689
+# History tab rebuild step 1 (all-time and year levels on history.span, shared Library header, accent-shaded river with geometry/axis caching, contract-19 notice, independent per-read loading with known-total placeholders and per-region error/retry slots, view-read adoption on open, background All-time load, and History tab visit retention/repeat-click reset on contract v20) sets apps/desktop to 49,886 lines.
+max_loc = 49886
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

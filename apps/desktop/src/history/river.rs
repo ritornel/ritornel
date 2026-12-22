@@ -861,35 +861,65 @@ mod tests {
     use std::cell::Cell;
 
     use gpui::{Context, MouseButton, Render, TestAppContext, VisualContext as _};
-    use ritornel_contract::{HistoryStream, StreamLayer};
+    use ritornel_contract::{HistorySpan, SpanBucket, SpanLayerPlays, SpanSeries};
 
     use super::*;
 
     fn gap_calendar() -> Arc<CalendarStream> {
         // 2014 active, 2015 silent (0 plays), 2016 active.
-        let mut total = vec![0u64; 36];
-        let mut l2014 = vec![0u64; 36];
-        for m in 0..12 {
-            total[m] = 20;
-            l2014[m] = 20;
+        let mut buckets = Vec::new();
+        for m in 1..=12_u32 {
+            buckets.push(SpanBucket {
+                period: format!("2014-{m:02}"),
+                plays: 20,
+                days: 1,
+                first_played_at_ms: None,
+                first_utc_offset_minutes: None,
+                last_played_at_ms: None,
+                last_utc_offset_minutes: None,
+                layers: vec![SpanLayerPlays {
+                    series: 0,
+                    plays: 20,
+                }],
+                top: None,
+            });
         }
-        for m in 24..36 {
-            total[m] = 30;
-            l2014[m] = 30;
+        for m in 1..=12_u32 {
+            buckets.push(SpanBucket {
+                period: format!("2016-{m:02}"),
+                plays: 30,
+                days: 1,
+                first_played_at_ms: None,
+                first_utc_offset_minutes: None,
+                last_played_at_ms: None,
+                last_utc_offset_minutes: None,
+                layers: vec![SpanLayerPlays {
+                    series: 0,
+                    plays: 30,
+                }],
+                top: None,
+            });
         }
         Arc::new(
-            CalendarStream::from_stream(&HistoryStream {
-                from_month: Some("2014-01".to_owned()),
-                months: 36,
-                total,
-                layers: vec![StreamLayer {
-                    year: 2014,
-                    plays: l2014,
-                    most: vec![vec![]; 36],
+            CalendarStream::from_all_music_span(&HistorySpan {
+                about: None,
+                today_date: "2016-12-31".to_owned(),
+                plays: 600,
+                days: 24,
+                first_played_date: Some("2014-01-01".to_owned()),
+                last_played_date: Some("2016-12-31".to_owned()),
+                previous_date: None,
+                next_date: None,
+                undated: 0,
+                buckets,
+                series: vec![SpanSeries {
+                    subject: None,
+                    name: "2014".to_owned(),
+                    cohort_year: Some(2014),
+                    plays: 600,
+                    image_id: None,
+                    dominant_color: None,
                 }],
-                artists: Vec::new(),
-                artist_refs: None,
-                days_left_out: 0,
                 library_revision: 1,
             })
             .unwrap(),

@@ -20,12 +20,10 @@ use gpui::{
     Keystroke, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, px,
 };
-use ritornel_contract::methods::{
-    HistoryAlbums, HistoryArtists, HistorySongs, HistorySpanCall, HistoryStreamCall,
-};
+use ritornel_contract::methods::{HistoryAlbums, HistoryArtists, HistorySongs, HistorySpanCall};
 use ritornel_contract::{
     AlbumTile, Event, HeardAlbum, HeardArtist, HeardListParams, HeardOrder, HeardSong, HistorySpan,
-    HistorySpanParams, Id, LibraryChange, NoParams, ServerRole, SpanGranularity,
+    HistorySpanParams, Id, LibraryChange, ServerRole, SpanGranularity, SpanLayers,
 };
 use ritornel_ui::{ScrollState, ScrollView};
 
@@ -227,8 +225,10 @@ pub(super) struct ListSlice<T> {
     pub loaded_limit: u32,
 }
 
-/// Loaded river for all music.
+/// Loaded all-music monthly span (`by: month`, `layers: artist_first_played_year`),
+/// feeding both the river and All time's header facts and Years list.
 struct StreamData {
+    span: HistorySpan,
     calendar: Option<Arc<CalendarStream>>,
 }
 
@@ -636,10 +636,16 @@ impl HistoryPage {
 
     fn update_support(&mut self, cx: &mut Context<Self>) {
         self.hub_too_old = self.net.as_deref().is_some_and(hub_lacks_history_v20);
-        if self.hub_too_old && self.when != HistoryWhen::AllTime {
-            self.when = HistoryWhen::AllTime;
-            self.open.snap(0.);
-            cx.emit(HistoryEvent::Sync(self.visit(cx)));
+        if self.hub_too_old {
+            self.stream = None;
+            self.stream_problem = None;
+            self.stream_epoch = self.stream_epoch.wrapping_add(1);
+            self.reading_stream = None;
+            if self.when != HistoryWhen::AllTime {
+                self.when = HistoryWhen::AllTime;
+                self.open.snap(0.);
+                cx.emit(HistoryEvent::Sync(self.visit(cx)));
+            }
         }
     }
 
@@ -654,14 +660,18 @@ impl HistoryPage {
         if seen {
             if needs_load {
                 self.load_all(cx);
-            } else if self.stream_problem.is_some() && self.reading_stream.is_none() {
+            } else if !self.hub_too_old
+                && self.stream_problem.is_some()
+                && self.reading_stream.is_none()
+            {
                 self.load_stream(cx);
             }
         }
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.view.is_some()
+        self.hub_too_old
+            || self.view.is_some()
             || self.stream.is_some()
             || self.stream_problem.is_some()
             || self.unheld
@@ -669,7 +679,9 @@ impl HistoryPage {
     }
 
     fn reading_any_view(&self) -> bool {
-        self.reading_span.is_some() || self.reading_lists.any_running()
+        (self.when == HistoryWhen::AllTime && self.reading_stream.is_some())
+            || self.reading_span.is_some()
+            || self.reading_lists.any_running()
     }
 
     fn span_problem(&self) -> Option<&Problem> {
@@ -706,7 +718,10 @@ impl HistoryPage {
         match source {
             ProblemSource::Stream => {
                 self.load_stream(cx);
-                if !self.hub_too_old && self.span_problem().is_some() {
+                if !self.hub_too_old
+                    && self.when != HistoryWhen::AllTime
+                    && self.span_problem().is_some()
+                {
                     self.retry_span(cx);
                 }
             }
@@ -723,7 +738,11 @@ impl HistoryPage {
             return;
         }
         self.set_span_retrying(true);
-        self.load_span(cx);
+        if self.when == HistoryWhen::AllTime {
+            self.load_stream(cx);
+        } else {
+            self.load_span(cx);
+        }
         cx.notify();
     }
 
@@ -1115,6 +1134,9 @@ impl HistoryPage {
     }
 
     fn load_stream(&mut self, cx: &mut Context<Self>) {
+        if self.hub_too_old {
+            return;
+        }
         let Some(net) = self.net.clone() else { return };
         if let Some(problem) = &mut self.stream_problem {
             problem.retrying = true;
@@ -1122,10 +1144,16 @@ impl HistoryPage {
         }
         self.stream_epoch = self.stream_epoch.wrapping_add(1);
         let epoch = self.stream_epoch;
+        let params = HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Month,
+            top: None,
+            layers: Some(SpanLayers::ArtistFirstPlayedYear),
+        };
         let client = Arc::clone(&net.client);
         let read = net
             .rt()
-            .spawn(async move { client.call::<HistoryStreamCall>(&NoParams {}).await });
+            .spawn(async move { client.call::<HistorySpanCall>(&params).await });
         self.reading_stream = Some(cx.spawn(async move |this, cx| {
             let answer = flatten_rpc(read.await);
             this.update(cx, |page, cx| {
@@ -1134,18 +1162,35 @@ impl HistoryPage {
                 }
                 page.reading_stream = None;
                 match answer {
-                    Ok(stream) => {
-                        page.revision = page.revision.max(stream.library_revision);
-                        let calendar = CalendarStream::from_stream(&stream).map(Arc::new);
-                        page.stream = Some(StreamData { calendar });
+                    Ok(span) => {
+                        page.revision = page.revision.max(span.library_revision);
+                        let calendar = CalendarStream::from_all_music_span(&span).map(Arc::new);
+                        let empty = calendar.is_none();
+                        page.stream = Some(StreamData {
+                            span: span.clone(),
+                            calendar,
+                        });
                         page.unheld = false;
                         page.stream_problem = None;
-                        if page.stream.as_ref().is_some_and(|s| s.calendar.is_none())
-                            && page.when != HistoryWhen::AllTime
-                        {
+                        if empty && page.when != HistoryWhen::AllTime {
                             page.when = HistoryWhen::AllTime;
                             cx.emit(HistoryEvent::Sync(page.visit(cx)));
                             page.sync_view(cx);
+                        } else if page.when == HistoryWhen::AllTime && !page.hub_too_old {
+                            let req = ReadScope {
+                                epoch: page.view_epoch,
+                                what: page.what.clone(),
+                                when: page.when,
+                                sort: page.sort,
+                            };
+                            let mut next = page.editable_view(&req);
+                            next.span = Slot::Ready(span);
+                            let next = Arc::new(next);
+                            page.store_cached(Arc::clone(&next));
+                            page.view = Some(next);
+                            if !page.reading_any_view() {
+                                page.promote_pending_scroll(cx);
+                            }
                         }
                         page.aim_river(page.when);
                     }
@@ -1154,8 +1199,20 @@ impl HistoryPage {
                     }
                     Err((detail, false)) => {
                         let now = crate::away::now_ms();
-                        page.stream_problem =
-                            Some(Problem::after(page.stream_problem.as_ref(), detail, now));
+                        let problem = Problem::after(page.stream_problem.as_ref(), detail, now);
+                        page.stream_problem = Some(problem.clone());
+                        if page.when == HistoryWhen::AllTime && !page.hub_too_old {
+                            page.pending_scroll = None;
+                            let req = ReadScope {
+                                epoch: page.view_epoch,
+                                what: page.what.clone(),
+                                when: page.when,
+                                sort: page.sort,
+                            };
+                            let mut next = page.editable_view(&req);
+                            next.span = Slot::Failed(problem);
+                            page.view = Some(Arc::new(next));
+                        }
                     }
                 }
                 cx.notify();
@@ -1178,9 +1235,16 @@ impl HistoryPage {
         if self.hub_too_old || self.net.is_none() {
             return;
         }
-        let span_in_flight = !refresh_span && self.reading_span_for(&self.what, self.when);
+        let owned_by_river = self.when == HistoryWhen::AllTime;
+        let span_in_flight = if owned_by_river {
+            self.reading_stream.is_some()
+        } else {
+            !refresh_span && self.reading_span_for(&self.what, self.when)
+        };
         let same_scope_span = if refresh_span {
             None
+        } else if owned_by_river {
+            self.stream.as_ref().map(|s| s.span.clone())
         } else {
             self.view
                 .as_ref()
@@ -1210,14 +1274,31 @@ impl HistoryPage {
         };
         if let Some(span) = same_scope_span {
             next.span = Slot::Ready(span);
-            if !span_in_flight {
+            if !owned_by_river && !span_in_flight {
                 self.invalidate_span_read();
             }
+        } else if owned_by_river
+            && !refresh_span
+            && let Some(problem) = &self.stream_problem
+        {
+            next.span = Slot::Failed(problem.clone());
         }
-        let need_span = refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight);
+        if owned_by_river {
+            self.invalidate_span_read();
+        }
+        let need_span = if owned_by_river {
+            (refresh_span || (!next.span.is_ready() && self.stream_problem.is_none()))
+                && !span_in_flight
+        } else {
+            refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight)
+        };
         self.view = Some(Arc::new(next));
         if need_span {
-            self.load_span(cx);
+            if owned_by_river {
+                self.load_stream(cx);
+            } else {
+                self.load_span(cx);
+            }
         }
         for kind in ListKind::ALL {
             let limit = self.expanded.limit(kind);
@@ -1237,12 +1318,14 @@ impl HistoryPage {
         let params = HistorySpanParams {
             scope: when.year().map(year_scope),
             by: match when {
-                HistoryWhen::AllTime => SpanGranularity::Year,
+                HistoryWhen::AllTime => SpanGranularity::Month,
                 HistoryWhen::Year(_) => SpanGranularity::Day,
             },
-            top_kind: None,
-            top_limit: None,
-            layers: None,
+            top: None,
+            layers: match when {
+                HistoryWhen::AllTime => Some(SpanLayers::ArtistFirstPlayedYear),
+                HistoryWhen::Year(_) => None,
+            },
         };
         let client = Arc::clone(&net.client);
         let read = net
@@ -1569,12 +1652,14 @@ impl Render for HistoryPage {
             .as_deref()
             .filter(|v| v.what == self.what && v.when == self.when)
             .and_then(ViewSnapshot::span_ready);
+        let loading_span = self.reading_span.is_some()
+            || (self.when == HistoryWhen::AllTime && self.reading_stream.is_some());
         let facts = if self.hub_too_old {
             None
         } else if let Some(span) = matching_span {
             (has_data || self.when != HistoryWhen::AllTime)
                 .then(|| views::render_facts(self.when, span, cal.as_ref(), width))
-        } else if self.reading_span.is_some() && (has_data || self.when != HistoryWhen::AllTime) {
+        } else if loading_span && (has_data || self.when != HistoryWhen::AllTime) {
             Some(views::render_pending_facts(width))
         } else {
             None
@@ -1805,41 +1890,40 @@ mod tests {
         })
     }
 
-    fn empty_stream_json() -> Value {
-        serde_json::json!({
-            "months": 0, "total": [], "layers": [], "artists": [],
-            "daysLeftOut": 0, "libraryRevision": 1,
-        })
-    }
-
-    fn two_year_gap_stream_json(rev: u64) -> Value {
+    fn two_year_gap_span_json(rev: u64) -> Value {
         // 2016 active, 2017 silent (0 plays), 2018 active.
-        let mut total = vec![0u64; 36];
-        total[2] = 10;
-        total[26] = 25;
         serde_json::json!({
-            "fromMonth": "2016-01",
-            "months": 36,
-            "total": total,
-            "layers": [
-                {"year": 2016, "plays": total, "most": vec![Vec::<u32>::new(); 36]}
+            "plays": 35,
+            "days": 12,
+            "undated": 0,
+            "todayDate": "2018-12-01",
+            "series": [
+                {"name": "2016", "cohortYear": 2016, "plays": 35}
             ],
-            "artists": [],
-            "daysLeftOut": 0,
+            "buckets": [
+                {
+                    "period": "2016-03", "plays": 10, "days": 4,
+                    "layers": [{"series": 0, "plays": 10}],
+                },
+                {
+                    "period": "2018-03", "plays": 25, "days": 8,
+                    "layers": [{"series": 0, "plays": 25}],
+                },
+            ],
             "libraryRevision": rev,
         })
     }
 
     fn empty_span_json() -> Value {
         serde_json::json!({
-            "plays": 0, "days": 0, "undated": 0,
+            "plays": 0, "days": 0, "undated": 0, "todayDate": "2026-12-20",
             "buckets": [], "series": [], "libraryRevision": 1,
         })
     }
 
     fn span_json(plays: u64, days: u64, rev: u64, buckets: Value) -> Value {
         serde_json::json!({
-            "plays": plays, "days": days, "undated": 0,
+            "plays": plays, "days": days, "undated": 0, "todayDate": "2026-12-20",
             "buckets": buckets, "series": [], "libraryRevision": rev,
         })
     }
@@ -1924,14 +2008,36 @@ mod tests {
         let buckets: Vec<Value> = (2005..2025)
             .map(|y| {
                 serde_json::json!({
-                    "period": y.to_string(),
+                    "period": format!("{y}-03"),
                     "plays": 100,
                     "days": 30,
-                    "layers": []
+                    "layers": [{"series": 0, "plays": 100}]
                 })
             })
             .collect();
-        span_json(2000, 600, rev, Value::Array(buckets))
+        serde_json::json!({
+            "plays": 2000,
+            "days": 600,
+            "undated": 0,
+            "todayDate": "2024-12-01",
+            "series": [
+                {"name": "2005", "cohortYear": 2005, "plays": 2000}
+            ],
+            "buckets": buckets,
+            "libraryRevision": rev,
+        })
+    }
+
+    fn reply_matches(planned: &str, method: &str, params: &Value) -> bool {
+        if planned == method {
+            return true;
+        }
+        if method == "history.span"
+            && let Some(by) = planned.strip_prefix("history.span:")
+        {
+            return params["by"] == by;
+        }
+        false
     }
 
     /// Programmable in-memory hub whose individual replies can be gated behind
@@ -1971,11 +2077,14 @@ mod tests {
                     continue;
                 }
                 let params = req.params.clone().unwrap_or(Value::Null);
-                asked_bg.lock().unwrap().push((req.method.clone(), params));
+                asked_bg
+                    .lock()
+                    .unwrap()
+                    .push((req.method.clone(), params.clone()));
                 let planned = {
                     let mut q = queue.lock().unwrap();
                     q.iter()
-                        .position(|r| r.method == req.method)
+                        .position(|r| reply_matches(r.method, &req.method, &params))
                         .and_then(|idx| q.remove(idx))
                 };
                 let answer_tx = answer.clone();
@@ -2159,12 +2268,6 @@ mod tests {
         use crate::places::tests::{Answers, hub};
 
         cx.executor().allow_parking();
-        let refused_stream = || {
-            (
-                "history.stream".to_owned(),
-                Err(RpcError::new(ErrorCode::Internal, "the store is busy")),
-            )
-        };
         let refused_span = || {
             (
                 "history.span".to_owned(),
@@ -2173,15 +2276,10 @@ mod tests {
         };
         let answers = Answers::default();
         if let Ok(mut answers) = answers.lock() {
-            for _ in 0..2 {
-                answers.extend([refused_stream(), refused_span()]);
-                answers.extend(empty_lists());
-            }
-            answers.extend([
-                ("history.stream".to_owned(), Ok(empty_stream_json())),
-                ("history.span".to_owned(), Ok(empty_span_json())),
-            ]);
+            answers.push_back(refused_span());
             answers.extend(empty_lists());
+            answers.push_back(refused_span());
+            answers.push_back(("history.span".to_owned(), Ok(empty_span_json())));
         }
         let (net, asked) = hub(Vec::new(), answers);
         let net = Arc::new(net);
@@ -2201,7 +2299,7 @@ mod tests {
             assert!(button.is_some(), "Try again is drawn");
             cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
             wait_for(cx, "retry settled", |cx| {
-                asked.of("history.stream").len() == refusals && is_idle(&page, cx)
+                asked.of("history.span").len() == refusals && is_idle(&page, cx)
             });
             if refusals == 2 {
                 assert_eq!(
@@ -2230,7 +2328,6 @@ mod tests {
         cx.executor().allow_parking();
         let answers = Answers::default();
         if let Ok(mut answers) = answers.lock() {
-            answers.push_back(("history.stream".to_owned(), Ok(empty_stream_json())));
             answers.push_back(("history.span".to_owned(), Ok(empty_span_json())));
             answers.extend(empty_lists());
         }
@@ -2256,29 +2353,19 @@ mod tests {
 
         let answers = Answers::default();
         if let Ok(mut answers) = answers.lock() {
-            answers.push_back(("history.stream".to_owned(), Ok(empty_stream_json())));
             answers.push_back(("history.span".to_owned(), Ok(empty_span_json())));
             answers.extend(empty_lists());
         }
         let (second, asked) = hub(Vec::new(), answers);
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(second))));
         wait_for(cx, "reconnect load settled", |cx| is_idle(&page, cx));
-        assert_eq!(asked.of("history.stream").len(), 1);
+        assert_eq!(asked.of("history.stream").len(), 0);
         assert_eq!(asked.of("history.span").len(), 1);
     }
 
     #[gpui::test]
     fn year_stepping_sort_and_expansion_query_with_expected_params(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let all_span = span_json(
-            35,
-            12,
-            1,
-            serde_json::json!([
-                {"period": "2016", "plays": 10, "days": 4, "layers": []},
-                {"period": "2018", "plays": 25, "days": 8, "layers": []},
-            ]),
-        );
         let mut y2016_span = span_json(
             10,
             4,
@@ -2294,19 +2381,15 @@ mod tests {
         );
         y2018_span["previousDate"] = serde_json::json!("2016-03-01");
 
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", all_span),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // Open 2016:
-        replies.push(reply("history.span", y2016_span));
+        replies.push(reply("history.span:day", y2016_span));
         replies.extend(empty_list_replies());
         // Step later -> 2018 (skips silent 2017):
-        replies.push(reply("history.span", y2018_span.clone()));
+        replies.push(reply("history.span:day", y2018_span));
         replies.extend(empty_list_replies());
-        // Switch sort to MostDays:
-        replies.push(reply("history.span", y2018_span));
+        // Switch sort to MostDays (reuses visible 2018 span):
         replies.extend(empty_list_replies());
         // Expand Artists on 2018 (MostDays):
         replies.push(reply("history.artists", rich_artists_json(12, 80, 1)));
@@ -2317,6 +2400,18 @@ mod tests {
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "all time settled", |cx| is_idle(&page, cx));
+        {
+            let calls = asked.lock().unwrap();
+            let spans: Vec<&Value> = calls
+                .iter()
+                .filter(|(m, _)| m == "history.span")
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(spans.len(), 1, "All time must make one history.span call");
+            assert_eq!(spans[0]["by"], "month");
+            assert_eq!(spans[0]["layers"], "artist_first_played_year");
+            assert!(calls.iter().all(|(m, _)| m != "history.stream"));
+        }
 
         // Open 2016 and verify full-year scope (2016-01-01..=2016-12-31).
         page.update(cx, |page, cx| page.choose_when(HistoryWhen::Year(2016), cx));
@@ -2386,21 +2481,17 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let (release_2018, gate_2018) = oneshot::channel();
-        let all_span = span_json(35, 12, 1, serde_json::json!([]));
         let y2016_span = span_json(10, 4, 1, serde_json::json!([]));
         let y2018_span = span_json(99, 30, 1, serde_json::json!([]));
 
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", all_span),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // Open 2016 (cached):
-        replies.push(reply("history.span", y2016_span));
+        replies.push(reply("history.span:day", y2016_span));
         replies.extend(empty_list_replies());
         // Open 2018 (held behind gate):
         replies.push(GatedReply {
-            method: "history.span",
+            method: "history.span:day",
             outcome: Ok(y2018_span),
             gate: Some(gate_2018),
         });
@@ -2450,26 +2541,21 @@ mod tests {
         cx.executor().allow_parking();
         let mut replies = vec![
             // Initial load (rev 1):
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
         ];
         replies.extend(empty_list_replies());
         // Open 2016 at rev 1 (10 plays):
         replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(10, 4, 1, serde_json::json!([])),
         ));
         replies.extend(empty_list_replies());
-        // Settled reload at rev 2 (stream AND span both report rev 2):
-        replies.push(reply("history.stream", two_year_gap_stream_json(2)));
-        replies.push(reply(
-            "history.span",
-            span_json(50, 15, 2, serde_json::json!([])),
-        ));
+        // Settled reload at rev 2:
+        replies.push(reply("history.span:month", two_year_gap_span_json(2)));
         replies.extend(empty_list_replies());
         // Opening 2016 again after reload must re-read and get updated 22 plays:
         replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(22, 9, 2, serde_json::json!([])),
         ));
         replies.extend(empty_list_replies());
@@ -2524,7 +2610,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn older_contract_hub_and_satellite_show_river_and_quiet_notice_without_v20_calls(
+    fn older_contract_hub_and_satellite_show_quiet_notice_with_no_history_calls(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.executor().allow_parking();
@@ -2533,29 +2619,24 @@ mod tests {
             (ServerRole::Satellite, 20, Some(19)),
         ] {
             let desc = descriptor_with_contract(role, server_ver, hub_ver);
-            let (net, asked) = gated_hub(
-                vec![reply("history.stream", two_year_gap_stream_json(1))],
-                Some(desc),
-            );
+            let (net, asked) = gated_hub(Vec::new(), Some(desc));
             let link = cx.update(crate::link::unlinked);
             let followed = link.clone();
             let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
             link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-            wait_for(cx, "older hub stream loaded", |cx| is_idle(&page, cx));
+            wait_for(cx, "older hub settled", |cx| is_idle(&page, cx));
 
             page.read_with(cx, |p, _| {
                 assert!(p.hub_too_old);
-                assert!(p.stream.is_some());
+                assert!(p.ready());
+                assert!(p.stream.is_none());
                 assert!(p.active_problem().is_none(), "must not show failure notice");
                 assert!(p.view.is_none());
             });
-            let methods: Vec<String> = asked
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(m, _)| m.clone())
-                .collect();
-            assert_eq!(methods, vec!["history.stream"]);
+            assert!(
+                asked.lock().unwrap().is_empty(),
+                "older hub must receive zero History RPCs"
+            );
 
             cx.simulate_window_resize(cx.window_handle(), size(px(1000.), px(700.)));
             assert!(cx.refresh().is_ok());
@@ -2569,15 +2650,12 @@ mod tests {
     fn expanding_list_while_new_time_is_loading_honours_expansion(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let (release_first, gate_first) = oneshot::channel();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // First (collapsed) 2016 load: span & artists held behind gate:
         let (release_artists_first, gate_artists_first) = oneshot::channel();
         replies.push(GatedReply {
-            method: "history.span",
+            method: "history.span:day",
             outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
             gate: Some(gate_first),
         });
@@ -2644,14 +2722,11 @@ mod tests {
     #[gpui::test]
     fn partial_list_failure_shows_problem_and_caches_nothing(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // Opening 2016: span/artists/albums succeed, songs fails, then songs retry succeeds!
         replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(10, 4, 1, serde_json::json!([])),
         ));
         replies.push(reply("history.artists", rich_artists_json(3, 3, 1)));
@@ -2718,8 +2793,7 @@ mod tests {
         cx.executor().allow_parking();
         let (release_albums, gate_albums) = oneshot::channel();
         let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 40, 1)),
             reply("history.albums", rich_albums_json(6, 30, 1)),
             reply(
@@ -2727,7 +2801,10 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Open 2016 so we can restore the cached All time visit with expansions:
-            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
         ];
         replies.extend(empty_list_replies());
         // Restored All time expands Artists (fails) and Albums (succeeds AFTER Artists fails):
@@ -2803,13 +2880,10 @@ mod tests {
     fn header_facts_stay_pending_until_new_time_view_matches(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let (release_2016, gate_2016) = oneshot::channel();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         replies.push(GatedReply {
-            method: "history.span",
+            method: "history.span:day",
             outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
             gate: Some(gate_2016),
         });
@@ -2845,31 +2919,14 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let (release_restore, gate_restore) = oneshot::channel();
-        // Make a tall view (20 years) so the viewport overflows and scroll target 240 is valid.
-        let buckets: Vec<Value> = (2005..2025)
-            .map(|y| {
-                serde_json::json!({
-                    "period": y.to_string(),
-                    "plays": 100,
-                    "days": 30,
-                    "layers": []
-                })
-            })
-            .collect();
-        let tall_span = span_json(2000, 600, 1, Value::Array(buckets));
-
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", tall_span_json(1))];
         replies.extend(empty_list_replies());
-        // Restored uncached AllTime MostDays visit held behind gate:
+        // Restored uncached AllTime MostDays visit (reuses AllTime's span; artists gated):
         replies.push(GatedReply {
-            method: "history.span",
-            outcome: Ok(tall_span),
+            method: "history.artists",
+            outcome: Ok(rich_artists_json(6, 6, 1)),
             gate: Some(gate_restore),
         });
-        replies.push(reply("history.artists", rich_artists_json(6, 6, 1)));
         replies.push(reply(
             "history.albums",
             serde_json::json!({ "albums": [], "total": 0, "libraryRevision": 1 }),
@@ -2936,8 +2993,7 @@ mod tests {
         let (release_restore, gate_restore) = oneshot::channel();
         let (release_cancel, gate_cancel) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", tall_span_json(1)),
+            reply("history.span:month", tall_span_json(1)),
             reply("history.artists", rich_artists_json(6, 6, 1)),
             reply("history.albums", rich_albums_json(6, 6, 1)),
             reply(
@@ -2957,7 +3013,7 @@ mod tests {
             ),
             // Second uncached restore (Year 2016) to test real user scroll cancellation:
             GatedReply {
-                method: "history.span",
+                method: "history.span:day",
                 outcome: Ok(tall_span_json(1)),
                 gate: Some(gate_cancel),
             },
@@ -3045,38 +3101,28 @@ mod tests {
     #[gpui::test]
     fn history_emptied_while_in_year_settles_on_all_time(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // Open 2016:
         replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(10, 4, 1, serde_json::json!([])),
         ));
         replies.extend(empty_list_replies());
-        // Settled reload at rev 2: stream is now empty!
+        // Settled reload at rev 2: all-music span is now empty!
         let (release_old_year, gate_old_year) = oneshot::channel();
         replies.push(reply(
-            "history.stream",
-            serde_json::json!({
-                "months": 0, "total": [], "layers": [], "artists": [],
-                "daysLeftOut": 0, "libraryRevision": 2,
-            }),
+            "history.span:month",
+            span_json(0, 0, 2, serde_json::json!([])),
         ));
         // The reload's initial 2016 read (held until stream resets to AllTime):
         replies.push(GatedReply {
-            method: "history.span",
+            method: "history.span:day",
             outcome: Ok(span_json(0, 0, 2, serde_json::json!([]))),
             gate: Some(gate_old_year),
         });
         replies.extend(empty_list_replies());
-        // The replacement AllTime read started by sync_view:
-        replies.push(reply(
-            "history.span",
-            span_json(0, 0, 2, serde_json::json!([])),
-        ));
+        // The replacement AllTime lists started by sync_view (reuses the empty all-music span):
         replies.extend(empty_list_replies());
 
         let (net, _) = gated_hub(replies, None);
@@ -3112,13 +3158,10 @@ mod tests {
     #[gpui::test]
     fn older_hub_drops_year_back_to_all_time_and_emits_sync(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let mut v20_replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut v20_replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         v20_replies.extend(empty_list_replies());
         v20_replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(10, 4, 1, serde_json::json!([])),
         ));
         v20_replies.extend(empty_list_replies());
@@ -3142,20 +3185,20 @@ mod tests {
         wait_for(cx, "v20 2016 loaded", |cx| is_idle(&page, cx));
         assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
 
-        // Reconnect to a contract-19 hub: Year(2016) must drop to AllTime AND emit Sync.
+        // Reconnect to a contract-19 hub: Year(2016) must drop to AllTime AND emit Sync,
+        // clearing the prior hub's river and sending zero History RPCs.
         let v19_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
-        let (v19_net, _) = gated_hub(
-            vec![reply("history.stream", two_year_gap_stream_json(1))],
-            Some(v19_desc),
-        );
+        let (v19_net, v19_asked) = gated_hub(Vec::new(), Some(v19_desc));
         synced.lock().unwrap().clear();
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(v19_net))));
-        wait_for(cx, "v19 stream loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "v19 settled", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             assert!(p.hub_too_old);
             assert_eq!(p.when, HistoryWhen::AllTime);
+            assert!(p.stream.is_none());
             assert!(p.view.is_none());
         });
+        assert!(v19_asked.lock().unwrap().is_empty());
         assert!(
             synced.lock().unwrap().contains(&HistoryWhen::AllTime),
             "dropping Year to AllTime on older hub must emit HistoryEvent::Sync"
@@ -3166,24 +3209,18 @@ mod tests {
     fn older_hub_recovers_when_hub_upgrades_while_open(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let v19_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
-        let (v19_net, _) = gated_hub(
-            vec![reply("history.stream", two_year_gap_stream_json(1))],
-            Some(v19_desc),
-        );
+        let (v19_net, _) = gated_hub(Vec::new(), Some(v19_desc));
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(v19_net))));
-        wait_for(cx, "v19 stream loaded", |cx| is_idle(&page, cx));
+        wait_for(cx, "v19 settled", |cx| is_idle(&page, cx));
         assert!(page.read_with(cx, |p, _| p.hub_too_old));
 
         // Hub is updated to contract 20 while the app stays open: hub_too_old must clear.
-        let mut upgraded_replies = vec![
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(40, 14, 2, serde_json::json!([]))),
-        ];
+        let mut upgraded_replies = vec![reply("history.span:month", two_year_gap_span_json(2))];
         upgraded_replies.extend(empty_list_replies());
         upgraded_replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(12, 5, 2, serde_json::json!([])),
         ));
         upgraded_replies.extend(empty_list_replies());
@@ -3194,7 +3231,7 @@ mod tests {
         wait_for(cx, "upgraded v20 loaded", |cx| is_idle(&page, cx));
         page.read_with(cx, |p, _| {
             assert!(!p.hub_too_old, "hub_too_old must clear after hub upgrade");
-            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 40);
+            assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 35);
         });
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
         wait_for(cx, "post-upgrade 2016 loaded", |cx| is_idle(&page, cx));
@@ -3214,22 +3251,19 @@ mod tests {
     fn reload_while_view_read_in_flight_drops_late_old_answer(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let (release_old, gate_old) = oneshot::channel();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
         // First 2016 read (old epoch, 10 plays) held behind gate:
         replies.push(GatedReply {
-            method: "history.span",
+            method: "history.span:day",
             outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
             gate: Some(gate_old),
         });
         replies.extend(empty_list_replies());
         // Reload at rev 2 for the SAME Year(2016) (new epoch, 22 plays, answers immediately):
-        replies.push(reply("history.stream", two_year_gap_stream_json(2)));
+        replies.push(reply("history.span:month", two_year_gap_span_json(2)));
         replies.push(reply(
-            "history.span",
+            "history.span:day",
             span_json(22, 9, 2, serde_json::json!([])),
         ));
         replies.extend(empty_list_replies());
@@ -3310,8 +3344,7 @@ mod tests {
     fn cache_hit_restore_loads_missing_expansions(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 40, 1)),
             reply("history.albums", rich_albums_json(6, 6, 1)),
             reply(
@@ -3319,7 +3352,10 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // 2016:
-            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
         ];
         replies.extend(empty_list_replies());
         // Missing Artists expansion fetched on cache-hit restore of All time:
@@ -3377,9 +3413,8 @@ mod tests {
         let (rel_albums, gate_albums) = oneshot::channel();
         let (rel_songs, gate_songs) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
             GatedReply {
-                method: "history.span",
+                method: "history.span:month",
                 outcome: Ok(tall_span_json(1)),
                 gate: Some(gate_span),
             },
@@ -3407,45 +3442,40 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(900.)));
 
-        // Step 1: stream arrived, span/artists/albums/songs still in flight ->
-        // river draws, facts pending, all three lists + time list hold quiet placeholders.
-        wait_for(cx, "stream landed", |cx| {
-            page.read_with(cx, |p, _| p.stream.is_some())
+        // Step 1: Artists arrives while all-music span, Albums, and Songs are still in flight ->
+        // Artists draws, facts pending, Albums/Songs/Years hold quiet placeholders.
+        let _ = rel_artists.send(());
+        wait_for(cx, "artists landed", |cx| {
+            page.read_with(cx, |p, _| {
+                p.view.as_ref().is_some_and(|v| v.artists.is_ready())
+            })
         });
         assert!(cx.refresh().is_ok());
         assert!(cx.debug_bounds("history-facts-pending").is_some());
-        assert!(cx.debug_bounds("history-placeholder-artists").is_some());
+        assert!(cx.debug_bounds("history-placeholder-artists").is_none());
         assert!(cx.debug_bounds("history-placeholder-albums").is_some());
         assert!(cx.debug_bounds("history-placeholder-songs").is_some());
         assert!(cx.debug_bounds("history-placeholder-times").is_some());
 
-        // Step 2: span arrives -> header facts & Years draw immediately while lists still wait.
+        // Step 2: all-music span arrives -> river, header facts & Years draw immediately.
         let _ = rel_span.send(());
         wait_for(cx, "span landed", |cx| {
             page.read_with(cx, |p, _| {
-                p.view
-                    .as_deref()
-                    .and_then(ViewSnapshot::span_ready)
-                    .is_some()
+                p.stream.is_some()
+                    && p.view
+                        .as_deref()
+                        .and_then(ViewSnapshot::span_ready)
+                        .is_some()
             })
         });
         assert!(cx.refresh().is_ok());
         assert!(cx.debug_bounds("header-facts").is_some());
         assert!(cx.debug_bounds("history-facts-pending").is_none());
         assert!(cx.debug_bounds("history-placeholder-times").is_none());
-        assert!(cx.debug_bounds("history-placeholder-artists").is_some());
-
-        // Step 3: artists arrives -> Artists renders while Albums and Songs keep placeholders.
-        let _ = rel_artists.send(());
-        wait_for(cx, "artists landed", |cx| {
-            page.read_with(cx, |p, _| p.view.as_ref().unwrap().artists.is_ready())
-        });
-        assert!(cx.refresh().is_ok());
-        assert!(cx.debug_bounds("history-placeholder-artists").is_none());
         assert!(cx.debug_bounds("history-placeholder-albums").is_some());
         assert!(cx.debug_bounds("history-placeholder-songs").is_some());
 
-        // Step 4: albums arrives -> Albums renders while Songs keeps placeholder.
+        // Step 3: albums arrives -> Albums renders while Songs keeps placeholder.
         let _ = rel_albums.send(());
         wait_for(cx, "albums landed", |cx| {
             page.read_with(cx, |p, _| p.view.as_ref().unwrap().albums.is_ready())
@@ -3454,7 +3484,7 @@ mod tests {
         assert!(cx.debug_bounds("history-placeholder-albums").is_none());
         assert!(cx.debug_bounds("history-placeholder-songs").is_some());
 
-        // Step 5: songs arrives -> all placeholders gone and full view cached.
+        // Step 4: songs arrives -> all placeholders gone and full view cached.
         let _ = rel_songs.send(());
         wait_for(cx, "songs landed", |cx| is_idle(&page, cx));
         assert!(cx.refresh().is_ok());
@@ -3474,10 +3504,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.executor().allow_parking();
-        let mut replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![reply("history.span:month", two_year_gap_span_json(1))];
         replies.extend(empty_list_replies());
 
         let (net, asked) = gated_hub(replies, None);
@@ -3496,7 +3523,7 @@ mod tests {
             is_idle(&page, cx) && page.read_with(cx, |p, _| p.stream.is_some())
         });
         let warm_calls = asked.lock().unwrap().len();
-        assert_eq!(warm_calls, 5);
+        assert_eq!(warm_calls, 4);
 
         // Opening History after warm finished reuses the loaded data with zero extra RPCs:
         // page must stay idle immediately after seen(true), not start a second load.
@@ -3526,8 +3553,7 @@ mod tests {
         cx.executor().allow_parking();
         let (release_back, gate_back) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", tall_span_json(1)),
+            reply("history.span:month", tall_span_json(1)),
             reply("history.artists", rich_artists_json(6, 60, 1)),
             reply("history.albums", rich_albums_json(6, 6, 1)),
             reply(
@@ -3614,52 +3640,22 @@ mod tests {
     }
 
     #[gpui::test]
-    fn older_hub_stream_failure_clears_notice_after_retry_succeeds(cx: &mut gpui::TestAppContext) {
-        cx.executor().allow_parking();
-        let desc = descriptor_with_contract(ServerRole::Hub, 19, None);
-        let replies = vec![
-            err_reply("history.stream", ErrorCode::Internal, "stream busy"),
-            reply("history.stream", two_year_gap_stream_json(1)),
-        ];
-        let (net, _) = gated_hub(replies, Some(desc));
-        let link = cx.update(crate::link::unlinked);
-        let followed = link.clone();
-        let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
-        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_for(cx, "older hub stream error landed", |cx| is_idle(&page, cx));
-
-        cx.simulate_window_resize(cx.window_handle(), size(px(1000.), px(700.)));
-        assert!(cx.refresh().is_ok());
-        assert!(page.read_with(cx, |p, _| p.stream_problem.is_some()));
-        let retry = cx.debug_bounds("try-again").unwrap();
-        cx.simulate_click(retry.center(), gpui::Modifiers::none());
-        wait_for(cx, "older hub retry succeeded", |cx| is_idle(&page, cx));
-
-        assert!(cx.refresh().is_ok());
-        assert!(page.read_with(cx, |p, _| p.stream_problem.is_none() && p.stream.is_some()));
-        assert!(cx.debug_bounds("notice").is_none());
-        assert!(cx.debug_bounds("history-hub-too-old").is_some());
-    }
-
-    #[gpui::test]
     fn empty_history_stream_retry_clears_notice_even_when_view_lands_first(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.executor().allow_parking();
         let (rel_retry_stream, gate_retry_stream) = oneshot::channel();
         let mut replies = vec![
-            // First load: stream fails, empty span/lists succeed.
-            err_reply("history.stream", ErrorCode::Internal, "stream failed"),
-            reply("history.span", empty_span_json()),
+            // First load: all-music span fails, empty lists succeed.
+            err_reply("history.span:month", ErrorCode::Internal, "stream failed"),
         ];
         replies.extend(empty_list_replies());
-        // Retry: empty view lands first, THEN empty stream succeeds.
+        // Retry: empty lists land first, THEN empty all-music span succeeds.
         replies.push(GatedReply {
-            method: "history.stream",
-            outcome: Ok(empty_stream_json()),
+            method: "history.span:month",
+            outcome: Ok(empty_span_json()),
             gate: Some(gate_retry_stream),
         });
-        replies.push(reply("history.span", empty_span_json()));
         replies.extend(empty_list_replies());
 
         let (net, _) = gated_hub(replies, None);
@@ -3672,10 +3668,10 @@ mod tests {
         });
         assert!(page.read_with(cx, |p, _| p.stream_problem.is_some()));
 
-        // Trigger full retry (`load_all`), let view land while stream is still gated.
+        // Trigger full retry (`load_all`), let lists land while all-music span is still gated.
         page.update(cx, |p, cx| p.load_all(cx));
-        wait_for(cx, "retry view landed first", |cx| {
-            page.read_with(cx, |p, _| !p.reading_any_view())
+        wait_for(cx, "retry lists landed first", |cx| {
+            page.read_with(cx, |p, _| !p.reading_lists.any_running())
         });
         // Stream hasn't answered yet -> stream_problem must still be present (retrying).
         assert!(page.read_with(cx, |p, _| p.stream_problem.is_some()));
@@ -3696,23 +3692,36 @@ mod tests {
             let (rel_stream, gate_stream) = oneshot::channel();
             let (rel_span, gate_span) = oneshot::channel();
             let mut replies = vec![
-                GatedReply {
-                    method: "history.stream",
-                    outcome: Err(RpcError::new(ErrorCode::Internal, "stream failed")),
-                    gate: Some(gate_stream),
-                },
-                GatedReply {
-                    method: "history.span",
-                    outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
-                    gate: Some(gate_span),
-                },
+                // Initial load at AllTime succeeds so we can open Year(2016) and test reload.
+                reply("history.span:month", two_year_gap_span_json(1)),
             ];
+            replies.extend(empty_list_replies());
+            replies.push(reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ));
+            replies.extend(empty_list_replies());
+            // Reload at Year(2016): monthly all-music span fails while 2016's daily span succeeds.
+            replies.push(GatedReply {
+                method: "history.span:month",
+                outcome: Err(RpcError::new(ErrorCode::Internal, "stream failed")),
+                gate: Some(gate_stream),
+            });
+            replies.push(GatedReply {
+                method: "history.span:day",
+                outcome: Ok(span_json(35, 12, 2, serde_json::json!([]))),
+                gate: Some(gate_span),
+            });
             replies.extend(empty_list_replies());
             let (net, _) = gated_hub(replies, None);
             let link = cx.update(crate::link::unlinked);
             let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
             link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+            wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+            page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+            wait_for(cx, "2016 settled", |cx| is_idle(&page, cx));
 
+            page.update(cx, |p, cx| p.load_all(cx));
             if stream_fails_first {
                 let _ = rel_stream.send(());
                 wait_for(cx, "stream failed first", |cx| {
@@ -3750,8 +3759,7 @@ mod tests {
         let (rel_reload_artists, gate_reload_artists) = oneshot::channel();
         let replies = vec![
             // Initial All time load (rev 1, artists total = 40):
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 40, 1)),
             reply("history.albums", rich_albums_json(6, 10, 1)),
             reply(
@@ -3759,8 +3767,27 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Reload after library change (rev 2): span arrives before artists!
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            reply(
+                "history.span:month",
+                serde_json::json!({
+                    "plays": 36,
+                    "days": 13,
+                    "undated": 0,
+                    "todayDate": "2018-12-01",
+                    "series": [{"name": "2016", "cohortYear": 2016, "plays": 36}],
+                    "buckets": [
+                        {
+                            "period": "2016-03", "plays": 11, "days": 5,
+                            "layers": [{"series": 0, "plays": 11}],
+                        },
+                        {
+                            "period": "2018-03", "plays": 25, "days": 8,
+                            "layers": [{"series": 0, "plays": 25}],
+                        },
+                    ],
+                    "libraryRevision": 2,
+                }),
+            ),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(6, 41, 2)),
@@ -3772,15 +3799,17 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
             ),
             // Year 2016:
-            reply("history.span", span_json(10, 4, 2, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 2, serde_json::json!([])),
+            ),
             reply("history.artists", rich_artists_json(2, 2, 2)),
             reply("history.albums", rich_albums_json(2, 2, 2)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
             ),
-            // Back to All time must fetch fresh rev 2 (artists total = 41), never cached 40:
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            // Back to All time reuses rev 2 span and fetches fresh rev 2 lists (total 41):
             reply("history.artists", rich_artists_json(6, 41, 2)),
             reply("history.albums", rich_albums_json(6, 10, 2)),
             reply(
@@ -3848,8 +3877,7 @@ mod tests {
         let (rel_reload_artists, gate_reload_artists) = oneshot::channel();
         let replies = vec![
             // Initial load (total 40) + expand Artists to 60:
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 40, 1)),
             reply("history.albums", rich_albums_json(6, 10, 1)),
             reply(
@@ -3858,8 +3886,7 @@ mod tests {
             ),
             reply("history.artists", rich_artists_json(60, 40, 1)),
             // Reload (rev 2, total 41):
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(2)),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(60, 41, 2)),
@@ -3936,11 +3963,10 @@ mod tests {
         let (rel_first_stream, gate_first_stream) = oneshot::channel();
         let replies = vec![
             GatedReply {
-                method: "history.stream",
+                method: "history.span:month",
                 outcome: Err(RpcError::new(ErrorCode::Internal, "stream down")),
                 gate: Some(gate_first_stream),
             },
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
             reply("history.artists", rich_artists_json(3, 3, 1)),
             reply("history.albums", rich_albums_json(3, 3, 1)),
             reply(
@@ -3948,9 +3974,9 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Auto-retry when returning to History also fails -> notice must show:
-            err_reply("history.stream", ErrorCode::Internal, "still down"),
+            err_reply("history.span:month", ErrorCode::Internal, "still down"),
             // Clicking Try again succeeds -> river draws and notice clears:
-            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span:month", two_year_gap_span_json(1)),
         ];
 
         let (net, _) = gated_hub(replies, None);
@@ -3960,7 +3986,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "lists loaded while stream gated", |cx| {
             page.read_with(cx, |p, _| {
-                !p.reading_any_view() && p.reading_stream.is_some()
+                !p.reading_lists.any_running() && p.reading_stream.is_some()
             })
         });
 
@@ -3998,20 +4024,14 @@ mod tests {
     fn opening_history_while_dormant_load_in_flight_adopts_reads(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let (rel_stream, gate_stream) = oneshot::channel();
-        let (rel_span, gate_span) = oneshot::channel();
         let (rel_artists, gate_artists) = oneshot::channel();
         let (rel_albums, gate_albums) = oneshot::channel();
         let (rel_songs, gate_songs) = oneshot::channel();
         let replies = vec![
             GatedReply {
-                method: "history.stream",
-                outcome: Ok(two_year_gap_stream_json(1)),
+                method: "history.span:month",
+                outcome: Ok(two_year_gap_span_json(1)),
                 gate: Some(gate_stream),
-            },
-            GatedReply {
-                method: "history.span",
-                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
-                gate: Some(gate_span),
             },
             GatedReply {
                 method: "history.artists",
@@ -4043,12 +4063,11 @@ mod tests {
             })
         });
 
-        // Open History in Shell's real order (restore before seen) while all 5 reads
+        // Open History in Shell's real order (restore before seen) while all 4 reads
         // are in flight: must adopt them, never cancel and restart!
         page.update(cx, |p, cx| p.restore(&HistoryVisit::default(), cx));
         page.update(cx, |p, cx| p.seen(true, cx));
         let _ = rel_stream.send(());
-        let _ = rel_span.send(());
         let _ = rel_artists.send(());
         let _ = rel_albums.send(());
         let _ = rel_songs.send(());
@@ -4056,7 +4075,7 @@ mod tests {
 
         let calls = asked.lock().unwrap();
         let count = |m: &str| calls.iter().filter(|(method, _)| method == m).count();
-        assert_eq!(count("history.stream"), 1);
+        assert_eq!(count("history.stream"), 0);
         assert_eq!(count("history.span"), 1);
         assert_eq!(count("history.artists"), 1);
         assert_eq!(count("history.albums"), 1);
@@ -4067,17 +4086,27 @@ mod tests {
     fn span_failure_during_reload_keeps_loaded_lists_on_screen(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(3, 3, 1)),
             reply("history.albums", rich_albums_json(3, 3, 1)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
-            // Background reload: stream & lists succeed, span fails!
-            reply("history.stream", two_year_gap_stream_json(2)),
-            err_reply("history.span", ErrorCode::Internal, "span busy"),
+            // Open Year(2016):
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(3, 3, 1)),
+            reply("history.albums", rich_albums_json(3, 3, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Background reload at Year(2016): all-music span & lists succeed, daily span fails!
+            reply("history.span:month", two_year_gap_span_json(2)),
+            err_reply("history.span:day", ErrorCode::Internal, "span busy"),
             reply("history.artists", rich_artists_json(4, 4, 2)),
             reply("history.albums", rich_albums_json(3, 3, 2)),
             reply(
@@ -4092,6 +4121,8 @@ mod tests {
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
 
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
@@ -4124,26 +4155,39 @@ mod tests {
     fn stream_and_span_both_failing_with_data_shows_single_notice(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(3, 3, 1)),
             reply("history.albums", rich_albums_json(3, 3, 1)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
-            // Reload: both stream and span fail while lists succeed.
-            err_reply("history.stream", ErrorCode::Internal, "stream busy"),
-            err_reply("history.span", ErrorCode::Internal, "span busy"),
+            // Open Year(2016) so river (month span) and year (day span) are distinct reads:
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
+            reply("history.artists", rich_artists_json(3, 3, 1)),
+            reply("history.albums", rich_albums_json(3, 3, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Reload at Year(2016): monthly river and daily year spans fail while lists succeed.
+            err_reply("history.span:month", ErrorCode::Internal, "stream busy"),
+            err_reply("history.span:day", ErrorCode::Internal, "span busy"),
             reply("history.artists", rich_artists_json(3, 3, 2)),
             reply("history.albums", rich_albums_json(3, 3, 2)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
             ),
-            // Single notice retry recovers both stream and span without reloading lists:
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            // Single notice retry recovers both spans without reloading lists:
+            reply("history.span:month", two_year_gap_span_json(2)),
+            reply(
+                "history.span:day",
+                span_json(12, 5, 2, serde_json::json!([])),
+            ),
         ];
 
         let (net, asked) = gated_hub(replies, None);
@@ -4152,6 +4196,8 @@ mod tests {
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
+        wait_for(cx, "2016 settled", |cx| is_idle(&page, cx));
 
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
@@ -4183,13 +4229,18 @@ mod tests {
             is_idle(&page, cx)
         });
         assert!(page.read_with(cx, |p, _| p.active_problem().is_none()));
-        let after: Vec<String> = asked.lock().unwrap()[before_retry..]
-            .iter()
-            .map(|(m, _)| m.clone())
-            .collect();
+        let after: Vec<(String, Value)> = asked.lock().unwrap()[before_retry..].to_vec();
         assert_eq!(after.len(), 2);
-        assert!(after.contains(&"history.stream".to_owned()));
-        assert!(after.contains(&"history.span".to_owned()));
+        assert!(
+            after
+                .iter()
+                .any(|(m, p)| m == "history.span" && p["by"] == "month")
+        );
+        assert!(
+            after
+                .iter()
+                .any(|(m, p)| m == "history.span" && p["by"] == "day")
+        );
     }
 
     #[gpui::test]
@@ -4199,15 +4250,38 @@ mod tests {
         cx.executor().allow_parking();
         let mut replies = vec![
             // Warm after pre-warm library event still runs at rev 2:
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(40, 14, 2, serde_json::json!([]))),
+            reply(
+                "history.span:month",
+                serde_json::json!({
+                    "plays": 40,
+                    "days": 14,
+                    "undated": 0,
+                    "todayDate": "2018-12-01",
+                    "series": [{"name": "2016", "cohortYear": 2016, "plays": 40}],
+                    "buckets": [{
+                        "period": "2016-03", "plays": 40, "days": 14,
+                        "layers": [{"series": 0, "plays": 40}],
+                    }],
+                    "libraryRevision": 2,
+                }),
+            ),
         ];
         replies.extend(empty_list_replies());
         // Post-warm library event (rev 3) triggers reload when opened:
-        replies.push(reply("history.stream", two_year_gap_stream_json(3)));
         replies.push(reply(
-            "history.span",
-            span_json(45, 15, 3, serde_json::json!([])),
+            "history.span:month",
+            serde_json::json!({
+                "plays": 45,
+                "days": 15,
+                "undated": 0,
+                "todayDate": "2018-12-01",
+                "series": [{"name": "2016", "cohortYear": 2016, "plays": 45}],
+                "buckets": [{
+                    "period": "2016-03", "plays": 45, "days": 15,
+                    "layers": [{"series": 0, "plays": 45}],
+                }],
+                "libraryRevision": 3,
+            }),
         ));
         replies.extend(empty_list_replies());
 
@@ -4268,10 +4342,7 @@ mod tests {
     #[gpui::test]
     fn dormant_warm_never_runs_while_visible(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let mut replies = vec![
-            err_reply("history.stream", ErrorCode::Internal, "down"),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![err_reply("history.span:month", ErrorCode::Internal, "down")];
         replies.extend(empty_list_replies());
 
         let (net, asked) = gated_hub(replies, None);
@@ -4279,11 +4350,11 @@ mod tests {
         let page = gpui::AppContext::new(cx, |cx| HistoryPage::new_dormant(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
 
-        // Show page BEFORE WARM_DELAY: initial load runs (stream fails -> stream is None).
+        // Show page BEFORE WARM_DELAY: initial load runs (all-music span fails -> stream is None).
         page.update(cx, |p, cx| p.seen(true, cx));
         wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
         let calls_after_open = asked.lock().unwrap().len();
-        assert_eq!(calls_after_open, 5);
+        assert_eq!(calls_after_open, 4);
         assert!(page.read_with(cx, |p, _| p.stream.is_none()));
 
         // Advance past WARM_DELAY while visible: dormant timer must NOT fire!
@@ -4301,8 +4372,15 @@ mod tests {
         cx.executor().allow_parking();
         let (rel_artists, gate_artists) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            err_reply("history.span", ErrorCode::Internal, "span failed"),
+            reply("history.span:month", two_year_gap_span_json(1)),
+            reply("history.artists", rich_artists_json(3, 3, 1)),
+            reply("history.albums", rich_albums_json(3, 3, 1)),
+            reply(
+                "history.songs",
+                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
+            ),
+            // Year(2016): daily span fails while artists is gated.
+            err_reply("history.span:day", ErrorCode::Internal, "span failed"),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(3, 3, 1)),
@@ -4314,7 +4392,10 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Retry of span alone:
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
         ];
 
         let (net, asked) = gated_hub(replies, None);
@@ -4322,6 +4403,9 @@ mod tests {
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time settled", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
         wait_for(cx, "span failed while artists gated", |cx| {
             page.read_with(cx, |p, _| {
                 p.span_problem().is_some() && p.reading_lists.slot(ListKind::Artists).is_some()
@@ -4359,17 +4443,15 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let replies = vec![
-            // Initial load: stream fails, span and Most played lists succeed.
-            err_reply("history.stream", ErrorCode::Internal, "stream down"),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            // Initial load: all-music span fails, Most played lists succeed.
+            err_reply("history.span:month", ErrorCode::Internal, "stream down"),
             reply("history.artists", rich_artists_json(3, 40, 1)),
             reply("history.albums", rich_albums_json(3, 10, 1)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
-            // Switching to Most days must reload span and lists even with stream failed:
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            // Switching to Most days must reload lists even with all-music span failed:
             reply("history.artists", rich_artists_json(3, 42, 1)),
             reply("history.albums", rich_albums_json(3, 11, 1)),
             reply(
@@ -4429,17 +4511,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.executor().allow_parking();
-        let (rel_span, gate_span) = oneshot::channel();
         let (rel_artists, gate_artists) = oneshot::channel();
         let (rel_albums, gate_albums) = oneshot::channel();
         let (rel_songs, gate_songs) = oneshot::channel();
         let replies = vec![
-            err_reply("history.stream", ErrorCode::Internal, "stream down"),
-            GatedReply {
-                method: "history.span",
-                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
-                gate: Some(gate_span),
-            },
+            err_reply("history.span:month", ErrorCode::Internal, "stream down"),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(3, 40, 1)),
@@ -4457,19 +4533,18 @@ mod tests {
                 })),
                 gate: Some(gate_songs),
             },
-            // Auto-retry of failed stream when returning to History:
-            reply("history.stream", two_year_gap_stream_json(1)),
+            // Auto-retry of failed all-music span when returning to History:
+            reply("history.span:month", two_year_gap_span_json(1)),
         ];
 
         let (net, asked) = gated_hub(replies, None);
         let link = cx.update(crate::link::unlinked);
         let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-        wait_for(cx, "stream failed while view reads are in flight", |cx| {
+        wait_for(cx, "stream failed while lists are in flight", |cx| {
             page.read_with(cx, |p, _| {
                 p.stream_problem.is_some()
                     && p.reading_stream.is_none()
-                    && p.reading_span.is_some()
                     && p.reading_lists.any_running()
             })
         });
@@ -4479,11 +4554,10 @@ mod tests {
         page.update(cx, |p, cx| p.restore(&HistoryVisit::default(), cx));
         page.update(cx, |p, cx| p.seen(true, cx));
 
-        let _ = rel_span.send(());
         let _ = rel_artists.send(());
         let _ = rel_albums.send(());
         let _ = rel_songs.send(());
-        wait_for(cx, "span, lists, and retried stream settled", |cx| {
+        wait_for(cx, "lists and retried span settled", |cx| {
             is_idle(&page, cx)
         });
 
@@ -4496,7 +4570,7 @@ mod tests {
         });
         let calls = asked.lock().unwrap();
         let count = |m: &str| calls.iter().filter(|(method, _)| method == m).count();
-        assert_eq!(count("history.span"), 1);
+        assert_eq!(count("history.span"), 2);
         assert_eq!(count("history.artists"), 1);
         assert_eq!(count("history.albums"), 1);
         assert_eq!(count("history.songs"), 1);
@@ -4508,8 +4582,7 @@ mod tests {
         let (rel_reload_artists, gate_reload_artists) = oneshot::channel();
         let replies = vec![
             // Initial All time (rev 1, total 40):
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 40, 1)),
             reply("history.albums", rich_albums_json(6, 10, 1)),
             reply(
@@ -4517,7 +4590,10 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Year 2016:
-            reply("history.span", span_json(10, 4, 1, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 1, serde_json::json!([])),
+            ),
             reply("history.artists", rich_artists_json(2, 2, 1)),
             reply("history.albums", rich_albums_json(2, 2, 1)),
             reply(
@@ -4525,8 +4601,27 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Reload after Back cache-hit (rev 2): span arrives while artists is still gated!
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            reply(
+                "history.span:month",
+                serde_json::json!({
+                    "plays": 36,
+                    "days": 13,
+                    "undated": 0,
+                    "todayDate": "2018-12-01",
+                    "series": [{"name": "2016", "cohortYear": 2016, "plays": 36}],
+                    "buckets": [
+                        {
+                            "period": "2016-03", "plays": 11, "days": 5,
+                            "layers": [{"series": 0, "plays": 11}],
+                        },
+                        {
+                            "period": "2018-03", "plays": 25, "days": 8,
+                            "layers": [{"series": 0, "plays": 25}],
+                        },
+                    ],
+                    "libraryRevision": 2,
+                }),
+            ),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(6, 41, 2)),
@@ -4538,15 +4633,17 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
             ),
             // Year 2016 after navigating away during partial reload:
-            reply("history.span", span_json(10, 4, 2, serde_json::json!([]))),
+            reply(
+                "history.span:day",
+                span_json(10, 4, 2, serde_json::json!([])),
+            ),
             reply("history.artists", rich_artists_json(2, 2, 2)),
             reply("history.albums", rich_albums_json(2, 2, 2)),
             reply(
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
             ),
-            // Back to All time must reload rev 2 cleanly (total 41), never cached 40:
-            reply("history.span", span_json(36, 13, 2, serde_json::json!([]))),
+            // Back to All time reuses rev 2 all-music span and reloads rev 2 lists (total 41):
             reply("history.artists", rich_artists_json(6, 41, 2)),
             reply("history.albums", rich_albums_json(6, 10, 2)),
             reply(
@@ -4615,10 +4712,9 @@ mod tests {
         cx.executor().allow_parking();
         let (rel_span, gate_span) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
             GatedReply {
-                method: "history.span",
-                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
+                method: "history.span:month",
+                outcome: Ok(two_year_gap_span_json(1)),
                 gate: Some(gate_span),
             },
             err_reply("history.artists", ErrorCode::Internal, "artists down"),
@@ -4637,7 +4733,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         wait_for(cx, "artists failed while span still in flight", |cx| {
             page.read_with(cx, |p, _| {
-                p.reading_span.is_some()
+                p.reading_stream.is_some()
                     && p.reading_lists.slot(ListKind::Artists).is_none()
                     && p.view.as_ref().is_some_and(|v| v.artists.is_failed())
             })
@@ -4673,8 +4769,7 @@ mod tests {
         cx.executor().allow_parking();
         let (rel_old_artists, gate_old_artists) = oneshot::channel();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(3, 40, 1)),
@@ -4686,7 +4781,6 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Most days reload issued while Most played artists read is still in flight:
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
             reply("history.artists", rich_artists_json(3, 42, 1)),
             reply("history.albums", rich_albums_json(3, 11, 1)),
             reply(
@@ -4738,14 +4832,26 @@ mod tests {
             gate: None,
         };
         let replies = vec![
-            no_lib("history.stream"),
-            no_lib("history.span"),
+            no_lib("history.span:month"),
             no_lib("history.artists"),
             no_lib("history.albums"),
             no_lib("history.songs"),
             // First plays arrive on rev 1:
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(12, 4, 1, serde_json::json!([]))),
+            reply(
+                "history.span:month",
+                serde_json::json!({
+                    "plays": 12,
+                    "days": 4,
+                    "undated": 0,
+                    "todayDate": "2018-12-01",
+                    "series": [{"name": "2018", "cohortYear": 2018, "plays": 12}],
+                    "buckets": [{
+                        "period": "2018-03", "plays": 12, "days": 4,
+                        "layers": [{"series": 0, "plays": 12}],
+                    }],
+                    "libraryRevision": 1,
+                }),
+            ),
             reply("history.artists", rich_artists_json(3, 8, 1)),
             reply("history.albums", rich_albums_json(3, 5, 1)),
             reply(
@@ -4790,10 +4896,9 @@ mod tests {
         let (rel_artists_collapsed, gate_artists_collapsed) = oneshot::channel();
         let replies = vec![
             // Dormant warm (collapsed): span & artists gated, albums & songs finish immediately.
-            reply("history.stream", two_year_gap_stream_json(1)),
             GatedReply {
-                method: "history.span",
-                outcome: Ok(span_json(35, 12, 1, serde_json::json!([]))),
+                method: "history.span:month",
+                outcome: Ok(two_year_gap_span_json(1)),
                 gate: Some(gate_span),
             },
             GatedReply {
@@ -4821,7 +4926,7 @@ mod tests {
             "albums ready while span and artists still gated",
             |cx| {
                 page.read_with(cx, |p, _| {
-                    p.reading_span.is_some()
+                    p.reading_stream.is_some()
                         && p.reading_lists.is_refresh(ListKind::Artists)
                         && p.reading_lists.slot(ListKind::Albums).is_none()
                         && p.view.as_ref().is_some_and(|v| v.albums.is_ready())
@@ -4876,8 +4981,7 @@ mod tests {
         let (rel_days_artists, gate_days_artists) = oneshot::channel();
         let replies = vec![
             // Initial Most played (8 artists) -> complete and cached:
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", rich_artists_json(6, 8, 1)),
             reply("history.albums", rich_albums_json(6, 10, 1)),
             reply(
@@ -5128,8 +5232,7 @@ mod tests {
             custom_album(1, Some(lib_album.into()), None, None),
         ];
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", artists_payload(artists, 1)),
             reply("history.albums", albums_payload(albums, 1)),
             reply(
@@ -5211,8 +5314,7 @@ mod tests {
         ]));
         let replies = vec![
             // Initial load (rev 1): subject artist-0 carries img_a.
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply(
                 "history.artists",
                 artists_payload(vec![custom_artist(0, None, Some(img_a), None, None)], 1),
@@ -5223,8 +5325,7 @@ mod tests {
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
             // Metadata reload (rev 2): same subject artist-0 now carries img_b.
-            reply("history.stream", two_year_gap_stream_json(2)),
-            reply("history.span", span_json(35, 12, 2, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(2)),
             reply(
                 "history.artists",
                 artists_payload(vec![custom_artist(0, None, Some(img_b), None, None)], 2),
@@ -5304,8 +5405,7 @@ mod tests {
             custom_artist(2, None, Some(img_500), None, None),
         ];
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
+            reply("history.span:month", two_year_gap_span_json(1)),
             reply("history.artists", artists_payload(artists, 1)),
             reply("history.albums", albums_payload(Vec::new(), 1)),
             reply(
@@ -5372,11 +5472,7 @@ mod tests {
         )]));
         let round = |rev: u64, img: Option<Id>| {
             vec![
-                reply("history.stream", two_year_gap_stream_json(rev)),
-                reply(
-                    "history.span",
-                    span_json(35, 12, rev, serde_json::json!([])),
-                ),
+                reply("history.span:month", two_year_gap_span_json(rev)),
                 reply(
                     "history.artists",
                     artists_payload(vec![custom_artist(0, None, img, None, None)], rev),
@@ -5514,16 +5610,17 @@ mod tests {
         );
         y2016["nextDate"] = serde_json::json!("2018-03-10");
 
-        let mut replies = vec![
-            err_reply("history.stream", ErrorCode::Internal, "stream down"),
-            reply("history.span", span_json(35, 12, 1, serde_json::json!([]))),
-        ];
+        let mut replies = vec![err_reply(
+            "history.span:month",
+            ErrorCode::Internal,
+            "stream down",
+        )];
         replies.extend(empty_list_replies());
-        // Open 2018 without any loaded stream:
-        replies.push(reply("history.span", y2018));
+        // Open 2018 without any loaded river:
+        replies.push(reply("history.span:day", y2018));
         replies.extend(empty_list_replies());
         // Step earlier to 2016 using span.previousDate:
-        replies.push(reply("history.span", y2016));
+        replies.push(reply("history.span:day", y2016));
         replies.extend(empty_list_replies());
 
         let (net, _) = gated_hub(replies, None);
@@ -5549,8 +5646,7 @@ mod tests {
     fn pinned_header_clips_scrolled_content_across_scales(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", tall_span_json(1)),
+            reply("history.span:month", tall_span_json(1)),
             reply("history.artists", rich_artists_json(6, 20, 1)),
             reply("history.albums", rich_albums_json(6, 20, 1)),
             reply(
@@ -5647,8 +5743,7 @@ mod tests {
         let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
         let replies = vec![
             // 1) AllTime MostPlayed: span succeeds, songs fails (so snapshot is NOT cached).
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", tall_span_json(1)),
+            reply("history.span:month", tall_span_json(1)),
             reply("history.artists", rich_artists_json(2, 2, 1)),
             reply("history.albums", empty("albums")),
             err_reply("history.songs", ErrorCode::Internal, "songs busy"),
@@ -5658,7 +5753,7 @@ mod tests {
             reply("history.songs", empty("songs")),
             // 2) Open Year(2018) with history.span gated in flight:
             GatedReply {
-                method: "history.span",
+                method: "history.span:day",
                 outcome: Ok(span_json(25, 8, 1, serde_json::json!([]))),
                 gate: Some(gate_year_span),
             },
@@ -5736,8 +5831,7 @@ mod tests {
         let (rel_expand, gate_expand) = oneshot::channel();
         let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
         let replies = vec![
-            reply("history.stream", two_year_gap_stream_json(1)),
-            reply("history.span", tall_span_json(1)),
+            reply("history.span:month", tall_span_json(1)),
             reply("history.artists", rich_artists_json(6, 20, 1)),
             reply("history.albums", empty("albums")),
             reply("history.songs", empty("songs")),
