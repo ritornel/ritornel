@@ -26,7 +26,10 @@ use tokio::{
 
 mod actor;
 mod state;
-use state::{LoadedSession, LoadedStage, PlaybackClock, QueuedNext, State, Track, TrackPhase};
+use state::{
+    LoadedSession, LoadedStage, ObserveAction, PendingPause, PlaybackClock, QueuedNext, State,
+    Track, TrackPhase,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
@@ -37,6 +40,7 @@ pub(crate) struct Timing {
     pub poll_grace: Duration,
     pub control_settle: Duration,
     pub carry_settle: Duration,
+    pub control_timeout: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
@@ -48,6 +52,7 @@ impl Default for Timing {
             carry_settle: Duration::from_millis(2500),
             startup: Duration::from_secs(5),
             seek_settle: Duration::from_secs(3),
+            control_timeout: upnp::DEFAULT_TIMEOUT,
         }
     }
 }
@@ -405,6 +410,9 @@ impl Renderer for UpnpBackend {
         let settle = s.timing.control_settle;
         if let Some(session) = s.loaded_mut() {
             session.transport.command(true, Instant::now() + settle);
+            if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
+                *pause_retry = None;
+            }
             self.send(&mut s, Action::Play);
         }
     }
@@ -418,8 +426,14 @@ impl Renderer for UpnpBackend {
             }
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
-            if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
+            if let LoadedStage::Starting {
+                deadline,
+                pause_retry,
+                ..
+            } = &mut session.stage
+            {
                 *deadline = None;
+                *pause_retry = None;
             }
             self.send(&mut s, Action::Pause);
         }

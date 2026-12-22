@@ -13,6 +13,9 @@ struct Rig {
 }
 impl Rig {
     async fn new(fixed: bool) -> Self {
+        Self::with_timing(fixed, Timing::default()).await
+    }
+    async fn with_timing(fixed: bool, timing: Timing) -> Self {
         let mock = Mock::new().await;
         let mut device = mock.device().await;
         device.fixed_volume = fixed;
@@ -23,7 +26,7 @@ impl Rig {
             snapshot,
             "127.0.0.1:4747".parse().unwrap(),
             StreamTokens::default(),
-            Timing::default(),
+            timing,
         )
         .unwrap();
         let audio = tempfile::Builder::new()
@@ -59,6 +62,11 @@ impl Rig {
     async fn flush(&mut self) {
         while let Ok(cmd) = self.actor.commands.try_recv() {
             self.actor.control(cmd).await;
+        }
+    }
+    async fn flush_at_clock(&mut self) {
+        while let Ok(cmd) = self.actor.commands.try_recv() {
+            self.actor.control_at(cmd, || self.clock).await;
         }
     }
     async fn load(&mut self, start: u64) {
@@ -3169,4 +3177,904 @@ async fn startup_pause_after_play_and_remote_pause_detect_takeover_without_stop(
             .collect();
         assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
     }
+}
+
+#[tokio::test]
+async fn refused_startup_pause_retries_when_playing_and_stays_paused() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    assert!(
+        r.output
+            .queue_next(&r.audio, r.facts, &r.meta, 2)
+            .unwrap()
+            .is_some()
+    );
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
+
+    // Stay paused and do not burn retries while the speaker is still transitioning.
+    for _ in 0..5 {
+        r.poll(1000).await;
+        assert!(r.output.drain().is_empty());
+        assert!(r.output.lost().is_none());
+    }
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // Speaker finishes buffering and begins playing past control_settle: retry Pause.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert_eq!(
+        r.mock.firmware.lock().unwrap().info["CurrentTransportState"],
+        "PAUSED_PLAYBACK"
+    );
+    assert!(r.output.drain().is_empty());
+    assert!(r.calls("SetNextAVTransportURI", "NextURI").is_empty());
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+
+    // Subsequent PAUSED_PLAYBACK poll stays paused and sends no extra Pause.
+    r.poll(5000).await;
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused
+    )));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+}
+
+#[tokio::test]
+async fn unanswered_startup_pause_retries_when_playing_and_stays_paused() {
+    use crate::external::mock::StartupPauseMode;
+
+    // Waits on a real 50 ms socket timeout (under the test runner's one-minute
+    // backstop) for the unanswered Pause; `flush_at_clock` stamps the retry
+    // window on `r.clock`.
+    let timing = Timing {
+        control_timeout: Duration::from_millis(50),
+        ..Timing::default()
+    };
+    let mut r = Rig::with_timing(false, timing).await;
+    r.mock.firmware.lock().unwrap().startup_pause =
+        StartupPauseMode::IgnoreWithoutReplyUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.clock = Instant::now();
+    r.flush_at_clock().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
+
+    // Speaker starts playing several seconds later after the unanswered Pause timed out.
+    r.poll(2000).await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(3000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert_eq!(
+        r.mock.firmware.lock().unwrap().info["CurrentTransportState"],
+        "PAUSED_PLAYBACK"
+    );
+    assert!(r.output.drain().is_empty());
+    assert!(r.output.lost().is_none());
+
+    r.poll(5000).await;
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused
+    )));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+}
+
+#[tokio::test]
+async fn device_resume_after_retried_startup_pause_is_followed() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    assert!(
+        r.output
+            .queue_next(&r.audio, r.facts, &r.meta, 2)
+            .unwrap()
+            .is_some()
+    );
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+
+    // Speaker begins playing and is paused by the retry.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(5000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert!(r.output.drain().is_empty());
+
+    // Poll observes the confirmed PAUSED_PLAYBACK state.
+    r.poll(5000).await;
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused
+    )));
+
+    // Genuine resume at the device must be followed immediately.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:02");
+    r.poll(1000).await;
+    let events = r.output.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 1, .. })),
+        "expected Event::Began after device resume: {events:?}"
+    );
+    assert!(
+        events.contains(&Event::RemoteResumed),
+        "expected Event::RemoteResumed after device resume: {events:?}"
+    );
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert_eq!(r.calls("SetNextAVTransportURI", "NextURI").len(), 1);
+}
+
+#[tokio::test]
+async fn startup_pause_retries_are_bounded_and_reconcile_on_persistent_fault() {
+    let mut r = Rig::new(false).await;
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("Pause".into());
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    for retry in 1..=3 {
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1 + retry);
+        assert!(r.output.drain().is_empty());
+    }
+
+    // Retries are exhausted: keep 1s polling until the next poll reconciles to PLAYING.
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
+    r.poll(5000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 4);
+    let events = r.output.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 1, .. })),
+        "expected Event::Began once retries exhausted: {events:?}"
+    );
+    assert!(
+        events.contains(&Event::RemoteResumed),
+        "expected Event::RemoteResumed once retries exhausted: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn takeover_during_unmet_startup_pause_faults_without_pause_or_stop() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("PlayMedium", "SPOTIFY");
+    r.mock.set("TrackURI", "spotify:track:123");
+    r.poll(1000).await;
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(fault.source.as_deref(), Some("Spotify"));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert!(!r.output.close());
+    r.output.unload();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn local_resume_clears_unmet_startup_pause() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(1000).await;
+    let events = r.output.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 1, .. }))
+    );
+    assert!(!events.contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn unmet_startup_pause_expires_after_buffering_window() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.output.pause();
+    r.clock = Instant::now();
+    r.flush_at_clock().await;
+    // Still armed 1 ms before the buffering window expires on the test clock.
+    r.poll(29_999).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
+    // Expires exactly at the 30 s buffering window boundary.
+    r.poll(1).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.playing().await;
+    let events = r.output.drain();
+    assert!(events.contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn observed_paused_state_clears_unmet_startup_pause() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused
+    )));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(1000).await;
+    assert!(r.output.drain().contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn superseded_failed_startup_pause_does_not_arm_retry() {
+    use crate::external::mock::StartupPauseMode;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+
+    // Queue pause -> play -> pause before the actor sends the first Pause.
+    r.output.pause();
+    r.output.play();
+    r.output.pause();
+
+    let first_pause = r.actor.commands.try_recv().unwrap();
+    let play = r.actor.commands.try_recv().unwrap();
+    let second_pause = r.actor.commands.try_recv().unwrap();
+
+    // First Pause fails, then the speaker accepts Play and the newer Pause.
+    r.actor.control(first_pause).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::Accept;
+    r.actor.control(play).await;
+    r.actor.control(second_pause).await;
+
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(5000).await;
+    assert!(r.output.drain().contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+}
+
+#[tokio::test]
+async fn accepted_early_pause_with_slow_paused_ack_does_not_resend_pause() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    // Pause accepted while speaker still reports STOPPED; acknowledgement takes ~5s.
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+
+    for (state, step_ms) in [
+        ("STOPPED", 1000),
+        ("TRANSITIONING", 1500),
+        ("TRANSITIONING", 1500),
+        ("STOPPED", 1000),
+    ] {
+        r.mock.set("CurrentTransportState", state);
+        r.poll(step_ms).await;
+        assert!(r.output.lost().is_none());
+        assert!(r.output.drain().is_empty());
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    }
+
+    // Eventual PAUSED_PLAYBACK is accepted cleanly without extra Pause or events.
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused
+    )));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // A later genuine resume at the speaker is still followed.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.poll(1000).await;
+    let events = r.output.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 1, .. }))
+    );
+    assert!(events.contains(&Event::RemoteResumed));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+}
+
+#[tokio::test]
+async fn takeover_with_position_at_duration_while_pause_retry_armed_faults_without_drain_or_soap() {
+    use crate::external::mock::StartupPauseMode;
+
+    for (state, medium, foreign_uri, expected_source) in [
+        (
+            "PLAYING",
+            "THIRD-DLNA",
+            Some("http://127.0.0.1/other.flac"),
+            None,
+        ),
+        ("PAUSED_PLAYBACK", "SPOTIFY", None, Some("Spotify")),
+        ("PLAYING", "AIRPLAY", Some("wiimu_airplay"), Some("AirPlay")),
+    ] {
+        let mut r = Rig::new(false).await;
+        r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+        r.load(0).await;
+        let ours = r.uri();
+        r.mock.set("CurrentTransportState", "TRANSITIONING");
+        r.mock.set("TrackDuration", "00:01:00");
+        r.output.pause();
+        r.flush().await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+        assert_eq!(
+            lock(&r.output.shared).poll_interval(),
+            Duration::from_secs(1)
+        );
+
+        // A STOPPED sample on our URI with RelTime == TrackDuration during an armed
+        // startup pause retry must match PR 999's Starting classification: tolerated,
+        // never drained, and sends no additional SOAP.
+        r.mock.set("CurrentTransportState", "STOPPED");
+        r.mock.set("RelTime", "00:01:00");
+        r.mock.set("TrackDuration", "00:01:00");
+        r.poll(1000).await;
+        assert!(r.output.lost().is_none());
+        assert!(r.output.drain().is_empty());
+        assert!(r.live(&ours));
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+
+        // Now a takeover report arrives with RelTime == TrackDuration (including a known
+        // external source leaving our stale URI in TrackURI): it must fault as TakenOver,
+        // never drain, and send no Pause or Stop on close() or unload().
+        r.mock.set("CurrentTransportState", state);
+        r.mock.set("PlayMedium", medium);
+        if let Some(uri) = foreign_uri {
+            r.mock.set("TrackURI", uri);
+        }
+        r.mock.set("RelTime", "00:01:00");
+        r.mock.set("TrackDuration", "00:01:00");
+        r.poll(1000).await;
+
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| panic!("expected TakenOver for ({state}, {medium})"))
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), expected_source);
+        assert!(
+            !r.output.drain().iter().any(|e| matches!(
+                e,
+                Event::Ended {
+                    end: End::Drained,
+                    ..
+                }
+            )),
+            "takeover at position == duration must not drain"
+        );
+        assert!(!r.live(&ours));
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn startup_pause_then_resume_drains_at_real_natural_end() {
+    use crate::external::mock::StartupPauseMode;
+
+    // 1. Refused startup pause -> retried Pause succeeds -> local resume -> real natural end.
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("TrackDuration", "00:01:00");
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // Speaker starts playing; retry pauses it without emitting Began or seeding eof_clock.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert!(r.output.drain().is_empty());
+    assert!(
+        lock(&r.output.shared)
+            .loaded()
+            .unwrap()
+            .current
+            .eof_clock
+            .is_none()
+    );
+
+    // Settled paused; wait 20 s to ensure paused time never accrues toward EOF.
+    r.poll(20_000).await;
+    assert!(r.output.lost().is_none());
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Began { .. } | Event::RemoteResumed | Event::RemotePaused | Event::Ended { .. }
+    )));
+
+    // Local resume: first PLAYING sample transitions Starting -> Active and seeds eof_clock.
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert!(
+        r.output
+            .drain()
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 1, .. }))
+    );
+    assert!(
+        lock(&r.output.shared)
+            .loaded()
+            .unwrap()
+            .current
+            .eof_clock
+            .is_some()
+    );
+
+    // Advance to the real end of the 60 s track and report STOPPED.
+    r.mock.set("RelTime", "00:00:59");
+    r.poll(58_000).await;
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.mock.set("RelTime", "00:01:00");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+    assert!(r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Ended {
+            span: 1,
+            end: End::Drained,
+            ..
+        }
+    )));
+
+    // 2. After the same startup pause + resume, an early mid-track STOPPED with
+    // RelTime == TrackDuration is still caught as TakenOver rather than drained.
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("TrackDuration", "00:01:00");
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    r.poll(5000).await;
+
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:05");
+    r.poll(1000).await;
+    let _ = r.output.drain();
+
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.mock.set("RelTime", "00:01:00");
+    r.poll(1000).await;
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert!(!r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Ended {
+            end: End::Drained,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn idle_close_while_paused_during_startup_sends_nothing() {
+    use crate::external::mock::StartupPauseMode;
+
+    for mode in [
+        StartupPauseMode::Accept,
+        StartupPauseMode::RefuseUntilPlaying,
+    ] {
+        let mut r = Rig::new(false).await;
+        r.mock.firmware.lock().unwrap().startup_pause = mode;
+        r.load(0).await;
+        let ours = r.uri();
+        r.mock.set("CurrentTransportState", "TRANSITIONING");
+        r.output.pause();
+        r.flush().await;
+
+        r.mock.firmware.lock().unwrap().calls.clear();
+        assert!(r.output.close());
+        r.flush().await;
+        assert!(!r.live(&ours));
+        assert!(
+            r.mock.firmware.lock().unwrap().calls.is_empty(),
+            "idle close during startup pause ({mode:?}) sent SOAP"
+        );
+
+        // Even if the speaker subsequently reports PLAYING on the old URI,
+        // the closed session sends neither Pause nor Stop.
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("RelTime", "00:00:02");
+        r.poll(1000).await;
+        assert!(
+            r.calls("Pause", "InstanceID").is_empty(),
+            "idle-closed startup pause ({mode:?}) retried Pause"
+        );
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "idle-closed startup pause ({mode:?}) sent Stop"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retried_startup_pause_skips_unrecognised_medium_and_retries_on_dlna() {
+    use crate::external::mock::StartupPauseMode;
+
+    for dlna_medium in ["THIRD-DLNA", "third_dlna"] {
+        let mut r = Rig::new(false).await;
+        r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+        r.load(0).await;
+        r.mock.set("CurrentTransportState", "TRANSITIONING");
+        r.output.pause();
+        r.flush().await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+        // Repro (a): PLAYING with our stale URI and an unrecognised medium must
+        // neither send Pause nor spend a retry, while observation does not fault.
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("PlayMedium", "SONGLIST-NETWORK");
+        r.mock.set("RelTime", "00:00:01");
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+        assert!(r.output.lost().is_none());
+        assert_eq!(
+            lock(&r.output.shared).poll_interval(),
+            Duration::from_secs(1)
+        );
+
+        // Positive DLNA evidence (THIRD-DLNA / third_dlna) allows the retry.
+        r.mock.set("PlayMedium", dlna_medium);
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+        assert_eq!(
+            r.mock.firmware.lock().unwrap().info["CurrentTransportState"],
+            "PAUSED_PLAYBACK"
+        );
+        assert!(r.output.lost().is_none());
+    }
+}
+
+#[tokio::test]
+async fn retried_startup_pause_skips_when_extended_read_faults_and_keeps_retry_budget() {
+    use crate::external::mock::StartupPauseMode;
+
+    // 1. Repro (b): GetInfoEx answered earlier in the session, then AirPlay takes
+    // over with our stale URI while GetInfoEx faults (standard fallback has no
+    // PlayMedium). No Pause is sent; once GetInfoEx recovers with AIRPLAY, it faults.
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    // Extended read succeeds once in this session.
+    r.poll(1000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // AirPlay takes over with our stale URI while GetInfoEx faults.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("PlayMedium", "AIRPLAY");
+    r.mock.set("RelTime", "00:00:01");
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("GetInfoEx".into());
+    r.poll(1000).await;
+    assert_eq!(
+        r.calls("Pause", "InstanceID").len(),
+        1,
+        "retried Pause must not be sent on standard fallback after extended read"
+    );
+    assert!(r.output.lost().is_none());
+
+    // Once GetInfoEx recovers, AirPlay is caught as TakenOver with no Pause or Stop.
+    r.mock.firmware.lock().unwrap().faults.remove("GetInfoEx");
+    r.poll(1000).await;
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(fault.source.as_deref(), Some("AirPlay"));
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // 2. Failed extended reads do not consume any of the 3 retry attempts.
+    let mut r = Rig::new(false).await;
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("Pause".into());
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    r.poll(1000).await;
+
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("GetInfoEx".into());
+    for _ in 0..4 {
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    }
+
+    // Re-enabling GetInfoEx with THIRD-DLNA still has all 3 retries available.
+    r.mock.firmware.lock().unwrap().faults.remove("GetInfoEx");
+    for retry in 1..=3 {
+        r.poll(1000).await;
+        assert_eq!(r.calls("Pause", "InstanceID").len(), 1 + retry);
+    }
+    // Fourth poll reconciles to PLAYING without sending a 5th Pause.
+    r.poll(5000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 4);
+    assert!(r.output.drain().contains(&Event::RemoteResumed));
+}
+
+#[tokio::test]
+async fn standard_renderer_reads_ownership_after_volume_before_retrying_pause() {
+    use crate::external::mock::{PlayGate, StartupPauseMode};
+
+    // 1. Repro (c): on a standard renderer, source switches to a foreign URI while
+    // GetVolume is held. Because GetVolume/GetMute run before GetTransportInfo and
+    // GetPositionInfo, the hub sees the foreign URI and sends no Pause.
+    let mut r = Rig::new(false).await;
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.standard = true;
+        f.startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    }
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    let gate = Arc::new(PlayGate::default());
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.mock.firmware.lock().unwrap().volume_gate = Some(gate.clone());
+
+    let poll_time = r.clock + Duration::from_secs(1);
+    let mut actor = r.actor;
+    let poll_task = tokio::spawn(async move {
+        actor.poll(|| poll_time).await;
+        actor
+    });
+
+    gate.entered.notified().await;
+    // Switch the speaker to a foreign URI while GetVolume is held.
+    r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+    r.mock.firmware.lock().unwrap().volume_gate = None;
+    gate.release.notify_one();
+
+    r.actor = poll_task.await.unwrap();
+    r.clock = poll_time;
+
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(
+        r.calls("Pause", "InstanceID").len(),
+        1,
+        "Pause must not be sent after source changed during GetVolume"
+    );
+
+    // 2. Standard renderer still playing our URI retries Pause cleanly.
+    let mut r = Rig::new(false).await;
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.standard = true;
+        f.startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    }
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 2);
+    assert_eq!(
+        r.mock.firmware.lock().unwrap().info["CurrentTransportState"],
+        "PAUSED_PLAYBACK"
+    );
+    assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn standard_renderer_detects_takeover_when_volume_read_times_out() {
+    use crate::external::mock::{PlayGate, StartupPauseMode};
+
+    let mut r = Rig::new(false).await;
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.standard = true;
+        f.startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    }
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // Hold GetVolume until it hits its HTTP timeout while another source owns
+    // the speaker. Transport/position must still be read and detect takeover.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+    r.mock.set("RelTime", "00:00:01");
+    r.mock.firmware.lock().unwrap().volume_gate = Some(Arc::new(PlayGate::default()));
+    r.poll(1000).await;
+
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert!(!r.output.close());
+    r.output.unload();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn standard_renderer_updates_position_and_mute_when_volume_read_fails() {
+    use crate::external::mock::PlayGate;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().standard = true;
+    r.load(0).await;
+    r.playing().await;
+    r.output.drain();
+
+    // 1. GetVolume SOAP fault still updates position and mute.
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("GetVolume".into());
+    r.mock.set("RelTime", "00:00:08");
+    r.mock.set("CurrentMute", "1");
+    r.poll(8000).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).loaded().unwrap().current.position,
+        8000
+    );
+    assert_eq!(r.output.progress().played, Played::Millis(8000));
+    assert_eq!(
+        r.output.drain(),
+        [Event::RemoteVolume {
+            volume: 0.3,
+            muted: true,
+        }]
+    );
+
+    // 2. GetVolume timeout (Error::Unreachable) still updates position and mute.
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.faults.remove("GetVolume");
+        f.volume_gate = Some(Arc::new(PlayGate::default()));
+    }
+    r.mock.set("RelTime", "00:00:15");
+    r.mock.set("CurrentMute", "0");
+    r.poll(7000).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).loaded().unwrap().current.position,
+        15000
+    );
+    assert_eq!(r.output.progress().played, Played::Millis(15000));
+    assert_eq!(
+        r.output.drain(),
+        [Event::RemoteVolume {
+            volume: 0.3,
+            muted: false,
+        }]
+    );
 }

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 const CLOCK_SLACK_MS: u64 = 1500;
 const EOF_MARGIN_MS: u64 = 2_000;
+pub(super) const MAX_PAUSE_RETRIES: u8 = 3;
 
 /// Honest playback clock for natural-end (`STOPPED`) detection.
 ///
@@ -24,6 +25,20 @@ impl EofClock {
     pub(super) fn freeze(&mut self) {
         self.playing_at = None;
     }
+}
+
+/// Unmet startup pause waiting for the renderer to enter `PLAYING` before retrying `Pause`.
+#[derive(Clone, Copy)]
+pub(super) struct PendingPause {
+    pub(super) remaining: u8,
+    pub(super) until: Instant,
+}
+
+/// Follow-up SOAP action requested by [`State::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObserveAction {
+    InitialSeek(u64),
+    RetryPause,
 }
 
 pub(super) struct Track {
@@ -174,6 +189,8 @@ pub(super) enum LoadedStage {
         deadline: Option<Instant>,
         /// Target position when relocating after a device IP change.
         restart_at: Option<u64>,
+        /// Bounded retry state when a startup `Pause` was refused or unanswered.
+        pause_retry: Option<PendingPause>,
     },
     /// Active playback or pause after startup.
     Active { playing: bool, clock: PlaybackClock },
@@ -199,6 +216,15 @@ impl LoadedStage {
             Self::Active { .. } => None,
         }
     }
+    pub(super) fn has_pending_pause(self) -> bool {
+        matches!(
+            self,
+            Self::Starting {
+                pause_retry: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 /// Active UPnP track session owning its stream grant(s) and transport tracking.
@@ -212,6 +238,8 @@ pub(super) struct LoadedSession {
     pub(super) poll_failed: Option<Instant>,
     /// Prior own stream URI replaced by a relocation whose endpoint may differ.
     pub(super) relocated_from: Option<String>,
+    /// Whether this session has observed an extended (`GetInfoEx`) read.
+    pub(super) seen_extended: bool,
 }
 
 impl LoadedSession {
@@ -224,11 +252,13 @@ impl LoadedSession {
                 activated: false,
                 deadline: None,
                 restart_at: None,
+                pause_retry: None,
             },
             transport: Setting::default(),
             last_rel: None,
             poll_failed: None,
             relocated_from: None,
+            seen_extended: false,
         }
     }
 
@@ -401,6 +431,16 @@ impl State {
             PlaybackClock::Priming
         };
     }
+    pub(super) fn pause_retry_accepted(&mut self, now: Instant) {
+        let settle = self.timing.control_settle;
+        let Some(session) = self.loaded_mut() else {
+            return;
+        };
+        if let LoadedStage::Starting { pause_retry, .. } = &mut session.stage {
+            *pause_retry = None;
+            session.transport.command(false, now + settle);
+        }
+    }
     pub(super) fn discard_next(&mut self) -> bool {
         let Some(next) = self.loaded_mut().and_then(|s| s.next.take()) else {
             return false;
@@ -496,6 +536,7 @@ impl State {
             activated: false,
             deadline: None,
             restart_at: Some(s.current.position),
+            pause_retry: None,
         };
         s.relocated_from = Some(old_uri);
         let mut actions = vec![load];
@@ -518,6 +559,7 @@ impl State {
         let active = self.loaded().is_some_and(|s| {
             s.stage.is_playing()
                 || s.stage.startup_deadline().is_some()
+                || s.stage.has_pending_pause()
                 || s.transport.value == Some(true)
         });
         if active {
@@ -542,10 +584,26 @@ impl State {
         }
     }
 
-    pub(super) fn observe(&mut self, info: &upnp::Info, now: Instant) -> Option<u64> {
+    pub(super) fn observe(
+        &mut self,
+        info: &upnp::Info,
+        now: Instant,
+        extended_capable: bool,
+    ) -> Option<ObserveAction> {
         let at = self.now();
         let playing = info.state == "PLAYING";
         let paused = info.state == "PAUSED_PLAYBACK";
+        if let Some(s) = self.loaded_mut() {
+            if info.extended || extended_capable {
+                s.seen_extended = true;
+            }
+            if let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
+                && let Some(retry) = *pause_retry
+                && (now >= retry.until || (s.current.uri == info.uri && paused))
+            {
+                *pause_retry = None;
+            }
+        }
         let s = self.loaded()?;
         let owned = s.current.uri == info.uri;
         let joining = s.next.as_ref().is_some_and(|n| n.track.uri == info.uri);
@@ -555,6 +613,7 @@ impl State {
             activated,
             deadline,
             restart_at,
+            ..
         } = s.stage
         {
             let ready = activated && owned && (playing || (restart_at.is_none() && paused));
@@ -586,6 +645,23 @@ impl State {
         let TrackPhase::Loaded(s) = &mut self.phase else {
             return None;
         };
+        if let LoadedStage::Starting { pause_retry, .. } = &mut s.stage
+            && playing
+            && let Some(retry) = pause_retry
+        {
+            if retry.remaining > 0 {
+                // On an extended renderer, require positive DLNA evidence from
+                // an extended read in this same poll before sending a retried
+                // Pause; a failed extended read or unrecognised medium holds
+                // the retry armed without spending a count.
+                if s.seen_extended && !(info.extended && info.is_dlna_medium()) {
+                    return None;
+                }
+                retry.remaining -= 1;
+                return Some(ObserveAction::RetryPause);
+            }
+            *pause_retry = None;
+        }
         let mut emit = |event: Event| {
             self.events.push(event);
             self.wake.notify_one();
@@ -683,8 +759,8 @@ impl State {
                 });
             }
         }
-        if initial_seek.is_some() {
-            return initial_seek;
+        if let Some(ms) = initial_seek {
+            return Some(ObserveAction::InitialSeek(ms));
         }
         self.observe_volume(info, now);
         let TrackPhase::Loaded(s) = &mut self.phase else {

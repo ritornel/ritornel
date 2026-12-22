@@ -24,6 +24,22 @@ const DESCRIPTION: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><devi
 
 const STATUS: &str = r#"<Status>{"firmware":"1.2.3","project":"p","DeviceName":"Hall","volume_control":"1","max_volume":100,"upnp_uuid":"TEST-123"}</Status>"#;
 
+const FAULT_701: &str = concat!(
+    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault>"#,
+    r#"<faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"#,
+    r#"<UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode>"#,
+    r#"<errorDescription>Transition not available</errorDescription></UPnPError>"#,
+    r#"</detail></s:Fault></s:Body></s:Envelope>"#,
+);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StartupPauseMode {
+    #[default]
+    Accept,
+    RefuseUntilPlaying,
+    IgnoreWithoutReplyUntilPlaying,
+}
+
 #[derive(Default)]
 pub(crate) struct Firmware {
     pub(crate) info: BTreeMap<String, String>,
@@ -31,9 +47,11 @@ pub(crate) struct Firmware {
     pub(crate) next: String,
     pub(crate) standard: bool,
     pub(crate) faults: std::collections::HashSet<String>,
+    pub(crate) startup_pause: StartupPauseMode,
     pub(crate) bad_info: bool,
     pub(crate) generic: bool,
     pub(crate) play_gate: Option<Arc<PlayGate>>,
+    pub(crate) volume_gate: Option<Arc<PlayGate>>,
 }
 #[derive(Default)]
 pub(crate) struct PlayGate {
@@ -128,12 +146,22 @@ async fn soap(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    let gate = f.lock().unwrap().play_gate.clone();
+    let (gate, volume_gate) = {
+        let f = f.lock().unwrap();
+        (f.play_gate.clone(), f.volume_gate.clone())
+    };
+    let soap_action = headers["soapaction"].to_str().unwrap();
     if let Some(gate) = &gate
-        && headers["soapaction"].to_str().unwrap().ends_with("#Play\"")
+        && soap_action.ends_with("#Play\"")
     {
         gate.entered.notify_one();
         gate.release.notified().await;
+    }
+    if let Some(vgate) = &volume_gate
+        && soap_action.ends_with("#GetVolume\"")
+    {
+        vgate.entered.notify_one();
+        vgate.release.notified().await;
     }
     let doc = Document::parse(&body).unwrap();
     let action = doc
@@ -156,10 +184,41 @@ async fn soap(
         })
         .collect();
     assert_eq!(args["InstanceID"], "0");
+    if name == "Pause" {
+        let ignore = {
+            let mut f = f.lock().unwrap();
+            let playing = f
+                .info
+                .get("CurrentTransportState")
+                .is_some_and(|s| s == "PLAYING");
+            if !playing
+                && !f.faults.contains(name)
+                && f.startup_pause == StartupPauseMode::IgnoreWithoutReplyUntilPlaying
+            {
+                f.calls.push((name.into(), args.clone()));
+                true
+            } else {
+                false
+            }
+        };
+        if ignore {
+            return std::future::pending().await;
+        }
+    }
     let mut f = f.lock().unwrap();
     f.calls.push((name.into(), args.clone()));
     if f.faults.contains(name) {
         return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+    }
+    if name == "Pause" && f.startup_pause != StartupPauseMode::Accept {
+        let playing = f
+            .info
+            .get("CurrentTransportState")
+            .is_some_and(|s| s == "PLAYING");
+        if !playing {
+            return (StatusCode::INTERNAL_SERVER_ERROR, FAULT_701.to_owned());
+        }
+        f.set("CurrentTransportState", "PAUSED_PLAYBACK");
     }
     if name == "GetInfoEx" && f.bad_info {
         return (StatusCode::OK, "invalid XML".into());
