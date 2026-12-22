@@ -90,6 +90,10 @@ fn in_library(error: ritornel_engine::Error) -> RpcError {
         )
         .with_reason(ErrorReason::RulesStale)
         .with_detail("currentRevision", current),
+        // In the words of the History reads, which name no file.
+        error @ ritornel_engine::Error::HistoryRebuilding => {
+            RpcError::new(ErrorCode::Unavailable, error.to_string())
+        }
         error => failed(Error::Library(error)),
     }
 }
@@ -2796,7 +2800,7 @@ mod tests {
 
     #[test]
     fn detail_answers_during_history_rebuild() {
-        use ritornel_contract::{DeviceId, ErrorCode, Id};
+        use ritornel_contract::{DeviceId, ErrorCode, Id, SyncRuleId};
         use ritornel_sync::device::VolumeIdentity;
         use serde_json::json;
         let folder = rig::Folder::new();
@@ -2839,6 +2843,13 @@ mod tests {
         let get = || folder.call("devices.get", json!({ "deviceId": DeviceId::from(player) }));
         let before = get();
         assert_eq!(before["plays"]["count"], json!(0));
+        // What the folder holds hangs on when it was played.
+        folder.set(json!({ "rules": [{
+            "syncRuleId": SyncRuleId::from(Id::from_bytes([0x53; 16])),
+            "role": "in_order", "list": "tracks", "unit": "tracks",
+            "query": { "filter": { "version": 1,
+                "where": { "type": "played_within", "days": 30 } } },
+        }] }));
 
         folder
             .core
@@ -2847,11 +2858,13 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        let refused = folder.outcome("history.recent", json!({ "limit": 1 }));
-        assert_eq!(refused.unwrap_err().kind(), ErrorCode::Unavailable);
+        let refused = |method, params| folder.outcome(method, params).unwrap_err();
+        let history = refused("history.recent", json!({ "limit": 1 }));
+        assert_eq!(history.kind(), ErrorCode::Unavailable);
         let page = json!({ "deviceId": DeviceId::from(player), "offset": 0, "limit": 1 });
-        let refused = folder.outcome("devices.plays", page);
-        assert_eq!(refused.unwrap_err().kind(), ErrorCode::Unavailable);
+        assert_eq!(refused("devices.plays", page), history);
+        let formats = json!({ "deviceId": folder.device });
+        assert_eq!(refused("devices.formats", formats), history);
         assert_eq!(get(), before);
     }
 
