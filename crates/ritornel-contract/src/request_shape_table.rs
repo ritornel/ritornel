@@ -134,7 +134,7 @@ static HISTORY_RECENT_PARAMS: Shape = Object(&[
 
 static HISTORY_SCOPE: Shape = Object(&[
     ("subject", &Nullable(&HISTORY_SUBJECT)),
-    ("when", &Nullable(&OBJECT)),
+    ("timeOfWeek", &Nullable(&OBJECT)),
 ]);
 
 static HISTORY_SEARCH_PARAMS: Shape = Object(&[

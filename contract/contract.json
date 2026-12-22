@@ -5901,7 +5901,7 @@
               "type": "string"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6022,7 +6022,7 @@
               "type": "string"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6116,7 +6116,7 @@
               "type": "integer"
             },
             "albums": {
-              "description": "Up to [`MAX_SONG_ALBUMS`] (10) most-played albums this song was heard from in scope, ordered by plays descending and then the shared album tie order (normalised album title key ascending, then normalised artist key ascending, then canonical tie ID). The same cap applies wherever [`SongAlbum`] lists appear (`history.songs`, `history.neighbors`, `history.search`).",
+              "description": "Up to [`MAX_SONG_ALBUMS`] (10) most-played albums this song was heard from in scope, ordered by plays descending and then the shared album tie order (normalised album title key ascending, then normalised artist key ascending, then canonical tie ID). The same cap applies wherever [`SongAlbum`] lists appear (`history.songs` and `history.search`).",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/SongAlbum"
               },
@@ -6151,7 +6151,7 @@
               "x-ritornel-id-prefix": "image"
             },
             "lastPlayedBeforeScope": {
-              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this entity strictly before `scope.fromDate` (ignoring `scope.subject` and `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate` is narrowed to the subject while `came_back` measures the entity's own plays, so clients must not re-derive the filter from these two dates). Present only when `scope.fromDate` is set and an earlier dated play exists; left out otherwise and by servers before contract 20.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -6655,7 +6655,7 @@
               "type": "integer"
             },
             "matchedCount": {
-              "description": "Total plays of `scope.subject` in this session (across the whole session, regardless of date bounds or `when`). Omitted when no `scope.subject` was given, or when the session extends beyond [`MAX_SESSION_WALK`] plays in either direction.",
+              "description": "Total plays of `scope.subject` in this session (across the whole session, regardless of date bounds or `timeOfWeek`). Omitted when no `scope.subject` was given, or when the session extends beyond [`MAX_SESSION_WALK`] plays in either direction.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -6982,17 +6982,17 @@
               "type": "integer"
             },
             "nextDate": {
-              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly after `scope.toDate` (under the same `scope.subject` and `scope.when`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no later qualifying day exists.",
+              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly after `scope.toDate` (under the same `scope.subject` and `scope.timeOfWeek`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no later qualifying day exists.",
               "type": "string"
             },
             "plays": {
-              "description": "Total counted plays in the span (includes `undated` when no date bound or `when` filter is set).",
+              "description": "Total counted plays in the span (includes `undated` when no date bound or `timeOfWeek` filter is set).",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "previousDate": {
-              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly before `scope.fromDate` (under the same `scope.subject` and `scope.when`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no earlier qualifying day exists.",
+              "description": "Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated, non-excluded, non-future play strictly before `scope.fromDate` (under the same `scope.subject` and `scope.timeOfWeek`). Computed only when the request gives both `scope.fromDate` and `scope.toDate`; omitted when either date bound was not given or when no earlier qualifying day exists.",
               "type": "string"
             },
             "series": {
@@ -7007,7 +7007,7 @@
               "type": "string"
             },
             "undated": {
-              "description": "Counted plays without an eligible local date (undated, no zone, or stamped after now). Zero when a date bound or `when` filter is set.",
+              "description": "Counted plays without an eligible local date (undated, no zone, or stamped after now). Zero when a date bound or `timeOfWeek` filter is set.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -10564,6 +10564,109 @@
               "type": "string"
             }
           },
+          "type": "object"
+        },
+        "NeighborSong": {
+          "description": "One neighbouring song returned by `history.neighbors`: a song played immediately after (`next`) or before (`previous`) the target song within the same listening session (passing over uncounted and excluded plays, and omitting self-transitions without looking further).",
+          "properties": {
+            "artistName": {
+              "description": "Display artist name.",
+              "type": "string"
+            },
+            "artistSubject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical artist reference, when known, accepted verbatim as `scope.subject`."
+            },
+            "days": {
+              "description": "Distinct local listening dates (`YYYY-MM-DD`) of the target song's plays that produced these transitions.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "dominantColor": {
+              "$ref": "#/$defs/fromServer/$defs/DominantColor",
+              "description": "Stored dominant colour of `imageId`, when already measured. Never decoded during a History read and says nothing about library membership."
+            },
+            "firstTransitionDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) of a target play that produced a transition to or from this song in scope.",
+              "type": "string"
+            },
+            "imageId": {
+              "description": "Cover picture from the song's most-transitioned album that has one (or its recording's library cover), when the hub has one. Says nothing about whether the music is in the library (told only by `subject`). May differ between reads of the same subject (key caches on `imageId`, never on the subject), and a failed load must be treated as no picture.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "lastTransitionDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) of a target play that produced a transition to or from this song in scope.",
+              "type": "string"
+            },
+            "lifetimeFirstPlayedDate": {
+              "description": "Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of this neighbour song across all time.",
+              "type": "string"
+            },
+            "lifetimeLastPlayedDate": {
+              "description": "Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this neighbour song across all time.",
+              "type": "string"
+            },
+            "lifetimePlays": {
+              "description": "Total counted, non-excluded plays of this neighbour song across all time (dated and undated alike, independent of `scope`).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "subject": {
+              "$ref": "#/$defs/fromServer/$defs/HistorySubject",
+              "description": "Canonical History reference, accepted verbatim as `scope.subject`."
+            },
+            "title": {
+              "description": "Song title: canonical library title, or spelling played most.",
+              "type": "string"
+            },
+            "transitions": {
+              "description": "Number of same-session transitions following (`next`) or preceding (`previous`) the target song in scope.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "subject",
+            "title",
+            "artistName",
+            "transitions",
+            "days"
+          ],
+          "type": "object"
+        },
+        "NeighborSongs": {
+          "description": "The result of `history.neighbors`: neighbouring songs ranked by same-session transitions with the target song in scope.",
+          "properties": {
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "songs": {
+              "description": "This page of neighbouring songs.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/NeighborSong"
+              },
+              "type": "array"
+            },
+            "total": {
+              "description": "How many distinct neighbouring songs matched before paging.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "songs",
+            "total",
+            "libraryRevision"
+          ],
           "type": "object"
         },
         "ObservationTaken": {
@@ -18464,7 +18567,7 @@
           ]
         },
         "HeardFilter": {
-          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`. Evaluated against each entity's own plays (ignoring `scope.subject` and `scope.when`), leaving an entity out only when a future-stamped play or an unknown-date interval could change the answer. With `scope.subject`, each returned row's `firstPlayedDate` and `lastPlayedDate` are narrowed to the subject while the filter still measures the entity's own plays, so a client must not try to re-derive the filter from the row.",
+          "description": "Lifetime-aware filter for `history.artists`, `history.albums`, and `history.songs`. Evaluated against each entity's own plays (ignoring `scope.subject` and `scope.timeOfWeek`), leaving an entity out only when a future-stamped play or an unknown-date interval could change the answer. With `scope.subject`, each returned row's `firstPlayedDate` and `lastPlayedDate` are narrowed to the subject while the filter still measures the entity's own plays, so a client must not try to re-derive the filter from the row.",
           "oneOf": [
             {
               "const": "new",
@@ -18473,7 +18576,7 @@
             },
             {
               "const": "came_back",
-              "description": "Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year away (`fromDate` required; `scope.when` refused as `invalid`; `scope.subject` allowed, with the filter measuring the entity's own plays while the row's `firstPlayedDate` is narrowed to the subject so clients must not re-derive `came_back` from the row; no unknown-date interval falls in the gap or can move either end across the one-year line; no future-stamped plays).",
+              "description": "Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year away (`fromDate` required; `scope.timeOfWeek` refused as `invalid`; `scope.subject` allowed, with the filter measuring the entity's own plays while the row's `firstPlayedDate` is narrowed to the subject so clients must not re-derive `came_back` from the row; no unknown-date interval falls in the gap or can move either end across the one-year line; no future-stamped plays).",
               "type": "string"
             },
             {
@@ -18712,7 +18815,7 @@
         },
         "HistoryNeighborsParams": {
           "additionalProperties": false,
-          "description": "The params of `history.neighbors`. Returns [`HeardSongs`] where each row's `heard.plays` is the number of transitions following (or preceding) the target in the same session (passing over uncounted and excluded plays, and omitting self-transitions without looking further); `heard.days`, `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target plays' dates; `albums[].plays` counts transitions by the neighbour play's album; `heard.lifetime*` are the neighbour song's own history; and `heard.lastPlayedBeforeScope` is omitted.",
+          "description": "The params of `history.neighbors`. Returns [`NeighborSongs`], where each row carries transition counts and target-play date bounds (`transitions`, `days`, `firstTransitionDate`, `lastTransitionDate`) alongside the neighbour song's own all-time facts (`lifetimePlays`, `lifetimeFirstPlayedDate`, `lifetimeLastPlayedDate`).",
           "properties": {
             "direction": {
               "$ref": "#/$defs/toServer/$defs/NeighborDirection",
@@ -18739,13 +18842,13 @@
             "order": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/toServer/$defs/HeardOrder"
+                  "$ref": "#/$defs/toServer/$defs/NeighborOrder"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "The order. Most transitions (`plays`) first when left out."
+              "description": "The order. Most transitions (`transitions`) first when left out."
             },
             "scope": {
               "$ref": "#/$defs/toServer/$defs/HistoryScope",
@@ -18774,7 +18877,7 @@
               "description": "Load plays strictly newer than this cursor (cannot be combined with `before` or `aroundPlayId`). Omit on the initial landing page."
             },
             "aroundPlayId": {
-              "description": "Open a chronological window centered on this play. Omit for a standard newest-first or scoped listing. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after` (may be combined with `scope.subject`).",
+              "description": "Open a chronological window centered on this play. Omit for a standard newest-first or scoped listing. Cannot be combined with `scope.fromDate`, `scope.toDate`, `scope.timeOfWeek`, `before`, or `after` (may be combined with `scope.subject`).",
               "pattern": "^play_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -18886,23 +18989,23 @@
               ],
               "description": "Narrow to one artist, album, or song. Omit for all music."
             },
-            "toDate": {
-              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive). Omit for no upper date bound.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "when": {
+            "timeOfWeek": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/toServer/$defs/HistoryWhen"
+                  "$ref": "#/$defs/toServer/$defs/TimeOfWeek"
                 },
                 {
                   "type": "null"
                 }
               ],
               "description": "Narrow by local weekday and/or hour of day. Omit to include all weekdays and hours."
+            },
+            "toDate": {
+              "description": "Last local date to include, as `YYYY-MM-DD` (inclusive). Omit for no upper date bound.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
@@ -18933,7 +19036,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and play counts to that period. Omit for all time. `scope.subject` is not allowed and is refused as `invalid`."
+              "description": "Optional time scope (`fromDate`, `toDate`, `timeOfWeek`) narrowing matches and play counts to that period. Omit for all time. `scope.subject` is not allowed and is refused as `invalid`."
             }
           },
           "required": [
@@ -19219,43 +19322,6 @@
               "type": "object"
             }
           ]
-        },
-        "HistoryWhen": {
-          "additionalProperties": false,
-          "description": "Local weekday and hour-of-day filter evaluated in each play's own zone.",
-          "properties": {
-            "fromHour": {
-              "description": "First local hour (`0..=23`, inclusive). Must be paired with `toHour`; omit both for every hour of the day. When `fromHour > toHour`, wraps past midnight.",
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "toHour": {
-              "description": "Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`; omit both for every hour of the day.",
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "weekdays": {
-              "description": "Local weekdays to include. Omit for every day of the week; must not be empty when provided.",
-              "items": {
-                "$ref": "#/$defs/toServer/$defs/Weekday"
-              },
-              "type": [
-                "array",
-                "null"
-              ]
-            }
-          },
-          "type": "object"
         },
         "ImportAction": {
           "description": "What `imports.run` does to a staged run.",
@@ -20399,6 +20465,31 @@
             {
               "const": "previous",
               "description": "Nearest counted, non-excluded song played before the target song in the same session.",
+              "type": "string"
+            }
+          ]
+        },
+        "NeighborOrder": {
+          "description": "How `history.neighbors` orders neighbouring songs.",
+          "oneOf": [
+            {
+              "const": "transitions",
+              "description": "Most same-session transitions first (default). Ties break in the shared song tie order (normalised title key, normalised artist key, canonical tie ID).",
+              "type": "string"
+            },
+            {
+              "const": "days",
+              "description": "Most distinct local listening dates of the target song's plays that produced transitions first.",
+              "type": "string"
+            },
+            {
+              "const": "first",
+              "description": "Earliest target-play transition date first.",
+              "type": "string"
+            },
+            {
+              "const": "last",
+              "description": "Latest target-play transition date first.",
               "type": "string"
             }
           ]
@@ -23692,6 +23783,43 @@
           ],
           "type": "object"
         },
+        "TimeOfWeek": {
+          "additionalProperties": false,
+          "description": "Local weekday and hour-of-day filter evaluated in each play's own zone.",
+          "properties": {
+            "fromHour": {
+              "description": "First local hour (`0..=23`, inclusive). Must be paired with `toHour`; omit both for every hour of the day. When `fromHour > toHour`, wraps past midnight.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "toHour": {
+              "description": "Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`; omit both for every hour of the day.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "weekdays": {
+              "description": "Local weekdays to include. Omit for every day of the week; must not be empty when provided.",
+              "items": {
+                "$ref": "#/$defs/toServer/$defs/Weekday"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TimeZonePeriod": {
           "additionalProperties": false,
           "description": "One stretch of time the listener spent in one zone.",
@@ -24908,7 +25036,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/HeardSongs"
+        "$ref": "#/$defs/fromServer/$defs/NeighborSongs"
       },
       "since": 20
     },

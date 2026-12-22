@@ -24,10 +24,10 @@ use ritornel_client::contract::{
     HistoryNeighborsParams, HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams,
     HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySearchParams, HistorySearchResults,
     HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
-    HistorySpanParams, HistoryStream, HistorySubject, HistoryWhen, ListKind, ListParams,
-    NeighborDirection, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays,
-    RecordingId, SetTimeZonesParams, SpanGranularity, SpanLayers, SpanTopKind, SpanTopParams,
-    TimeZonePeriod, TimeZonePeriods, Weekday,
+    HistorySpanParams, HistoryStream, HistorySubject, ListKind, ListParams, NeighborDirection,
+    NeighborOrder, NeighborSongs, NoParams, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayId,
+    RecentPlays, RecordingId, SetTimeZonesParams, SpanGranularity, SpanLayers, SpanTopKind,
+    SpanTopParams, TimeOfWeek, TimeZonePeriod, TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
@@ -390,8 +390,8 @@ async fn named(
     })
 }
 
-/// Parses `--weekdays` and `--hours` into a wire [`HistoryWhen`].
-fn parse_when_args(args: &WhenArgs) -> Result<Option<HistoryWhen>, Error> {
+/// Parses `--weekdays` and `--hours` into a wire [`TimeOfWeek`].
+fn parse_when_args(args: &WhenArgs) -> Result<Option<TimeOfWeek>, Error> {
     let weekdays = match &args.weekdays {
         None => None,
         Some(raw) => {
@@ -453,7 +453,7 @@ fn parse_when_args(args: &WhenArgs) -> Result<Option<HistoryWhen>, Error> {
     if weekdays.is_none() && from_hour.is_none() {
         Ok(None)
     } else {
-        Ok(Some(HistoryWhen {
+        Ok(Some(TimeOfWeek {
             weekdays,
             from_hour,
             to_hour,
@@ -573,14 +573,14 @@ fn format_cursor(cursor: &PlayCursor) -> String {
 async fn build_scope(
     client: &Client,
     when_args: &WhenArgs,
-    when: Option<HistoryWhen>,
+    time_of_week: Option<TimeOfWeek>,
     subject_args: &SubjectArgs,
 ) -> Result<Option<HistoryScope>, Error> {
     let subject = resolve_subject(client, subject_args).await?;
     let scope = HistoryScope {
         from_date: when_args.from.clone(),
         to_date: when_args.to.clone(),
-        when,
+        time_of_week,
         subject,
     };
     Ok((!scope.is_empty()).then_some(scope))
@@ -590,9 +590,9 @@ async fn build_scope(
 async fn heard_params(
     client: &Client,
     args: &HeardArgs,
-    when: Option<HistoryWhen>,
+    time_of_week: Option<TimeOfWeek>,
 ) -> Result<HeardListParams, Error> {
-    let scope = build_scope(client, &args.when, when, &args.subject).await?;
+    let scope = build_scope(client, &args.when, time_of_week, &args.subject).await?;
     let filter = match args.filter.as_deref() {
         Some("new") => Some(HeardFilter::New),
         Some("came-back") => Some(HeardFilter::CameBack),
@@ -762,6 +762,34 @@ fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
         })
         .collect();
     heard_rows(&rows, heard.total, "songs", filtered)
+}
+
+fn render_neighbors(found: &NeighborSongs) -> String {
+    let heard: Vec<Heard> = found
+        .songs
+        .iter()
+        .map(|song| Heard {
+            plays: song.transitions,
+            first_played_date: song.first_transition_date.clone(),
+            last_played_date: song.last_transition_date.clone(),
+            days: Some(song.days),
+            ..Heard::default()
+        })
+        .collect();
+    let rows: Vec<_> = found
+        .songs
+        .iter()
+        .zip(&heard)
+        .map(|(song, h)| {
+            let label = if song.artist_name.is_empty() {
+                song.title.clone()
+            } else {
+                format!("{} \u{2014} {}", song.title, song.artist_name)
+            };
+            (label, h, None)
+        })
+        .collect();
+    heard_rows(&rows, found.total, "songs", true)
 }
 
 fn render_search_heading(label: &str, shown: usize, total: u64) -> String {
@@ -1173,13 +1201,13 @@ fn set_zones(
 const V20_FILTERS_MSG: &str =
     "server does not support history period filters or days ordering (requires contract 20)";
 
-fn uses_v20_heard_args(args: &HeardArgs, when: &Option<HistoryWhen>) -> bool {
+fn uses_v20_heard_args(args: &HeardArgs, time_of_week: &Option<TimeOfWeek>) -> bool {
     args.when.from.is_some()
         || args.when.to.is_some()
         || args.subject.artist.is_some()
         || args.subject.album.is_some()
         || args.subject.song.is_some()
-        || when.is_some()
+        || time_of_week.is_some()
         || args.by.as_deref() == Some("days")
         || args.filter.is_some()
         || args.series_by.is_some()
@@ -1445,16 +1473,16 @@ pub(crate) fn history(
             server::print(&args.server, out, &found, render_session_page)
         }
         Some(HistoryCommand::Neighbors(args)) => {
-            let when = parse_when_args(&args.when)?;
+            let time_of_week = parse_when_args(&args.when)?;
             let direction = match args.direction.as_str() {
                 "previous" => NeighborDirection::Previous,
                 _ => NeighborDirection::Next,
             };
             let order = Some(match args.by.as_deref() {
-                Some("first") => HeardOrder::First,
-                Some("last") => HeardOrder::Last,
-                Some("days") => HeardOrder::Days,
-                _ => HeardOrder::Plays,
+                Some("first") => NeighborOrder::First,
+                Some("last") => NeighborOrder::Last,
+                Some("days") => NeighborOrder::Days,
+                _ => NeighborOrder::Transitions,
             });
             let subject_args = SubjectArgs {
                 song: Some(args.song.clone()),
@@ -1475,7 +1503,7 @@ pub(crate) fn history(
                     scope: HistoryScope {
                         from_date: args.when.from.clone(),
                         to_date: args.when.to.clone(),
-                        when,
+                        time_of_week,
                         subject,
                     },
                     direction,
@@ -1485,20 +1513,21 @@ pub(crate) fn history(
                 };
                 client.call::<HistoryNeighbors>(&params).await.map(Ok)
             })??;
-            server::print(&args.server, out, &found, |f| render_songs(f, true))
+            server::print(&args.server, out, &found, render_neighbors)
         }
         Some(HistoryCommand::Search(args)) => {
-            let when = parse_when_args(&args.when)?;
-            let scope = if args.when.from.is_some() || args.when.to.is_some() || when.is_some() {
-                Some(HistoryScope {
-                    from_date: args.when.from.clone(),
-                    to_date: args.when.to.clone(),
-                    when,
-                    subject: None,
-                })
-            } else {
-                None
-            };
+            let time_of_week = parse_when_args(&args.when)?;
+            let scope =
+                if args.when.from.is_some() || args.when.to.is_some() || time_of_week.is_some() {
+                    Some(HistoryScope {
+                        from_date: args.when.from.clone(),
+                        to_date: args.when.to.clone(),
+                        time_of_week,
+                        subject: None,
+                    })
+                } else {
+                    None
+                };
             let params = HistorySearchParams {
                 query: args.query.clone(),
                 scope,

@@ -85,8 +85,10 @@
 # SongAlbum cap with HeardSong.albumCount) raise it to 213,502 (+54);
 # History v20 span/stream design polish (HistorySpan.todayDate, explicit SpanLayers,
 # optional SubjectSummary.subject, grouped SpanTopParams, and legacy history.stream
-# minus artistRefs) raises it to 213,514 (+12).
-max_shipped_loc = 213514
+# minus artistRefs) raises it to 213,514 (+12);
+# HistoryScope.timeOfWeek (TimeOfWeek) and dedicated history.neighbors transition types
+# (NeighborOrder, NeighborSong, NeighborSongs) raise it to 213,629 (+115).
+max_shipped_loc = 213629
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -155,8 +157,9 @@ max_rpcs = 123
 # HistorySearchResults);
 # +1 for all-music history.span cohort layers (SpanLayers);
 # +1 for exact per-kind search match totals (HistorySearchTotals);
-# +1 for grouped history.span top params (SpanTopParams).
-max_wire_types = 536
+# +1 for grouped history.span top params (SpanTopParams);
+# +3 for dedicated history.neighbors transition types (NeighborOrder, NeighborSong, NeighborSongs).
+max_wire_types = 539
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -208,8 +211,9 @@ shipped = true
 # `history search` total count headings raise it to 8,711 (+19);
 # `history span` Previous day / Next day output raises it to 8,729 (+18);
 # `history session` play-id paging flags (`--before`/`--after`/`--until`) and start date output raise it to 8,754 (+25);
-# explicit `history span --layers` values and grouped `SpanTopParams` raise it to 8,758 (+4).
-max_loc = 8758
+# explicit `history span --layers` values and grouped `SpanTopParams` raise it to 8,758 (+4);
+# `history neighbors` dedicated `NeighborOrder`/`NeighborSongs` rendering raises it to 8,795 (+37).
+max_loc = 8795
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -238,7 +242,9 @@ shipped = false
 [crates."crates/ritornel-contract"]
 baseline_loc = 7641
 shipped = true
-max_loc = 10200
+# Dedicated history.neighbors transition types (NeighborOrder, NeighborSong, NeighborSongs)
+# and SpanTopParams raise it to 10,206 (+6).
+max_loc = 10206
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -315,8 +321,10 @@ shipped = true
 # history.stream latest-month end, v20 limit=0 guards, and SpanBucket first/last UTC offsets
 # raise it to 30,619 (+243);
 # response-size bounds (366-day by="day" span guard, MAX_SONGS=500 limit, and 10-album
-# SongAlbum cap with HeardSong.albumCount) raise it to 30,667 (+48).
-max_loc = 30667
+# SongAlbum cap with HeardSong.albumCount) raise it to 30,667 (+48);
+# dedicated history.neighbors transition mapping (NeighborOrder, NeighborSong, NeighborSongs)
+# raises it to 30,690 (+23).
+max_loc = 30690
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

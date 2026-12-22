@@ -282,7 +282,7 @@ export type MethodMap = {
   "history.plays": { params: HistoryPlaysParams; result: HistoryPlays };
   "history.sessions": { params: HistorySessionsParams; result: HistorySessions };
   "history.session": { params: HistorySessionParams; result: HistorySessionPage };
-  "history.neighbors": { params: HistoryNeighborsParams; result: HeardSongs };
+  "history.neighbors": { params: HistoryNeighborsParams; result: NeighborSongs };
   "history.search": { params: HistorySearchParams; result: HistorySearchResults };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
   "history.timeZones": { params: NoParams; result: TimeZonePeriods };
@@ -4213,7 +4213,7 @@ export type HeardAlbum = {
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
    * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
-   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate`
    * is narrowed to the subject while `came_back` measures the entity's own
    * plays, so clients must not re-derive the filter from these two dates).
    * Present only when `scope.fromDate` is set and an earlier dated play
@@ -4334,7 +4334,7 @@ export type HeardArtist = {
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
    * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
-   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate`
    * is narrowed to the subject while `came_back` measures the entity's own
    * plays, so clients must not re-derive the filter from these two dates).
    * Present only when `scope.fromDate` is set and an earlier dated play
@@ -4370,7 +4370,7 @@ export type HeardArtists = {
 /**
  * Lifetime-aware filter for `history.artists`, `history.albums`, and
  * `history.songs`. Evaluated against each entity's own plays (ignoring
- * `scope.subject` and `scope.when`), leaving an entity out only when a
+ * `scope.subject` and `scope.timeOfWeek`), leaving an entity out only when a
  * future-stamped play or an unknown-date interval could change the answer.
  * With `scope.subject`, each returned row's `firstPlayedDate` and
  * `lastPlayedDate` are narrowed to the subject while the filter still measures
@@ -4478,8 +4478,7 @@ export type HeardSong = {
    * from in scope, ordered by plays descending and then the shared album
    * tie order (normalised album title key ascending, then normalised artist
    * key ascending, then canonical tie ID). The same cap applies wherever
-   * [`SongAlbum`] lists appear (`history.songs`, `history.neighbors`,
-   * `history.search`).
+   * [`SongAlbum`] lists appear (`history.songs` and `history.search`).
    */
   albums: Array<SongAlbum>,
   /**
@@ -4532,7 +4531,7 @@ export type HeardSong = {
   /**
    * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
    * entity strictly before `scope.fromDate` (ignoring `scope.subject` and
-   * `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+   * `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate`
    * is narrowed to the subject while `came_back` measures the entity's own
    * plays, so clients must not re-derive the filter from these two dates).
    * Present only when `scope.fromDate` is set and an earlier dated play
@@ -4718,14 +4717,11 @@ export type HistoryExported = {
 };
 
 /**
- * The params of `history.neighbors`. Returns [`HeardSongs`] where each row's
- * `heard.plays` is the number of transitions following (or preceding) the
- * target in the same session (passing over uncounted and excluded plays, and
- * omitting self-transitions without looking further); `heard.days`,
- * `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target
- * plays' dates; `albums[].plays` counts transitions by the neighbour play's
- * album; `heard.lifetime*` are the neighbour song's own history; and
- * `heard.lastPlayedBeforeScope` is omitted.
+ * The params of `history.neighbors`. Returns [`NeighborSongs`], where each row
+ * carries transition counts and target-play date bounds (`transitions`,
+ * `days`, `firstTransitionDate`, `lastTransitionDate`) alongside the neighbour
+ * song's own all-time facts (`lifetimePlays`, `lifetimeFirstPlayedDate`,
+ * `lifetimeLastPlayedDate`).
  */
 export type HistoryNeighborsParams = {
   /**
@@ -4740,9 +4736,9 @@ export type HistoryNeighborsParams = {
    */
   direction: NeighborDirection,
   /**
-   * The order. Most transitions (`plays`) first when left out.
+   * The order. Most transitions (`transitions`) first when left out.
    */
-  order?: HeardOrder,
+  order?: NeighborOrder,
   /**
    * How many to give (1 to [`MAX_SONGS`] (500), default [`DEFAULT_HEARD`]
    * when omitted; `0` and values above [`MAX_SONGS`] are refused as
@@ -4942,7 +4938,7 @@ export type HistoryPlaysParams = {
   /**
    * Open a chronological window centered on this play. Omit for a standard
    * newest-first or scoped listing. Cannot be combined with
-   * `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after`
+   * `scope.fromDate`, `scope.toDate`, `scope.timeOfWeek`, `before`, or `after`
    * (may be combined with `scope.subject`).
    */
   aroundPlayId?: `play_${string}`,
@@ -5064,7 +5060,7 @@ export type HistoryScope = {
    * Narrow by local weekday and/or hour of day. Omit to include all weekdays
    * and hours.
    */
-  when?: HistoryWhen,
+  timeOfWeek?: TimeOfWeek,
   /**
    * Narrow to one artist, album, or song. Omit for all music.
    */
@@ -5081,7 +5077,7 @@ export type HistorySearchParams = {
    */
   query: string,
   /**
-   * Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and
+   * Optional time scope (`fromDate`, `toDate`, `timeOfWeek`) narrowing matches and
    * play counts to that period. Omit for all time. `scope.subject` is not
    * allowed and is refused as `invalid`.
    */
@@ -5183,7 +5179,7 @@ export type HistorySession = {
   playCount?: number,
   /**
    * Total plays of `scope.subject` in this session (across the whole
-   * session, regardless of date bounds or `when`). Omitted when no
+   * session, regardless of date bounds or `timeOfWeek`). Omitted when no
    * `scope.subject` was given, or when the session extends beyond
    * [`MAX_SESSION_WALK`] plays in either direction.
    */
@@ -5615,7 +5611,7 @@ export type HistorySpan = {
   todayDate: string,
   /**
    * Total counted plays in the span (includes `undated` when no date bound
-   * or `when` filter is set).
+   * or `timeOfWeek` filter is set).
    */
   plays: number,
   /**
@@ -5635,7 +5631,7 @@ export type HistorySpan = {
   /**
    * Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
    * non-excluded, non-future play strictly before `scope.fromDate` (under
-   * the same `scope.subject` and `scope.when`). Computed only when the
+   * the same `scope.subject` and `scope.timeOfWeek`). Computed only when the
    * request gives both `scope.fromDate` and `scope.toDate`; omitted when
    * either date bound was not given or when no earlier qualifying day
    * exists.
@@ -5644,14 +5640,14 @@ export type HistorySpan = {
   /**
    * Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
    * non-excluded, non-future play strictly after `scope.toDate` (under the
-   * same `scope.subject` and `scope.when`). Computed only when the request
+   * same `scope.subject` and `scope.timeOfWeek`). Computed only when the request
    * gives both `scope.fromDate` and `scope.toDate`; omitted when either
    * date bound was not given or when no later qualifying day exists.
    */
   nextDate?: string,
   /**
    * Counted plays without an eligible local date (undated, no zone, or
-   * stamped after now). Zero when a date bound or `when` filter is set.
+   * stamped after now). Zero when a date bound or `timeOfWeek` filter is set.
    */
   undated: number,
   /**
@@ -5805,28 +5801,6 @@ export type HistorySubject = { "type": "artist",
    * songs.
    */
   titleKey?: string,
-};
-
-/**
- * Local weekday and hour-of-day filter evaluated in each play's own zone.
- */
-export type HistoryWhen = {
-  /**
-   * Local weekdays to include. Omit for every day of the week; must not be
-   * empty when provided.
-   */
-  weekdays?: Array<Weekday>,
-  /**
-   * First local hour (`0..=23`, inclusive). Must be paired with `toHour`;
-   * omit both for every hour of the day. When `fromHour > toHour`, wraps
-   * past midnight.
-   */
-  fromHour?: number,
-  /**
-   * Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`;
-   * omit both for every hour of the day.
-   */
-  toHour?: number,
 };
 
 /**
@@ -8576,6 +8550,104 @@ export type NearlyMatched = {
  * listening session.
  */
 export type NeighborDirection = "next" | "previous";
+
+/**
+ * How `history.neighbors` orders neighbouring songs.
+ */
+export type NeighborOrder = "transitions" | "days" | "first" | "last";
+
+/**
+ * One neighbouring song returned by `history.neighbors`: a song played
+ * immediately after (`next`) or before (`previous`) the target song within
+ * the same listening session (passing over uncounted and excluded plays, and
+ * omitting self-transitions without looking further).
+ */
+export type NeighborSong = {
+  /**
+   * Canonical History reference, accepted verbatim as `scope.subject`.
+   */
+  subject: HistorySubject,
+  /**
+   * Canonical artist reference, when known, accepted verbatim as
+   * `scope.subject`.
+   */
+  artistSubject?: HistorySubject,
+  /**
+   * Song title: canonical library title, or spelling played most.
+   */
+  title: string,
+  /**
+   * Display artist name.
+   */
+  artistName: string,
+  /**
+   * Cover picture from the song's most-transitioned album that has one (or
+   * its recording's library cover), when the hub has one. Says nothing about
+   * whether the music is in the library (told only by `subject`). May differ
+   * between reads of the same subject (key caches on `imageId`, never on the
+   * subject), and a failed load must be treated as no picture.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * Stored dominant colour of `imageId`, when already measured. Never
+   * decoded during a History read and says nothing about library membership.
+   */
+  dominantColor?: DominantColor,
+  /**
+   * Number of same-session transitions following (`next`) or preceding
+   * (`previous`) the target song in scope.
+   */
+  transitions: number,
+  /**
+   * Distinct local listening dates (`YYYY-MM-DD`) of the target song's plays
+   * that produced these transitions.
+   */
+  days: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) of a target play that produced a
+   * transition to or from this song in scope.
+   */
+  firstTransitionDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) of a target play that produced a
+   * transition to or from this song in scope.
+   */
+  lastTransitionDate?: string,
+  /**
+   * Total counted, non-excluded plays of this neighbour song across all time
+   * (dated and undated alike, independent of `scope`).
+   */
+  lifetimePlays?: number,
+  /**
+   * Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+   * this neighbour song across all time.
+   */
+  lifetimeFirstPlayedDate?: string,
+  /**
+   * Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+   * neighbour song across all time.
+   */
+  lifetimeLastPlayedDate?: string,
+};
+
+/**
+ * The result of `history.neighbors`: neighbouring songs ranked by same-session
+ * transitions with the target song in scope.
+ */
+export type NeighborSongs = {
+  /**
+   * This page of neighbouring songs.
+   */
+  songs: Array<NeighborSong>,
+  /**
+   * How many distinct neighbouring songs matched before paging.
+   */
+  total: number,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
 
 /**
  * The params of a method that takes none: an empty object, which may also
@@ -12839,6 +12911,28 @@ export type TierJoins = {
    * Scrobbles it joins as a second report of a stream that has one.
    */
   second: number,
+};
+
+/**
+ * Local weekday and hour-of-day filter evaluated in each play's own zone.
+ */
+export type TimeOfWeek = {
+  /**
+   * Local weekdays to include. Omit for every day of the week; must not be
+   * empty when provided.
+   */
+  weekdays?: Array<Weekday>,
+  /**
+   * First local hour (`0..=23`, inclusive). Must be paired with `toHour`;
+   * omit both for every hour of the day. When `fromHour > toHour`, wraps
+   * past midnight.
+   */
+  fromHour?: number,
+  /**
+   * Last local hour (`0..=23`, inclusive). Must be paired with `fromHour`;
+   * omit both for every hour of the day.
+   */
+  toHour?: number,
 };
 
 /**

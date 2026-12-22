@@ -528,7 +528,7 @@ impl Weekday {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, ts(optional_fields))]
-pub struct HistoryWhen {
+pub struct TimeOfWeek {
     /// Local weekdays to include. Omit for every day of the week; must not be
     /// empty when provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -563,7 +563,7 @@ pub struct HistoryScope {
     /// Narrow by local weekday and/or hour of day. Omit to include all weekdays
     /// and hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub when: Option<HistoryWhen>,
+    pub time_of_week: Option<TimeOfWeek>,
     /// Narrow to one artist, album, or song. Omit for all music.
     #[serde(
         default,
@@ -578,7 +578,7 @@ impl HistoryScope {
     pub fn is_empty(&self) -> bool {
         self.from_date.is_none()
             && self.to_date.is_none()
-            && self.when.is_none()
+            && self.time_of_week.is_none()
             && self.subject.is_none()
     }
 }
@@ -603,7 +603,7 @@ pub const MAX_SERIES_DAYS: u32 = 366;
 
 /// Lifetime-aware filter for `history.artists`, `history.albums`, and
 /// `history.songs`. Evaluated against each entity's own plays (ignoring
-/// `scope.subject` and `scope.when`), leaving an entity out only when a
+/// `scope.subject` and `scope.timeOfWeek`), leaving an entity out only when a
 /// future-stamped play or an unknown-date interval could change the answer.
 /// With `scope.subject`, each returned row's `firstPlayedDate` and
 /// `lastPlayedDate` are narrowed to the subject while the filter still measures
@@ -618,7 +618,7 @@ pub enum HeardFilter {
     /// future-stamped plays).
     New,
     /// Played in scope after at least [`CAME_BACK_GAP_YEARS`] (1) calendar year
-    /// away (`fromDate` required; `scope.when` refused as `invalid`;
+    /// away (`fromDate` required; `scope.timeOfWeek` refused as `invalid`;
     /// `scope.subject` allowed, with the filter measuring the entity's own
     /// plays while the row's `firstPlayedDate` is narrowed to the subject so
     /// clients must not re-derive `came_back` from the row; no unknown-date
@@ -704,9 +704,9 @@ pub const MAX_HEARD: u32 = 1000;
 pub const MAX_SONGS: u32 = 500;
 
 /// Maximum number of [`SongAlbum`] entries returned per [`HeardSong`] (across
-/// `history.songs`, `history.neighbors`, and `history.search`). When a song
-/// was heard from more albums in scope, the top ten by plays (ties broken by
-/// the shared album tie order) are kept and `albumCount` carries the total.
+/// `history.songs` and `history.search`). When a song was heard from more
+/// albums in scope, the top ten by plays (ties broken by the shared album tie
+/// order) are kept and `albumCount` carries the total.
 pub const MAX_SONG_ALBUMS: u32 = 10;
 
 /// When an artist or an album was first and last heard, and how often:
@@ -750,7 +750,7 @@ pub struct Heard {
     pub lifetime_last_played_date: Option<String>,
     /// Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
     /// entity strictly before `scope.fromDate` (ignoring `scope.subject` and
-    /// `scope.when`; when `scope.subject` is set, the row's `firstPlayedDate`
+    /// `scope.timeOfWeek`; when `scope.subject` is set, the row's `firstPlayedDate`
     /// is narrowed to the subject while `came_back` measures the entity's own
     /// plays, so clients must not re-derive the filter from these two dates).
     /// Present only when `scope.fromDate` is set and an earlier dated play
@@ -1528,7 +1528,7 @@ pub struct HistorySpan {
     /// and the latest eligible play's month) without a separate call.
     pub today_date: String,
     /// Total counted plays in the span (includes `undated` when no date bound
-    /// or `when` filter is set).
+    /// or `timeOfWeek` filter is set).
     pub plays: u64,
     /// Distinct local listening dates (`YYYY-MM-DD`) in the span.
     pub days: u64,
@@ -1542,7 +1542,7 @@ pub struct HistorySpan {
     pub last_played_date: Option<String>,
     /// Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
     /// non-excluded, non-future play strictly before `scope.fromDate` (under
-    /// the same `scope.subject` and `scope.when`). Computed only when the
+    /// the same `scope.subject` and `scope.timeOfWeek`). Computed only when the
     /// request gives both `scope.fromDate` and `scope.toDate`; omitted when
     /// either date bound was not given or when no earlier qualifying day
     /// exists.
@@ -1550,13 +1550,13 @@ pub struct HistorySpan {
     pub previous_date: Option<String>,
     /// Nearest local calendar date (`YYYY-MM-DD`) with a counted, dated,
     /// non-excluded, non-future play strictly after `scope.toDate` (under the
-    /// same `scope.subject` and `scope.when`). Computed only when the request
+    /// same `scope.subject` and `scope.timeOfWeek`). Computed only when the request
     /// gives both `scope.fromDate` and `scope.toDate`; omitted when either
     /// date bound was not given or when no later qualifying day exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_date: Option<String>,
     /// Counted plays without an eligible local date (undated, no zone, or
-    /// stamped after now). Zero when a date bound or `when` filter is set.
+    /// stamped after now). Zero when a date bound or `timeOfWeek` filter is set.
     pub undated: u64,
     /// Non-empty year, month, day, day-hour, or hour buckets, in ascending
     /// order.
@@ -1651,8 +1651,7 @@ pub struct HeardSong {
     /// from in scope, ordered by plays descending and then the shared album
     /// tie order (normalised album title key ascending, then normalised artist
     /// key ascending, then canonical tie ID). The same cap applies wherever
-    /// [`SongAlbum`] lists appear (`history.songs`, `history.neighbors`,
-    /// `history.search`).
+    /// [`SongAlbum`] lists appear (`history.songs` and `history.search`).
     pub albums: Vec<SongAlbum>,
     /// Total number of distinct albums this song was heard from in scope when
     /// more than [`MAX_SONG_ALBUMS`] (10) existed and some were left out of
@@ -1751,7 +1750,7 @@ pub struct HistoryPlay {
 pub struct HistoryPlaysParams {
     /// Open a chronological window centered on this play. Omit for a standard
     /// newest-first or scoped listing. Cannot be combined with
-    /// `scope.fromDate`, `scope.toDate`, `scope.when`, `before`, or `after`
+    /// `scope.fromDate`, `scope.toDate`, `scope.timeOfWeek`, `before`, or `after`
     /// (may be combined with `scope.subject`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub around_play_id: Option<PlayId>,
@@ -1869,7 +1868,7 @@ pub struct HistorySession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_count: Option<u64>,
     /// Total plays of `scope.subject` in this session (across the whole
-    /// session, regardless of date bounds or `when`). Omitted when no
+    /// session, regardless of date bounds or `timeOfWeek`). Omitted when no
     /// `scope.subject` was given, or when the session extends beyond
     /// [`MAX_SESSION_WALK`] plays in either direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2152,14 +2151,30 @@ pub enum NeighborDirection {
     Previous,
 }
 
-/// The params of `history.neighbors`. Returns [`HeardSongs`] where each row's
-/// `heard.plays` is the number of transitions following (or preceding) the
-/// target in the same session (passing over uncounted and excluded plays, and
-/// omitting self-transitions without looking further); `heard.days`,
-/// `heard.firstPlayedDate`, and `heard.lastPlayedDate` are over the target
-/// plays' dates; `albums[].plays` counts transitions by the neighbour play's
-/// album; `heard.lifetime*` are the neighbour song's own history; and
-/// `heard.lastPlayedBeforeScope` is omitted.
+/// How `history.neighbors` orders neighbouring songs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NeighborOrder {
+    /// Most same-session transitions first (default). Ties break in the shared
+    /// song tie order (normalised title key, normalised artist key, canonical
+    /// tie ID).
+    #[default]
+    Transitions,
+    /// Most distinct local listening dates of the target song's plays that
+    /// produced transitions first.
+    Days,
+    /// Earliest target-play transition date first.
+    First,
+    /// Latest target-play transition date first.
+    Last,
+}
+
+/// The params of `history.neighbors`. Returns [`NeighborSongs`], where each row
+/// carries transition counts and target-play date bounds (`transitions`,
+/// `days`, `firstTransitionDate`, `lastTransitionDate`) alongside the neighbour
+/// song's own all-time facts (`lifetimePlays`, `lifetimeFirstPlayedDate`,
+/// `lifetimeLastPlayedDate`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2172,9 +2187,9 @@ pub struct HistoryNeighborsParams {
     /// (`next`) or before (`previous`) the target song in the same listening
     /// session.
     pub direction: NeighborDirection,
-    /// The order. Most transitions (`plays`) first when left out.
+    /// The order. Most transitions (`transitions`) first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<HeardOrder>,
+    pub order: Option<NeighborOrder>,
     /// How many to give (1 to [`MAX_SONGS`] (500), default [`DEFAULT_HEARD`]
     /// when omitted; `0` and values above [`MAX_SONGS`] are refused as
     /// `invalid`).
@@ -2183,6 +2198,85 @@ pub struct HistoryNeighborsParams {
     /// How many to pass over first. `0` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+}
+
+/// One neighbouring song returned by `history.neighbors`: a song played
+/// immediately after (`next`) or before (`previous`) the target song within
+/// the same listening session (passing over uncounted and excluded plays, and
+/// omitting self-transitions without looking further).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct NeighborSong {
+    /// Canonical History reference, accepted verbatim as `scope.subject`.
+    pub subject: HistorySubject,
+    /// Canonical artist reference, when known, accepted verbatim as
+    /// `scope.subject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub artist_subject: Option<HistorySubject>,
+    /// Song title: canonical library title, or spelling played most.
+    pub title: String,
+    /// Display artist name.
+    pub artist_name: String,
+    /// Cover picture from the song's most-transitioned album that has one (or
+    /// its recording's library cover), when the hub has one. Says nothing about
+    /// whether the music is in the library (told only by `subject`). May differ
+    /// between reads of the same subject (key caches on `imageId`, never on the
+    /// subject), and a failed load must be treated as no picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `imageId`, when already measured. Never
+    /// decoded during a History read and says nothing about library membership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dominant_color: Option<DominantColor>,
+    /// Number of same-session transitions following (`next`) or preceding
+    /// (`previous`) the target song in scope.
+    pub transitions: u64,
+    /// Distinct local listening dates (`YYYY-MM-DD`) of the target song's plays
+    /// that produced these transitions.
+    pub days: u64,
+    /// Earliest local date (`YYYY-MM-DD`) of a target play that produced a
+    /// transition to or from this song in scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub first_transition_date: Option<String>,
+    /// Latest local date (`YYYY-MM-DD`) of a target play that produced a
+    /// transition to or from this song in scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_transition_date: Option<String>,
+    /// Total counted, non-excluded plays of this neighbour song across all time
+    /// (dated and undated alike, independent of `scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub lifetime_plays: Option<u64>,
+    /// Earliest local date (`YYYY-MM-DD`) among all counted, dated plays of
+    /// this neighbour song across all time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub lifetime_first_played_date: Option<String>,
+    /// Latest local date (`YYYY-MM-DD`) among all counted, dated plays of this
+    /// neighbour song across all time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub lifetime_last_played_date: Option<String>,
+}
+
+/// The result of `history.neighbors`: neighbouring songs ranked by same-session
+/// transitions with the target song in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct NeighborSongs {
+    /// This page of neighbouring songs.
+    pub songs: Vec<NeighborSong>,
+    /// How many distinct neighbouring songs matched before paging.
+    pub total: u64,
+    /// The library revision this was read at.
+    pub library_revision: u64,
 }
 
 /// Default number of matches per kind returned by `history.search`.
@@ -2199,7 +2293,7 @@ pub struct HistorySearchParams {
     /// Text to search for. Matched on History's normalised keys; empty or
     /// whitespace-only queries (with no normalised words) return empty lists.
     pub query: String,
-    /// Optional time scope (`fromDate`, `toDate`, `when`) narrowing matches and
+    /// Optional time scope (`fromDate`, `toDate`, `timeOfWeek`) narrowing matches and
     /// play counts to that period. Omit for all time. `scope.subject` is not
     /// allowed and is refused as `invalid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

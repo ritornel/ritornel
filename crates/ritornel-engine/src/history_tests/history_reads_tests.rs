@@ -6,9 +6,10 @@
 use ritornel_contract::{
     CAME_BACK_GAP_YEARS, DominantColor, GONE_QUIET_YEARS, HeardFilter, HeardListParams, HeardOrder,
     HistoryNeighborsParams, HistoryPlaysParams, HistoryScope, HistorySearchParams,
-    HistorySessionParams, HistorySessionsParams, HistorySpanParams, HistorySubject, HistoryWhen,
-    MAX_SERIES_LIMIT, NeighborDirection, ONLY_THEN_MIN_PLAYS, PeriodPlays, PlayCursor, PlayId,
-    RecordingId, SpanGranularity, SpanLayers, SpanTopKind, SpanTopParams, Weekday,
+    HistorySessionParams, HistorySessionsParams, HistorySpanParams, HistorySubject,
+    MAX_SERIES_LIMIT, NeighborDirection, NeighborOrder, ONLY_THEN_MIN_PLAYS, PeriodPlays,
+    PlayCursor, PlayId, RecordingId, SpanGranularity, SpanLayers, SpanTopKind, SpanTopParams,
+    TimeOfWeek, Weekday,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -290,7 +291,7 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
         scope: Some(HistoryScope {
             from_date: Some("2026-08-01".into()),
             to_date: Some("2026-08-31".into()),
-            when: Some(HistoryWhen {
+            time_of_week: Some(TimeOfWeek {
                 weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
                 from_hour: Some(18),
                 to_hour: Some(23),
@@ -386,7 +387,7 @@ fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
                     subject: Some(HistorySubject::artist_key("artist a".into())),
                     from_date: Some("2026-08-01".into()),
                     to_date: Some("2026-08-31".into()),
-                    when: None,
+                    time_of_week: None,
                 }),
                 by: SpanGranularity::Day,
                 top: None,
@@ -656,7 +657,7 @@ fn history_reads_reject_invalid_dates_when_and_conflicting_play_params() {
             listener,
             HeardListParams {
                 scope: Some(HistoryScope {
-                    when: Some(HistoryWhen {
+                    time_of_week: Some(TimeOfWeek {
                         weekdays: Some(Vec::new()),
                         from_hour: None,
                         to_hour: None,
@@ -675,7 +676,7 @@ fn history_reads_reject_invalid_dates_when_and_conflicting_play_params() {
             listener,
             HeardListParams {
                 scope: Some(HistoryScope {
-                    when: Some(HistoryWhen {
+                    time_of_week: Some(TimeOfWeek {
                         weekdays: None,
                         from_hour: Some(18),
                         to_hour: None,
@@ -1008,7 +1009,7 @@ fn counted_play_rule_handles_undated_zoneless_future_midnight_and_dst() {
                 scope: Some(HistoryScope {
                     from_date: Some("2026-11-01".into()),
                     to_date: Some("2026-11-01".into()),
-                    when: Some(HistoryWhen {
+                    time_of_week: Some(TimeOfWeek {
                         weekdays: Some(vec![Weekday::Sunday]),
                         from_hour: Some(1),
                         to_hour: Some(1),
@@ -1515,7 +1516,7 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
                     subject: Some(HistorySubject::artist_key("solo artist".into())),
                     from_date: Some("2026-08-21".into()),
                     to_date: Some("2026-08-21".into()),
-                    when: None,
+                    time_of_week: None,
                 }),
                 ..HistoryPlaysParams::default()
             },
@@ -1549,7 +1550,7 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
     // Filtered `when` excluding hour 1 (`from_hour: 2, to_hour: 0`):
     // Page A holds [00:01, 00:50, 02:00]; Page B starts at `after = 00:50` -> [02:00].
     // `02:00` must get `sessionStart == false` and the same `sessionStartPlayId` on BOTH pages!
-    let when_excl_h1 = Some(HistoryWhen {
+    let when_excl_h1 = Some(TimeOfWeek {
         weekdays: None,
         from_hour: Some(2),
         to_hour: Some(0),
@@ -1561,7 +1562,7 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
                 scope: Some(HistoryScope {
                     from_date: Some("2026-08-21".into()),
                     to_date: Some("2026-08-21".into()),
-                    when: when_excl_h1.clone(),
+                    time_of_week: when_excl_h1.clone(),
                     subject: None,
                 }),
                 limit: Some(10),
@@ -1592,7 +1593,7 @@ fn history_plays_session_start_is_invariant_across_subject_and_when_page_boundar
                 scope: Some(HistoryScope {
                     from_date: Some("2026-08-21".into()),
                     to_date: Some("2026-08-21".into()),
-                    when: when_excl_h1,
+                    time_of_week: when_excl_h1,
                     subject: None,
                 }),
                 after: Some(cursor_0050),
@@ -2108,7 +2109,7 @@ fn emitted_subjects_round_trip_verbatim_across_all_history_reads() {
                     scope: None,
                     by: SpanGranularity::Year,
                     top: Some(SpanTopParams {
-                        kind: kind,
+                        kind,
                         limit: Some(3),
                     }),
                     layers: None,
@@ -5578,13 +5579,13 @@ fn history_sessions_windows_gaps_caps_and_uniform_matched() {
             from_date: Some("2026-04-26".into()),
             to_date: Some("2026-04-26".into()),
             subject: Some(np_subj.clone()),
-            when: None,
+            time_of_week: None,
         },
         HistoryScope {
             from_date: None,
             to_date: None,
             subject: Some(np_subj.clone()),
-            when: Some(HistoryWhen {
+            time_of_week: Some(TimeOfWeek {
                 weekdays: Some(vec![Weekday::Sunday]),
                 from_hour: None,
                 to_hour: None,
@@ -7746,9 +7747,9 @@ fn checkpoint3_list_filters_lifetime_facts_and_differential_plays_agreement() {
         HeardListParams {
             scope: Some(HistoryScope {
                 from_date: Some("2025-01-01".into()),
-                when: Some(HistoryWhen {
+                time_of_week: Some(TimeOfWeek {
                     weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
-                    ..HistoryWhen::default()
+                    ..TimeOfWeek::default()
                 }),
                 ..HistoryScope::default()
             }),
@@ -7864,9 +7865,9 @@ fn checkpoint3_list_filters_lifetime_facts_and_differential_plays_agreement() {
     // Weekend `when` + `came_back` is refused as `invalid` across all three reads.
     let comeback_weekends = HeardListParams {
         scope: Some(HistoryScope {
-            when: Some(HistoryWhen {
+            time_of_week: Some(TimeOfWeek {
                 weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
-                ..HistoryWhen::default()
+                ..TimeOfWeek::default()
             }),
             ..y2025.clone()
         }),
@@ -8189,7 +8190,7 @@ fn checkpoint3_per_row_series_guards_and_differential_span_agreement() {
                             subject: row.subject.clone(),
                             from_date: scope.as_ref().and_then(|s| s.from_date.clone()),
                             to_date: scope.as_ref().and_then(|s| s.to_date.clone()),
-                            when: scope.as_ref().and_then(|s| s.when.clone()),
+                            time_of_week: scope.as_ref().and_then(|s| s.time_of_week.clone()),
                         }),
                         by,
                         top: None,
@@ -8233,7 +8234,7 @@ fn checkpoint3_per_row_series_guards_and_differential_span_agreement() {
                             subject: row.subject.clone(),
                             from_date: scope.as_ref().and_then(|s| s.from_date.clone()),
                             to_date: scope.as_ref().and_then(|s| s.to_date.clone()),
-                            when: scope.as_ref().and_then(|s| s.when.clone()),
+                            time_of_week: scope.as_ref().and_then(|s| s.time_of_week.clone()),
                         }),
                         by,
                         top: None,
@@ -8277,7 +8278,7 @@ fn checkpoint3_per_row_series_guards_and_differential_span_agreement() {
                             subject: Some(row.subject.clone()),
                             from_date: scope.as_ref().and_then(|s| s.from_date.clone()),
                             to_date: scope.as_ref().and_then(|s| s.to_date.clone()),
-                            when: scope.as_ref().and_then(|s| s.when.clone()),
+                            time_of_week: scope.as_ref().and_then(|s| s.time_of_week.clone()),
                         }),
                         by,
                         top: None,
@@ -8591,23 +8592,16 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
             TODAY,
         )
         .unwrap();
-    let next_summary: Vec<(&str, u64, Option<u64>, Option<u64>)> = next
+    let next_summary: Vec<(&str, u64, u64, Option<u64>)> = next
         .songs
         .iter()
-        .map(|s| {
-            (
-                s.title.as_str(),
-                s.heard.plays,
-                s.heard.days,
-                s.heard.lifetime_plays,
-            )
-        })
+        .map(|s| (s.title.as_str(), s.transitions, s.days, s.lifetime_plays))
         .collect();
     assert_eq!(
         next_summary,
         vec![
-            (partner.title.as_str(), 2, Some(2), Some(2)),
-            ("unbound next", 1, Some(1), Some(2)),
+            (partner.title.as_str(), 2, 2, Some(2)),
+            ("unbound next", 1, 1, Some(2)),
         ]
     );
     assert_eq!(
@@ -8638,10 +8632,13 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
     assert_eq!(midnight.songs.len(), 1);
     assert_eq!(midnight.songs[0].title, partner.title);
     assert_eq!(
-        midnight.songs[0].heard.first_played_date.as_deref(),
+        midnight.songs[0].first_transition_date.as_deref(),
         Some("2025-05-02")
     );
-    assert_eq!(midnight.songs[0].heard.last_played_before_scope, None);
+    assert_eq!(
+        midnight.songs[0].last_transition_date.as_deref(),
+        Some("2025-05-02")
+    );
 
     // Previous before anchor: only Unbound Prev (Session 1; old_anchor's
     // previous is anchor which is excluded as self!).
@@ -8663,7 +8660,7 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
         .unwrap();
     assert_eq!(prev.songs.len(), 1);
     assert_eq!(prev.songs[0].title, "Unbound Prev");
-    assert_eq!(prev.songs[0].heard.plays, 1);
+    assert_eq!(prev.songs[0].transitions, 1);
 
     // Unbound target song: Previous before "Unbound Next" -> anchor (1) & partner (1).
     let unbound_next_subj = HistorySubject::song_keys("stream indie".into(), "unbound next".into());
@@ -8715,7 +8712,7 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
                 TODAY,
             )
             .unwrap();
-        assert!(span.plays >= row.heard.plays);
+        assert!(span.plays >= row.transitions);
         if let Some(artist) = &row.artist_subject {
             let aspan = history
                 .history_span(
@@ -8732,7 +8729,7 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
                     TODAY,
                 )
                 .unwrap();
-            assert!(aspan.plays >= row.heard.plays);
+            assert!(aspan.plays >= row.transitions);
         }
         let _ = history
             .history_neighbors(
@@ -8784,7 +8781,7 @@ fn checkpoint3_history_neighbors_directions_self_exclusion_and_differential_play
     let got_next_counts: std::collections::HashMap<HistorySubject, u64> = next
         .songs
         .iter()
-        .map(|s| (s.subject.clone(), s.heard.plays))
+        .map(|s| (s.subject.clone(), s.transitions))
         .collect();
     assert_eq!(got_next_counts, expected_next_counts);
 }
@@ -9184,7 +9181,7 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
                     from_date: Some("2025-09-10".into()),
                     to_date: Some("2025-09-10".into()),
                     subject: Some(subj.clone()),
-                    when: None,
+                    time_of_week: None,
                 }),
                 ..HistorySessionsParams::default()
             },
@@ -9216,7 +9213,7 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
     // 2. Isolated 28-hour session, all-music path with `when` excluding Wednesday
     //    (only Tuesday & Thursday match -> 2025-09-10 is empty while both sides match
     //    the SAME 28-hour session). Only `older` is emitted; `newer` is None!
-    let tue_thu = HistoryWhen {
+    let tue_thu = TimeOfWeek {
         weekdays: Some(vec![Weekday::Tuesday, Weekday::Thursday]),
         from_hour: None,
         to_hour: None,
@@ -9228,7 +9225,7 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
                 scope: Some(HistoryScope {
                     from_date: Some("2025-09-10".into()),
                     to_date: Some("2025-09-10".into()),
-                    when: Some(tue_thu.clone()),
+                    time_of_week: Some(tue_thu.clone()),
                     subject: None,
                 }),
                 ..HistorySessionsParams::default()
@@ -9244,7 +9241,7 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
             listener,
             HistorySessionsParams {
                 scope: Some(HistoryScope {
-                    when: Some(tue_thu.clone()),
+                    time_of_week: Some(tue_thu.clone()),
                     ..HistoryScope::default()
                 }),
                 before: empty_all.older.map(to_cur),
@@ -9284,13 +9281,13 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
             from_date: Some("2025-09-10".into()),
             to_date: Some("2025-09-10".into()),
             subject: Some(subj.clone()),
-            when: None,
+            time_of_week: None,
         },
         HistoryScope {
             from_date: Some("2025-09-10".into()),
             to_date: Some("2025-09-10".into()),
             subject: None,
-            when: Some(tue_thu.clone()),
+            time_of_week: Some(tue_thu.clone()),
         },
     ] {
         let land = history
@@ -9309,7 +9306,7 @@ fn session_review_n1_empty_landing_spanning_session_emits_one_cursor() {
         let page_scope = HistoryScope {
             from_date: None,
             to_date: None,
-            when: scope_opt.when.clone(),
+            time_of_week: scope_opt.time_of_week.clone(),
             subject: scope_opt.subject.clone(),
         };
         let o = history
@@ -10059,7 +10056,7 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
     };
 
     // Sweep both with subject and without subject, with and without a weekday `when`.
-    let weekend = HistoryWhen {
+    let weekend = TimeOfWeek {
         weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
         from_hour: None,
         to_hour: None,
@@ -10082,7 +10079,7 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
                     HistorySessionsParams {
                         scope: Some(HistoryScope {
                             subject: subject_opt.clone(),
-                            when: when_opt.clone(),
+                            time_of_week: when_opt.clone(),
                             ..HistoryScope::default()
                         }),
                         before,
@@ -10131,7 +10128,7 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
                                 from_date: fd.map(str::to_owned),
                                 to_date: td.map(str::to_owned),
                                 subject: subject_opt.clone(),
-                                when: when_opt.clone(),
+                                time_of_week: when_opt.clone(),
                             }),
                             around_play_id: around.map(Into::into),
                             limit: Some(lim),
@@ -10149,7 +10146,7 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
                             HistorySessionsParams {
                                 scope: Some(HistoryScope {
                                     subject: subject_opt.clone(),
-                                    when: when_opt.clone(),
+                                    time_of_week: when_opt.clone(),
                                     ..HistoryScope::default()
                                 }),
                                 before: Some(c),
@@ -10175,7 +10172,7 @@ fn session_review_11_shape_sweep_all_landings_limits_and_when() {
                             HistorySessionsParams {
                                 scope: Some(HistoryScope {
                                     subject: subject_opt.clone(),
-                                    when: when_opt.clone(),
+                                    time_of_week: when_opt.clone(),
                                     ..HistoryScope::default()
                                 }),
                                 after: Some(c),
@@ -10433,7 +10430,8 @@ fn checkpoint4_song_album_artist_subject_matches_heard_album_across_all_song_pat
         }
     }
 
-    // 3. `history.neighbors` (`hydrate_song_window` path)
+    // 3. `history.neighbors` returns dedicated `NeighborSong` (no `albums` list)
+    //    while preserving song subject and transition count.
     let next = history
         .history_neighbors(
             listener,
@@ -10451,12 +10449,9 @@ fn checkpoint4_song_album_artist_subject_matches_heard_album_across_all_song_pat
         )
         .unwrap();
     assert_eq!(next.songs.len(), 1);
-    assert_eq!(next.songs[0].albums[0].artist_subject, None);
-    let comp_expected_artist = &album_artist_map[&HistorySubject::album_group(comp_rg_uuid)].1;
-    assert_eq!(
-        next.songs[0].albums[0].artist_name.as_deref(),
-        Some(comp_expected_artist.as_str())
-    );
+    assert_eq!(next.songs[0].transitions, 2);
+    assert_eq!(next.songs[0].days, 2);
+    let _ = &album_artist_map[&HistorySubject::album_group(comp_rg_uuid)];
 
     // 4. `history.search` carries identical `SongAlbum.artistName` and `artistSubject`.
     for song in &all_songs.songs {
@@ -10678,7 +10673,7 @@ fn checkpoint4_history_span_about_describes_artists_albums_songs_merges_and_empt
                     scope: Some(HistoryScope {
                         from_date: from.map(str::to_owned),
                         to_date: to.map(str::to_owned),
-                        when: None,
+                        time_of_week: None,
                         subject: subj,
                     }),
                     by: SpanGranularity::Year,
@@ -11776,16 +11771,9 @@ fn neighbors_looks_past_uncounted_and_excluded_differential_against_plays() {
         let actual: std::collections::BTreeMap<String, u64> = res
             .songs
             .iter()
-            .map(|s| (s.title.clone(), s.heard.plays))
+            .map(|s| (s.title.clone(), s.transitions))
             .collect();
         assert_eq!(actual, expected, "neighbors mismatch for {dir:?}");
-        // `lastPlayedBeforeScope` is always omitted on `history.neighbors`.
-        assert!(
-            res.songs
-                .iter()
-                .all(|s| s.heard.last_played_before_scope.is_none()),
-            "lastPlayedBeforeScope must be omitted on history.neighbors ({dir:?})"
-        );
     }
     // Pin explicit expected sets so the oracle itself can't silently degenerate.
     let next = history
@@ -11812,8 +11800,7 @@ fn neighbors_looks_past_uncounted_and_excluded_differential_against_plays() {
             .iter()
             .find(|s| s.title == "AfterSelf")
             .unwrap()
-            .heard
-            .plays,
+            .transitions,
         1
     );
 
@@ -12659,7 +12646,7 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
     );
     check_day_hour_matches_day(
         HistoryScope {
-            when: Some(HistoryWhen {
+            time_of_week: Some(TimeOfWeek {
                 weekdays: Some(vec![Weekday::Sunday]),
                 from_hour: None,
                 to_hour: None,
@@ -13681,7 +13668,7 @@ fn checkpoint4_history_search_differential_thousands_of_queries() {
             ..HistoryScope::default()
         }),
         Some(HistoryScope {
-            when: Some(HistoryWhen {
+            time_of_week: Some(TimeOfWeek {
                 weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
                 from_hour: None,
                 to_hour: None,
@@ -13831,7 +13818,7 @@ fn checkpoint4_history_search_differential_thousands_of_queries() {
 #[test]
 fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() {
     use crate::invent::testing::library_drawing;
-    use ritornel_contract::{HistoryWhen, SpanGranularity, Weekday};
+    use ritornel_contract::{SpanGranularity, TimeOfWeek, Weekday};
 
     let drawn = library_drawing(4);
     let library = &drawn.store;
@@ -14025,7 +14012,7 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
     let call = |from: Option<&str>,
                 to: Option<&str>,
                 subject: Option<HistorySubject>,
-                when: Option<HistoryWhen>| {
+                when: Option<TimeOfWeek>| {
         let by = if from.is_some() && to.is_some() {
             SpanGranularity::Day
         } else {
@@ -14039,7 +14026,7 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
                         from_date: from.map(str::to_owned),
                         to_date: to.map(str::to_owned),
                         subject,
-                        when,
+                        time_of_week: when,
                     }),
                     by,
                     top: None,
@@ -14167,7 +14154,7 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
 
     // 10. `scope.when` honoured: weekend evenings (Sat/Sun 20:00..=23:00) match only
     //     2020-05-10 (Sun 20:15), 2025-03-15 (Sat 21:15), and 2026-01-03 (Sat 21:15).
-    let weekend_eve = Some(HistoryWhen {
+    let weekend_eve = Some(TimeOfWeek {
         weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
         from_hour: Some(20),
         to_hour: Some(23),
@@ -14994,7 +14981,7 @@ fn series_by_day_hour_without_when_matches_span_for_artists_albums_and_songs() {
         Some(HistoryScope {
             from_date: Some("2025-11-01".to_owned()),
             to_date: Some("2025-11-02".to_owned()),
-            when: None,
+            time_of_week: None,
             subject,
         })
     };
@@ -16527,7 +16514,8 @@ fn history_songs_limit_500_and_song_album_cap_with_shared_tie_order_and_album_co
         .unwrap();
     check_pair(&songs_scoped.songs, "history.songs scoped");
 
-    // 3. `history.neighbors` (same-session next songs).
+    // 3. `history.neighbors` (same-session next songs return dedicated `NeighborSong`
+    //    rows without `albums` or `albumCount`, preserving exact transition totals).
     let neigh = history
         .history_neighbors(
             listener,
@@ -16544,7 +16532,14 @@ fn history_songs_limit_500_and_song_album_cap_with_shared_tie_order_and_album_co
             TODAY,
         )
         .unwrap();
-    check_pair(&neigh.songs, "history.neighbors");
+    assert_eq!(neigh.total, 2);
+    let twelve_nb = neigh
+        .songs
+        .iter()
+        .find(|s| s.title == "Twelve Albums")
+        .expect("Twelve Albums neighbour");
+    assert_eq!(twelve_nb.transitions, 15);
+    assert_eq!(twelve_nb.days, 1);
 
     // 4. `history.search` (`hydrate_songs`).
     let found = history
@@ -17018,4 +17013,221 @@ fn history_span_explicit_layers_optional_about_subject_and_grouped_top() {
     assert_eq!(non_music_about.name, "Late nights");
     let encoded = serde_json::to_value(&non_music_about).unwrap();
     assert!(encoded.get("subject").is_none());
+}
+
+#[test]
+fn time_of_week_wire_rename_and_neighbor_songs_transition_types() {
+    // 1. Wire JSON: `HistoryScope` accepts `timeOfWeek` and rejects legacy `when`.
+    let parsed_scope: HistoryScope = serde_json::from_str(concat!(
+        r#"{"fromDate":"2025-01-01","#,
+        r#""timeOfWeek":{"weekdays":["saturday"],"fromHour":20,"toHour":23}}"#,
+    ))
+    .unwrap();
+    assert!(parsed_scope.time_of_week.is_some());
+    assert!(
+        serde_json::from_str::<HistoryScope>(r#"{"when":{"weekdays":["saturday"]}}"#).is_err(),
+        "legacy `when` field must be rejected by deny_unknown_fields"
+    );
+
+    // 2. Wire JSON: `HistoryNeighborsParams` accepts `NeighborOrder` values and rejects `plays`.
+    let song_subj_json = r#"{"type":"song","artistKey":"a","titleKey":"t"}"#;
+    for ok_order in ["transitions", "days", "first", "last"] {
+        let json = format!(
+            r#"{{"scope":{{"subject":{song_subj_json}}},"direction":"next","order":"{ok_order}"}}"#
+        );
+        assert!(
+            serde_json::from_str::<HistoryNeighborsParams>(&json).is_ok(),
+            "expected order={ok_order} to parse"
+        );
+    }
+    let legacy_order_json =
+        format!(r#"{{"scope":{{"subject":{song_subj_json}}},"direction":"next","order":"plays"}}"#);
+    assert!(
+        serde_json::from_str::<HistoryNeighborsParams>(&legacy_order_json).is_err(),
+        "legacy `order: \"plays\"` must be rejected on history.neighbors"
+    );
+
+    // 3. Dedicated `NeighborSongs` / `NeighborSong` fields and all 4 `NeighborOrder` orderings.
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+
+    // Seed four neighbouring songs after "Anchor" so each NeighborOrder ranks differently:
+    // - "Alpha Burst": 3 transitions all on 2025-05-03 (most transitions, 1 day, middle dates)
+    // - "Beta Spread": 2 transitions across 2025-05-02 and 2025-05-04 (most days: 2)
+    // - "Gamma Early": 1 transition on 2025-05-01 (earliest firstTransitionDate)
+    // - "Delta Late":  1 transition on 2025-05-05 (latest lastTransitionDate)
+    let d = |ymd: i64, hour: i64, min: i64| {
+        ritornel_domain::history::start_of_day_ms(ymd, "UTC").unwrap() + hour * HOUR + min * MINUTE
+    };
+    let records = vec![
+        // 2025-05-01: Anchor -> Gamma Early
+        scrobble(d(20250501, 10, 0), "NB Band", Some("NB LP"), "Anchor", 1),
+        scrobble(
+            d(20250501, 10, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Gamma Early",
+            2,
+        ),
+        // 2025-05-02: Anchor -> Beta Spread
+        scrobble(d(20250502, 10, 0), "NB Band", Some("NB LP"), "Anchor", 3),
+        scrobble(
+            d(20250502, 10, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Beta Spread",
+            4,
+        ),
+        // 2025-05-03: 3 sessions of Anchor -> Alpha Burst on one day
+        scrobble(d(20250503, 9, 0), "NB Band", Some("NB LP"), "Anchor", 5),
+        scrobble(
+            d(20250503, 9, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Alpha Burst",
+            6,
+        ),
+        scrobble(d(20250503, 12, 0), "NB Band", Some("NB LP"), "Anchor", 7),
+        scrobble(
+            d(20250503, 12, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Alpha Burst",
+            8,
+        ),
+        scrobble(d(20250503, 15, 0), "NB Band", Some("NB LP"), "Anchor", 9),
+        scrobble(
+            d(20250503, 15, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Alpha Burst",
+            10,
+        ),
+        // 2025-05-04: Anchor -> Beta Spread (day 2)
+        scrobble(d(20250504, 10, 0), "NB Band", Some("NB LP"), "Anchor", 11),
+        scrobble(
+            d(20250504, 10, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Beta Spread",
+            12,
+        ),
+        // 2025-05-05: Anchor -> Delta Late
+        scrobble(d(20250505, 10, 0), "NB Band", Some("NB LP"), "Anchor", 13),
+        scrobble(
+            d(20250505, 10, 4),
+            "NB Band",
+            Some("NB LP"),
+            "Delta Late",
+            14,
+        ),
+        // Standalone play of Gamma Early on 2025-05-06 so lifetimePlays (2) != transitions (1).
+        scrobble(
+            d(20250506, 18, 0),
+            "NB Band",
+            Some("NB LP"),
+            "Gamma Early",
+            15,
+        ),
+    ];
+    rig.ingest(&Batch {
+        records,
+        span: Span {
+            from_ms: d(20250501, 0, 0),
+            to_ms: d(20250507, 0, 0),
+        },
+        cursor: r#"{"readBefore":1}"#.into(),
+    });
+
+    let anchor = HistorySubject::song_keys("nb band".into(), "anchor".into());
+    let query = |order: Option<NeighborOrder>| {
+        history
+            .history_neighbors(
+                listener,
+                HistoryNeighborsParams {
+                    scope: HistoryScope {
+                        subject: Some(anchor.clone()),
+                        ..HistoryScope::default()
+                    },
+                    direction: NeighborDirection::Next,
+                    order,
+                    limit: Some(10),
+                    offset: None,
+                },
+                TODAY,
+            )
+            .unwrap()
+    };
+
+    let by_default = query(None);
+    let by_transitions = query(Some(NeighborOrder::Transitions));
+    assert_eq!(by_default, by_transitions);
+    fn titles(r: &ritornel_contract::NeighborSongs) -> Vec<&str> {
+        r.songs.iter().map(|s| s.title.as_str()).collect()
+    }
+    assert_eq!(
+        titles(&by_transitions),
+        vec!["Alpha Burst", "Beta Spread", "Delta Late", "Gamma Early"]
+    );
+    assert_eq!(
+        titles(&query(Some(NeighborOrder::Days))),
+        vec!["Beta Spread", "Alpha Burst", "Delta Late", "Gamma Early"]
+    );
+    assert_eq!(
+        titles(&query(Some(NeighborOrder::First))),
+        vec!["Gamma Early", "Beta Spread", "Alpha Burst", "Delta Late"]
+    );
+    assert_eq!(
+        titles(&query(Some(NeighborOrder::Last))),
+        vec!["Delta Late", "Beta Spread", "Alpha Burst", "Gamma Early"]
+    );
+
+    // Verify wire JSON shape: dedicated transition fields, lifetime facts, and no
+    // reused `plays`/`albums`/`albumCount`/`lastPlayedBeforeScope`/`series` keys.
+    let gamma = by_transitions
+        .songs
+        .iter()
+        .find(|s| s.title == "Gamma Early")
+        .unwrap();
+    assert_eq!(gamma.transitions, 1);
+    assert_eq!(gamma.days, 1);
+    assert_eq!(gamma.first_transition_date.as_deref(), Some("2025-05-01"));
+    assert_eq!(gamma.last_transition_date.as_deref(), Some("2025-05-01"));
+    assert_eq!(gamma.lifetime_plays, Some(2));
+    assert_eq!(
+        gamma.lifetime_first_played_date.as_deref(),
+        Some("2025-05-01")
+    );
+    assert_eq!(
+        gamma.lifetime_last_played_date.as_deref(),
+        Some("2025-05-06")
+    );
+    let wire = serde_json::to_value(gamma).unwrap();
+    let obj = wire.as_object().unwrap();
+    assert_eq!(obj.get("transitions").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(obj.get("days").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        obj.get("firstTransitionDate").and_then(|v| v.as_str()),
+        Some("2025-05-01")
+    );
+    assert_eq!(
+        obj.get("lastTransitionDate").and_then(|v| v.as_str()),
+        Some("2025-05-01")
+    );
+    for forbidden in [
+        "plays",
+        "firstPlayedDate",
+        "lastPlayedDate",
+        "lastPlayedBeforeScope",
+        "albums",
+        "albumCount",
+        "series",
+    ] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "NeighborSong must not carry `{forbidden}`: {wire}"
+        );
+    }
 }

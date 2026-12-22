@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use ritornel_contract::{
-    DEFAULT_HEARD, HeardSongs, HistoryNeighborsParams, HistorySubject, MAX_SONGS,
-    NeighborDirection, TrackId,
+    DEFAULT_HEARD, HeardOrder, HistoryNeighborsParams, HistorySubject, MAX_SONGS,
+    NeighborDirection, NeighborOrder, NeighborSong, NeighborSongs, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, SessionPlay, starts_session};
 use ritornel_store::HistorySnapshotToken;
@@ -329,12 +329,21 @@ fn primary_artist_of_play(connection: &Connection, pe_id: i64) -> Result<Option<
     Ok(best.map(|(_, artist_row)| artist_row))
 }
 
+fn neighbor_order_to_heard(order: NeighborOrder) -> HeardOrder {
+    match order {
+        NeighborOrder::Transitions => HeardOrder::Plays,
+        NeighborOrder::Days => HeardOrder::Days,
+        NeighborOrder::First => HeardOrder::First,
+        NeighborOrder::Last => HeardOrder::Last,
+    }
+}
+
 fn neighbors(
     connection: &Connection,
     listener: i64,
     params: &HistoryNeighborsParams,
     today: Today,
-) -> Result<HeardSongs, Error> {
+) -> Result<NeighborSongs, Error> {
     if let Some(limit) = params.limit
         && (limit == 0 || limit > MAX_SONGS)
     {
@@ -344,7 +353,7 @@ fn neighbors(
         params.scope.from_date.as_deref(),
         params.scope.to_date.as_deref(),
     )?;
-    let when = parse_when(params.scope.when.as_ref())?;
+    let when = parse_when(params.scope.time_of_week.as_ref())?;
     let Some(subject) = params.scope.subject.as_ref() else {
         return Err(Error::Invalid(
             "history.neighbors requires a song scope.subject",
@@ -358,7 +367,7 @@ fn neighbors(
 
     let resolved = resolve_subject(connection, subject)?;
     if matches!(resolved, ResolvedSubject::Empty) {
-        return Ok(HeardSongs {
+        return Ok(NeighborSongs {
             songs: Vec::new(),
             total: 0,
             library_revision: revision(connection)?,
@@ -414,7 +423,7 @@ fn neighbors(
     };
 
     if anchors.is_empty() {
-        return Ok(HeardSongs {
+        return Ok(NeighborSongs {
             songs: Vec::new(),
             total: 0,
             library_revision: revision(connection)?,
@@ -571,13 +580,13 @@ fn neighbors(
         bound.retain(|rid, _| live_recordings.contains(rid));
     }
 
-    let order = params.order.unwrap_or_default();
+    let order = neighbor_order_to_heard(params.order.unwrap_or_default());
     let offset = params.offset.unwrap_or(0) as usize;
     let limit = params.limit.unwrap_or(DEFAULT_HEARD).min(MAX_SONGS) as usize;
     let (window, strictly_before, total) =
         select_song_candidates(bound, unbound, order, offset, limit);
     if window.is_empty() {
-        return Ok(HeardSongs {
+        return Ok(NeighborSongs {
             songs: Vec::new(),
             total,
             library_revision: revision(connection)?,
@@ -588,7 +597,7 @@ fn neighbors(
         listener,
         window,
         &interner,
-        params.order,
+        Some(order),
         offset - strictly_before,
         limit,
     )?;
@@ -606,8 +615,6 @@ fn neighbors(
             unbound_keys.insert((ak.clone(), tk.clone()));
         }
     }
-    // Omit `lastPlayedBeforeScope` on `history.neighbors`: beside transition
-    // counts it would read as "last transition", which it is not.
     let ((b_stats, u_stats), _) = load_song_lifetime_stats(
         connection,
         listener,
@@ -618,8 +625,25 @@ fn neighbors(
         today,
     )?;
     apply_song_lifetime_stats(&mut rows, &b_stats, &u_stats);
-    Ok(HeardSongs {
-        songs: rows.into_iter().map(|(_, item)| item).collect(),
+    Ok(NeighborSongs {
+        songs: rows
+            .into_iter()
+            .map(|(_, item)| NeighborSong {
+                subject: item.subject,
+                artist_subject: item.artist_subject,
+                title: item.title,
+                artist_name: item.artist_name,
+                image_id: item.image_id,
+                dominant_color: item.dominant_color,
+                transitions: item.heard.plays,
+                days: item.heard.days.unwrap_or(0),
+                first_transition_date: item.heard.first_played_date,
+                last_transition_date: item.heard.last_played_date,
+                lifetime_plays: item.heard.lifetime_plays,
+                lifetime_first_played_date: item.heard.lifetime_first_played_date,
+                lifetime_last_played_date: item.heard.lifetime_last_played_date,
+            })
+            .collect(),
         total,
         library_revision: revision(connection)?,
     })
@@ -634,7 +658,7 @@ impl crate::History<'_> {
         listener: Id,
         params: HistoryNeighborsParams,
         today: Today,
-    ) -> Result<HeardSongs, Error> {
+    ) -> Result<NeighborSongs, Error> {
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;

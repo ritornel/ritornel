@@ -12,10 +12,10 @@ use ritornel_contract::{
     HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
     HistorySearchParams, HistorySearchResults, HistorySession, HistorySessionPage,
     HistorySessionParams, HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan,
-    HistorySpanParams, HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome,
-    PlayedCapture, PlayedTrack, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams,
-    RpcError, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail,
-    TrackGetParams, TrackLove,
+    HistorySpanParams, HistoryStream, NeighborSongs, OnThisDay, OnThisDayParams, Play, PlayCursor,
+    PlayOutcome, PlayedCapture, PlayedTrack, Receipt, RecentPlays, RecordingHistory,
+    RecordingHistoryParams, RpcError, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods,
+    TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
 use ritornel_engine::{Id, LibraryStore, PlayRow, Today, ZonePeriodRow, unsigned};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
@@ -331,7 +331,7 @@ impl Core {
         &self,
         stores: &Stores,
         params: &HistoryNeighborsParams,
-    ) -> Result<HeardSongs, RpcError> {
+    ) -> Result<NeighborSongs, RpcError> {
         let today = self.today();
         self.library(stores, |library| {
             library

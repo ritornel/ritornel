@@ -71,9 +71,9 @@ impl<V: Copy + PartialEq> IdMap<V> {
 use ritornel_contract::{
     ArtistId, CAME_BACK_GAP_YEARS, DEFAULT_HEARD, DominantColor, GONE_QUIET_YEARS, Heard,
     HeardAlbum, HeardAlbums, HeardArtist, HeardArtists, HeardFilter, HeardListParams, HeardOrder,
-    HeardSong, HeardSongs, HistorySubject, HistoryWhen, ImageId, MAX_HEARD, MAX_SERIES_DAYS,
-    MAX_SERIES_LIMIT, MAX_SONG_ALBUMS, MAX_SONGS, MAX_SPAN_DAY_HOUR_DAYS, ONLY_THEN_MIN_PLAYS,
-    PeriodPlays, ReleaseGroupId, SongAlbum, SpanGranularity, SubjectSummary, TrackId,
+    HeardSong, HeardSongs, HistorySubject, ImageId, MAX_HEARD, MAX_SERIES_DAYS, MAX_SERIES_LIMIT,
+    MAX_SONG_ALBUMS, MAX_SONGS, MAX_SPAN_DAY_HOUR_DAYS, ONLY_THEN_MIN_PLAYS, PeriodPlays,
+    ReleaseGroupId, SongAlbum, SpanGranularity, SubjectSummary, TimeOfWeek, TrackId,
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
@@ -2065,8 +2065,8 @@ pub(crate) fn parse_date_range(
     Ok((from, to))
 }
 
-/// Validates and converts a wire [`HistoryWhen`] into a domain [`WhenFilter`].
-pub(crate) fn parse_when(when: Option<&HistoryWhen>) -> Result<Option<WhenFilter>, Error> {
+/// Validates and converts a wire [`TimeOfWeek`] into a domain [`WhenFilter`].
+pub(crate) fn parse_when(when: Option<&TimeOfWeek>) -> Result<Option<WhenFilter>, Error> {
     let Some(when) = when else { return Ok(None) };
     let mut weekday_mask = 0_u8;
     if let Some(days) = &when.weekdays {
@@ -3809,11 +3809,11 @@ fn validate_heard_list_params(
                 if params
                     .scope
                     .as_ref()
-                    .and_then(|s| s.when.as_ref())
+                    .and_then(|s| s.time_of_week.as_ref())
                     .is_some()
                 {
                     return Err(Error::Invalid(
-                        "filter 'came_back' cannot be combined with scope.when",
+                        "filter 'came_back' cannot be combined with scope.timeOfWeek",
                     ));
                 }
             }
@@ -4820,7 +4820,7 @@ fn parse_heard_scope(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
-    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
     validate_heard_list_params(params, from, to)?;
     let subject = match scope.and_then(|s| s.subject.as_ref()) {
         None => None,

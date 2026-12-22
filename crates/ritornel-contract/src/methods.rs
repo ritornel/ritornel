@@ -645,13 +645,12 @@ methods! {
     /// `history.neighbors`: nearest counted, non-excluded songs played after
     /// (`next`) or before (`previous`) a target song within the same listening
     /// session, passing over uncounted and excluded plays and omitting
-    /// self-transitions without looking further. `plays` counts transitions;
-    /// `days`, `firstPlayedDate`, and `lastPlayedDate` are over the target
-    /// plays' dates; `albums[].plays` counts transitions by the neighbour
-    /// play's album; `lifetime*` are the neighbour song's own history; and
-    /// `lastPlayedBeforeScope` is omitted.
+    /// self-transitions without looking further. Returns
+    /// [`NeighborSongs`](crate::NeighborSongs) carrying `transitions`, `days`,
+    /// `firstTransitionDate`, and `lastTransitionDate` (over the target plays'
+    /// dates) alongside the neighbour song's own all-time `lifetime*` facts.
     HistoryNeighbors: "history.neighbors", Query, needs: [LibraryRead],
-    HistoryNeighborsParams => HeardSongs, on_satellite: Forward, since: 20;
+    HistoryNeighborsParams => NeighborSongs, on_satellite: Forward, since: 20;
 
     /// `history.search`: find heard artists, albums, and songs with at least
     /// one counted play in scope matching a text query.

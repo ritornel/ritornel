@@ -1420,9 +1420,9 @@ public struct HistoryNeighborsParams: Codable, Hashable, Sendable {
     public var direction: NeighborDirection
     public var limit: Int64?
     public var offset: Int64?
-    public var order: HeardOrder?
+    public var order: NeighborOrder?
     public var scope: HistoryScope
-    public init(direction: NeighborDirection, limit: Int64? = nil, offset: Int64? = nil, order: HeardOrder? = nil, scope: HistoryScope) {
+    public init(direction: NeighborDirection, limit: Int64? = nil, offset: Int64? = nil, order: NeighborOrder? = nil, scope: HistoryScope) {
         self.direction = direction
         self.limit = limit
         self.offset = offset
@@ -1478,13 +1478,13 @@ public struct HistoryRecentParams: Codable, Hashable, Sendable {
 public struct HistoryScope: Codable, Hashable, Sendable {
     public var fromDate: String?
     public var subject: HistorySubject?
+    public var timeOfWeek: TimeOfWeek?
     public var toDate: String?
-    public var when: HistoryWhen?
-    public init(fromDate: String? = nil, subject: HistorySubject? = nil, toDate: String? = nil, when: HistoryWhen? = nil) {
+    public init(fromDate: String? = nil, subject: HistorySubject? = nil, timeOfWeek: TimeOfWeek? = nil, toDate: String? = nil) {
         self.fromDate = fromDate
         self.subject = subject
+        self.timeOfWeek = timeOfWeek
         self.toDate = toDate
-        self.when = when
     }
 }
 
@@ -1601,17 +1601,6 @@ public enum HistorySubject: Codable, Hashable, Sendable {
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("song", forKey: .tag)
         }
-    }
-}
-
-public struct HistoryWhen: Codable, Hashable, Sendable {
-    public var fromHour: Int64?
-    public var toHour: Int64?
-    public var weekdays: [Weekday]?
-    public init(fromHour: Int64? = nil, toHour: Int64? = nil, weekdays: [Weekday]? = nil) {
-        self.fromHour = fromHour
-        self.toHour = toHour
-        self.weekdays = weekdays
     }
 }
 
@@ -2227,6 +2216,13 @@ public enum Mp3: Codable, Hashable, Sendable {
 public enum NeighborDirection: String, Codable, Hashable, Sendable {
     case next = "next"
     case previous = "previous"
+}
+
+public enum NeighborOrder: String, Codable, Hashable, Sendable {
+    case transitions = "transitions"
+    case days = "days"
+    case first = "first"
+    case last = "last"
 }
 
 public struct NoParams: Codable, Hashable, Sendable {
@@ -3436,6 +3432,17 @@ public struct SyncRuleSpec: Codable, Hashable, Sendable {
         self.role = role
         self.syncRuleId = syncRuleId
         self.unit = unit
+    }
+}
+
+public struct TimeOfWeek: Codable, Hashable, Sendable {
+    public var fromHour: Int64?
+    public var toHour: Int64?
+    public var weekdays: [Weekday]?
+    public init(fromHour: Int64? = nil, toHour: Int64? = nil, weekdays: [Weekday]? = nil) {
+        self.fromHour = fromHour
+        self.toHour = toHour
+        self.weekdays = weekdays
     }
 }
 
@@ -7629,6 +7636,48 @@ public struct NearlyMatched: Codable, Hashable, Sendable {
     public init(artist: String? = nil, title: String? = nil) {
         self.artist = artist
         self.title = title
+    }
+}
+
+public struct NeighborSong: Codable, Hashable, Sendable {
+    public var artistName: String
+    public var artistSubject: HistorySubject?
+    public var days: Int64
+    public var dominantColor: DominantColor?
+    public var firstTransitionDate: String?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var lastTransitionDate: String?
+    public var lifetimeFirstPlayedDate: String?
+    public var lifetimeLastPlayedDate: String?
+    public var lifetimePlays: Int64?
+    public var subject: HistorySubject
+    public var title: String
+    public var transitions: Int64
+    public init(artistName: String, artistSubject: HistorySubject? = nil, days: Int64, dominantColor: DominantColor? = nil, firstTransitionDate: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, lastTransitionDate: String? = nil, lifetimeFirstPlayedDate: String? = nil, lifetimeLastPlayedDate: String? = nil, lifetimePlays: Int64? = nil, subject: HistorySubject, title: String, transitions: Int64) {
+        self.artistName = artistName
+        self.artistSubject = artistSubject
+        self.days = days
+        self.dominantColor = dominantColor
+        self.firstTransitionDate = firstTransitionDate
+        self.imageId = imageId
+        self.lastTransitionDate = lastTransitionDate
+        self.lifetimeFirstPlayedDate = lifetimeFirstPlayedDate
+        self.lifetimeLastPlayedDate = lifetimeLastPlayedDate
+        self.lifetimePlays = lifetimePlays
+        self.subject = subject
+        self.title = title
+        self.transitions = transitions
+    }
+}
+
+public struct NeighborSongs: Codable, Hashable, Sendable {
+    public var libraryRevision: Int64
+    public var songs: [NeighborSong]
+    public var total: Int64
+    public init(libraryRevision: Int64, songs: [NeighborSong], total: Int64) {
+        self.libraryRevision = libraryRevision
+        self.songs = songs
+        self.total = total
     }
 }
 

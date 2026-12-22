@@ -3110,7 +3110,7 @@ fn read_sessions(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
-    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
     let to_cursor = |c: ritornel_contract::PlayCursor| PlayCursor {
         at_ms: c.played_at_ms,
         play_id: c.play_id.into(),
@@ -3883,8 +3883,8 @@ fn read_plays(
     if params.limit == Some(0) {
         return Err(Error::Invalid("limit must be at least 1"));
     }
-    let has_time_filter =
-        scope.is_some_and(|s| s.from_date.is_some() || s.to_date.is_some() || s.when.is_some());
+    let has_time_filter = scope
+        .is_some_and(|s| s.from_date.is_some() || s.to_date.is_some() || s.time_of_week.is_some());
     if params.before.is_some() && params.after.is_some() {
         return Err(Error::Invalid("give before or after, not both"));
     }
@@ -3892,7 +3892,7 @@ fn read_plays(
         && (params.before.is_some() || params.after.is_some() || has_time_filter)
     {
         return Err(Error::Invalid(
-            "aroundPlayId cannot be combined with date bounds, when, or cursors",
+            "aroundPlayId cannot be combined with date bounds, timeOfWeek, or cursors",
         ));
     }
 
@@ -3900,7 +3900,7 @@ fn read_plays(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
-    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
     let dated_only = from.is_some() || to.is_some() || when.is_some();
     let utc_start =
         |d| start_of_day_ms(d, "UTC").ok_or(Error::Invalid("that calendar date does not exist"));

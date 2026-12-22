@@ -2182,7 +2182,7 @@ fn read_search(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
-    let when = parse_when(scope.and_then(|s| s.when.as_ref()))?;
+    let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
 
     let library_revision = revision(connection)?;
     let query = SearchQuery::parse(&params.query);

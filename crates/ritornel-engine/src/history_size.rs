@@ -1358,7 +1358,7 @@ fn imported_size() {
     });
     let weekend_params = ritornel_contract::HeardListParams {
         scope: Some(ritornel_contract::HistoryScope {
-            when: Some(ritornel_contract::HistoryWhen {
+            time_of_week: Some(ritornel_contract::TimeOfWeek {
                 weekdays: Some(vec![
                     ritornel_contract::Weekday::Saturday,
                     ritornel_contract::Weekday::Sunday,
@@ -2367,7 +2367,7 @@ fn imported_size() {
                     scope: Some(ritornel_contract::HistoryScope {
                         from_date: Some("2018-06-15".to_owned()),
                         to_date: Some("2018-06-15".to_owned()),
-                        when: Some(ritornel_contract::HistoryWhen {
+                        time_of_week: Some(ritornel_contract::TimeOfWeek {
                             weekdays: None,
                             from_hour: Some(4),
                             to_hour: Some(4),
@@ -2781,7 +2781,7 @@ fn imported_size() {
                     scope: Some(ritornel_contract::HistoryScope {
                         from_date: Some("2025-12-31".to_owned()),
                         to_date: Some("2025-12-31".to_owned()),
-                        when: Some(ritornel_contract::HistoryWhen {
+                        time_of_week: Some(ritornel_contract::TimeOfWeek {
                             weekdays: Some(vec![
                                 ritornel_contract::Weekday::Saturday,
                                 ritornel_contract::Weekday::Sunday,
@@ -2810,7 +2810,7 @@ fn imported_size() {
                     scope: Some(ritornel_contract::HistoryScope {
                         from_date: Some("2025-12-31".to_owned()),
                         to_date: Some("2025-12-31".to_owned()),
-                        when: Some(ritornel_contract::HistoryWhen {
+                        time_of_week: Some(ritornel_contract::TimeOfWeek {
                             weekdays: None,
                             from_hour: Some(4),
                             to_hour: Some(4),
@@ -2836,9 +2836,9 @@ fn imported_size() {
          an album's page: {album_page:?}\n\
          Lean back's facts: {lean_back:?}\n\
          the History tab's stream: {stream:?}\n\
-         all-time overview (stream / span-month / span-month-cohorts / artists-6 / albums-6 / songs-6): \
-         {stream:?} / {all_time_span_month:?} / {all_time_span_month_cohorts:?} / {all_time_artists_6:?} / \
-         {all_time_albums_6:?} / {all_time_songs_6:?}\n\
+         all-time overview (stream / month / month-cohorts / artists-6 / albums-6 / songs-6): \
+         {stream:?} / {all_time_span_month:?} / {all_time_span_month_cohorts:?} / \
+         {all_time_artists_6:?} / {all_time_albums_6:?} / {all_time_songs_6:?}\n\
          all-time five (serial sum / 5-thread concurrent): \
          {five_serial_sum:?} / {five_parallel:?}\n\
          the import report: {report:?}\n\
@@ -2922,7 +2922,8 @@ fn imported_size() {
     );
     assert!(
         all_time_span_month_cohorts.as_millis() < 300,
-        "all-time history.span (month, artist_first_played_year) too slow: {all_time_span_month_cohorts:?}"
+        "all-time history.span (month, artist_first_played_year) too slow: \
+         {all_time_span_month_cohorts:?}"
     );
     assert!(
         all_time_artists_6.as_millis() < 300,

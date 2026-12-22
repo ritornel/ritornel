@@ -3431,7 +3431,7 @@ fn filter_interval_rule_straddling_non_straddling_and_future_unit() {
 
 #[test]
 fn focused_lifetime_facts_own_plays_and_undated_intervals_end_to_end() {
-    use ritornel_contract::{HeardFilter, HistoryScope, HistorySubject, HistoryWhen, Weekday};
+    use ritornel_contract::{HeardFilter, HistoryScope, HistorySubject, TimeOfWeek, Weekday};
     use ritornel_domain::history::start_of_day_ms;
 
     let rig = rig();
@@ -3677,9 +3677,9 @@ fn focused_lifetime_facts_own_plays_and_undated_intervals_end_to_end() {
     // `when` narrows `plays` (2 Saturday plays) while `lifetimePlays` stays 3
     // and `only_then` evaluates entity-wide plays (passes with 3 >= 3).
     let we = HistoryScope {
-        when: Some(HistoryWhen {
+        time_of_week: Some(TimeOfWeek {
             weekdays: Some(vec![Weekday::Saturday]),
-            ..HistoryWhen::default()
+            ..TimeOfWeek::default()
         }),
         ..y2025.clone()
     };
@@ -3779,8 +3779,8 @@ fn focused_neighbors_self_transition_and_session_boundary() {
     // Only Target(n2) -> NextSame(n3) counts; n1->n2 is self; n3->n4 is past session gap.
     assert_eq!(next.total, 1);
     assert_eq!(next.songs[0].title, "NextSame");
-    assert_eq!(next.songs[0].heard.plays, 1);
-    assert_eq!(next.songs[0].heard.last_played_before_scope, None);
+    assert_eq!(next.songs[0].transitions, 1);
+    assert_eq!(next.songs[0].days, 1);
 
     // Target(n1) has no previous; Target(n2)'s previous is Target(n1) (self-transition -> 0).
     let prev = rig

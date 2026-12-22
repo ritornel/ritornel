@@ -753,11 +753,20 @@ pub(crate) struct SpanArgs {
     #[arg(long, value_parser = ["artists", "albums", "songs"], value_name = "kind")]
     pub(crate) top: Option<String>,
     /// How many top subjects per bucket (1 to 5, default 3; requires `--top`).
-    #[arg(long, requires = "top", value_parser = clap::value_parser!(u32).range(1..=5), value_name = "n")]
+    #[arg(
+        long,
+        requires = "top",
+        value_parser = clap::value_parser!(u32).range(1..=5),
+        value_name = "n"
+    )]
     pub(crate) top_limit: Option<u32>,
     /// Split buckets into stacked layers: artist-first-played-year (all music),
     /// albums (artist), or songs (album).
-    #[arg(long, value_parser = ["artist-first-played-year", "albums", "songs"], value_name = "layers")]
+    #[arg(
+        long,
+        value_parser = ["artist-first-played-year", "albums", "songs"],
+        value_name = "layers"
+    )]
     pub(crate) layers: Option<String>,
     #[command(flatten)]
     pub(crate) subject: SubjectArgs,
@@ -846,8 +855,8 @@ pub(crate) struct NeighborsArgs {
     /// Direction within the session: next or previous.
     #[arg(long, value_parser = ["next", "previous"], value_name = "dir", default_value = "next")]
     pub(crate) direction: String,
-    /// The order: plays, first, last, or days.
-    #[arg(long, value_parser = ["plays", "first", "last", "days"], value_name = "by")]
+    /// The order: transitions, first, last, or days.
+    #[arg(long, value_parser = ["transitions", "first", "last", "days"], value_name = "by")]
     pub(crate) by: Option<String>,
     /// How many.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]

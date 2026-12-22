@@ -1145,6 +1145,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         MetadataTarget,
         Mp3,
         NeighborDirection,
+        NeighborOrder,
         ObservationTaken,
         OpsDb,
         OpsEntityParams,
