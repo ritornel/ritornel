@@ -1339,6 +1339,9 @@ impl Shell {
                 self.pages.go(Page::History(next.clone()));
                 self.moved(left, prev.top, cx);
             }
+            HistoryEvent::Notice(msg) => {
+                self.notices.update(cx, |notices, cx| notices.say(*msg, cx));
+            }
         }
     }
 
@@ -5252,6 +5255,60 @@ mod scrub_isolation_tests {
                 && s.pages.can_move(Next)),
             "clicking History at exact start must neither transition nor clear Forward"
         );
+    }
+
+    #[gpui::test]
+    fn scrolling_across_ten_days_pushes_no_new_back_entries(cx: &mut gpui::TestAppContext) {
+        let (Mounted { shell, .. }, cx) = mount_main(cx);
+        let history = shell.read_with(cx, |s, _| s.history.clone());
+        let visit = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| match s.pages.current() {
+                Page::History(v) => Some(v.clone()),
+                _ => None,
+            })
+        };
+
+        let Some(nov_2024) = HistoryWhen::month(2024, 11) else {
+            unreachable!("valid month");
+        };
+        let Some(day1) = HistoryWhen::day(2024, 11, 1) else {
+            unreachable!("valid day");
+        };
+        let Some(day11) = HistoryWhen::day(2024, 11, 11) else {
+            unreachable!("valid day");
+        };
+
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        history.update(cx, |h, cx| h.choose_when(nov_2024, cx));
+        history.update(cx, |h, cx| h.choose_when(day1, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(day1));
+
+        // Scrolling continuously across 10 days updates `when` in place and emits
+        // HistoryEvent::Sync for each day without pushing a single Back entry.
+        for day in 2..=11u32 {
+            let Some(next_day) = HistoryWhen::day(2024, 11, day) else {
+                unreachable!("valid day");
+            };
+            history.update(cx, |h, cx| {
+                h.when = next_day;
+                let mut synced = h.visit(cx);
+                synced.top = f32::from(day as u16) * 120.;
+                cx.emit(HistoryEvent::Sync(synced));
+            });
+        }
+        assert_eq!(visit(cx).map(|v| v.when), Some(day11));
+
+        // One Back step returns directly to November 2024 (not to day 10, 9, ...).
+        shell.update_in(cx, |s, window, cx| s.travel(Previous, window, cx));
+        assert_eq!(
+            visit(cx).map(|v| v.when),
+            Some(nov_2024),
+            "Back after scrolling across 10 days must return straight to the Month visit"
+        );
+
+        // Forward returns straight to day 11 where scrolling ended.
+        shell.update_in(cx, |s, window, cx| s.travel(Next, window, cx));
+        assert_eq!(visit(cx).map(|v| v.when), Some(day11));
     }
 }
 

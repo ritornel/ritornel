@@ -98,6 +98,88 @@ impl Month {
     }
 }
 
+/// Valid Gregorian calendar date `(year, Month, day)` where `1 <= day <= month.days_in(year)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CalendarDate {
+    pub year: i32,
+    pub month: Month,
+    day: u8,
+}
+
+impl CalendarDate {
+    /// Constructs a valid calendar date, returning `None` if `day` is out of
+    /// range for `(year, month)`.
+    pub(crate) fn new(year: i32, month: Month, day: u32) -> Option<Self> {
+        let max = month.days_in(year) as u32;
+        (1..=max).contains(&day).then_some(Self {
+            year,
+            month,
+            day: day as u8,
+        })
+    }
+
+    /// Parses strict `YYYY-MM-DD`, rejecting invalid calendar dates (such as
+    /// Feb 29 in non-leap years).
+    pub(crate) fn parse_ymd(text: &str) -> Option<Self> {
+        let mut parts = text.split('-');
+        let year = parts.next()?.parse::<i32>().ok()?;
+        let month = Month::new(parts.next()?.parse::<u32>().ok()?)?;
+        let day = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Self::new(year, month, day)
+    }
+
+    /// One-based day of month (`1..=31`).
+    pub(crate) fn day(self) -> u32 {
+        u32::from(self.day)
+    }
+
+    /// Formats as `YYYY-MM-DD`.
+    pub(crate) fn format_ymd(self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}",
+            self.year,
+            self.month.number(),
+            self.day
+        )
+    }
+
+    /// Weekday index (`0 = Sunday .. 6 = Saturday`).
+    pub(crate) fn weekday(self) -> usize {
+        weekday_of(self.year, self.month, self.day())
+    }
+
+    pub(crate) fn weekday_name(self) -> &'static str {
+        FULL_WEEKDAYS
+            .get(self.weekday())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Chip leaf label: `"Thursday 7"`.
+    pub(crate) fn chip_label(self) -> String {
+        format!("{} {}", self.weekday_name(), self.day)
+    }
+
+    /// Day heading in the feed: `"Thursday, November 7, 2013"`.
+    pub(crate) fn long_label(self) -> String {
+        format!(
+            "{}, {} {}, {}",
+            self.weekday_name(),
+            self.month.full_name(),
+            self.day,
+            self.year
+        )
+    }
+
+    /// Short month+day prefix for overnight session headers: `"Nov 7"`.
+    pub(crate) fn short_month_day(self) -> String {
+        format!("{} {}", self.month.short_name(), self.day)
+    }
+}
+
 /// How much of the plot height the stream fills at its tallest point.
 const FILL: f32 = 0.92;
 /// Share of horizontal width taken by the opened year when there are multiple years.
@@ -1322,17 +1404,51 @@ pub(crate) fn month_scope(year: i32, month: Month) -> HistoryScope {
     }
 }
 
-/// Calendar day-of-week (`0 = Sunday .. 6 = Saturday`) for proleptic Gregorian
-/// `(year, month, day)`.
-pub(crate) fn weekday_of(year: i32, month: Month, day: u32) -> usize {
-    let m = i64::from(month.number());
-    let y = i64::from(year) - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    (days + 4).rem_euclid(7) as usize
+/// Builds inclusive `YYYY-MM-DD ..= YYYY-MM-DD` scope for a single calendar day.
+pub(crate) fn day_scope(date: CalendarDate) -> HistoryScope {
+    let ymd = date.format_ymd();
+    HistoryScope {
+        from_date: Some(ymd.clone()),
+        to_date: Some(ymd),
+        time_of_week: None,
+        subject: None,
+    }
+}
+
+/// Sorted ascending calendar dates with at least one play inside `year` from a
+/// daily `HistorySpan`.
+pub(crate) fn year_active_dates(year: i32, span: &HistorySpan) -> Vec<CalendarDate> {
+    let mut dates: Vec<CalendarDate> = span
+        .buckets
+        .iter()
+        .filter(|b| b.plays > 0)
+        .filter_map(|b| CalendarDate::parse_ymd(&b.period))
+        .filter(|d| d.year == year)
+        .collect();
+    dates.sort();
+    dates.dedup();
+    dates
+}
+
+/// Computes the local [`CalendarDate`] for an instant using the server-recorded
+/// historical `utc_offset_minutes` when present, falling back to the system
+/// time zone.
+pub(crate) fn local_date_from_ms(
+    played_at_ms: i64,
+    utc_offset_minutes: Option<i32>,
+) -> Option<CalendarDate> {
+    let ts = jiff::Timestamp::from_millisecond(played_at_ms).ok()?;
+    let date = if let Some(offset_min) = utc_offset_minutes {
+        let offset = jiff::tz::Offset::from_seconds(offset_min * 60).ok()?;
+        offset.to_datetime(ts).date()
+    } else {
+        ts.to_zoned_datetime(jiff::tz::TimeZone::system()).date()
+    };
+    CalendarDate::new(
+        i32::from(date.year()),
+        Month::new(u32::from(date.month() as u8))?,
+        u32::from(date.day() as u8),
+    )
 }
 
 /// Computes local `(hour, minute)` for an instant using the server-recorded
@@ -1389,6 +1505,28 @@ pub(crate) fn format_day_time_range(
         Some(last) if last != first => format!("{first} – {last}"),
         _ => first,
     }
+}
+
+/// Fraction of the local 24-hour day (`0.0..=1.0`) for placing the strip playhead.
+pub(crate) fn local_minute_fraction(
+    played_at_ms: i64,
+    utc_offset_minutes: Option<i32>,
+) -> Option<f32> {
+    let (h, m) = local_hour_minute(played_at_ms, utc_offset_minutes)?;
+    Some(((h * 60 + m) as f32 / 1440.).clamp(0., 1.))
+}
+
+/// Calendar day-of-week (`0 = Sunday .. 6 = Saturday`) for proleptic Gregorian
+/// `(year, month, day)`.
+pub(crate) fn weekday_of(year: i32, month: Month, day: u32) -> usize {
+    let m = i64::from(month.number());
+    let y = i64::from(year) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days + 4).rem_euclid(7) as usize
 }
 
 pub(crate) fn parse_ymd(period: &str) -> Option<(i32, Month, u32)> {
@@ -2504,6 +2642,49 @@ mod tests {
         assert_eq!(yd[1].len(), 29);
         assert_eq!(yd[1][28], 7);
         assert_eq!(yd[2][0], 9);
+
+        let active = year_active_dates(2024, &span);
+        assert_eq!(
+            active,
+            vec![
+                CalendarDate::parse_ymd("2024-02-04").unwrap(),
+                CalendarDate::parse_ymd("2024-02-29").unwrap(),
+                CalendarDate::parse_ymd("2024-03-01").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_date_validates_bounds_and_formats_local_clock_times() {
+        assert!(CalendarDate::parse_ymd("2024-02-29").is_some());
+        assert!(CalendarDate::parse_ymd("2023-02-29").is_none());
+        assert!(CalendarDate::parse_ymd("2024-04-31").is_none());
+        assert!(CalendarDate::parse_ymd("2024-00-10").is_none());
+        assert!(CalendarDate::parse_ymd("2024-13-01").is_none());
+        assert!(CalendarDate::parse_ymd("2024-01-00").is_none());
+        assert!(CalendarDate::parse_ymd("2024-01-01-01").is_none());
+
+        let d = CalendarDate::parse_ymd("2013-11-07").unwrap();
+        assert_eq!(d.format_ymd(), "2013-11-07");
+        assert_eq!(d.chip_label(), "Thursday 7");
+        assert_eq!(d.long_label(), "Thursday, November 7, 2013");
+        assert_eq!(d.short_month_day(), "Nov 7");
+
+        // 2013-11-07 19:13 UTC with -300 min (EST) = 14:13 local = 2:13 pm.
+        let ms = jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(2013, 11, 7).at(19, 13, 0, 0))
+            .unwrap()
+            .as_millisecond();
+        assert_eq!(
+            format_local_time(ms, Some(-300), true).as_deref(),
+            Some("2:13 pm")
+        );
+        assert_eq!(
+            format_local_time(ms, Some(-300), false).as_deref(),
+            Some("14:13")
+        );
+        let frac = local_minute_fraction(ms, Some(-300)).unwrap();
+        assert!((frac - (14. * 60. + 13.) / 1440.).abs() < 1e-4);
     }
 
     #[test]
@@ -2591,14 +2772,6 @@ mod tests {
         assert_eq!(d.layers, vec![3, 6]);
         assert_eq!(d.hour_layers[9], vec![3, 1]);
         assert_eq!(d.hour_layers[21], vec![0, 5]);
-        assert_eq!(
-            format_local_time(1_709_543_520_000, Some(0), false).as_deref(),
-            Some("9:12")
-        );
-        assert_eq!(
-            format_local_time(1_709_589_000_000, Some(0), true).as_deref(),
-            Some("9:50 pm")
-        );
     }
 
     #[test]
