@@ -568,17 +568,11 @@ impl Upnp {
             }
         }
         // Read volume and mute before transport and position so ownership
-        // evidence is the last thing read before a follow-up Pause.
-        let vol = match self.volume().await {
-            Ok(v) => Some(v),
-            Err(Error::Unreachable) => return Err(Error::Unreachable),
-            Err(_) => None,
-        };
-        let muted = match self.muted().await {
-            Ok(m) => Some(m),
-            Err(Error::Unreachable) => return Err(Error::Unreachable),
-            Err(_) => None,
-        };
+        // evidence is the last thing read before a follow-up Pause. Both
+        // remain optional so a failed or timed-out volume read cannot block
+        // transport or takeover reads.
+        let vol = self.volume().await.ok();
+        let muted = self.muted().await.ok();
         let mut fields = self.action(AV, "GetTransportInfo", &[]).await?;
         fields.extend(self.action(AV, "GetPositionInfo", &[]).await?);
         let mut info = Info::from_fields(fields);

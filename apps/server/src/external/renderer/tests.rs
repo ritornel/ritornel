@@ -3238,6 +3238,9 @@ async fn refused_startup_pause_retries_when_playing_and_stays_paused() {
 async fn unanswered_startup_pause_retries_when_playing_and_stays_paused() {
     use crate::external::mock::StartupPauseMode;
 
+    // Waits on a real 50 ms socket timeout (under the test runner's one-minute
+    // backstop) for the unanswered Pause; `flush_at_clock` stamps the retry
+    // window on `r.clock`.
     let timing = Timing {
         control_timeout: Duration::from_millis(50),
         ..Timing::default()
@@ -3983,4 +3986,95 @@ async fn standard_renderer_reads_ownership_after_volume_before_retrying_pause() 
         "PAUSED_PLAYBACK"
     );
     assert!(r.output.lost().is_none());
+}
+
+#[tokio::test]
+async fn standard_renderer_detects_takeover_when_volume_read_times_out() {
+    use crate::external::mock::{PlayGate, StartupPauseMode};
+
+    let mut r = Rig::new(false).await;
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.standard = true;
+        f.startup_pause = StartupPauseMode::RefuseUntilPlaying;
+    }
+    r.load(0).await;
+    r.mock.set("CurrentTransportState", "TRANSITIONING");
+    r.output.pause();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+
+    // Hold GetVolume until it hits its HTTP timeout while another source owns
+    // the speaker. Transport/position must still be read and detect takeover.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+    r.mock.set("RelTime", "00:00:01");
+    r.mock.firmware.lock().unwrap().volume_gate = Some(Arc::new(PlayGate::default()));
+    r.poll(1000).await;
+
+    let fault = r.output.lost().unwrap().fault.unwrap();
+    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
+    assert!(!r.output.close());
+    r.output.unload();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn standard_renderer_updates_position_and_mute_when_volume_read_fails() {
+    use crate::external::mock::PlayGate;
+
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().standard = true;
+    r.load(0).await;
+    r.playing().await;
+    r.output.drain();
+
+    // 1. GetVolume SOAP fault still updates position and mute.
+    r.mock
+        .firmware
+        .lock()
+        .unwrap()
+        .faults
+        .insert("GetVolume".into());
+    r.mock.set("RelTime", "00:00:08");
+    r.mock.set("CurrentMute", "1");
+    r.poll(8000).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).loaded().unwrap().current.position,
+        8000
+    );
+    assert_eq!(r.output.progress().played, Played::Millis(8000));
+    assert_eq!(
+        r.output.drain(),
+        [Event::RemoteVolume {
+            volume: 0.3,
+            muted: true,
+        }]
+    );
+
+    // 2. GetVolume timeout (Error::Unreachable) still updates position and mute.
+    {
+        let mut f = r.mock.firmware.lock().unwrap();
+        f.faults.remove("GetVolume");
+        f.volume_gate = Some(Arc::new(PlayGate::default()));
+    }
+    r.mock.set("RelTime", "00:00:15");
+    r.mock.set("CurrentMute", "0");
+    r.poll(7000).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(
+        lock(&r.output.shared).loaded().unwrap().current.position,
+        15000
+    );
+    assert_eq!(r.output.progress().played, Played::Millis(15000));
+    assert_eq!(
+        r.output.drain(),
+        [Event::RemoteVolume {
+            volume: 0.3,
+            muted: false,
+        }]
+    );
 }
