@@ -2794,6 +2794,67 @@ mod tests {
         assert_eq!(detail["rules"], json!([]));
     }
 
+    #[test]
+    fn detail_answers_during_history_rebuild() {
+        use ritornel_contract::{DeviceId, ErrorCode, Id};
+        use ritornel_sync::device::VolumeIdentity;
+        use serde_json::json;
+        let folder = rig::Folder::new();
+        let request = |method| WriteRequest {
+            method,
+            command: None,
+            client: None,
+        };
+        let player: Id = folder
+            .core
+            .with_library(|_, library| {
+                library.add_sync_target(
+                    request("test.player"),
+                    NewTarget {
+                        kind: DeviceKind::Portable,
+                        family: "rockbox".to_owned(),
+                        removable: true,
+                        name: "Invented player".to_owned(),
+                        format: purpose_defaults(DevicePurpose::PlainCopy).format,
+                        purpose: None,
+                        cover_px: None,
+                        layout: "artist_album".to_owned(),
+                        music_root: "Music".to_owned(),
+                        identity: TargetIdentity {
+                            volume: VolumeIdentity {
+                                serial: Some("invented".to_owned()),
+                                bytes: Some(1_000),
+                                ..VolumeIdentity::default()
+                            },
+                            ..TargetIdentity::default()
+                        },
+                    },
+                )
+            })
+            .unwrap()
+            .unwrap()
+            .result_json
+            .parse()
+            .unwrap();
+        let get = || folder.call("devices.get", json!({ "deviceId": DeviceId::from(player) }));
+        let before = get();
+        assert_eq!(before["plays"]["count"], json!(0));
+
+        folder
+            .core
+            .with_library(|_, library| {
+                library.start_history_rebuild(request("history.rebuild.start"), None)
+            })
+            .unwrap()
+            .unwrap();
+        let refused = folder.outcome("history.recent", json!({ "limit": 1 }));
+        assert_eq!(refused.unwrap_err().kind(), ErrorCode::Unavailable);
+        let page = json!({ "deviceId": DeviceId::from(player), "offset": 0, "limit": 1 });
+        let refused = folder.outcome("devices.plays", page);
+        assert_eq!(refused.unwrap_err().kind(), ErrorCode::Unavailable);
+        assert_eq!(get(), before);
+    }
+
     /// `devices.set`'s `folderPurpose`, on a folder added as a plain copy.
     mod folder_purpose {
         use ritornel_contract::transcode::Mp3;
