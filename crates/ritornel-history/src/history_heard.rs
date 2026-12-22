@@ -6097,10 +6097,9 @@ fn albums(
         });
     }
     rows.sort_by(|a, b| {
-        a.tally
-            .rank(order)
-            .cmp(&b.tally.rank(order))
-            .then_with(|| cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
+        a.tally.rank(order).cmp(&b.tally.rank(order)).then_with(|| {
+            cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+        })
     });
     let mut page_rows: Vec<AlbumWindowRow> = rows
         .into_iter()
@@ -6505,10 +6504,9 @@ pub(crate) fn build_song_albums(
     });
     out.extend(by_group.into_values());
     out.sort_by(|a, b| {
-        b.album
-            .plays
-            .cmp(&a.album.plays)
-            .then_with(|| cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
+        b.album.plays.cmp(&a.album.plays).then_with(|| {
+            cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+        })
     });
     let cover = out
         .iter()

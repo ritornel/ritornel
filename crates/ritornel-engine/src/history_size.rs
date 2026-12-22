@@ -3211,7 +3211,8 @@ fn imported_size() {
     );
     assert!(
         year_days_cohorts.as_millis() < 100,
-        "year history.span (by day, artist_first_played_year cohorts) too slow: {year_days_cohorts:?}"
+        "year history.span (by day, artist_first_played_year cohorts) \
+         too slow: {year_days_cohorts:?}"
     );
     assert!(
         span_adj_day_all.as_millis() < 50,

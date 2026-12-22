@@ -1812,8 +1812,9 @@ fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequ
     // most 366 inclusive calendar days (matching `MAX_SERIES_DAYS`).
     if by == SpanGranularity::Day {
         let span_ok = match (from, to) {
-            (Some(f), Some(t)) => calendar_days_between(f, t)
-                .is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_DAYS)),
+            (Some(f), Some(t)) => {
+                calendar_days_between(f, t).is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_DAYS))
+            }
             _ => false,
         };
         if !span_ok {
