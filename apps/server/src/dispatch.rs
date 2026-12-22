@@ -20,9 +20,9 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
     FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus,
-    Limits, ListSupport, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission,
-    PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo,
-    ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
+    Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION, OnSatellite,
+    Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError,
+    ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -137,11 +137,6 @@ impl std::fmt::Display for LogText<'_> {
         Ok(())
     }
 }
-
-/// The largest frame the server reads, in bytes: 1 MiB, which keeps bulk
-/// out of the control channel ("Listener and transport boundaries" in
-/// docs/internals/linking.md).
-pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// What became of a frame a transport handed over.
 #[derive(Debug, PartialEq)]
@@ -463,6 +458,8 @@ pub(crate) struct Core {
     jobs: crate::playback::Wake,
     /// Who is told after a library write.
     fanout: Arc<Fanout>,
+    /// Background keep-warm trigger for the History search index.
+    search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     /// The cover cache.
@@ -580,10 +577,11 @@ impl Core {
             services.external_start.map(|(_, boot)| boot),
             u64::try_from(started_at_ms).unwrap_or(1),
         );
+        let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         #[cfg(feature = "portable-sync")]
-        let fanout = Arc::new(Fanout::telling(synced.lines()));
+        let fanout = Arc::new(Fanout::telling(synced.lines(), Arc::clone(&search_warm)));
         #[cfg(not(feature = "portable-sync"))]
-        let fanout = Arc::new(Fanout::default());
+        let fanout = Arc::new(Fanout::with_search_warm(Arc::clone(&search_warm)));
         let signer = stores
             .server
             .signer()
@@ -642,6 +640,7 @@ impl Core {
             in_flight: Arc::new(tokio_watch::Sender::new(0)),
             disposals: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
+            search_warm,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -831,6 +830,16 @@ impl Core {
         }
     }
 
+    /// Shared background History search index keep-warm trigger.
+    pub(crate) fn search_warmer(&self) -> Arc<crate::search_warm::SearchWarmer> {
+        Arc::clone(&self.search_warm)
+    }
+
+    /// Wakes the background History search keep-warm loop (e.g. when a scan ends).
+    pub(crate) fn wake_search_warm(&self) {
+        self.search_warm.wake();
+    }
+
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
@@ -891,7 +900,7 @@ impl Core {
         self.in_flight.receiver_count() > 0
     }
 
-    #[cfg(all(test, feature = "media-session"))]
+    #[cfg(test)]
     pub(crate) fn in_flight_rx(&self) -> tokio_watch::Receiver<usize> {
         self.in_flight.subscribe()
     }
@@ -2461,6 +2470,41 @@ impl Core {
             MethodId::HistoryStreamCall => {
                 self.run_stored::<methods::HistoryStreamCall>(external, params, |stores, _| {
                     self.history_stream(stores)
+                })
+            }
+            MethodId::HistorySpanCall => {
+                self.run_stored::<methods::HistorySpanCall>(external, params, |stores, params| {
+                    self.history_span(stores, &params)
+                })
+            }
+            MethodId::HistorySongs => {
+                self.run_stored::<methods::HistorySongs>(external, params, |stores, params| {
+                    self.history_songs(stores, &params)
+                })
+            }
+            MethodId::HistoryPlaysCall => {
+                self.run_stored::<methods::HistoryPlaysCall>(external, params, |stores, params| {
+                    self.history_plays(stores, &params)
+                })
+            }
+            MethodId::HistorySessionsCall => self.run_stored::<methods::HistorySessionsCall>(
+                external,
+                params,
+                |stores, params| self.history_sessions(stores, &params),
+            ),
+            MethodId::HistorySessionCall => self.run_stored::<methods::HistorySessionCall>(
+                external,
+                params,
+                |stores, params| self.history_session(stores, &params),
+            ),
+            MethodId::HistoryNeighbors => {
+                self.run_stored::<methods::HistoryNeighbors>(external, params, |stores, params| {
+                    self.history_neighbors(stores, &params)
+                })
+            }
+            MethodId::HistorySearch => {
+                self.run_stored::<methods::HistorySearch>(external, params, |stores, params| {
+                    self.history_search(stores, &params)
                 })
             }
             MethodId::HistoryRebuild => {

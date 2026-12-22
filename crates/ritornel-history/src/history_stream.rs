@@ -1,12 +1,14 @@
-//! The listener's whole history as the History tab draws it: the plays of
-//! each month, in layers by the year each artist was first heard ("History
-//! tab and Lean back" in docs/internals/desktop.md).
+//! Legacy `history.stream`: the listener's whole history as a dense monthly
+//! river, in layers by the year each artist was first heard. Kept for older
+//! clients and superseded in contract 20 by `history.span` (`by: "month"`,
+//! `layers: "artist_first_played_year"`).
 //!
 //! Each displayed month includes all counted, non-excluded plays with an
 //! eligible local date in that month (instant at or before now, via
-//! `ritornel_domain::history::classify_play`). Artists come from `heard_artist`
-//! links, while each play contributes once to one layer so the layers of a
-//! month always sum to that month's total.
+//! `ritornel_domain::history::classify_play`). Artists resolve through
+//! `heard_artist` links, and each play contributes once to its first-credited
+//! artist's first-heard layer so the layers of a month always sum to that
+//! month's total.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,95 +19,127 @@ use ritornel_store::HistorySnapshotToken;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::history_heard::{
-    QueuedCapture, ResolvedHeardArtist, load_heard_artists, resolve_queued_track, revision,
+    FastHashMap, IdMap, QueuedCapture, ResolvedHeardArtist, load_heard_artists,
+    resolve_queued_track, revision,
 };
 use crate::{Error, Id, Today};
 
 /// How many artists a layer names for each month.
 const NAMED: usize = 3;
 
-/// Every counted, dated play of listener `?1`, seeking `counted_date`.
-pub(crate) const STREAM_PLAYS_SQL: &str = "
-SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms
-FROM play_event pe
+/// Sentinel for an unlinked or missing artist index in `IdMap<u32>`.
+pub(crate) const NO_ARTIST: u32 = u32::MAX;
+
+/// Every counted, dated play of listener `?1` together with its `play_event_artist`
+/// links in one pass: drives `play_event` in `play_event_counted` order (nearly
+/// sequential rowid order) and joins `play_event_artist` via its covering unique
+/// index `sqlite_autoindex_play_event_artist_1`. Rows for the same `pe.id`
+/// arrive consecutively.
+pub(crate) const STREAM_PLAYS_WITH_ARTISTS_SQL: &str = "
+SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms,
+       pa.id AS link_id, pa.heard_artist_id AS ha_id
+FROM play_event pe INDEXED BY play_event_counted
+LEFT JOIN play_event_artist pa ON pa.play_event_id = pe.id
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
   AND pe.local_date_ymd IS NOT NULL";
 
-/// Every counted, dated play-to-artist link of listener `?1`, pinned to
-/// `play_event_artist_listed` so the planner never falls back to a table scan.
-pub(crate) const STREAM_ARTISTS_SQL: &str = "
-SELECT pa.play_event_id AS pe_id, pa.heard_artist_id AS ha_id, pa.id AS link_id
-FROM play_event_artist pa INDEXED BY play_event_artist_listed
-WHERE pa.listener_id = ?1 AND pa.counted = 1 AND pa.local_date_ymd IS NOT NULL";
-
 /// Canonical identity of one artist on the river.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RiverArtistKey {
+pub(crate) enum RiverArtistKey {
     Library(i64),
     Named(i64),
     Fallback(String),
     Nobody,
 }
 
-/// Compact per-play credit storage avoiding heap allocation for solo tracks.
-enum PlayCredits {
-    None,
-    One((i64, usize)),
-    Many(Vec<(i64, usize)>),
+/// Stored display name for one river artist.
+#[derive(Default)]
+pub(crate) struct RiverArtistEntry {
+    pub(crate) name: String,
 }
 
-impl PlayCredits {
-    fn push(&mut self, entry: (i64, usize)) {
-        match self {
-            Self::None => *self = Self::One(entry),
-            Self::One(first) => *self = Self::Many(vec![*first, entry]),
-            Self::Many(list) => list.push(entry),
-        }
-    }
+/// Shared artist registration state built in deterministic `heard_artist.id`
+/// order, used by both `history.stream` and `history.span(layers: artist_first_played_year)`.
+pub(crate) struct RiverArtistRegistry {
+    pub(crate) index_by_key: FastHashMap<RiverArtistKey, u32>,
+    pub(crate) entries: Vec<RiverArtistEntry>,
+    pub(crate) first_month: Vec<i64>,
+    pub(crate) ha_to_idx: IdMap<u32>,
+    pub(crate) idx_to_hids: Vec<Vec<i64>>,
+}
 
-    fn as_slice(&self) -> &[(i64, usize)] {
-        match self {
-            Self::None => &[],
-            Self::One(one) => std::slice::from_ref(one),
-            Self::Many(list) => list.as_slice(),
+/// Registers every `heard_artist` row in ascending ID order so river indices
+/// are deterministic across calls and maps both `ha_id -> idx` and
+/// `idx -> Vec<ha_id>`.
+pub(crate) fn register_river_artists(
+    heard_artists: &HashMap<i64, ResolvedHeardArtist>,
+) -> RiverArtistRegistry {
+    let mut index_by_key: FastHashMap<RiverArtistKey, u32> =
+        FastHashMap::with_capacity_and_hasher(heard_artists.len(), Default::default());
+    let mut entries: Vec<RiverArtistEntry> = Vec::with_capacity(heard_artists.len());
+    let mut first_month: Vec<i64> = Vec::with_capacity(heard_artists.len());
+    let mut idx_to_hids: Vec<Vec<i64>> = Vec::with_capacity(heard_artists.len());
+    let mut ha_pairs: Vec<(i64, u32)> = Vec::with_capacity(heard_artists.len());
+    let mut ordered_heard: Vec<(i64, &ResolvedHeardArtist)> = heard_artists
+        .iter()
+        .map(|(&ha_id, info)| (ha_id, info))
+        .collect();
+    ordered_heard.sort_unstable_by_key(|&(ha_id, _)| ha_id);
+    for (ha_id, info) in ordered_heard {
+        let key = match info.canonical_artist {
+            Some(cid) => RiverArtistKey::Library(cid),
+            None => RiverArtistKey::Named(ha_id),
+        };
+        let idx = match index_by_key.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
+                entries.push(RiverArtistEntry {
+                    name: info.name.clone(),
+                });
+                first_month.push(i64::MAX);
+                idx_to_hids.push(Vec::new());
+                index_by_key.insert(key, idx);
+                idx
+            }
+        };
+        if let Some(hids) = idx_to_hids.get_mut(idx as usize) {
+            hids.push(ha_id);
         }
+        ha_pairs.push((ha_id, idx));
+    }
+    RiverArtistRegistry {
+        index_by_key,
+        entries,
+        first_month,
+        ha_to_idx: IdMap::from_pairs(ha_pairs, NO_ARTIST),
+        idx_to_hids,
     }
 }
 
 /// One layer as it is gathered: its plays in each month, and in each month
 /// its artists with their plays.
-type Layering = (Vec<u64>, Vec<HashMap<usize, u64>>);
+type Layering = (Vec<u64>, Vec<FastHashMap<u32, u64>>);
 
 /// A month as a number that counts up by one a month.
-fn month_of(date: i64) -> i64 {
+#[inline]
+pub(crate) fn month_of(date: i64) -> i64 {
     (date / 10_000) * 12 + (date / 100 % 100 - 1)
 }
 
-/// Picks which credited artist determines a multi-artist play's river layer so
-/// that the layers of a month always sum to that month's total.
-///
-/// Currently selects the first-credited artist (lowest `play_event_artist.id`).
-/// Isolated here so choosing the earliest first-heard year instead is a single
-/// localized change.
-fn pick_layer_artist(credits: &[(i64, usize)], _first_month: &[i64]) -> Option<usize> {
-    credits
-        .iter()
-        .min_by_key(|(link_id, _)| *link_id)
-        .map(|(_, artist)| *artist)
-}
-
-/// Registers a canonical river artist, returning its index.
+/// Registers a canonical river artist (used by the rare unlinked fallback and
+/// Nobody paths), returning its index.
 fn intern_artist(
-    index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    names: &mut Vec<String>,
+    index_by_key: &mut FastHashMap<RiverArtistKey, u32>,
+    entries: &mut Vec<RiverArtistEntry>,
     first_month: &mut Vec<i64>,
     key: RiverArtistKey,
-    name: &str,
+    entry: RiverArtistEntry,
     month: i64,
-) -> usize {
+) -> u32 {
     match index_by_key.get(&key) {
         Some(&idx) => {
-            if let Some(slot) = first_month.get_mut(idx)
+            if let Some(slot) = first_month.get_mut(idx as usize)
                 && month < *slot
             {
                 *slot = month;
@@ -113,8 +147,8 @@ fn intern_artist(
             idx
         }
         None => {
-            let idx = names.len();
-            names.push(name.to_owned());
+            let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
+            entries.push(entry);
             first_month.push(month);
             index_by_key.insert(key, idx);
             idx
@@ -160,16 +194,16 @@ fn credit_id_for(
 /// Fallback for dated plays with no `play_event_artist` rows yet (such as
 /// pre-upgrade unbound captures or display-text-only bound credits before a
 /// rebuild runs), preserving artist attribution without requiring a migration.
-fn fallback_unlinked_plays(
+pub(crate) fn fallback_unlinked_plays(
     connection: &Connection,
-    unlinked: &[i64],
+    unlinked: &[(i64, i64)],
     heard_artists: &HashMap<i64, ResolvedHeardArtist>,
-    play_months: &mut HashMap<i64, (i64, PlayCredits)>,
-    index_by_key: &mut HashMap<RiverArtistKey, usize>,
-    names: &mut Vec<String>,
+    index_by_key: &mut FastHashMap<RiverArtistKey, u32>,
+    entries: &mut Vec<RiverArtistEntry>,
     first_month: &mut Vec<i64>,
-) -> Result<(), Error> {
-    let json = serde_json::to_string(unlinked)?;
+) -> Result<Vec<(i64, u32)>, Error> {
+    let ids: Vec<i64> = unlinked.iter().map(|&(pe_id, _)| pe_id).collect();
+    let json = serde_json::to_string(&ids)?;
     let mut statement = connection.prepare_cached(
         "SELECT pe.id AS pe_id, pe.recording_id AS rec_id, pe.track_id AS track_id,
                 o.kind AS kind, o.record AS record
@@ -192,9 +226,15 @@ fn fallback_unlinked_plays(
     let mut credit_text =
         connection.prepare_cached("SELECT display_text FROM artist_credit WHERE id = ?1")?;
 
+    let month_by_pe: FastHashMap<i64, i64> = unlinked.iter().copied().collect();
+    let mut resolved: FastHashMap<i64, u32> = FastHashMap::default();
+
     let mut rows = statement.query([json])?;
     while let Some(row) = rows.next()? {
         let pe_id: i64 = row.get("pe_id")?;
+        let Some(&month) = month_by_pe.get(&pe_id) else {
+            continue;
+        };
         let rec_id: Option<i64> = row.get("rec_id")?;
         let track_id: Option<i64> = row.get("track_id")?;
         let kind: Option<String> = row.get("kind")?;
@@ -217,9 +257,6 @@ fn fallback_unlinked_plays(
         let Some(credit_id) = credit_id else {
             continue;
         };
-        let Some((month, credits)) = play_months.get_mut(&pe_id) else {
-            continue;
-        };
         let library_artists: Vec<(i64, String)> = credit_artists
             .query_map([credit_id], |r| {
                 Ok((
@@ -229,16 +266,22 @@ fn fallback_unlinked_plays(
             })?
             .collect::<Result<_, _>>()?;
         if !library_artists.is_empty() {
-            for (pos, (cid, name)) in library_artists.into_iter().enumerate() {
+            let mut chosen = None;
+            for (cid, name) in library_artists {
                 let idx = intern_artist(
                     index_by_key,
-                    names,
+                    entries,
                     first_month,
                     RiverArtistKey::Library(cid),
-                    &name,
-                    *month,
+                    RiverArtistEntry { name },
+                    month,
                 );
-                credits.push((i64::try_from(pos).unwrap_or(i64::MAX), idx));
+                if chosen.is_none() {
+                    chosen = Some(idx);
+                }
+            }
+            if let Some(idx) = chosen {
+                resolved.insert(pe_id, idx);
             }
             continue;
         }
@@ -256,27 +299,53 @@ fn fallback_unlinked_plays(
                 .prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?
                 .query_row([&key], |r| r.get(0))
                 .optional()?;
-            let (artist_key_id, shown_name) = match existing
+            let (artist_key_id, entry) = match existing
                 .and_then(|ha_id| heard_artists.get(&ha_id).map(|info| (ha_id, info)))
             {
-                Some((ha_id, info)) => match info.canonical_artist {
-                    Some(cid) => (RiverArtistKey::Library(cid), info.name.as_str()),
-                    None => (RiverArtistKey::Named(ha_id), info.name.as_str()),
-                },
-                None => (RiverArtistKey::Fallback(key), spelling.as_str()),
+                Some((ha_id, info)) => {
+                    let key_id = match info.canonical_artist {
+                        Some(cid) => RiverArtistKey::Library(cid),
+                        None => RiverArtistKey::Named(ha_id),
+                    };
+                    (
+                        key_id,
+                        RiverArtistEntry {
+                            name: info.name.clone(),
+                        },
+                    )
+                }
+                None => (
+                    RiverArtistKey::Fallback(key),
+                    RiverArtistEntry { name: spelling },
+                ),
             };
             let idx = intern_artist(
                 index_by_key,
-                names,
+                entries,
                 first_month,
                 artist_key_id,
-                shown_name,
-                *month,
+                entry,
+                month,
             );
-            credits.push((0, idx));
+            resolved.insert(pe_id, idx);
         }
     }
-    Ok(())
+    let mut out = Vec::with_capacity(unlinked.len());
+    for &(pe_id, month) in unlinked {
+        let idx = match resolved.get(&pe_id) {
+            Some(&idx) => idx,
+            None => intern_artist(
+                index_by_key,
+                entries,
+                first_month,
+                RiverArtistKey::Nobody,
+                RiverArtistEntry::default(),
+                month,
+            ),
+        };
+        out.push((month, idx));
+    }
+    Ok(out)
 }
 
 fn stream(connection: &Connection, listener: Id, today: Today) -> Result<HistoryStream, Error> {
@@ -284,23 +353,85 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
-    let mut play_months: HashMap<i64, (i64, PlayCredits)> = HashMap::new();
+    let heard_artists = load_heard_artists(connection)?;
+    let RiverArtistRegistry {
+        mut index_by_key,
+        mut entries,
+        mut first_month,
+        ha_to_idx,
+        idx_to_hids: _,
+    } = register_river_artists(&heard_artists);
+
+    let mut played: Vec<(i64, u32)> = Vec::new();
+    let mut unlinked: Vec<(i64, i64)> = Vec::new();
     let mut start: Option<i64> = None;
+    let mut latest: Option<i64> = None;
     {
-        let mut statement = connection.prepare_cached(STREAM_PLAYS_SQL)?;
+        let mut statement = connection.prepare_cached(STREAM_PLAYS_WITH_ARTISTS_SQL)?;
+        let c_pe = statement.column_index("pe_id")?;
+        let c_date = statement.column_index("local_date")?;
+        let c_at = statement.column_index("at_ms")?;
+        let c_link = statement.column_index("link_id")?;
+        let c_ha = statement.column_index("ha_id")?;
         let mut rows = statement.query([listener])?;
+        let mut cur_pe: i64 = i64::MIN;
+        let mut cur_month: i64 = i64::MIN;
+        let mut cur_eligible = false;
+        let mut best_link: i64 = i64::MAX;
+        let mut best_artist: u32 = NO_ARTIST;
+
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get("pe_id")?;
-            let local_date: Option<i64> = row.get("local_date")?;
-            let at_ms: Option<i64> = row.get("at_ms")?;
-            let PlayDisposition::Dated { local_date, .. } =
-                classify_play(true, false, at_ms, local_date, today.now_ms)
-            else {
+            let pe_id: i64 = row.get(c_pe)?;
+            if pe_id != cur_pe {
+                if cur_eligible {
+                    if best_artist != NO_ARTIST {
+                        played.push((cur_month, best_artist));
+                    } else {
+                        unlinked.push((cur_pe, cur_month));
+                    }
+                }
+                cur_pe = pe_id;
+                best_link = i64::MAX;
+                best_artist = NO_ARTIST;
+                let local_date: Option<i64> = row.get(c_date)?;
+                let at_ms: Option<i64> = row.get(c_at)?;
+                if let PlayDisposition::Dated { local_date, .. } =
+                    classify_play(true, false, at_ms, local_date, today.now_ms)
+                {
+                    let month = month_of(local_date);
+                    start = Some(start.map_or(month, |s| s.min(month)));
+                    latest = Some(latest.map_or(month, |l| l.max(month)));
+                    cur_month = month;
+                    cur_eligible = true;
+                } else {
+                    cur_eligible = false;
+                }
+            }
+            if !cur_eligible {
                 continue;
-            };
-            let month = month_of(local_date);
-            start = Some(start.map_or(month, |s| s.min(month)));
-            play_months.insert(id, (month, PlayCredits::None));
+            }
+            if let (Some(link_id), Some(ha_id)) = (
+                row.get::<_, Option<i64>>(c_link)?,
+                row.get::<_, Option<i64>>(c_ha)?,
+            ) && let Some(artist_idx) = ha_to_idx.get(ha_id, NO_ARTIST)
+            {
+                if let Some(slot) = first_month.get_mut(artist_idx as usize)
+                    && cur_month < *slot
+                {
+                    *slot = cur_month;
+                }
+                if link_id < best_link {
+                    best_link = link_id;
+                    best_artist = artist_idx;
+                }
+            }
+        }
+        if cur_eligible {
+            if best_artist != NO_ARTIST {
+                played.push((cur_month, best_artist));
+            } else {
+                unlinked.push((cur_pe, cur_month));
+            }
         }
     }
 
@@ -316,57 +447,20 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         });
     };
 
-    let heard_artists = load_heard_artists(connection)?;
-    let mut index_by_key: HashMap<RiverArtistKey, usize> = HashMap::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut first_month: Vec<i64> = Vec::new();
-
-    {
-        let mut statement = connection.prepare_cached(STREAM_ARTISTS_SQL)?;
-        let mut rows = statement.query([listener])?;
-        while let Some(row) = rows.next()? {
-            let pe_id: i64 = row.get("pe_id")?;
-            let Some((month, credits)) = play_months.get_mut(&pe_id) else {
-                continue;
-            };
-            let ha_id: i64 = row.get("ha_id")?;
-            let link_id: i64 = row.get("link_id")?;
-            let Some(info) = heard_artists.get(&ha_id) else {
-                continue;
-            };
-            let key = match info.canonical_artist {
-                Some(cid) => RiverArtistKey::Library(cid),
-                None => RiverArtistKey::Named(ha_id),
-            };
-            let artist_idx = intern_artist(
-                &mut index_by_key,
-                &mut names,
-                &mut first_month,
-                key,
-                &info.name,
-                *month,
-            );
-            credits.push((link_id, artist_idx));
-        }
-    }
-
-    let unlinked: Vec<i64> = play_months
-        .iter()
-        .filter_map(|(&pe_id, (_, credits))| matches!(credits, PlayCredits::None).then_some(pe_id))
-        .collect();
     if !unlinked.is_empty() {
-        fallback_unlinked_plays(
+        let extra = fallback_unlinked_plays(
             connection,
             &unlinked,
             &heard_artists,
-            &mut play_months,
             &mut index_by_key,
-            &mut names,
+            &mut entries,
             &mut first_month,
         )?;
+        played.extend(extra);
     }
 
-    let end = (i64::from(today.year) * 12 + i64::from(today.month) - 1).max(start);
+    let end =
+        (i64::from(today.year) * 12 + i64::from(today.month) - 1).max(latest.unwrap_or(start));
     let months = usize::try_from(end - start + 1).unwrap_or(0);
     let at = |month: i64| {
         usize::try_from(month - start)
@@ -374,38 +468,21 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             .filter(|&at| at < months)
     };
 
-    // Ensure any still-unattributed play has a Nobody entry with its earliest
-    // month before layering.
-    for (month, credits) in play_months.values() {
-        if matches!(credits, PlayCredits::None) {
-            intern_artist(
-                &mut index_by_key,
-                &mut names,
-                &mut first_month,
-                RiverArtistKey::Nobody,
-                "",
-                *month,
-            );
-        }
-    }
-    let nobody_idx = index_by_key.get(&RiverArtistKey::Nobody).copied();
-
     let mut total = vec![0_u64; months];
     let mut layers: BTreeMap<i64, Layering> = BTreeMap::new();
-    for (month, credits) in play_months.values() {
-        let Some(slot) = at(*month) else {
+    for (month, artist) in played {
+        let Some(slot) = at(month) else {
             continue;
         };
-        let chosen = pick_layer_artist(credits.as_slice(), &first_month).or(nobody_idx);
-        let Some(artist) = chosen else {
+        let Some(&found) = first_month.get(artist as usize) else {
             continue;
         };
-        let Some(&found) = first_month.get(artist) else {
+        if found == i64::MAX {
             continue;
-        };
+        }
         let (sums, most) = layers
             .entry(found.div_euclid(12))
-            .or_insert_with(|| (vec![0; months], vec![HashMap::new(); months]));
+            .or_insert_with(|| (vec![0; months], vec![FastHashMap::default(); months]));
         if let (Some(sum), Some(month_total), Some(month_artists)) =
             (sums.get_mut(slot), total.get_mut(slot), most.get_mut(slot))
         {
@@ -416,7 +493,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     }
 
     // Only the artists a layer names are sent, each once.
-    let mut sent: HashMap<usize, u32> = HashMap::new();
+    let mut sent: FastHashMap<u32, u32> = FastHashMap::default();
     let mut artists: Vec<String> = Vec::new();
     let layers = layers
         .into_iter()
@@ -426,11 +503,16 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             most: most
                 .into_iter()
                 .map(|month| {
-                    let mut ranked: Vec<(u64, usize)> =
+                    let mut ranked: Vec<(u64, u32)> =
                         month.into_iter().map(|(artist, n)| (n, artist)).collect();
                     ranked.sort_unstable_by(|a, b| {
                         b.0.cmp(&a.0)
-                            .then_with(|| names.get(a.1).cmp(&names.get(b.1)))
+                            .then_with(|| {
+                                entries
+                                    .get(a.1 as usize)
+                                    .map(|e| e.name.as_str())
+                                    .cmp(&entries.get(b.1 as usize).map(|e| e.name.as_str()))
+                            })
                             .then(a.1.cmp(&b.1))
                     });
                     ranked
@@ -438,7 +520,11 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                         .take(NAMED)
                         .map(|(_, artist)| {
                             *sent.entry(artist).or_insert_with(|| {
-                                artists.push(names.get(artist).cloned().unwrap_or_default());
+                                let name = entries
+                                    .get(artist as usize)
+                                    .map(|e| e.name.clone())
+                                    .unwrap_or_default();
+                                artists.push(name);
                                 u32::try_from(artists.len() - 1).unwrap_or(0)
                             })
                         })

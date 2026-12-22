@@ -162,7 +162,7 @@ ritornel-diff = { path = "../../crates/ritornel-diff" }
 # The server the tests build, and the binary they run, take the invented
 # library and the test hooks, which no shipped build has.
 ritornel-server = { path = ".", default-features = false, features = ["invent", "test-hooks"] }
-ritornel-store.workspace = true
+ritornel-store = { workspace = true, features = ["test-helpers"] }
 # Tests of waits run on paused time, which moves only while every task waits.
 tokio = { version = "1.54.1", features = ["test-util"] }
 # The fake Last.fm the Last.fm tests run against.

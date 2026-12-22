@@ -1091,7 +1091,8 @@ impl crate::History<'_> {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked(),
             move |write| {
                 let connection = write.connection();
                 if let Some(found) = find(connection, &service, &name)? {
@@ -1248,7 +1249,8 @@ impl crate::History<'_> {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked(),
             cancel,
             move |write| {
                 // Before the new records go in: what the library held is
@@ -1342,7 +1344,8 @@ impl crate::History<'_> {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS)
+            .search_when_marked(),
             cancel,
             move |write| {
                 let connection = write.connection();

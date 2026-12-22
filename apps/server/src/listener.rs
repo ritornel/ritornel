@@ -75,8 +75,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ritornel_contract::route::{self, Health, HealthStatus};
 use ritornel_contract::{
-    CONTRACT_VERSION, ContractRange, Id, ImageId, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
-    SourceItemId, TrackId, hex,
+    CONTRACT_VERSION, ContractRange, Id, ImageId, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION,
+    NONCE_PARAM, Permission, SourceItemId, TrackId, hex,
 };
 use ritornel_playback::FileFacts;
 use serde::Serialize;
@@ -86,7 +86,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-use crate::dispatch::{Core, MAX_MESSAGE_BYTES, NoCover, stopped};
+use crate::dispatch::{Core, NoCover, stopped};
 use crate::ticket::Tickets;
 use crate::transport::{self, Wire};
 use crate::{Bounds, Error, Listen};

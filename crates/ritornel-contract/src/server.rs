@@ -274,6 +274,11 @@ impl PublicDescriptor {
     }
 }
 
+/// The largest frame the server reads, in bytes: 1 MiB, which keeps bulk
+/// out of the control channel ("Listener and transport boundaries" in
+/// docs/internals/linking.md).
+pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
+
 /// The limits a client must stay within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]

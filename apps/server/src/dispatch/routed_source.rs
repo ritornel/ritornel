@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::methods::{Method, PlaybackPlay, PlayerLoadTracks, QueueEdit};
 use ritornel_contract::{
-    ErrorCode, ErrorReason, Frame, Id, LoadTracksAction, PlayContext, PlaySource,
-    PlayerLoadTracksParams, QueueEditParams, Request, RequestId, RpcError,
+    ErrorCode, ErrorReason, Frame, Id, LoadTracksAction, MAX_MESSAGE_BYTES, PlayContext,
+    PlaySource, PlayerLoadTracksParams, QueueEditParams, Request, RequestId, RpcError,
 };
 use ritornel_engine::{Fingerprint, ListError};
 use ritornel_playback::Catalog;
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::lists::list_error;
 use super::playback::{MAX_QUERY_FROM_HUB, refused};
-use super::{Core, MAX_MESSAGE_BYTES, fingerprint, lock, read_params};
+use super::{Core, fingerprint, lock, read_params};
 
 const REWRITE_TTL: Duration = Duration::from_secs(3 * 60);
 const MAX_REWRITES: usize = 32;

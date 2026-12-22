@@ -96,12 +96,23 @@ pub use event::{
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
-    DEFAULT_HEARD, Fact, FactKind, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
-    HeardListParams, HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryExportParams,
-    HistoryExported, HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
-    HistoryStream, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome,
-    PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory,
-    RecordingHistoryParams, StreamLayer, YearPlays, YearSpan,
+    CAME_BACK_GAP_YEARS, DEFAULT_HEARD, DEFAULT_HISTORY_SEARCH, DEFAULT_SESSIONS, DEFAULT_SPAN_TOP,
+    Fact, FactKind, GONE_QUIET_YEARS, Heard, HeardAlbum, HeardAlbums, HeardArtist, HeardArtists,
+    HeardFilter, HeardListParams, HeardOrder, HeardSong, HeardSongs, HistoryAlbumParams,
+    HistoryArtistParams, HistoryExportParams, HistoryExported, HistoryNeighborsParams, HistoryOf,
+    HistoryPlay, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams, HistoryRebuilt,
+    HistoryRecentParams, HistoryScope, HistorySearchParams, HistorySearchResults,
+    HistorySearchTotals, HistorySession, HistorySessionPage, HistorySessionParams,
+    HistorySessionPlay, HistorySessions, HistorySessionsParams, HistorySpan, HistorySpanParams,
+    HistoryStream, HistorySubject, MAX_HEARD, MAX_HISTORY_SEARCH, MAX_PLAYS, MAX_SERIES_DAYS,
+    MAX_SERIES_LIMIT, MAX_SESSION_PLAYS, MAX_SESSION_WALK, MAX_SESSIONS, MAX_SONG_ALBUMS,
+    MAX_SONGS, MAX_SPAN_DAY_HOUR_DAYS, MAX_SPAN_DAYS, MAX_SPAN_LAYER_CELLS, MAX_SPAN_SERIES,
+    MAX_SPAN_TOP, MAX_SPAN_TOP_BUCKETS, NeighborDirection, NeighborOrder, NeighborSong,
+    NeighborSongs, ONLY_THEN_MIN_PLAYS, OnThisDay, OnThisDayParams, PeriodPlays, Phrase, Play,
+    PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed,
+    RecordingHistory, RecordingHistoryParams, SESSION_MATCH_CONTEXT, SongAlbum, SpanBucket,
+    SpanGranularity, SpanLayerPlays, SpanLayers, SpanSeries, SpanTopItem, SpanTopKind,
+    SpanTopParams, StreamLayer, SubjectSummary, TimeOfWeek, Weekday, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
@@ -183,10 +194,11 @@ pub use server::{
     Acknowledged, AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams,
     BackupReason, BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams,
     Dismissed, FreeDisk, HealthProblem, HealthProblemKind, HealthReport, HelloParams,
-    LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams,
-    OpsLogs, OpsLogsParams, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello,
-    PublicDescriptor, ServerInfo, ServerRole, ServerStatus, ServersList, Versions, WatchState,
-    WatchStatus, WatchedFolder, WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
+    LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, MAX_MESSAGE_BYTES,
+    NONCE_PARAM, NoParams, OpsLogs, OpsLogsParams, PlayerInfo, PlayerKind, PlayerSummary,
+    PlayersList, PresenceHello, PublicDescriptor, ServerInfo, ServerRole, ServerStatus,
+    ServersList, Versions, WatchState, WatchStatus, WatchedFolder, WatchedKind, WatchingParams,
+    WatchingSet, descriptor_proof,
 };
 pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, OptionalSetting,
@@ -201,7 +213,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 19;
+pub const CONTRACT_VERSION: u32 = 20;
 
 /// The oldest contract version this build accepts from a peer.
 ///

@@ -606,7 +606,9 @@ impl Catalog {
         }
 
         let (name, hub) = (name.to_owned(), self.hub());
-        let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut changed = false;

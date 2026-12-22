@@ -31,7 +31,9 @@ impl crate::History<'_> {
             return Err(Error::Invalid("a rating is 0 to 100"));
         }
         let (actor, session) = request.actor();
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let connection = write.connection();
             let found: Option<(i64, i64, [u8; 16])> = connection

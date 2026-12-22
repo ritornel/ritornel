@@ -418,7 +418,9 @@ impl Catalog {
         R: FnOnce(&Source, i64) -> String + Send + 'static,
     {
         let (name, hub) = (name.to_owned(), self.hub());
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::MEMBERSHIP);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::MEMBERSHIP)
+            .search_when_marked();
         self.write(scoped, move |write| {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             let existing: Option<[u8; 16]> = connection
@@ -603,7 +605,9 @@ impl Catalog {
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
         let find_names_again = self.find_names_again;
-        let scoped = request.scoped(WriteScope::ItemsOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::ItemsOnly, InvalidationSet::NONE)
+            .search_when_marked();
         self.write_guarded(scoped, cancel, move |write| {
             let recorder = Recorder::new(write, &picture_colors);
             let retire = |item: &i64| {
@@ -666,6 +670,7 @@ impl Catalog {
                 && find_names_again(write.connection(), write.rev())?
             {
                 touched |= InvalidationSet::STATS;
+                write.invalidate_search();
             }
             if !ops.is_empty() {
                 write.advance_catalog_revision();
@@ -685,7 +690,9 @@ impl Catalog {
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
-        let scoped = request.scoped(WriteScope::ItemsOnly, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::ItemsOnly, InvalidationSet::NONE)
+            .search_when_marked();
         self.write_guarded(scoped, cancel, move |write| {
             let mut update = write.connection().prepare(
                 "UPDATE source_item SET missing_since_ms = ?2, rev = ?3
@@ -738,7 +745,9 @@ impl Catalog {
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
-        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
         self.write_guarded(scoped, cancel, move |write| {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             for op in &ops {

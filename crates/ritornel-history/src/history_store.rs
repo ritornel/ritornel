@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ritornel_contract::{ArtistId, DominantColor, HistorySubject, ImageId, RecordingId};
 use ritornel_domain::history::{
     self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
     EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
@@ -19,6 +20,7 @@ use ritornel_domain::history::{
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
 };
+use ritornel_domain::normalize::{artist_key, title_key};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -140,6 +142,16 @@ pub struct PlayRow {
     pub artist: Option<String>,
     /// See `title`.
     pub album: Option<String>,
+    /// Canonical History reference for this play's song, when identifiable.
+    pub song_subject: Option<HistorySubject>,
+    /// Canonical History reference for this play's primary artist, when known.
+    pub artist_subject: Option<HistorySubject>,
+    /// Canonical History reference for this play's album, when known.
+    pub album_subject: Option<HistorySubject>,
+    /// Cover art of the played release or matching library release group.
+    pub image_id: Option<ImageId>,
+    /// Stored dominant colour of `image_id`, when already measured.
+    pub dominant_color: Option<DominantColor>,
     /// Audio rendered, where it is known: not for a play another service
     /// reported.
     pub played_ms: Option<i64>,
@@ -520,12 +532,25 @@ pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_
     LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
     ORDER BY c.observation_id, t.target_observation_id";
 
-pub(crate) const PLAY_LISTEN_MEMBERS: &str = "SELECT o.external_key, o.zone_name, o.record,
-        peo.role = 'primary', o.played_at_ms, o.id
+/// Batched capture members for a page of plays (sorted per play in Rust).
+/// `CROSS JOIN` keeps SQLite driving from `play_members` rather than scanning
+/// every `'capture'` row in `history_observation`.
+pub(crate) const PLAY_LISTEN_MEMBERS_BATCH: &str = "SELECT peo.play_event_id AS pe_id,
+        o.external_key AS ext_key, o.zone_name AS zone_name, o.record AS record,
+        peo.role = 'primary' AS is_primary, o.played_at_ms AS played_at_ms, o.id AS obs_id
     FROM play_event_observation peo
-    JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'capture'
-    WHERE peo.play_event_id = ?1
-    ORDER BY peo.role, peo.observation_id";
+    CROSS JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'capture'
+    WHERE peo.play_event_id IN (SELECT value FROM json_each(?1))";
+
+/// Batched primary-artist lookup for a page of plays (lowest `pa.id` wins).
+pub(crate) const PLAY_PRIMARY_ARTISTS_BATCH: &str = "SELECT pa.play_event_id AS pe_id,
+        pa.id AS pa_id, ha.name_key AS name_key,
+        ca.public_uuid AS artist_uuid, ca.display_name AS artist_name
+    FROM play_event_artist pa
+    CROSS JOIN heard_artist ha ON ha.id = pa.heard_artist_id
+    LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(ha.artist_id, ha.library_artist_id)
+    LEFT JOIN artist ca ON ca.id = coalesce(sa.successor_id, ha.artist_id, ha.library_artist_id)
+    WHERE pa.play_event_id IN (SELECT value FROM json_each(?1))";
 
 /// Every correction, with its targets, window and recording override.
 pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
@@ -963,12 +988,13 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
 /// Drops the plays these observations support, and every link to them,
 /// which `heard` tidies when it finishes.
 /// Drops every derived play holding any observation in `observations`,
-/// returning `(listener_id, recording_id)` pairs from dropped plays.
+/// returning `(listener_id, recording_id)` pairs from dropped plays and
+/// whether any dropped play was counted (`counts = 1 AND excluded = 0`).
 fn drop_plays_of(
     connection: &Connection,
     observations: &BTreeSet<i64>,
     heard: &mut crate::history_heard::Linker<'_>,
-) -> Result<Vec<(i64, i64)>, Error> {
+) -> Result<(Vec<(i64, i64)>, bool), Error> {
     let mut plays = BTreeSet::new();
     let mut find = connection.prepare_cached(
         "SELECT play_event_id FROM play_event_observation WHERE observation_id = ?1",
@@ -980,13 +1006,23 @@ fn drop_plays_of(
         plays.extend(found);
     }
     let mut dropped_keys = Vec::new();
+    let mut dropped_counted = false;
     if !plays.is_empty() {
         let json = serde_json::to_string(&plays.iter().copied().collect::<Vec<_>>())?;
+        dropped_counted = connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                   SELECT 1 FROM play_event
+                   WHERE id IN (SELECT value FROM json_each(?1))
+                     AND counts = 1 AND excluded = 0
+                 )",
+            )?
+            .query_row([&json], |row| row.get(0))?;
         let mut stmt = connection.prepare_cached(
             "SELECT DISTINCT listener_id, recording_id FROM play_event
              WHERE id IN (SELECT value FROM json_each(?1)) AND recording_id IS NOT NULL",
         )?;
-        for row in stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        for row in stmt.query_map([&json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
             dropped_keys.push(row?);
         }
     }
@@ -999,7 +1035,7 @@ fn drop_plays_of(
             .prepare_cached("DELETE FROM play_event WHERE id = ?1")?
             .execute([play])?;
     }
-    Ok(dropped_keys)
+    Ok((dropped_keys, dropped_counted))
 }
 
 /// The payload this library holds of the listen `record` is of, under its
@@ -1304,12 +1340,12 @@ pub(crate) fn rederive_new(
     write.touch(InvalidationSet::STATS);
     let around = around(write.connection(), observations)?;
     // A play that moves to another recording can take its love with it.
-    write.touch(rederive_around(
-        write.connection(),
-        write.rev(),
-        &around,
-        rule,
-    )?);
+    let (touched, search_changed) =
+        rederive_around(write.connection(), write.rev(), &around, rule)?;
+    write.touch(touched);
+    if search_changed {
+        write.invalidate_search();
+    }
     Ok(())
 }
 
@@ -1357,7 +1393,7 @@ pub(crate) fn rederive_around(
     rev: i64,
     around: &BTreeSet<i64>,
     rule: PlayRule,
-) -> Result<InvalidationSet, Error> {
+) -> Result<(InvalidationSet, bool), Error> {
     rederive_around_sync(connection, rev, around, rule, true)
 }
 
@@ -1367,11 +1403,11 @@ pub(crate) fn rederive_around_sync(
     around: &BTreeSet<i64>,
     rule: PlayRule,
     sync_totals: bool,
-) -> Result<InvalidationSet, Error> {
+) -> Result<(InvalidationSet, bool), Error> {
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
     let mut heard = crate::history_heard::Linker::new(connection, rev);
-    let dropped_keys = drop_plays_of(connection, around, &mut heard)?;
+    let (dropped_keys, dropped_counted) = drop_plays_of(connection, around, &mut heard)?;
     let listens = listens(connection, Some(around))?;
     let imports = imports(connection, Some(around))?;
     let lines = device_lines(connection, Some(around))?;
@@ -1401,12 +1437,15 @@ pub(crate) fn rederive_around_sync(
         lengths: &crate::history_streams::lengths(connection, &tracks)?,
         streams: &streams,
     });
+    let inserted_counted = plays.iter().any(|play| play.counts && !play.excluded);
     link_plays_conn(connection, rev, &plays, &mut heard)?;
-    heard.finish()?;
+    let names_changed = heard.finish()?;
+    let search_changed = dropped_counted || inserted_counted || names_changed;
     if !sync_totals {
-        return Ok(InvalidationSet::NONE);
+        return Ok((InvalidationSet::NONE, search_changed));
     }
-    crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)
+    let touched = crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)?;
+    Ok((touched, search_changed))
 }
 
 /// Every play, derived from scratch, as the rows a rebuild would write.
@@ -1438,6 +1477,7 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 /// Drops every play and derives each again by `rule`, in the write.
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
+    write.invalidate_search();
     write.touch(InvalidationSet::STATS);
     write.touch(derive_every_play_conn(
         write.connection(),
@@ -1462,7 +1502,7 @@ pub(crate) fn derive_every_play_conn(
     let plays = derive_all(connection, rule)?;
     let mut heard = crate::history_heard::Linker::new(connection, rev);
     link_plays_conn(connection, rev, &plays, &mut heard)?;
-    heard.finish()?;
+    let _ = heard.finish()?;
     if !sync_totals {
         return Ok(InvalidationSet::NONE);
     }
@@ -2277,6 +2317,17 @@ fn play_rows(
     filter: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<PlayRow>, Error> {
+    Ok(play_rows_with_ids(connection, filter, params)?
+        .into_iter()
+        .map(|(_, play, _)| play)
+        .collect())
+}
+
+fn play_rows_with_ids(
+    connection: &Connection,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<(i64, PlayRow, Option<i64>)>, Error> {
     // A play that is not bound shows the appearance its first listen
     // queued, and one another service reported shows what it named.
     let mut statement = connection.prepare_cached(&format!(
@@ -2284,32 +2335,67 @@ fn play_rows(
                 pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_uuid, r.public_uuid,
                 coalesce(shown.display_title, r.display_title), ac.display_text,
                 rel.display_title, pe.played_ms, pe.track_duration_ms, pe.outcome, pe.counts,
-                pe.excluded, po.kind, po.record
+                pe.excluded, po.kind, po.record,
+                coalesce(pe.track_duration_ms, shown.display_duration_ms) AS session_duration_ms,
+                pe.heard_album_id AS heard_album_id,
+                cr.public_uuid AS canonical_recording_uuid,
+                rel_img.public_uuid AS rel_img_uuid,
+                rel_img.dominant_color AS rel_img_color
          FROM play_event pe
          LEFT JOIN history_observation po ON po.id = (
            SELECT peo.observation_id FROM play_event_observation peo
            WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
          LEFT JOIN track ta ON ta.id = pe.track_id
          LEFT JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id
+         LEFT JOIN recording cr ON cr.id = coalesce(sr.successor_id, pe.recording_id)
          LEFT JOIN device_object held ON held.id = po.device_object_id
          LEFT JOIN track shown ON shown.id = coalesce(
            pe.track_id, CASE WHEN pe.recording_id IS NULL THEN held.track_id END)
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(shown.display_artist_credit_id, r.display_artist_credit_id)
          LEFT JOIN release rel ON rel.id = shown.release_id
+         LEFT JOIN image rel_img ON rel_img.id = rel.display_image_id
          {filter}"
     ))?;
     let mut queued = connection.prepare_cached(
-        "SELECT ta.display_title, ac.display_text, rel.display_title FROM track ta
-         LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
-         LEFT JOIN release rel ON rel.id = ta.release_id
+        "SELECT coalesce(cta.display_title, cr.display_title) AS title,
+                ac.display_text AS artist, rel.display_title AS album,
+                cta.display_duration_ms AS duration_ms,
+                qimg.public_uuid AS img_uuid, qimg.dominant_color AS img_color
+         FROM track ta
+         LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+         JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
+         LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
+         LEFT JOIN recording cr ON cr.id = coalesce(sr.successor_id, cta.recording_id)
+         LEFT JOIN artist_credit ac
+           ON ac.id = coalesce(cta.display_artist_credit_id, cr.display_artist_credit_id)
+         LEFT JOIN release rel ON rel.id = cta.release_id
+         LEFT JOIN image qimg ON qimg.id = rel.display_image_id
          WHERE ta.public_uuid = ?1",
     )?;
-    let mut found: Vec<(i64, PlayRow)> = Vec::new();
+    struct PendingPlay {
+        pe_id: i64,
+        play: PlayRow,
+        session_duration: Option<i64>,
+        heard_album_id: Option<i64>,
+        canonical_recording: Option<RecordingId>,
+        unbound_title_key: Option<String>,
+    }
+    let mut queued_titles: HashMap<ritornel_contract::TrackId, Option<String>> = HashMap::new();
+    let mut found: Vec<PendingPlay> = Vec::new();
     let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
         let id = |column: usize| -> rusqlite::Result<Option<Id>> {
             Ok(row.get::<_, Option<[u8; 16]>>(column)?.map(Id::from_bytes))
+        };
+        let mut image_id: Option<ImageId> = row
+            .get::<_, Option<[u8; 16]>>("rel_img_uuid")?
+            .map(|b| Id::from_bytes(b).into());
+        let mut dominant_color = if image_id.is_some() {
+            crate::history_heard::decode_dominant_color(row.get("rel_img_color")?)
+        } else {
+            None
         };
         let mut play = PlayRow {
             play_id: Id::from_bytes(row.get(1)?),
@@ -2324,6 +2410,11 @@ fn play_rows(
             title: row.get(10)?,
             artist: row.get(11)?,
             album: row.get(12)?,
+            song_subject: None,
+            artist_subject: None,
+            album_subject: None,
+            image_id: None,
+            dominant_color: None,
             played_ms: row.get(13)?,
             track_duration_ms: row.get(14)?,
             outcome: row.get(15)?,
@@ -2331,64 +2422,240 @@ fn play_rows(
             excluded: row.get(17)?,
             listens: Vec::new(),
         };
-        let kind: Option<String> = row.get(18)?;
-        let shown = match kind.as_deref() {
-            Some("capture") if play.recording.is_none() && play.title.is_none() => {
-                let record: ListenRecord = record_of(row, 19)?;
-                queued
-                    .query_row([record.track_id.as_bytes()], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })
-                    .optional()?
-            }
+        let mut session_duration: Option<i64> = row.get("session_duration_ms")?;
+        let heard_album_id: Option<i64> = row.get("heard_album_id")?;
+        let canonical_recording: Option<RecordingId> = row
+            .get::<_, Option<[u8; 16]>>("canonical_recording_uuid")?
+            .map(|b| Id::from_bytes(b).into());
+        let kind = row
+            .get_ref(18)?
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)?;
+        let raw_record = row
+            .get_ref(19)?
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)?;
+        let (shown, unbound_title_key) = match kind {
             Some("scrobble_import" | "stream_import") => {
                 let named: Named = record_of(row, 19)?;
-                Some((named.title, named.artist, named.album))
+                let utkey = if canonical_recording.is_none() {
+                    named
+                        .title
+                        .as_deref()
+                        .map(title_key)
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                (
+                    Some((named.title, named.artist, named.album, None, None, None)),
+                    utkey,
+                )
             }
-            _ => None,
+            Some("capture") => {
+                let utkey = if canonical_recording.is_none()
+                    && let Some(raw) = raw_record
+                {
+                    crate::history_heard::obs_title(connection, "capture", raw, &mut queued_titles)?
+                        .map(|t| title_key(&t))
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                let shown = if play.recording.is_none() && play.title.is_none() {
+                    let record: ListenRecord = record_of(row, 19)?;
+                    queued
+                        .query_row([record.track_id.as_bytes()], |row| {
+                            let qimg: Option<ImageId> = row
+                                .get::<_, Option<[u8; 16]>>("img_uuid")?
+                                .map(|b| Id::from_bytes(b).into());
+                            let qcolor = if qimg.is_some() {
+                                crate::history_heard::decode_dominant_color(row.get("img_color")?)
+                            } else {
+                                None
+                            };
+                            Ok((
+                                row.get("title")?,
+                                row.get("artist")?,
+                                row.get("album")?,
+                                row.get("duration_ms")?,
+                                qimg,
+                                qcolor,
+                            ))
+                        })
+                        .optional()?
+                } else {
+                    None
+                };
+                (shown, utkey)
+            }
+            Some(k) => {
+                let utkey = if canonical_recording.is_none()
+                    && let Some(raw) = raw_record
+                {
+                    crate::history_heard::obs_title(connection, k, raw, &mut queued_titles)?
+                        .map(|t| title_key(&t))
+                        .filter(|k| !k.is_empty())
+                } else {
+                    None
+                };
+                (None, utkey)
+            }
+            None => (None, None),
         };
-        if let Some((title, artist, album)) = shown {
+        if let Some((title, artist, album, queued_dur, qimg, qcolor)) = shown {
             play.title = play.title.or(title);
             play.artist = play.artist.or(artist);
             play.album = play.album.or(album);
+            session_duration = session_duration.or(queued_dur);
+            if image_id.is_none() && qimg.is_some() {
+                image_id = qimg;
+                dominant_color = qcolor;
+            }
         }
-        found.push((row.get(0)?, play));
+        play.image_id = image_id;
+        play.dominant_color = dominant_color;
+        found.push(PendingPlay {
+            pe_id: row.get(0)?,
+            play,
+            session_duration,
+            heard_album_id,
+            canonical_recording,
+            unbound_title_key,
+        });
     }
-    let mut behind = connection.prepare_cached(PLAY_LISTEN_MEMBERS)?;
-    let mut plays = Vec::with_capacity(found.len());
-    for (event, mut play) in found {
-        let mut ordered: Vec<_> = behind
-            .query_map([event], |row| {
-                let record: ListenRecord = record_of(row, 2)?;
-                let key: Vec<u8> = row.get(0)?;
-                let primary: bool = row.get(3)?;
-                let played_at_ms: Option<i64> = row.get(4)?;
-                let obs_id: i64 = row.get(5)?;
-                Ok((
-                    (!primary, played_at_ms, obs_id),
-                    ListenRow {
-                        listen_id: <[u8; 16]>::try_from(key)
-                            .map_or(record.observation_id.into(), Id::from_bytes),
-                        started_at_ms: record.started_at_ms,
-                        ended_at_ms: record.ended_at_ms,
-                        start_reason: record.start_reason,
-                        end_reason: record.end_reason,
-                        start_position_ms: record.start_position_ms,
-                        end_position_ms: record.end_position_ms,
-                        played_ms: record.played_ms,
-                        continues: record.continues_observation_id.map(Into::into),
-                        zone_name: row.get(1)?,
-                    },
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        if ordered.len() > 1 {
-            ordered.sort_by_key(|(k, _)| *k);
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let play_ids: Vec<i64> = found.iter().map(|p| p.pe_id).collect();
+    let ids_json = serde_json::to_string(&play_ids)?;
+
+    // Batch-fetch capture members for every play on the page.
+    type OrderedListen = ((bool, Option<i64>, i64), ListenRow);
+    let mut listens_by_play: HashMap<i64, Vec<OrderedListen>> = HashMap::new();
+    let mut behind = connection.prepare_cached(PLAY_LISTEN_MEMBERS_BATCH)?;
+    let mut lrows = behind.query([&ids_json])?;
+    while let Some(row) = lrows.next()? {
+        let pe_id: i64 = row.get("pe_id")?;
+        let text: String = row.get("record")?;
+        let record: ListenRecord = serde_json::from_str(&text)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into()))?;
+        let key: Vec<u8> = row.get("ext_key")?;
+        let primary: bool = row.get("is_primary")?;
+        let played_at_ms: Option<i64> = row.get("played_at_ms")?;
+        let obs_id: i64 = row.get("obs_id")?;
+        listens_by_play.entry(pe_id).or_default().push((
+            (!primary, played_at_ms, obs_id),
+            ListenRow {
+                listen_id: <[u8; 16]>::try_from(key)
+                    .map_or(record.observation_id.into(), Id::from_bytes),
+                started_at_ms: record.started_at_ms,
+                ended_at_ms: record.ended_at_ms,
+                start_reason: record.start_reason,
+                end_reason: record.end_reason,
+                start_position_ms: record.start_position_ms,
+                end_position_ms: record.end_position_ms,
+                played_ms: record.played_ms,
+                continues: record.continues_observation_id.map(Into::into),
+                zone_name: row.get("zone_name")?,
+            },
+        ));
+    }
+
+    // Batch-fetch primary (lowest `pa.id`) artist per play.
+    let mut primary_artists: HashMap<i64, (i64, Option<ArtistId>, String)> =
+        HashMap::with_capacity(found.len());
+    let mut pa_stmt = connection.prepare_cached(PLAY_PRIMARY_ARTISTS_BATCH)?;
+    let mut pa_rows = pa_stmt.query([&ids_json])?;
+    while let Some(row) = pa_rows.next()? {
+        let pe_id: i64 = row.get("pe_id")?;
+        let pa_id: i64 = row.get("pa_id")?;
+        if primary_artists
+            .get(&pe_id)
+            .is_some_and(|(cur, _, _)| pa_id >= *cur)
+        {
+            continue;
         }
-        play.listens = ordered.into_iter().map(|(_, r)| r).collect();
-        plays.push(play);
+        let artist_id: Option<ArtistId> = row
+            .get::<_, Option<[u8; 16]>>("artist_uuid")?
+            .map(|b| Id::from_bytes(b).into());
+        let akey = if let Some(name) = row.get::<_, Option<String>>("artist_name")? {
+            artist_key(&name)
+        } else {
+            row.get::<_, Option<String>>("name_key")?
+                .unwrap_or_default()
+        };
+        primary_artists.insert(pe_id, (pa_id, artist_id, akey));
+    }
+
+    // Batch-fetch heard album metadata (subjects and fallback cover art).
+    let album_ids: BTreeSet<i64> = found.iter().filter_map(|p| p.heard_album_id).collect();
+    let album_meta = crate::history_heard::resolve_heard_albums_meta(connection, &album_ids)?;
+
+    let mut plays = Vec::with_capacity(found.len());
+    for mut pending in found {
+        if let Some(mut ordered) = listens_by_play.remove(&pending.pe_id) {
+            if ordered.len() > 1 {
+                ordered.sort_by_key(|(k, _)| *k);
+            }
+            pending.play.listens = ordered.into_iter().map(|(_, r)| r).collect();
+        }
+        let primary = primary_artists.get(&pending.pe_id);
+        pending.play.artist_subject = primary.and_then(|(_, aid, akey)| {
+            if let Some(id) = aid {
+                Some(HistorySubject::artist_id(*id))
+            } else {
+                crate::history_heard::unbound_artist_subject(akey)
+            }
+        });
+        pending.play.song_subject = if let Some(rec_id) = pending.canonical_recording {
+            Some(HistorySubject::song_recording(rec_id))
+        } else if let Some(tkey) = pending.unbound_title_key {
+            let akey = primary.map(|(_, _, k)| k.as_str()).unwrap_or_default();
+            crate::history_heard::unbound_song_subject(akey, &tkey)
+        } else {
+            None
+        };
+        if let Some(info) = pending.heard_album_id.and_then(|id| album_meta.get(&id)) {
+            pending.play.album_subject = Some(info.subject());
+            if pending.play.image_id.is_none() && info.image_id.is_some() {
+                pending.play.image_id = info.image_id;
+                pending.play.dominant_color = info.dominant_color;
+            }
+        }
+        plays.push((pending.pe_id, pending.play, pending.session_duration));
     }
     Ok(plays)
+}
+
+/// Batched play-hydration query used by [`hydrate_plays`].
+pub(crate) const HYDRATE_PLAYS_FILTER: &str = "WHERE pe.id IN (SELECT value FROM json_each(?1))";
+
+/// Hydrates `play_event` rows by primary key in the exact order of `ids`,
+/// returning each [`PlayRow`] alongside its effective track duration
+/// (`coalesce(pe.track_duration_ms, shown.display_duration_ms)`) for session
+/// grouping.
+pub(crate) fn hydrate_plays(
+    connection: &Connection,
+    ids: &[i64],
+) -> Result<Vec<(PlayRow, Option<i64>)>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json = serde_json::to_string(ids)?;
+    let rows = play_rows_with_ids(connection, HYDRATE_PLAYS_FILTER, &[&json])?;
+    let mut by_id: HashMap<i64, (PlayRow, Option<i64>)> = HashMap::with_capacity(rows.len());
+    for (pe_id, play, duration) in rows {
+        by_id.insert(pe_id, (play, duration));
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if let Some(entry) = by_id.remove(&id) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) const RECENT_FIRST: &str =
@@ -2481,7 +2748,8 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked(),
             move |write| {
                 let connection = write.connection();
                 match player_endpoint(connection, player)? {
@@ -2581,7 +2849,8 @@ impl crate::History<'_> {
                 command: None,
                 client,
             }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked(),
             cancel,
             move |write| {
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;

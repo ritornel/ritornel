@@ -130,8 +130,12 @@ pub use ritornel_history::{
     ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LONGEST_RETRY_MS, LOVES_METHOD,
     ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
     PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
-    SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
-    dismiss_record, failing_deliveries, failing_jobs, record_dismissal, session_refused,
+    SearchWarmCancel, SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail,
+    UNDO_METHOD, ZonePeriodRow, dismiss_record, failing_deliveries, failing_jobs, recent_answer,
+    record_dismissal, session_refused, validate_history_albums, validate_history_artists,
+    validate_history_neighbors, validate_history_plays, validate_history_search,
+    validate_history_session, validate_history_sessions, validate_history_songs,
+    validate_history_span,
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{
@@ -143,9 +147,9 @@ pub use ritornel_store::{
     BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
     Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,
     LinkSession, NewJob, OsEntropy, PlaceCheck, Progress, Role, SQLITE_VERSION, ScopedWriteRequest,
-    ScrobblingPlace, SelectSpec, ServerIdentity, ServiceKey, ServiceSession, SessionToken,
-    SettingChange, Signer, SubjectKind, SystemClock, WriteRequest, WriteScope, Written, new_id,
-    step_command, verify_signature,
+    ScrobblingPlace, SearchCacheSlot, SearchIndexStamp, SearchSnapshotMeta, SelectSpec,
+    ServerIdentity, ServiceKey, ServiceSession, SessionToken, SettingChange, Signer, SubjectKind,
+    SystemClock, WriteRequest, WriteScope, Written, new_id, step_command, verify_signature,
 };
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
 pub use scan_store::Source;

@@ -14,18 +14,27 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
-    HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetTimeZones, HistoryTimeZones,
+    HistoryNeighbors, HistoryOnThisDay, HistoryPlaysCall, HistoryRebuild, HistoryRecent,
+    HistorySearch, HistorySessionCall, HistorySessionsCall, HistorySetTimeZones, HistorySongs,
+    HistorySpanCall, HistoryTimeZones,
 };
 use ritornel_client::contract::{
-    AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
-    HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams,
-    HistoryRebuilt, HistoryRecentParams, ListKind, ListParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, RecentPlays, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods,
+    AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardFilter,
+    HeardListParams, HeardOrder, HeardSongs, HistoryAlbumParams, HistoryArtistParams,
+    HistoryNeighborsParams, HistoryOf, HistoryPlays, HistoryPlaysParams, HistoryRebuildParams,
+    HistoryRebuilt, HistoryRecentParams, HistoryScope, HistorySearchParams, HistorySearchResults,
+    HistorySessionPage, HistorySessionParams, HistorySessions, HistorySessionsParams, HistorySpan,
+    HistorySpanParams, HistorySubject, ListKind, ListParams, MAX_HISTORY_SEARCH, MAX_PLAYS,
+    MAX_SESSIONS, MAX_SONGS, NeighborDirection, NeighborOrder, NeighborSongs, NoParams, OnThisDay,
+    OnThisDayParams, Play, PlayCursor, PlayId, RecentPlays, RecordingId, SetTimeZonesParams,
+    SpanGranularity, SpanLayers, SpanTopKind, SpanTopParams, TimeOfWeek, TimeZonePeriod,
+    TimeZonePeriods, Weekday,
 };
 use ritornel_client::{Client, local};
 
 use crate::cli::{
-    Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, TimeZonesArgs, ZoneCommand,
+    Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, SubjectArgs, TimeZonesArgs,
+    WhenArgs, ZoneCommand,
 };
 use crate::playback::clock;
 use crate::server;
@@ -237,30 +246,17 @@ fn render_of(of: &HistoryOf) -> String {
     lines.push(("In the last year", of.last_year.to_string()));
     text.push_str(&server::facts(&lines));
     if let Some(span) = of.span {
-        let most = of
-            .years
-            .iter()
-            .map(|year| year.plays)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        text.push('\n');
-        for year in span.from_year..=span.to_year {
-            let plays = of
-                .years
-                .iter()
-                .find(|played| played.year == year)
-                .map_or(0, |played| played.plays);
-            // A bar of up to 40, as long as the plays: a measure, where the
-            // page's picture is eased to show the quiet years.
-            let bar = "█".repeat(usize::try_from(plays * 40 / most).unwrap_or(0));
-            let bar = if plays > 0 && bar.is_empty() {
-                "▏"
-            } else {
-                &bar
-            };
-            text.push_str(&format!("{year}  {plays:>6}  {bar}\n"));
-        }
+        push_bars(
+            &mut text,
+            (span.from_year..=span.to_year).map(|year| {
+                let plays = of
+                    .years
+                    .iter()
+                    .find(|played| played.year == year)
+                    .map_or(0, |played| played.plays);
+                (year.to_string(), plays)
+            }),
+        );
     }
     if !of.records.is_empty() {
         text.push_str("\nPlayed most\n");
@@ -278,6 +274,22 @@ fn render_of(of: &HistoryOf) -> String {
         }
     }
     text
+}
+
+/// Appends a 40-column horizontal bar chart for `(label, plays)` rows.
+fn push_bars(text: &mut String, rows: impl IntoIterator<Item = (String, u64)>) {
+    let rows: Vec<(String, u64)> = rows.into_iter().collect();
+    let most = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+    text.push('\n');
+    for (label, plays) in rows {
+        let bar = "█".repeat(usize::try_from(plays * 40 / most).unwrap_or(0));
+        let bar = if plays > 0 && bar.is_empty() {
+            "▏"
+        } else {
+            &bar
+        };
+        text.push_str(&format!("{label}  {plays:>6}  {bar}\n"));
+    }
 }
 
 /// How many search results to fetch at a time.
@@ -379,17 +391,237 @@ async fn named(
     })
 }
 
-/// What `history artists` and `history albums` ask for.
-fn heard_params(args: &HeardArgs) -> HeardListParams {
-    HeardListParams {
+/// Parses `--weekdays` and `--hours` into a wire [`TimeOfWeek`].
+fn parse_when_args(args: &WhenArgs) -> Result<Option<TimeOfWeek>, Error> {
+    let weekdays = match &args.weekdays {
+        None => None,
+        Some(raw) => {
+            let mut days = Vec::new();
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match token.to_ascii_lowercase().as_str() {
+                    "sun" | "sunday" => days.push(Weekday::Sunday),
+                    "mon" | "monday" => days.push(Weekday::Monday),
+                    "tue" | "tues" | "tuesday" => days.push(Weekday::Tuesday),
+                    "wed" | "wednesday" => days.push(Weekday::Wednesday),
+                    "thu" | "thur" | "thurs" | "thursday" => days.push(Weekday::Thursday),
+                    "fri" | "friday" => days.push(Weekday::Friday),
+                    "sat" | "saturday" => days.push(Weekday::Saturday),
+                    "weekend" | "weekends" => {
+                        days.push(Weekday::Saturday);
+                        days.push(Weekday::Sunday);
+                    }
+                    "weekday" | "weekdays" => {
+                        days.extend([
+                            Weekday::Monday,
+                            Weekday::Tuesday,
+                            Weekday::Wednesday,
+                            Weekday::Thursday,
+                            Weekday::Friday,
+                        ]);
+                    }
+                    _ => {
+                        return Err(Error::Nothing(
+                            "weekdays must be comma-separated sun..sat, weekend, or weekday",
+                        ));
+                    }
+                }
+            }
+            if days.is_empty() {
+                return Err(Error::Nothing("weekdays must not be empty"));
+            }
+            Some(days)
+        }
+    };
+    let (from_hour, to_hour) = match &args.hours {
+        None => (None, None),
+        Some(raw) => {
+            let Some((from, to)) = raw.split_once('-') else {
+                return Err(Error::Nothing(
+                    "hours must be written from-to, such as 18-23",
+                ));
+            };
+            let from: u8 = from
+                .trim()
+                .parse()
+                .map_err(|_| Error::Nothing("hours must be integers 0..=23"))?;
+            let to: u8 = to
+                .trim()
+                .parse()
+                .map_err(|_| Error::Nothing("hours must be integers 0..=23"))?;
+            (Some(from), Some(to))
+        }
+    };
+    if weekdays.is_none() && from_hour.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(TimeOfWeek {
+            weekdays,
+            from_hour,
+            to_hour,
+        }))
+    }
+}
+
+/// Resolves an artist flag (`ArtistId`, library artist name, or heard key).
+async fn resolve_artist_ref(
+    client: &Client,
+    text: &str,
+) -> Result<HistoryArtistParams, ritornel_client::Error> {
+    if let Ok(id) = text.parse::<ArtistId>() {
+        return Ok(HistoryArtistParams {
+            artist_id: Some(id),
+            key: None,
+        });
+    }
+    match named(client, ListKind::Artists, text).await? {
+        Named::One(Target::Artist(id)) => Ok(HistoryArtistParams {
+            artist_id: Some(id),
+            key: None,
+        }),
+        _ => Ok(HistoryArtistParams {
+            artist_id: None,
+            key: Some(text.to_owned()),
+        }),
+    }
+}
+
+/// Resolves optional `--artist` / `--album` / `--song` flags into a
+/// [`HistorySubject`].
+async fn resolve_subject(
+    client: &Client,
+    args: &SubjectArgs,
+) -> Result<Option<HistorySubject>, Error> {
+    if let Some(artist) = args.artist.as_deref() {
+        let resolved = resolve_artist_ref(client, artist).await?;
+        return Ok(Some(HistorySubject::Artist {
+            artist_id: resolved.artist_id,
+            key: resolved.key,
+        }));
+    }
+    if let Some(album) = args.album.as_deref() {
+        if let Some((akey, key)) = album.split_once("::") {
+            return Ok(Some(HistorySubject::Album {
+                album: None,
+                artist_key: Some(akey.to_owned()),
+                key: Some(key.to_owned()),
+            }));
+        }
+        return match named(client, ListKind::Albums, album).await? {
+            Named::One(Target::Album(album_ref)) => Ok(Some(HistorySubject::Album {
+                album: Some(album_ref),
+                artist_key: None,
+                key: None,
+            })),
+            _ => Err(Error::Nothing(
+                "that names no one album: pass its ID or artistKey::albumKey",
+            )),
+        };
+    }
+    if let Some(song) = args.song.as_deref() {
+        if let Ok(id) = song.parse::<RecordingId>() {
+            return Ok(Some(HistorySubject::Song {
+                recording_id: Some(id),
+                artist_key: None,
+                title_key: None,
+            }));
+        }
+        if let Some((akey, tkey)) = song.split_once("::") {
+            return Ok(Some(HistorySubject::Song {
+                recording_id: None,
+                artist_key: Some(akey.to_owned()),
+                title_key: Some(tkey.to_owned()),
+            }));
+        }
+        return Err(Error::Nothing(
+            "name a song by its recordingId or as artistKey::titleKey",
+        ));
+    }
+    Ok(None)
+}
+
+fn parse_cursor(raw: &str) -> Result<PlayCursor, Error> {
+    let Some((at, id)) = raw.split_once(':') else {
+        return Err(Error::Nothing(
+            "a cursor is written <at_ms>:<play_id> or undated:<play_id>",
+        ));
+    };
+    let played_at_ms = if at == "undated" {
+        None
+    } else {
+        Some(
+            at.parse::<i64>()
+                .map_err(|_| Error::Nothing("invalid cursor timestamp"))?,
+        )
+    };
+    let play_id: PlayId = id
+        .parse()
+        .map_err(|_| Error::Nothing("invalid cursor PlayId"))?;
+    Ok(PlayCursor {
+        played_at_ms,
+        play_id,
+    })
+}
+
+fn format_cursor(cursor: &PlayCursor) -> String {
+    match cursor.played_at_ms {
+        Some(at) => format!("{at}:{}", cursor.play_id),
+        None => format!("undated:{}", cursor.play_id),
+    }
+}
+
+/// Builds a shared [`HistoryScope`] from CLI time and subject flags, returning
+/// `None` when nothing is filtered (preserving compatibility with v18/v19 hubs).
+async fn build_scope(
+    client: &Client,
+    when_args: &WhenArgs,
+    time_of_week: Option<TimeOfWeek>,
+    subject_args: &SubjectArgs,
+) -> Result<Option<HistoryScope>, Error> {
+    let subject = resolve_subject(client, subject_args).await?;
+    let scope = HistoryScope {
+        from_date: when_args.from.clone(),
+        to_date: when_args.to.clone(),
+        time_of_week,
+        subject,
+    };
+    Ok((!scope.is_empty()).then_some(scope))
+}
+
+/// What `history artists`, `history albums`, and `history songs` ask for.
+async fn heard_params(
+    client: &Client,
+    args: &HeardArgs,
+    time_of_week: Option<TimeOfWeek>,
+) -> Result<HeardListParams, Error> {
+    let scope = build_scope(client, &args.when, time_of_week, &args.subject).await?;
+    let filter = match args.filter.as_deref() {
+        Some("new") => Some(HeardFilter::New),
+        Some("came-back") => Some(HeardFilter::CameBack),
+        Some("only-then") => Some(HeardFilter::OnlyThen),
+        Some("gone-quiet") => Some(HeardFilter::GoneQuiet),
+        _ => None,
+    };
+    let series_by = match args.series_by.as_deref() {
+        Some("year") => Some(SpanGranularity::Year),
+        Some("month") => Some(SpanGranularity::Month),
+        Some("day") => Some(SpanGranularity::Day),
+        Some("day-hour") => Some(SpanGranularity::DayHour),
+        Some("hour") => Some(SpanGranularity::Hour),
+        _ => None,
+    };
+    Ok(HeardListParams {
         order: Some(match args.by.as_deref() {
             Some("first") => HeardOrder::First,
             Some("last") => HeardOrder::Last,
+            Some("days") => HeardOrder::Days,
             _ => HeardOrder::Plays,
         }),
         limit: args.limit,
-        offset: None,
-    }
+        offset: args.offset,
+        scope,
+        filter,
+        series_by,
+    })
 }
 
 /// The years an artist or an album was heard over, as `2014–2026`, or one
@@ -410,14 +642,25 @@ fn years(heard: &Heard) -> String {
     }
 }
 
-/// Rows of names, plays and years, the names padded to one width.
-fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
+/// Rows of names, plays and years, the names padded to one width, with an
+/// optional indented sub-line under each row.
+fn heard_rows(
+    rows: &[(String, &Heard, Option<String>)],
+    total: u64,
+    kind: &str,
+    filtered: bool,
+) -> String {
     if rows.is_empty() {
-        return "Nothing heard yet.\n".to_owned();
+        return if filtered {
+            "Nothing matched.\n"
+        } else {
+            "Nothing heard yet.\n"
+        }
+        .to_owned();
     }
     let names: Vec<String> = rows
         .iter()
-        .map(|(name, _)| server::safe_text(name))
+        .map(|(name, _, _)| server::safe_text(name))
         .collect();
     let width = names
         .iter()
@@ -426,19 +669,36 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
         .unwrap_or(0);
     let plays = rows
         .iter()
-        .map(|(_, heard)| heard.plays.to_string().len())
+        .map(|(_, heard, _)| heard.plays.to_string().len())
+        .max()
+        .unwrap_or(0);
+    let days_w = rows
+        .iter()
+        .filter_map(|(_, heard, _)| heard.days.filter(|&d| d > 0))
+        .map(|d| d.to_string().len())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    for (name, (_, heard)) in names.iter().zip(rows) {
+    for (name, (_, heard, detail)) in names.iter().zip(rows) {
+        let days = if days_w == 0 {
+            String::new()
+        } else if let Some(d) = heard.days.filter(|&d| d > 0) {
+            format!("  {:>days_w$}d", d)
+        } else {
+            format!("  {:>days_w$} ", "")
+        };
         let line = format!(
-            "{}  {:>plays$}  {}",
+            "{}  {:>plays$}{days}  {}",
             server::pad_right(name, width),
             heard.plays,
             years(heard)
         );
         text.push_str(line.trim_end());
         text.push('\n');
+        if let Some(detail) = detail {
+            text.push_str(detail);
+            text.push('\n');
+        }
     }
     if total > rows.len() as u64 {
         text.push_str(&format!("{} of {total} {kind}\n", rows.len()));
@@ -446,27 +706,368 @@ fn heard_rows(rows: &[(String, &Heard)], total: u64, kind: &str) -> String {
     text
 }
 
-fn render_artists(heard: &HeardArtists) -> String {
-    let rows: Vec<(String, &Heard)> = heard
-        .artists
-        .iter()
-        .map(|artist| (artist.name.clone(), &artist.heard))
-        .collect();
-    heard_rows(&rows, heard.total, "artists")
+fn is_filtered(args: &HeardArgs) -> bool {
+    args.subject.artist.is_some()
+        || args.subject.album.is_some()
+        || args.subject.song.is_some()
+        || args.when.from.is_some()
+        || args.when.to.is_some()
+        || args.when.weekdays.is_some()
+        || args.when.hours.is_some()
+        || args.filter.is_some()
 }
 
-fn render_albums(heard: &HeardAlbums) -> String {
-    let rows: Vec<(String, &Heard)> = heard
+fn render_artists(heard: &HeardArtists, filtered: bool) -> String {
+    let rows: Vec<_> = heard
+        .artists
+        .iter()
+        .map(|artist| (artist.name.clone(), &artist.heard, None))
+        .collect();
+    heard_rows(&rows, heard.total, "artists", filtered)
+}
+
+fn render_albums(heard: &HeardAlbums, filtered: bool) -> String {
+    let rows: Vec<_> = heard
         .albums
         .iter()
         .map(|album| {
             (
                 format!("{} \u{2014} {}", album.name, album.artist_name),
                 &album.heard,
+                None,
             )
         })
         .collect();
-    heard_rows(&rows, heard.total, "albums")
+    heard_rows(&rows, heard.total, "albums", filtered)
+}
+
+fn render_songs(heard: &HeardSongs, filtered: bool) -> String {
+    let rows: Vec<_> = heard
+        .songs
+        .iter()
+        .map(|song| {
+            let label = if song.artist_name.is_empty() {
+                song.title.clone()
+            } else {
+                format!("{} \u{2014} {}", song.title, song.artist_name)
+            };
+            let detail = (song.albums.len() > 1).then(|| {
+                let sources: Vec<String> = song
+                    .albums
+                    .iter()
+                    .map(|a| format!("{} ({})", a.name, a.plays))
+                    .collect();
+                format!("    on: {}", sources.join(", "))
+            });
+            (label, &song.heard, detail)
+        })
+        .collect();
+    heard_rows(&rows, heard.total, "songs", filtered)
+}
+
+fn render_neighbors(found: &NeighborSongs) -> String {
+    let heard: Vec<Heard> = found
+        .songs
+        .iter()
+        .map(|song| Heard {
+            plays: song.transitions,
+            first_played_date: song.first_transition_date.clone(),
+            last_played_date: song.last_transition_date.clone(),
+            days: Some(song.days),
+            ..Heard::default()
+        })
+        .collect();
+    let rows: Vec<_> = found
+        .songs
+        .iter()
+        .zip(&heard)
+        .map(|(song, h)| {
+            let label = if song.artist_name.is_empty() {
+                song.title.clone()
+            } else {
+                format!("{} \u{2014} {}", song.title, song.artist_name)
+            };
+            (label, h, None)
+        })
+        .collect();
+    heard_rows(&rows, found.total, "songs", true)
+}
+
+fn render_search_heading(label: &str, shown: usize, total: u64) -> String {
+    if total > shown as u64 {
+        format!("{label} ({shown} of {total})\n")
+    } else {
+        format!("{label}\n")
+    }
+}
+
+fn render_search(found: &HistorySearchResults) -> String {
+    if found.artists.is_empty() && found.albums.is_empty() && found.songs.is_empty() {
+        return "No matching heard music.\n".to_owned();
+    }
+    let mut text = String::new();
+    if !found.artists.is_empty() {
+        text.push_str(&render_search_heading(
+            "Artists",
+            found.artists.len(),
+            found.totals.artists,
+        ));
+        for a in &found.artists {
+            text.push_str(&format!(
+                "  {} ({} plays)\n",
+                server::safe_text(&a.name),
+                a.heard.plays,
+            ));
+        }
+    }
+    if !found.albums.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&render_search_heading(
+            "Albums",
+            found.albums.len(),
+            found.totals.albums,
+        ));
+        for a in &found.albums {
+            text.push_str(&format!(
+                "  {} — {} ({} plays)\n",
+                server::safe_text(&a.name),
+                server::safe_text(&a.artist_name),
+                a.heard.plays,
+            ));
+        }
+    }
+    if !found.songs.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&render_search_heading(
+            "Songs",
+            found.songs.len(),
+            found.totals.songs,
+        ));
+        for s in &found.songs {
+            if s.artist_name.is_empty() {
+                text.push_str(&format!(
+                    "  {} ({} plays)\n",
+                    server::safe_text(&s.title),
+                    s.heard.plays,
+                ));
+            } else {
+                text.push_str(&format!(
+                    "  {} — {} ({} plays)\n",
+                    server::safe_text(&s.title),
+                    server::safe_text(&s.artist_name),
+                    s.heard.plays,
+                ));
+            }
+        }
+    }
+    text
+}
+
+fn render_span(span: &HistorySpan) -> String {
+    let mut prefix = String::new();
+    if let Some(about) = &span.about {
+        let mut about_lines = vec![("Subject", server::safe_text(&about.name))];
+        if let Some(artist) = &about.artist_name {
+            about_lines.push(("Artist", server::safe_text(artist)));
+        }
+        if let Some(album) = &about.album_name {
+            about_lines.push(("Album", server::safe_text(album)));
+        }
+        prefix = server::facts(&about_lines);
+    }
+    if span.plays == 0 {
+        let mut adj = Vec::new();
+        if let Some(prev) = &span.previous_date {
+            adj.push(("Previous day", prev.clone()));
+        }
+        if let Some(next) = &span.next_date {
+            adj.push(("Next day", next.clone()));
+        }
+        let suffix = if adj.is_empty() {
+            String::new()
+        } else {
+            server::facts(&adj)
+        };
+        return format!("{prefix}No plays in this span.\n{suffix}");
+    }
+    let mut lines = vec![
+        ("Plays", span.plays.to_string()),
+        ("Listening days", span.days.to_string()),
+    ];
+    if let Some(first) = &span.first_played_date {
+        lines.push(("First played", first.clone()));
+    }
+    if let Some(last) = &span.last_played_date {
+        lines.push(("Last played", last.clone()));
+    }
+    if let Some(prev) = &span.previous_date {
+        lines.push(("Previous day", prev.clone()));
+    }
+    if let Some(next) = &span.next_date {
+        lines.push(("Next day", next.clone()));
+    }
+    if span.undated > 0 {
+        lines.push(("Undated", span.undated.to_string()));
+    }
+    let mut text = format!("{prefix}{}", server::facts(&lines));
+    if !span.buckets.is_empty() {
+        push_bars(
+            &mut text,
+            span.buckets.iter().map(|b| (b.period.clone(), b.plays)),
+        );
+        if span.buckets.iter().any(|b| b.top.is_some()) {
+            text.push_str("\nTop per bucket\n");
+            for b in &span.buckets {
+                let Some(top) = b.top.as_deref() else {
+                    continue;
+                };
+                let summary: Vec<String> = top
+                    .iter()
+                    .map(|item| {
+                        let name = server::safe_text(&item.name);
+                        match &item.artist_name {
+                            Some(artist) => format!(
+                                "{name} \u{2014} {} ({})",
+                                server::safe_text(artist),
+                                item.plays
+                            ),
+                            None => format!("{name} ({})", item.plays),
+                        }
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "  {} ({}d): {}\n",
+                    b.period,
+                    b.days,
+                    if summary.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        summary.join(", ")
+                    }
+                ));
+            }
+        }
+    }
+    if !span.series.is_empty() {
+        text.push_str("\nBreakdown\n");
+        for item in &span.series {
+            text.push_str(&format!("  {:<40} {:>6}\n", item.name, item.plays));
+        }
+    }
+    text
+}
+
+fn render_plays(result: &HistoryPlays) -> String {
+    if result.plays.is_empty() {
+        return "No plays matched.\n".to_owned();
+    }
+    let mut text = String::new();
+    let mut last_session: Option<Option<PlayId>> = None;
+    for (idx, entry) in result.plays.iter().enumerate() {
+        let new_session = entry.session_start || last_session != Some(entry.session_start_play_id);
+        if new_session {
+            if idx > 0 {
+                text.push('\n');
+            }
+            text.push_str("--- session ---\n");
+            last_session = Some(entry.session_start_play_id);
+        }
+        text.push_str(&render_play(&entry.play));
+    }
+    if let Some(older) = &result.older {
+        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    }
+    if let Some(newer) = &result.newer {
+        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    }
+    text
+}
+
+fn render_sessions(result: &HistorySessions) -> String {
+    if result.sessions.is_empty() {
+        let mut text = "No sessions matched.\n".to_owned();
+        if let Some(older) = &result.older {
+            text.push_str(&format!("Older: {}\n", format_cursor(older)));
+        }
+        if let Some(newer) = &result.newer {
+            text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+        }
+        return text;
+    }
+    let mut text = String::new();
+    for (idx, session) in result.sessions.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        let mut header = match session.play_count {
+            Some(n) => format!("--- session ({n} plays"),
+            None => "--- session (long".to_owned(),
+        };
+        if let Some(m) = session.matched_count {
+            header.push_str(&format!(", {m} matched"));
+        }
+        header.push_str(") ---\n");
+        text.push_str(&header);
+        match session.omitted_before {
+            Some(0) => {}
+            Some(gap) => text.push_str(&format!("  ... {gap} more ...\n")),
+            None => text.push_str("  ... more earlier ...\n"),
+        }
+        for entry in &session.plays {
+            if let Some(gap) = entry.omitted_before {
+                text.push_str(&format!("  ... {gap} more ...\n"));
+            }
+            if let Some(matched) = entry.matched {
+                text.push_str(if matched { "* " } else { "  " });
+            }
+            text.push_str(&render_play(&entry.play.play));
+        }
+        match session.omitted_after {
+            Some(0) => {}
+            Some(gap) => text.push_str(&format!("  ... {gap} more ...\n")),
+            None => text.push_str("  ... more later ...\n"),
+        }
+    }
+    if let Some(older) = &result.older {
+        text.push_str(&format!("Older: {}\n", format_cursor(older)));
+    }
+    if let Some(newer) = &result.newer {
+        text.push_str(&format!("Newer: {}\n", format_cursor(newer)));
+    }
+    text
+}
+
+fn render_session_page(result: &HistorySessionPage) -> String {
+    if result.plays.is_empty() {
+        return "No plays in session page.\n".to_owned();
+    }
+    let mut text = String::new();
+    let mut header = match result.play_count {
+        Some(n) => format!("--- session ({n} plays"),
+        None => "--- session (page".to_owned(),
+    };
+    if let Some(m) = result.matched_count {
+        header.push_str(&format!(", {m} matched"));
+    }
+    header.push_str(") ---\n");
+    text.push_str(&header);
+    for entry in &result.plays {
+        if let Some(matched) = entry.matched {
+            text.push_str(if matched { "* " } else { "  " });
+        }
+        text.push_str(&render_play(&entry.play.play));
+    }
+    if let Some(older) = result.older_play_id {
+        text.push_str(&format!("Older: {older}\n"));
+    }
+    if let Some(newer) = result.newer_play_id {
+        text.push_str(&format!("Newer: {newer}\n"));
+    }
+    text
 }
 
 /// What a page says of an artist or an album, named by ID or by name.
@@ -580,6 +1181,41 @@ fn set_zones(
     })
 }
 
+const V20_FILTERS_MSG: &str =
+    "server does not support history period filters or days ordering (requires contract 20)";
+
+fn uses_v20_heard_args(args: &HeardArgs, time_of_week: &Option<TimeOfWeek>) -> bool {
+    args.when.from.is_some()
+        || args.when.to.is_some()
+        || args.subject.artist.is_some()
+        || args.subject.album.is_some()
+        || args.subject.song.is_some()
+        || time_of_week.is_some()
+        || args.by.as_deref() == Some("days")
+        || args.filter.is_some()
+        || args.series_by.is_some()
+}
+
+/// Refuses a `--limit` that the server would, before a server is looked for.
+fn check_limit(limit: Option<u32>, most: u32, refusal: &'static str) -> Result<(), Error> {
+    if limit.is_none_or(|limit| (1..=most).contains(&limit)) {
+        Ok(())
+    } else {
+        Err(Error::Usage(refusal))
+    }
+}
+
+fn require_method<M: ritornel_client::contract::Method>(
+    client: &Client,
+    what: &'static str,
+) -> Result<(), Error> {
+    if client.can::<M>() {
+        Ok(())
+    } else {
+        Err(Error::Nothing(what))
+    }
+}
+
 pub(crate) fn history(
     args: &HistoryArgs,
     env: local::Env<'_>,
@@ -599,18 +1235,316 @@ pub(crate) fn history(
         Some(HistoryCommand::Artist(of)) => history_of(of, env, out, false),
         Some(HistoryCommand::Album(of)) => history_of(of, env, out, true),
         Some(HistoryCommand::Artists(args)) => {
-            let params = heard_params(args);
+            let when = parse_when_args(&args.when)?;
+            let needs_v20 = uses_v20_heard_args(args, &when);
             let found = server::ask(&args.server, env, async |client| {
-                client.call::<HistoryArtists>(&params).await
-            })?;
-            server::print(&args.server, out, &found, render_artists)
+                if needs_v20
+                    && let Err(err) = require_method::<HistorySongs>(client, V20_FILTERS_MSG)
+                {
+                    return Ok(Err(err));
+                }
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
+                client.call::<HistoryArtists>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_artists(f, is_filtered(args))
+            })
         }
         Some(HistoryCommand::Albums(args)) => {
-            let params = heard_params(args);
+            let when = parse_when_args(&args.when)?;
+            let needs_v20 = uses_v20_heard_args(args, &when);
             let found = server::ask(&args.server, env, async |client| {
-                client.call::<HistoryAlbums>(&params).await
-            })?;
-            server::print(&args.server, out, &found, render_albums)
+                if needs_v20
+                    && let Err(err) = require_method::<HistorySongs>(client, V20_FILTERS_MSG)
+                {
+                    return Ok(Err(err));
+                }
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
+                client.call::<HistoryAlbums>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_albums(f, is_filtered(args))
+            })
+        }
+        Some(HistoryCommand::Songs(args)) => {
+            check_limit(args.limit, MAX_SONGS, "--limit must be between 1 and 500")?;
+            let when = parse_when_args(&args.when)?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySongs>(
+                    client,
+                    "server does not support history.songs (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let params = match heard_params(client, args, when).await {
+                    Ok(p) => p,
+                    Err(err) => return Ok(Err(err)),
+                };
+                client.call::<HistorySongs>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, |f| {
+                render_songs(f, is_filtered(args))
+            })
+        }
+        Some(HistoryCommand::Span(args)) => {
+            let when = parse_when_args(&args.when)?;
+            let by = match args.by.as_deref() {
+                Some("year") => SpanGranularity::Year,
+                Some("day") => SpanGranularity::Day,
+                Some("day-hour") => SpanGranularity::DayHour,
+                Some("hour") => SpanGranularity::Hour,
+                _ => SpanGranularity::Month,
+            };
+            let top = match args.top.as_deref() {
+                Some("artists") => Some(SpanTopKind::Artists),
+                Some("albums") => Some(SpanTopKind::Albums),
+                Some("songs") => Some(SpanTopKind::Songs),
+                _ => None,
+            }
+            .map(|kind| SpanTopParams {
+                kind,
+                limit: args.top_limit,
+            });
+            let layers = match args.layers.as_deref() {
+                Some("artist-first-played-year") => Some(SpanLayers::ArtistFirstPlayedYear),
+                Some("albums") => Some(SpanLayers::Albums),
+                Some("songs") => Some(SpanLayers::Songs),
+                _ => None,
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySpanCall>(
+                    client,
+                    "server does not support history.span (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySpanParams {
+                    scope,
+                    by,
+                    top,
+                    layers,
+                };
+                client.call::<HistorySpanCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_span)
+        }
+        Some(HistoryCommand::Plays(args)) => {
+            check_limit(args.limit, MAX_PLAYS, "--limit must be between 1 and 500")?;
+            let when = parse_when_args(&args.when)?;
+            let around_play_id = args
+                .around
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("around must be a valid PlayId"))
+                })
+                .transpose()?;
+            let before = args.before.as_deref().map(parse_cursor).transpose()?;
+            let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistoryPlaysCall>(
+                    client,
+                    "server does not support history.plays (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistoryPlaysParams {
+                    around_play_id,
+                    scope,
+                    before,
+                    after,
+                    limit: args.limit,
+                };
+                client.call::<HistoryPlaysCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_plays)
+        }
+        Some(HistoryCommand::Sessions(args)) => {
+            check_limit(args.limit, MAX_SESSIONS, "--limit must be between 1 and 50")?;
+            let when = parse_when_args(&args.when)?;
+            let around_play_id = args
+                .around
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("around must be a valid PlayId"))
+                })
+                .transpose()?;
+            let before = args.before.as_deref().map(parse_cursor).transpose()?;
+            let after = args.after.as_deref().map(parse_cursor).transpose()?;
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySessionsCall>(
+                    client,
+                    "server does not support history.sessions (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let scope = match build_scope(client, &args.when, when, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySessionsParams {
+                    scope,
+                    around_play_id,
+                    before,
+                    after,
+                    limit: args.limit,
+                };
+                client.call::<HistorySessionsCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_sessions)
+        }
+        Some(HistoryCommand::Session(args)) => {
+            check_limit(args.limit, MAX_PLAYS, "--limit must be between 1 and 500")?;
+            let play_id = args
+                .play_id
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("play_id must be a valid PlayId"))
+                })
+                .transpose()?;
+            let before_play_id = args
+                .before
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--before must be a valid PlayId"))
+                })
+                .transpose()?;
+            let after_play_id = args
+                .after
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--after must be a valid PlayId"))
+                })
+                .transpose()?;
+            let until_play_id = args
+                .until
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<PlayId>()
+                        .map_err(|_| Error::Nothing("--until must be a valid PlayId"))
+                })
+                .transpose()?;
+            if play_id.is_none() && before_play_id.is_none() && after_play_id.is_none() {
+                return Err(Error::Nothing("give a play_id or --before / --after"));
+            }
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySessionCall>(
+                    client,
+                    "server does not support history.session (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &args.subject).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistorySessionParams {
+                    play_id,
+                    subject,
+                    before_play_id,
+                    after_play_id,
+                    until_play_id,
+                    limit: args.limit,
+                };
+                client.call::<HistorySessionCall>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_session_page)
+        }
+        Some(HistoryCommand::Neighbors(args)) => {
+            check_limit(args.limit, MAX_SONGS, "--limit must be between 1 and 500")?;
+            let time_of_week = parse_when_args(&args.when)?;
+            let direction = match args.direction.as_str() {
+                "previous" => NeighborDirection::Previous,
+                _ => NeighborDirection::Next,
+            };
+            let order = Some(match args.by.as_deref() {
+                Some("first") => NeighborOrder::First,
+                Some("last") => NeighborOrder::Last,
+                Some("days") => NeighborOrder::Days,
+                _ => NeighborOrder::Transitions,
+            });
+            let subject_args = SubjectArgs {
+                song: Some(args.song.clone()),
+                ..SubjectArgs::default()
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistoryNeighbors>(
+                    client,
+                    "server does not support history.neighbors (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                let subject = match resolve_subject(client, &subject_args).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let params = HistoryNeighborsParams {
+                    scope: HistoryScope {
+                        from_date: args.when.from.clone(),
+                        to_date: args.when.to.clone(),
+                        time_of_week,
+                        subject,
+                    },
+                    direction,
+                    order,
+                    limit: args.limit,
+                    offset: args.offset,
+                };
+                client.call::<HistoryNeighbors>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_neighbors)
+        }
+        Some(HistoryCommand::Search(args)) => {
+            check_limit(
+                args.limit,
+                MAX_HISTORY_SEARCH,
+                "--limit must be between 1 and 20",
+            )?;
+            let time_of_week = parse_when_args(&args.when)?;
+            let scope =
+                if args.when.from.is_some() || args.when.to.is_some() || time_of_week.is_some() {
+                    Some(HistoryScope {
+                        from_date: args.when.from.clone(),
+                        to_date: args.when.to.clone(),
+                        time_of_week,
+                        subject: None,
+                    })
+                } else {
+                    None
+                };
+            let params = HistorySearchParams {
+                query: args.query.clone(),
+                scope,
+                limit: args.limit,
+            };
+            let found = server::ask(&args.server, env, async |client| {
+                if let Err(err) = require_method::<HistorySearch>(
+                    client,
+                    "server does not support history.search (requires contract 20)",
+                ) {
+                    return Ok(Err(err));
+                }
+                client.call::<HistorySearch>(&params).await.map(Ok)
+            })??;
+            server::print(&args.server, out, &found, render_search)
         }
         Some(HistoryCommand::OnThisDay(day)) => {
             let params = OnThisDayParams {
@@ -883,15 +1817,17 @@ mod tests {
     fn heard_rows_align_cjk_and_combining_marks_and_escape_controls() {
         let heard = Heard {
             plays: 12,
+            days: None,
             first_played_date: Some("2024-01-01".to_owned()),
             last_played_date: Some("2026-05-01".to_owned()),
+            ..Heard::default()
         };
         let rows = vec![
-            ("山田花子".to_owned(), &heard),
-            ("Cafe\u{0301}".to_owned(), &heard),
-            ("Desk\x1b[31m\n".to_owned(), &heard),
+            ("山田花子".to_owned(), &heard, None),
+            ("Cafe\u{0301}".to_owned(), &heard, None),
+            ("Desk\x1b[31m\n".to_owned(), &heard, None),
         ];
-        let rendered = heard_rows(&rows, 3, "artists");
+        let rendered = heard_rows(&rows, 3, "artists", false);
         // Width of "Desk\u{1b}[31m\n" is 16; "山田花子" is 8 cols (+8 spaces);
         // "Cafe\u{0301}" is 4 cols (+12 spaces), plus the 2-space column gap.
         assert_eq!(
@@ -960,5 +1896,153 @@ mod tests {
                 format!("  Bad\\u{{202e}}\\nTitle{}1", " ".repeat(28)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn v20_history_reads_are_gated_against_v19_hub_and_v19_forwarded_hub() {
+        use ritornel_client::contract::{
+            CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION,
+        };
+
+        async fn negotiate(descriptor: Value) -> Client {
+            let (outgoing, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+            let (replies, incoming) = tokio::sync::mpsc::channel(2);
+            let client = Client::over_memory(outgoing, incoming);
+            let hello = HelloParams {
+                presence: None,
+                name: "ritornelctl-test".to_owned(),
+                kind: ClientKind::Cli,
+                version: "0.2.0".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
+            };
+            let serve = async {
+                let text = requests.recv().await.unwrap();
+                let call: Value = serde_json::from_str(&text).unwrap();
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":call["id"],"result":descriptor}).to_string())
+                    .await
+                    .unwrap();
+            };
+            let (res, ()) = tokio::join!(client.hello(&hello), serve);
+            res.unwrap();
+            client
+        }
+
+        // Direct v19 hub: v19 history.artists allowed, v20 methods refused.
+        let v19_hub = negotiate(json!({
+            "serverId": "server_11111111111111111111111111111111",
+            "name": "old-hub",
+            "role": "hub",
+            "contractVersion": 19,
+            "minContractVersion": 18,
+            "capabilities": [],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+        }))
+        .await;
+        assert!(v19_hub.can::<HistoryArtists>());
+        assert!(require_method::<HistorySongs>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySpanCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistoryPlaysCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySessionsCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySessionCall>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistoryNeighbors>(&v19_hub, "v20").is_err());
+        assert!(require_method::<HistorySearch>(&v19_hub, "v20").is_err());
+        assert!(uses_v20_heard_args(
+            &HeardArgs {
+                filter: Some("new".to_owned()),
+                ..HeardArgs::default()
+            },
+            &None,
+        ));
+        assert!(uses_v20_heard_args(
+            &HeardArgs {
+                series_by: Some("year".to_owned()),
+                ..HeardArgs::default()
+            },
+            &None,
+        ));
+
+        // v20 satellite forwarding to a v19 hub: v20 history methods still refused.
+        let sat_to_v19 = negotiate(json!({
+            "serverId": "server_22222222222222222222222222222222",
+            "name": "sat",
+            "role": "satellite",
+            "contractVersion": 20,
+            "minContractVersion": 18,
+            "capabilities": ["playback"],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+            "hubPermissions": ["library:read"],
+            "hubContractVersion": 19,
+            "hubMinContractVersion": 18,
+            "hubCapabilities": [],
+        }))
+        .await;
+        assert!(sat_to_v19.can::<HistoryArtists>());
+        assert!(require_method::<HistorySongs>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySpanCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistoryPlaysCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySessionsCall>(&sat_to_v19, "v20").is_err());
+        assert!(require_method::<HistorySessionCall>(&sat_to_v19, "v20").is_err());
+
+        // v20 hub: all v20 methods allowed.
+        let v20_hub = negotiate(json!({
+            "serverId": "server_33333333333333333333333333333333",
+            "name": "new-hub",
+            "role": "hub",
+            "contractVersion": 20,
+            "minContractVersion": 18,
+            "capabilities": [],
+            "limits": { "maxMessageBytes": 1024 },
+            "permissions": ["library:read"],
+            "tokenRole": "owner",
+        }))
+        .await;
+        assert!(require_method::<HistorySongs>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySpanCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistoryPlaysCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySessionsCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySessionCall>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistoryNeighbors>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySearch>(&v20_hub, "v20").is_ok());
+    }
+
+    #[test]
+    fn render_span_prints_previous_and_next_day() {
+        let populated = HistorySpan {
+            about: None,
+            plays: 3,
+            days: 1,
+            first_played_date: Some("2025-01-02".to_owned()),
+            last_played_date: Some("2025-01-02".to_owned()),
+            today_date: "2026-11-15".to_owned(),
+            previous_date: Some("2024-12-31".to_owned()),
+            next_date: Some("2025-01-05".to_owned()),
+            undated: 0,
+            buckets: Vec::new(),
+            series: Vec::new(),
+            library_revision: 1,
+        };
+        let out = render_span(&populated);
+        assert!(out.contains("Previous day"), "{out}");
+        assert!(out.contains("2024-12-31"), "{out}");
+        assert!(out.contains("Next day"), "{out}");
+        assert!(out.contains("2025-01-05"), "{out}");
+
+        let empty = HistorySpan {
+            plays: 0,
+            days: 0,
+            first_played_date: None,
+            last_played_date: None,
+            ..populated
+        };
+        let empty_out = render_span(&empty);
+        assert!(empty_out.contains("No plays in this span."), "{empty_out}");
+        assert!(empty_out.contains("2024-12-31"), "{empty_out}");
+        assert!(empty_out.contains("2025-01-05"), "{empty_out}");
     }
 }

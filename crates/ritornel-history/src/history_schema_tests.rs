@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::history_store::{
-    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS, SCROBBLES_AT,
+    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS_BATCH, SCROBBLES_AT,
 };
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
 use crate::import_store::IMPORTS_IN;
@@ -179,7 +179,7 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
-        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS);
+        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS_BATCH);
         assert!(
             member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
             "play_members temp sort (analyzed={analyzed}): {member_steps:?}"
@@ -380,36 +380,77 @@ fn device_log_plays_uses_history_delivery_unique_index() {
     }
 }
 
+/// Every History read query uses its covering or partial index with zero
+/// full table scans and zero temporary B-trees, both before and after `ANALYZE`.
 #[test]
 fn history_foundation_reads_use_indexes_without_temp_trees() {
     let connection = library();
     connection
         .execute_batch(
-            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT n, 'track', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 10000 + n, 'recording', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO recording (id, public_uuid, rev)
+             SELECT 10000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+             SELECT n, randomblob(16), 10000 + n, 30000 + (n % 200) + 1, 'song', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+             SELECT n, randomblob(16), randomblob(32), 'image/jpeg', 100, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, display_image_id, rev)
+             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1, n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO artist_image
+               (id, artist_id, kind, image_id, folder_id, path, matched_by, rev)
+             SELECT n, n, 'portrait', n, 1, 'p' || n || '.jpg', 'name', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+             INSERT INTO artist_tile_shelf
+               (artist_id, shelf, year, filed_title, tile_key, rev)
+             SELECT n, 0, 2020, 'album', 20000 + n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
              INSERT INTO heard_artist (id, name_key, name, rev)
-             SELECT n, printf('artist-%d', n), printf('Artist %d', n), 1 FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             SELECT n, 'artist ' || n, 'Artist ' || n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
              INSERT INTO heard_album (id, heard_artist_id, name_key, name, rev)
-             SELECT n, n, printf('album-%d', n), printf('Album %d', n), 1 FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             SELECT n, 1 + (n % 200), 'album ' || n, 'Album ' || n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
              INSERT INTO play_event
-               (id, public_uuid, listener_id, recording_id, event_at_ms, local_date_ymd,
-                local_hour, local_dow, time_anchor, clock_basis, zone_basis, calendar_basis,
-                evidence_class, outcome, counts, count_basis, play_rule_version, grouper_version,
-                excluded, is_ours, heard_album_id, rev)
-             SELECT n, randomblob(16), 1, 10000 + n, 1_700_000_000_000 + n * 60000,
-                    20240101 + (n % 28), n % 24, n % 7, 'start', 'source_utc', 'assumed', 'zone',
-                    'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 0, n, 1
+               (id, public_uuid, listener_id, recording_id, track_id, heard_album_id,
+                event_at_ms, local_date_ymd, local_hour, local_dow, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+             SELECT n, randomblob(16), 1, 10000 + n, n, 1 + (n % 200),
+                    CASE WHEN n <= 1400 THEN 1_700_000_000_000 + n * 60000 ELSE NULL END,
+                    CASE WHEN n <= 1400 THEN 20240101 + (n % 28) ELSE NULL END,
+                    n % 24, n % 7, 'start', 'source_utc', 'assumed', 'zone', 'observed',
+                    'listened', CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END, 'source_verdict',
+                    2, 7, 0, 0, 1
              FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
              INSERT INTO play_event_artist
-               (id, play_event_id, heard_artist_id, listener_id, counted, local_date_ymd,
+               (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
                 event_at_ms, rev)
-             SELECT n, n, n, 1, 1, 20240101 + (n % 28), 1_700_000_000_000 + n * 60000, 1
-             FROM seq;",
+             SELECT 1 + (n % 200), n, 1, CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END,
+                    CASE WHEN n <= 1400 THEN 20240101 + (n % 28) ELSE NULL END,
+                    CASE WHEN n <= 1400 THEN 1_700_000_000_000 + n * 60000 ELSE NULL END,
+                    1
+             FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+             SELECT n, 10000 + n, n, 'new', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+             INSERT INTO play_event_observation (play_event_id, observation_id, role, rev)
+             SELECT n, n, 'primary', 1 FROM seq;",
         )
         .unwrap();
-    let checks: [(&str, &str, &str); 5] = [
+    let queries: &[(&str, &str, &str)] = &[
         (
             "ARTIST_TALLIES_ALL",
             crate::history_heard::ARTIST_TALLIES_ALL,
@@ -421,26 +462,585 @@ fn history_foundation_reads_use_indexes_without_temp_trees() {
             "play_event_album_listed",
         ),
         (
-            "STREAM_PLAYS_SQL",
-            crate::history_stream::STREAM_PLAYS_SQL,
+            "DATED_PLAYS_RANGE",
+            crate::history_heard::DATED_PLAYS_RANGE,
             "counted_date",
         ),
         (
-            "STREAM_ARTISTS_SQL",
-            crate::history_stream::STREAM_ARTISTS_SQL,
+            "DATED_ARTISTS_RANGE",
+            crate::history_heard::DATED_ARTISTS_RANGE,
+            "counted_date",
+        ),
+        (
+            "COUNTED_PLAYS_ALL",
+            crate::history_heard::COUNTED_PLAYS_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_BOUND_ALL",
+            crate::history_heard::SONGS_BOUND_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_BOUND_ALL_HOUR",
+            crate::history_heard::SONGS_BOUND_ALL_HOUR,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL",
+            crate::history_heard::SONGS_UNBOUND_ALL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL_HOUR",
+            crate::history_heard::SONGS_UNBOUND_ALL_HOUR,
+            "play_event_counted",
+        ),
+        (
+            "SCROBBLE_SUBJECTS_SQL",
+            crate::history_heard::SCROBBLE_SUBJECTS_SQL,
+            "source_item_live_key",
+        ),
+        (
+            "SONGS_OBS_BY_PLAY",
+            crate::history_heard::SONGS_OBS_BY_PLAY,
+            "play_members",
+        ),
+        (
+            "SONGS_DATED_ALL",
+            crate::history_heard::SONGS_DATED_ALL,
+            "counted_date",
+        ),
+        (
+            "SONGS_ARTIST_ALL",
+            crate::history_heard::SONGS_ARTIST_ALL,
             "play_event_artist_listed",
+        ),
+        (
+            "SONGS_ARTIST_DATED",
+            crate::history_heard::SONGS_ARTIST_DATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "SONGS_ALBUM_ALL",
+            crate::history_heard::SONGS_ALBUM_ALL,
+            "play_event_album_listed",
+        ),
+        (
+            "SONGS_ALBUM_DATED",
+            crate::history_heard::SONGS_ALBUM_DATED,
+            "play_event_album_listed",
+        ),
+        (
+            "ARTIST_SCOPED_PLAYS_ALL",
+            crate::history_heard::ARTIST_SCOPED_PLAYS_ALL,
+            "play_event_artist_listed",
+        ),
+        (
+            "ARTIST_SCOPED_PLAYS_DATED",
+            crate::history_heard::ARTIST_SCOPED_PLAYS_DATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "ALBUM_SCOPED_PLAYS_ALL",
+            crate::history_heard::ALBUM_SCOPED_PLAYS_ALL,
+            "play_event_album_listed",
+        ),
+        (
+            "ALBUM_SCOPED_PLAYS_DATED",
+            crate::history_heard::ALBUM_SCOPED_PLAYS_DATED,
+            "play_event_album_listed",
+        ),
+        (
+            "RECORDING_SCOPED_PLAYS",
+            crate::history_heard::RECORDING_SCOPED_PLAYS,
+            "play_event_counted",
+        ),
+        (
+            "UNCOUNTED_UNBOUND_BY_ARTIST",
+            crate::history_heard::UNCOUNTED_UNBOUND_BY_ARTIST,
+            "play_event_artist_listed",
+        ),
+        (
+            "PLAY_ARTISTS_LOOKUP",
+            crate::history_heard::PLAY_ARTISTS_LOOKUP,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "ARTIST_PORTRAITS_BY_IDS",
+            crate::history_heard::ARTIST_PORTRAITS_BY_IDS,
+            "sqlite_autoindex_artist_image_1",
+        ),
+        (
+            "ARTIST_FALLBACK_COVERS_BY_IDS",
+            crate::history_heard::ARTIST_FALLBACK_COVERS_BY_IDS,
+            "discography",
+        ),
+        (
+            "RECORDING_FALLBACK_COVERS_BY_IDS",
+            crate::history_heard::RECORDING_FALLBACK_COVERS_BY_IDS,
+            "track_recording",
+        ),
+        (
+            "PLAY_LISTEN_MEMBERS_BATCH",
+            crate::history_store::PLAY_LISTEN_MEMBERS_BATCH,
+            "play_members",
+        ),
+        (
+            "PLAY_PRIMARY_ARTISTS_BATCH",
+            crate::history_store::PLAY_PRIMARY_ARTISTS_BATCH,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "STREAM_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_stream::STREAM_PLAYS_WITH_ARTISTS_SQL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_BOUND_PAGE_DETAIL",
+            crate::history_heard::SONGS_BOUND_PAGE_DETAIL,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ARTIST_DETAIL",
+            crate::history_heard::SONGS_UNBOUND_ARTIST_DETAIL,
+            "play_event_artist_listed",
+        ),
+        (
+            "SCROBBLE_SUBJECTS_BY_IDS",
+            crate::history_heard::SCROBBLE_SUBJECTS_BY_IDS,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SPAN_ALL_PLAYS_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_SQL,
+            "play_event_counted",
+        ),
+        (
+            "SPAN_ALL_PLAYS_HOUR_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_HOUR_SQL,
+            "play_event_counted",
+        ),
+        (
+            "SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_ARTISTS_HOUR_SQL,
+            "play_event_counted",
         ),
         (
             "UNBOUND_CAPTURE_PLAYS_SQL",
             crate::history_heard::UNBOUND_CAPTURE_PLAYS_SQL,
             "play_event_counted",
         ),
+        (
+            "PLAY_BY_UUID",
+            crate::history_plays::PLAY_BY_UUID,
+            "sqlite_autoindex_play_event_1",
+        ),
+        (
+            "PLAYS_DATED_DESC",
+            crate::history_plays::PLAYS_DATED_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_BEFORE",
+            crate::history_plays::PLAYS_DATED_BEFORE,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_ASC",
+            crate::history_plays::PLAYS_DATED_ASC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_AFTER",
+            crate::history_plays::PLAYS_DATED_AFTER,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_DESC",
+            crate::history_plays::PLAYS_UNDATED_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_BEFORE",
+            crate::history_plays::PLAYS_UNDATED_BEFORE,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_ASC",
+            crate::history_plays::PLAYS_UNDATED_ASC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_UNDATED_AFTER",
+            crate::history_plays::PLAYS_UNDATED_AFTER,
+            "play_event_recent",
+        ),
+        (
+            "PLAY_SESSION_ROW",
+            crate::history_plays::PLAY_SESSION_ROW,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "PLAY_SESSION_FALLBACK_DURATION",
+            crate::history_plays::PLAY_SESSION_FALLBACK_DURATION,
+            "play_members",
+        ),
+        (
+            "PLAYS_PREV_SESSION_BATCH",
+            crate::history_plays::PLAYS_PREV_SESSION_BATCH,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_NEXT_SESSION_BATCH",
+            crate::history_plays::PLAYS_NEXT_SESSION_BATCH,
+            "play_event_recent",
+        ),
+        (
+            "PLAY_PRIMARY_ARTIST_KEYS_BATCH",
+            crate::history_plays::PLAY_PRIMARY_ARTIST_KEYS_BATCH,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "PLAY_CANONICAL_RECORDINGS_BATCH",
+            crate::history_plays::PLAY_CANONICAL_RECORDINGS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "FIRST_ARTIST_MIN_AT_BATCH",
+            crate::history_plays::FIRST_ARTIST_MIN_AT_BATCH,
+            "play_event_artist_listed",
+        ),
+        (
+            "RECORDING_PREDECESSORS_BATCH",
+            crate::history_plays::RECORDING_PREDECESSORS_BATCH,
+            "entity_successor_successor",
+        ),
+        (
+            "FIRST_RECORDING_MIN_AT_BATCH",
+            crate::history_plays::FIRST_RECORDING_MIN_AT_BATCH,
+            "play_event_counted",
+        ),
+        (
+            "SOURCE_ITEM_KIND_KEY",
+            crate::history_plays::SOURCE_ITEM_KIND_KEY,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "FIRST_ARTIST_DATED_PLAY",
+            crate::history_plays::FIRST_ARTIST_DATED_PLAY,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_ARTIST_UNDATED_PLAY",
+            crate::history_plays::FIRST_ARTIST_UNDATED_PLAY,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_RECORDING_TIMED_PLAY",
+            crate::history_plays::FIRST_RECORDING_TIMED_PLAY,
+            "play_event_counted",
+        ),
+        (
+            "FIRST_RECORDING_UNDATED_PLAY",
+            crate::history_plays::FIRST_RECORDING_UNDATED_PLAY,
+            "play_event_counted",
+        ),
+        (
+            "FIRST_UNBOUND_SONG_DATED",
+            crate::history_plays::FIRST_UNBOUND_SONG_DATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "FIRST_UNBOUND_SONG_UNDATED",
+            crate::history_plays::FIRST_UNBOUND_SONG_UNDATED,
+            "play_event_artist_listed",
+        ),
+        (
+            "SUBJECT_ARTIST_PLAYS",
+            crate::history_plays::SUBJECT_ARTIST_PLAYS,
+            "play_event_artist_heard",
+        ),
+        (
+            "SUBJECT_UNBOUND_SONG_PLAYS",
+            crate::history_plays::SUBJECT_UNBOUND_SONG_PLAYS,
+            "play_event_artist_heard",
+        ),
+        (
+            "SUBJECT_ALBUM_PLAYS",
+            crate::history_plays::SUBJECT_ALBUM_PLAYS,
+            "play_event_heard_album",
+        ),
+        (
+            "SUBJECT_RECORDING_COUNTED",
+            crate::history_plays::SUBJECT_RECORDING_COUNTED,
+            "play_event_counted",
+        ),
+        (
+            "SUBJECT_RECORDING_UNCOUNTED_PLACEMENT",
+            crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_PLACEMENT,
+            "placement_recording",
+        ),
+        (
+            "SUBJECT_RECORDING_UNCOUNTED_ARTIST",
+            crate::history_plays::SUBJECT_RECORDING_UNCOUNTED_ARTIST,
+            "play_event_artist_heard",
+        ),
+        (
+            "PLAY_ARTISTS_IN_BATCH",
+            crate::history_plays::PLAY_ARTISTS_IN_BATCH,
+            "sqlite_autoindex_play_event_artist_1",
+        ),
+        (
+            "PLAY_SUBJECT_COLS_BATCH",
+            crate::history_plays::PLAY_SUBJECT_COLS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "ARTIST_PREDECESSORS_BATCH",
+            crate::history_heard::ARTIST_PREDECESSORS_BATCH,
+            "entity_successor_successor",
+        ),
+        (
+            "ARTIST_NAMES_BY_IDS_BATCH",
+            crate::history_heard::ARTIST_NAMES_BY_IDS_BATCH,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "HEARD_ARTISTS_BY_IDS_BATCH",
+            crate::history_heard::HEARD_ARTISTS_BY_IDS_BATCH,
+            "sqlite_autoindex_heard_artist_1",
+        ),
+        (
+            "HEARD_ARTISTS_BY_KEYS_BATCH",
+            crate::history_heard::HEARD_ARTISTS_BY_KEYS_BATCH,
+            "heard_artist_name",
+        ),
+        (
+            "HEARD_ARTIST_BY_NAME_KEY",
+            crate::history_heard::HEARD_ARTIST_BY_NAME_KEY,
+            "heard_artist_name",
+        ),
+        (
+            "HEARD_LIBRARY_ARTISTS",
+            crate::history_heard::HEARD_LIBRARY_ARTISTS,
+            "sqlite_autoindex_heard_artist_1",
+        ),
+        (
+            "HEARD_ARTIST_KEY_BY_ID",
+            crate::history_heard::HEARD_ARTIST_KEY_BY_ID,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "RECORDING_PREDECESSORS",
+            crate::history_heard::RECORDING_PREDECESSORS,
+            "entity_successor_successor",
+        ),
+        (
+            "ALBUM_PAGE_ART_AND_ARTIST",
+            crate::history_heard::ALBUM_PAGE_ART_AND_ARTIST,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "ALBUM_ARTIST_HAS_PLAY",
+            crate::history_heard::ALBUM_ARTIST_HAS_PLAY,
+            "play_event_album_listed",
+        ),
+        (
+            "ARTIST_LIFETIME_BY_IDS",
+            crate::history_heard::ARTIST_LIFETIME_BY_IDS,
+            "play_event_artist_listed",
+        ),
+        (
+            "ARTIST_SERIES_BY_IDS",
+            crate::history_heard::ARTIST_SERIES_BY_IDS,
+            "play_event_artist_listed",
+        ),
+        (
+            "ALBUM_LIFETIME_BY_IDS",
+            crate::history_heard::ALBUM_LIFETIME_BY_IDS,
+            "play_event_album_listed",
+        ),
+        (
+            "ALBUM_SERIES_BY_IDS",
+            crate::history_heard::ALBUM_SERIES_BY_IDS,
+            "play_event_album_listed",
+        ),
+        (
+            "NEIGHBOR_ANCHORS_BOUND",
+            crate::history_neighbors::NEIGHBOR_ANCHORS_BOUND,
+            "play_event_counted",
+        ),
+        (
+            "NEIGHBOR_ANCHORS_UNBOUND",
+            crate::history_neighbors::NEIGHBOR_ANCHORS_UNBOUND,
+            "play_event_artist_listed",
+        ),
+        (
+            "NEIGHBOR_NEXT_PLAY",
+            crate::history_neighbors::NEIGHBOR_NEXT_PLAY,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_WHEN_DESC",
+            crate::history_plays::PLAYS_DATED_WHEN_DESC,
+            "play_event_recent",
+        ),
+        (
+            "PLAYS_DATED_WHEN_ASC",
+            crate::history_plays::PLAYS_DATED_WHEN_ASC,
+            "play_event_recent",
+        ),
+        (
+            "NEIGHBOR_PREV_PLAY",
+            crate::history_neighbors::NEIGHBOR_PREV_PLAY,
+            "play_event_recent",
+        ),
+        (
+            "HEARD_ALBUMS_BY_GROUPS",
+            crate::history_heard::HEARD_ALBUMS_BY_GROUPS,
+            "sqlite_autoindex_heard_album_1",
+        ),
+        (
+            "HEARD_ALBUM_BY_ARTIST_AND_KEY",
+            crate::history_heard::HEARD_ALBUM_BY_ARTIST_AND_KEY,
+            "heard_album_name",
+        ),
+        (
+            "HEARD_ALBUM_BY_KEYS",
+            crate::history_heard::HEARD_ALBUM_BY_KEYS,
+            "heard_album_name",
+        ),
+        (
+            "LIVE_RECORDINGS_BY_IDS",
+            crate::history_heard::LIVE_RECORDINGS_BY_IDS,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SONGS_BOUND_ALL_WHEN",
+            crate::history_heard::SONGS_BOUND_ALL_WHEN,
+            "play_event_counted",
+        ),
+        (
+            "SONGS_UNBOUND_ALL_WHEN",
+            crate::history_heard::SONGS_UNBOUND_ALL_WHEN,
+            "play_event_counted",
+        ),
+        (
+            "UNDATED_ARTIST_BOUNDS",
+            crate::history_heard::UNDATED_ARTIST_BOUNDS,
+            "play_event_recent",
+        ),
+        (
+            "UNDATED_ALBUM_BOUNDS",
+            crate::history_heard::UNDATED_ALBUM_BOUNDS,
+            "play_event_recent",
+        ),
+        (
+            "UNDATED_SONG_BOUNDS",
+            crate::history_heard::UNDATED_SONG_BOUNDS,
+            "play_event_recent",
+        ),
+        (
+            "RECORDING_FALLBACK_ALBUM_BY_ID",
+            crate::history_heard::RECORDING_FALLBACK_ALBUM_BY_ID,
+            "track_recording",
+        ),
+        (
+            "HEARD_ARTIST_BY_ID",
+            crate::history_heard::HEARD_ARTIST_BY_ID,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SEARCH_ARTIST_DATED_BY_IDS",
+            crate::history_search::SEARCH_ARTIST_DATED_BY_IDS,
+            "play_event_artist_listed",
+        ),
+        (
+            "SEARCH_MERGED_CREDITS_SQL",
+            crate::history_search::SEARCH_MERGED_CREDITS_SQL,
+            "artist_credit_name_artist",
+        ),
+        (
+            "SEARCH_GROUP_CREDITS_SQL",
+            crate::history_search::SEARCH_GROUP_CREDITS_SQL,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SEARCH_RECORDING_CREDITS_SQL",
+            crate::history_search::SEARCH_RECORDING_CREDITS_SQL,
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SPAN_DATED_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_span::SPAN_DATED_PLAYS_WITH_ARTISTS_SQL,
+            "counted_date",
+        ),
+        (
+            "SPAN_ALL_PLAYS_WITH_ARTISTS_SQL",
+            crate::history_span::SPAN_ALL_PLAYS_WITH_ARTISTS_SQL,
+            "play_event_counted",
+        ),
+        (
+            "ARTIST_FIRST_DATED_PLAY_SQL",
+            crate::history_span::ARTIST_FIRST_DATED_PLAY_SQL,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_PREV_DATE_ALL",
+            crate::history_span::SPAN_PREV_DATE_ALL,
+            "counted_date",
+        ),
+        (
+            "SPAN_NEXT_DATE_ALL",
+            crate::history_span::SPAN_NEXT_DATE_ALL,
+            "counted_date",
+        ),
+        (
+            "SPAN_PREV_DATE_ARTIST",
+            crate::history_span::SPAN_PREV_DATE_ARTIST,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_ARTIST",
+            crate::history_span::SPAN_NEXT_DATE_ARTIST,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_PREV_DATE_ALBUM",
+            crate::history_span::SPAN_PREV_DATE_ALBUM,
+            "play_event_album_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_ALBUM",
+            crate::history_span::SPAN_NEXT_DATE_ALBUM,
+            "play_event_album_listed",
+        ),
+        (
+            "SPAN_PREV_DATE_UNBOUND_SONG",
+            crate::history_span::SPAN_PREV_DATE_UNBOUND_SONG,
+            "play_event_artist_listed",
+        ),
+        (
+            "SPAN_NEXT_DATE_UNBOUND_SONG",
+            crate::history_span::SPAN_NEXT_DATE_UNBOUND_SONG,
+            "play_event_artist_listed",
+        ),
     ];
+
+    // Deliberate full scans of catalog candidate tables (no new index): verify
+    // they scan only the intended table and never allocate a `TEMP B-TREE`.
+    let deliberate_search_scans: &[(&str, &str, &str)] = &[(
+        "LIVE_RECORDINGS_ALL",
+        crate::history_heard::LIVE_RECORDINGS_ALL,
+        "SCAN recording",
+    )];
+
     for analyzed in [false, true] {
         if analyzed {
             connection.execute_batch("ANALYZE").unwrap();
         }
-        for (name, sql, expected_index) in checks {
+        for &(name, sql, expected_index) in queries {
             let steps = plan(&connection, sql);
             for step in &steps {
                 assert!(
@@ -448,13 +1048,32 @@ fn history_foundation_reads_use_indexes_without_temp_trees() {
                     "{name} used TEMP B-TREE (analyzed={analyzed}): {steps:?}\n{sql}"
                 );
                 assert!(
-                    !step.starts_with("SCAN "),
-                    "{name} did full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
+                    !step.starts_with("SCAN ")
+                        || (sql.contains("json_each(") && step.starts_with("SCAN json_each ")),
+                    "{name} performed full table SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
                 );
             }
             assert!(
-                steps.iter().any(|step| step.contains(expected_index)),
+                steps.iter().any(|s| s.contains(expected_index)),
                 "{name} did not use {expected_index} (analyzed={analyzed}): {steps:?}\n{sql}"
+            );
+        }
+        for &(name, sql, allowed_scan) in deliberate_search_scans {
+            let steps = plan(&connection, sql);
+            for step in &steps {
+                assert!(
+                    !step.contains("TEMP B-TREE"),
+                    "{name} used TEMP B-TREE (analyzed={analyzed}): {steps:?}\n{sql}"
+                );
+                assert!(
+                    !step.starts_with("SCAN ") || step.starts_with(allowed_scan),
+                    "{name} performed unexpected SCAN (analyzed={analyzed}): {steps:?}\n{sql}"
+                );
+            }
+            assert!(
+                steps.iter().any(|s| s.starts_with(allowed_scan)),
+                "{name} did not scan expected candidate table {allowed_scan} \
+                 (analyzed={analyzed}): {steps:?}\n{sql}"
             );
         }
     }

@@ -48,7 +48,8 @@
 # building, so that feature pull requests do not each edit this file. When
 # that period ends, re-measure and set every line cap tight again; the rule
 # against shaping code to fit a cap still holds.
-max_shipped_loc = 205000
+# Contract 20 adds the History reads, their in-memory search index and its keep-warm loop.
+max_shipped_loc = 215081
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -98,13 +99,15 @@ max_replica_virtual_tables = 1
 
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
-max_rpcs = 116
+# Contract 20 adds seven History reads.
+max_rpcs = 123
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
-max_wire_types = 502
+# Contract 20 adds the types of its History reads.
+max_wire_types = 539
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -147,7 +150,8 @@ shipped = false
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
-max_loc = 8450
+# Commands for the contract-20 History reads.
+max_loc = 8789
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -176,7 +180,8 @@ shipped = false
 [crates."crates/ritornel-contract"]
 baseline_loc = 7641
 shipped = true
-max_loc = 10200
+# The types of the contract-20 History reads.
+max_loc = 10210
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -211,7 +216,8 @@ max_loc = 12300
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
-max_loc = 15550
+# The contract-20 History reads and the search index.
+max_loc = 31429
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

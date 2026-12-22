@@ -3,25 +3,25 @@
 //! docs/internals/history.md.
 //!
 //! Direct history queries serve history reads without opening a list view
-//! (see "Large lists" in docs/internals/contract.md).
+//! (see "History reads" in docs/internals/contract.md).
 
 use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
-    ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HistoryAlbumParams, HistoryArtistParams,
-    HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryStream, OnThisDay,
-    OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, Receipt,
-    RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
-    TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
+    ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HeardSongs, HistoryAlbumParams,
+    HistoryArtistParams, HistoryNeighborsParams, HistoryOf, HistoryPlays, HistoryPlaysParams,
+    HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistorySearchParams,
+    HistorySearchResults, HistorySessionPage, HistorySessionParams, HistorySessions,
+    HistorySessionsParams, HistorySpan, HistorySpanParams, HistoryStream, MAX_PLAYS, NeighborSongs,
+    OnThisDay, OnThisDayParams, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams,
+    RpcError, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail,
+    TrackGetParams, TrackLove,
 };
-use ritornel_engine::{Id, LibraryStore, PlayRow, Today, ZonePeriodRow, unsigned};
+use ritornel_engine::{Id, LibraryStore, Today, ZonePeriodRow, recent_answer, unsigned};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
 
 use super::playback::{refused, signed};
 use super::{Core, Stores, command_write};
 use crate::session::Session;
-
-/// The most plays one call returns.
-const MAX_PLAYS: u32 = 500;
 
 /// A local date as `YYYY-MM-DD`.
 fn date(yyyymmdd: i64) -> String {
@@ -31,54 +31,6 @@ fn date(yyyymmdd: i64) -> String {
         yyyymmdd / 100 % 100,
         yyyymmdd % 100
     )
-}
-
-/// A play as the contract carries it.
-fn play(row: PlayRow) -> Play {
-    Play {
-        play_id: row.play_id.into(),
-        played_at_ms: row.at_ms,
-        local_date: row.local_date.map(date),
-        local_hour: row.local_hour.and_then(|hour| u32::try_from(hour).ok()),
-        zone_name: row.zone_name,
-        utc_offset_minutes: row
-            .offset_minutes
-            .and_then(|minutes| i32::try_from(minutes).ok()),
-        clock_basis: row.clock_basis,
-        track: PlayedTrack {
-            track_id: row.appearance.map(Into::into),
-            recording_id: row.recording.map(Into::into),
-            title: row.title,
-            artist: row.artist,
-            album: row.album,
-        },
-        played_ms: row.played_ms.map(unsigned),
-        duration_ms: row.track_duration_ms.map(unsigned),
-        outcome: match row.outcome.as_str() {
-            "listened" => PlayOutcome::Listened,
-            "skipped" => PlayOutcome::Skipped,
-            "partial" => PlayOutcome::Partial,
-            _ => PlayOutcome::Unknown,
-        },
-        counts: row.counts,
-        excluded: row.excluded,
-        captures: row
-            .listens
-            .into_iter()
-            .map(|listen| PlayedCapture {
-                observation_id: listen.listen_id.into(),
-                started_at_ms: listen.started_at_ms,
-                ended_at_ms: listen.ended_at_ms,
-                start_reason: listen.start_reason,
-                end_reason: listen.end_reason,
-                start_position_ms: unsigned(listen.start_position_ms),
-                end_position_ms: unsigned(listen.end_position_ms),
-                played_ms: unsigned(listen.played_ms),
-                continues_observation_id: listen.continues.map(Into::into),
-                zone_name: listen.zone_name,
-            })
-            .collect(),
-    }
 }
 
 /// Reads `YYYY-MM-DD` as YYYYMMDD.
@@ -140,19 +92,7 @@ impl Core {
                 .recent_plays(Self::listener(library)?, limit, after)
                 .map_err(refused)
         })?;
-        let full = plays.len() == usize::try_from(limit).unwrap_or(usize::MAX);
-        let next = plays.last().filter(|_| full).map(|last| {
-            let cursor = last.cursor();
-            PlayCursor {
-                played_at_ms: cursor.at_ms,
-                play_id: cursor.play_id.into(),
-            }
-        });
-        Ok(RecentPlays {
-            plays: plays.into_iter().map(play).collect(),
-            next,
-            undelivered,
-        })
+        recent_answer(plays, limit as usize, undelivered).map_err(refused)
     }
 
     pub(super) fn history_on_this_day(
@@ -184,7 +124,7 @@ impl Core {
         })?;
         Ok(OnThisDay {
             day: format!("{:02}-{:02}", wanted / 100, wanted % 100),
-            plays: plays.into_iter().map(play).collect(),
+            plays: plays.into_iter().map(Into::into).collect(),
         })
     }
 
@@ -281,11 +221,12 @@ impl Core {
         stores: &Stores,
         params: &HeardListParams,
     ) -> Result<HeardArtists, RpcError> {
+        ritornel_engine::validate_history_artists(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
                 .history()
-                .heard_artists(Self::listener(library)?, *params, today)
+                .heard_artists(Self::listener(library)?, params.clone(), today)
                 .map_err(refused)
         })
     }
@@ -295,13 +236,122 @@ impl Core {
         stores: &Stores,
         params: &HeardListParams,
     ) -> Result<HeardAlbums, RpcError> {
+        ritornel_engine::validate_history_albums(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
                 .history()
-                .heard_albums(Self::listener(library)?, *params, today)
+                .heard_albums(Self::listener(library)?, params.clone(), today)
                 .map_err(refused)
         })
+    }
+
+    pub(super) fn history_songs(
+        &self,
+        stores: &Stores,
+        params: &HeardListParams,
+    ) -> Result<HeardSongs, RpcError> {
+        ritornel_engine::validate_history_songs(params).map_err(refused)?;
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .heard_songs(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_neighbors(
+        &self,
+        stores: &Stores,
+        params: &HistoryNeighborsParams,
+    ) -> Result<NeighborSongs, RpcError> {
+        ritornel_engine::validate_history_neighbors(params).map_err(refused)?;
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .history_neighbors(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_search(
+        &self,
+        stores: &Stores,
+        params: &HistorySearchParams,
+    ) -> Result<HistorySearchResults, RpcError> {
+        ritornel_engine::validate_history_search(params).map_err(refused)?;
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .history_search(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_span(
+        &self,
+        stores: &Stores,
+        params: &HistorySpanParams,
+    ) -> Result<HistorySpan, RpcError> {
+        ritornel_engine::validate_history_span(params).map_err(refused)?;
+        let today = self.today();
+        self.library(stores, |library| {
+            library
+                .history()
+                .history_span(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })
+    }
+
+    pub(super) fn history_plays(
+        &self,
+        stores: &Stores,
+        params: &HistoryPlaysParams,
+    ) -> Result<HistoryPlays, RpcError> {
+        ritornel_engine::validate_history_plays(params).map_err(refused)?;
+        let today = self.today();
+        let page = self.library(stores, |library| {
+            library
+                .history()
+                .history_plays(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })?;
+        Ok(page.into())
+    }
+
+    pub(super) fn history_sessions(
+        &self,
+        stores: &Stores,
+        params: &HistorySessionsParams,
+    ) -> Result<HistorySessions, RpcError> {
+        ritornel_engine::validate_history_sessions(params).map_err(refused)?;
+        let today = self.today();
+        let page = self.library(stores, |library| {
+            library
+                .history()
+                .history_sessions(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })?;
+        Ok(page.into())
+    }
+
+    pub(super) fn history_session(
+        &self,
+        stores: &Stores,
+        params: &HistorySessionParams,
+    ) -> Result<HistorySessionPage, RpcError> {
+        ritornel_engine::validate_history_session(params).map_err(refused)?;
+        let today = self.today();
+        let page = self.library(stores, |library| {
+            library
+                .history()
+                .history_session(Self::listener(library)?, params.clone(), today)
+                .map_err(refused)
+        })?;
+        Ok(page.into())
     }
 
     pub(super) fn history_track(
@@ -496,5 +546,232 @@ mod tests {
             full_date("2026-02-31").and_then(|day| ritornel_engine::start_of_day_ms(day, "UTC")),
             None
         );
+    }
+
+    #[test]
+    fn recent_plays_stop_short_and_go_on_by_cursor() {
+        use ritornel_contract::MAX_MESSAGE_BYTES;
+
+        let (core, _scratch) = crate::testing::core();
+        let library = crate::testing::create_library(&core);
+        let history = library.history();
+        let account = history
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        // Names so long that some hundred plays fit an answer.
+        let named = |kind: &str| format!("{kind:x<1200}");
+        let records = (0..160_i64)
+            .map(|n| ritornel_source::ImportRecord {
+                source_key: n.to_be_bytes().to_vec(),
+                played_at_ms: 1_700_000_000_000 + n * 60_000,
+                track: ritornel_source::TrackText {
+                    artist: named("Artist"),
+                    album: Some(named("Album")),
+                    title: named("Song"),
+                },
+                ids: ritornel_source::Identifiers::default(),
+                payload_json: "{}".to_owned(),
+            })
+            .collect();
+        let batch = ritornel_source::Batch {
+            records,
+            span: ritornel_source::Span {
+                from_ms: 0,
+                to_ms: 1_800_000_000_000,
+            },
+            cursor: "{}".to_owned(),
+        };
+        let observations = ritornel_engine::Observations::Imports {
+            account,
+            batch: &batch,
+            full: false,
+        };
+        history.ingest(observations).unwrap();
+
+        let read = |limit| {
+            let (mut plays, mut pages, mut before) = (Vec::new(), 0, None);
+            loop {
+                let params = HistoryRecentParams {
+                    limit: Some(limit),
+                    before,
+                };
+                let page = core
+                    .with_stores(|stores| core.history_recent(stores, &params))
+                    .unwrap()
+                    .unwrap();
+                assert!(serde_json::to_string(&page).unwrap().len() < MAX_MESSAGE_BYTES);
+                plays.extend(page.plays);
+                pages += 1;
+                before = page.next;
+                if before.is_none() {
+                    return (plays, pages);
+                }
+            }
+        };
+        let (all, _) = read(30);
+        let (same, pages) = read(MAX_PLAYS);
+        assert_eq!((all.len(), pages), (160, 2));
+        assert!(same == all, "a play was skipped, repeated or changed");
+    }
+
+    #[test]
+    fn v20_history_dispatch_validates_request_before_library_or_listener_lookup() {
+        use std::sync::Arc;
+
+        use ritornel_contract::{
+            HeardFilter, HistoryScope, NeighborDirection, SpanGranularity, SpanLayers,
+        };
+        use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+
+        use crate::data_dir::DataDir;
+        use crate::dispatch::{CoreServices, OpenedStores};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, issued) = server.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(server, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+
+        core.with_stores(|stores| {
+            // Invalid requests fail with Invalid before touching library/listener.
+            assert_eq!(
+                core.history_span(
+                    stores,
+                    &HistorySpanParams {
+                        scope: None,
+                        by: SpanGranularity::Month,
+                        top: None,
+                        layers: Some(SpanLayers::Albums),
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_songs(
+                    stores,
+                    &HeardListParams {
+                        limit: Some(0),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_artists(
+                    stores,
+                    &HeardListParams {
+                        filter: Some(HeardFilter::New),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_albums(
+                    stores,
+                    &HeardListParams {
+                        filter: Some(HeardFilter::OnlyThen),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_plays(
+                    stores,
+                    &HistoryPlaysParams {
+                        limit: Some(0),
+                        ..HistoryPlaysParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_sessions(
+                    stores,
+                    &HistorySessionsParams {
+                        limit: Some(0),
+                        ..HistorySessionsParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_session(stores, &HistorySessionParams::default())
+                    .unwrap_err()
+                    .data
+                    .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_neighbors(
+                    stores,
+                    &HistoryNeighborsParams {
+                        scope: HistoryScope::default(),
+                        direction: NeighborDirection::Next,
+                        order: None,
+                        limit: None,
+                        offset: None,
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_search(
+                    stores,
+                    &HistorySearchParams {
+                        query: "a".into(),
+                        scope: None,
+                        limit: Some(0),
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            // A valid request proceeds past validation to `self.library`.
+            assert_ne!(
+                core.history_songs(stores, &HeardListParams::default())
+                    .unwrap_err()
+                    .data
+                    .code,
+                ErrorCode::Invalid
+            );
+        })
+        .unwrap();
     }
 }

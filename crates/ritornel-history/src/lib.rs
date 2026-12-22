@@ -17,6 +17,7 @@ macro_rules! test_helper {
     };
 }
 
+mod answer;
 mod delivery_store;
 #[cfg(feature = "portable-sync")]
 mod device_counter;
@@ -25,10 +26,14 @@ mod device_log;
 mod export;
 mod history_facts;
 mod history_heard;
+mod history_neighbors;
 mod history_pages;
+mod history_plays;
 mod history_projector;
 #[cfg(test)]
 mod history_schema_tests;
+mod history_search;
+mod history_span;
 mod history_store;
 mod history_stream;
 mod history_streams;
@@ -60,6 +65,7 @@ impl Deref for History<'_> {
     }
 }
 
+pub use answer::recent_answer;
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, LONGEST_RETRY_MS, Playing, RECHECK_AFTER_MS,
     SEND_WITHIN_MS, Settled, hold_sending,
@@ -72,8 +78,18 @@ pub use device_counter::{
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
-pub use history_heard::find_names_again;
+pub use history_heard::{
+    find_names_again, validate_history_albums, validate_history_artists, validate_history_songs,
+};
+pub use history_neighbors::validate_history_neighbors;
 pub use history_pages::Today;
+pub use history_plays::{
+    HistoryPlayEntry, HistoryPlaysPage, HistorySessionEntry, HistorySessionPlayEntry,
+    HistorySessionResult, HistorySessionsResult, validate_history_plays, validate_history_session,
+    validate_history_sessions,
+};
+pub use history_search::{SearchWarmCancel, validate_history_search};
+pub use history_span::validate_history_span;
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{

@@ -275,7 +275,7 @@ fn commit_batch(
             None => insert_play(connection, rev, rows, &mut heard)?,
         }
     }
-    heard.finish()?;
+    let _ = heard.finish()?;
     Ok(changes_between(
         before,
         derived_where(connection, clause, &params)?,
@@ -317,7 +317,7 @@ fn finish(
             let around = around(connection, &since)?;
             let held = serde_json::to_string(&around)?;
             let was = derived_where(connection, HOLDING, &[&held])?;
-            rederive_around_sync(connection, rev, &around, rule, false)?;
+            let _ = rederive_around_sync(connection, rev, &around, rule, false)?;
             let now = derived_where(connection, HOLDING, &[&held])?;
             note(&mut changed, changes_between(was, now));
         }

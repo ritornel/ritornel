@@ -608,11 +608,52 @@ methods! {
     HistoryRecording: "history.recording", Query, needs: [LibraryRead],
     RecordingHistoryParams => RecordingHistory, on_satellite: Forward;
 
-    /// `history.stream`: the listener's whole history as the History tab
-    /// draws it: every month's plays, in layers by the year each artist
-    /// was first heard.
+    /// `history.stream`: the listener's whole history by month, in layers by
+    /// the year each artist was first heard, with the artists that lead each
+    /// layer. Legacy: it stays for clients before contract 20 ("Compatibility"
+    /// in docs/internals/contract.md).
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
+
+    /// `history.span`: the totals of a scope and its plays in buckets by year,
+    /// month, day, hour of each day, or hour of the day, optionally in layers,
+    /// with each bucket's top subjects and a description of the scope's
+    /// subject.
+    HistorySpanCall: "history.span", Query, needs: [LibraryRead],
+    HistorySpanParams => HistorySpan, on_satellite: Forward, since: 20;
+
+    /// `history.songs`: every song heard in a scope, ranked, with the albums
+    /// it was heard from.
+    HistorySongs: "history.songs", Query, needs: [LibraryRead],
+    HeardListParams => HeardSongs, on_satellite: Forward, since: 20;
+
+    /// `history.plays`: the plays in a scope or around one play, in the order
+    /// they were played, with where each listening session begins.
+    HistoryPlaysCall: "history.plays", Query, needs: [LibraryRead],
+    HistoryPlaysParams => HistoryPlays, on_satellite: Forward, since: 20;
+
+    /// `history.sessions`: the listening sessions in a scope, each with its
+    /// plays, or with the plays around each play of a subject and a count of
+    /// those left out between.
+    HistorySessionsCall: "history.sessions", Query, needs: [LibraryRead],
+    HistorySessionsParams => HistorySessions, on_satellite: Forward, since: 20;
+
+    /// `history.session`: one listening session, opened from any play in it
+    /// and read a page at a time to either end.
+    HistorySessionCall: "history.session", Query, needs: [LibraryRead],
+    HistorySessionParams => HistorySessionPage, on_satellite: Forward, since: 20;
+
+    /// `history.neighbors`: the songs played next after one song, or just
+    /// before it, in the same listening session
+    /// ([`HistoryNeighborsParams`](crate::HistoryNeighborsParams) has the
+    /// rule).
+    HistoryNeighbors: "history.neighbors", Query, needs: [LibraryRead],
+    HistoryNeighborsParams => NeighborSongs, on_satellite: Forward, since: 20;
+
+    /// `history.search`: the artists, albums and songs heard in a scope whose
+    /// names match a text.
+    HistorySearch: "history.search", Query, needs: [LibraryRead],
+    HistorySearchParams => HistorySearchResults, on_satellite: Forward, since: 20;
 
     /// `history.rebuild`: derives every play again from what the sources
     /// reported and writes those that differ, a batch at a time, or says what
@@ -1069,6 +1110,13 @@ mod tests {
                 "history.albums",
                 "history.recording",
                 "history.stream",
+                "history.span",
+                "history.songs",
+                "history.plays",
+                "history.sessions",
+                "history.session",
+                "history.neighbors",
+                "history.search",
                 "history.rebuild",
                 "history.timeZones",
                 "history.setTimeZones",

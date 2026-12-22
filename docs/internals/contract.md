@@ -168,7 +168,454 @@ Three other read paths serve narrower reads:
 
 - **`library.search`** — Stateless single-call dropdown search returning top matching `artists`, `albums`, and `tracks` (with album `imageId`) plus `top` kind (default 5 per kind, max `MAX_SEARCH_RESULTS` = 20), stamped with both `libraryRevision` and `catalogRevision`. (`artists.get` and `albums.get` are similarly stamped with both revisions.)
 - **`queue.window`** — Direct revision-stamped reads of the playback queue (`offset`, `limit` up to 500, `order: queue | play | up_next`) returning `queueRevision`, `total`, `currentIndex`, and `entries`.
-- **Direct history queries** — `history.recent` (cursor-paged), `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums` (paged), `history.recording`, and `history.stream` answer listening-history reads directly.
+- **History reads** — the `history.*` queries answer listening-history reads directly, each in one call. ["History reads"](#history-reads) covers them.
+
+## History reads
+
+The `history.*` queries read the listener's plays directly: each is one call, with no list view to open. Their types are in `crates/ritornel-contract/src/history.rs`, and the server answers them in `apps/server/src/dispatch/history.rs`. `history.rebuild`, `history.timeZones`, `history.setTimeZones` and `history.export` are not reads of this kind; [`docs/internals/history.md`](history.md) covers them.
+
+Each rule is stated once, in one of three places:
+
+- **A field's own rule** is in its doc comment, which `contract/contract.ts` carries: its range, its default, what it refuses and what its absence means.
+- **What holds across reads** is in this section: what each read answers, the scope and subjects they share, paging, answer size and compatibility. Where a table here names a field's limit, it does so to set the reads side by side, and the field's doc comment is the authority.
+- **How the server computes an answer**, and what that costs, is under ["Queries" in `docs/internals/history.md`](history.md#queries).
+
+### Reads
+
+| Read | Answers | Params and result | Since |
+|---|---|---|---|
+| `history.span` | The totals of a scope and its plays in buckets: by year, month, day, hour of each day, or hour of the day. Optionally the buckets in layers, each bucket's top subjects, and a description of the scope's subject | `HistorySpanParams`, `HistorySpan` | 20 |
+| `history.artists`, `history.albums` | Every artist or album heard in a scope, ranked, with how often and when | `HeardListParams`, `HeardArtists` or `HeardAlbums` | 18 |
+| `history.songs` | Every song heard in a scope, ranked, with the albums it was heard from | `HeardListParams`, `HeardSongs` | 20 |
+| `history.plays` | The plays in a scope, in the order they were played | `HistoryPlaysParams`, `HistoryPlays` | 20 |
+| `history.sessions` | The listening sessions in a scope, each with its plays, or with the plays around each play of a subject | `HistorySessionsParams`, `HistorySessions` | 20 |
+| `history.session` | One listening session, a page at a time | `HistorySessionParams`, `HistorySessionPage` | 20 |
+| `history.neighbors` | The songs played next after one song, or just before it, in the same session | `HistoryNeighborsParams`, `NeighborSongs` | 20 |
+| `history.search` | The artists, albums and songs heard in a scope whose names match a text | `HistorySearchParams`, `HistorySearchResults` | 20 |
+| `history.recent` | The newest plays, newest first | `HistoryRecentParams`, `RecentPlays` | 18 |
+| `history.onThisDay` | The counted plays on one day of the year, in every year | `OnThisDayParams`, `OnThisDay` | 18 |
+| `history.artist`, `history.album` | What a library page says of one artist or album: a sentence, the plays by year, and an artist's records played most | `HistoryArtistParams` or `HistoryAlbumParams`, `HistoryOf` | 18 |
+| `history.recording` | Facts about the song that is playing and its record | `RecordingHistoryParams`, `RecordingHistory` | 18 |
+| `history.stream` | The whole history by month, in layers by the year each artist was first heard. Kept for installed clients: see ["Compatibility"](#compatibility) | `NoParams`, `HistoryStream` | 18 |
+
+"Since" is the contract version a call arrived in. 18 is `MIN_CONTRACT_VERSION`, so every supported server has those.
+
+### Counting
+
+Every total, ranking, bucket and date in a History read is of plays that count.
+
+- A play **counts** when the play rule judged it a listen (`Play.counts`) and no correction excludes it (`Play.excluded`). A play that does not count, or is excluded, is in no total and no ranking. It still appears, marked by those two fields, in the play logs: `history.recent`, `history.plays`, `history.sessions` and `history.session`.
+- A counted play is **dated** when it has an instant at or before the server's now and a local date, which it has when its time zone is known. A counted play with no instant, with no zone, or stamped after now by a wrong clock is **undated**.
+- An all-time total counts every counted play, dated or not, and no day has a cap on its plays. Whatever goes by date counts dated plays only: buckets, listening days, first and last dates, and any read under a date bound or `timeOfWeek`. `HistorySpan.undated` says how many of an unbounded span's plays are undated.
+- A **local** date, weekday or hour is in the zone the play was heard in. Two plays at one instant can therefore have different local dates.
+
+### Scope
+
+A `HistoryScope` narrows a read to part of the history. Each of its parts is optional, and a scope with none of them, like no scope, is all music over all time.
+
+| Part | Narrows to |
+|---|---|
+| `fromDate`, `toDate` | Plays whose local date is in the range, both ends included |
+| `timeOfWeek` | Plays on the local weekdays and between the local hours that a `TimeOfWeek` names |
+| `subject` | Plays of one artist, album or song, named by a `HistorySubject` (["Subjects"](#subjects)) |
+
+| Read | Dates | `timeOfWeek` | `subject` |
+|---|---|---|---|
+| `history.span` | Yes | Yes | Any |
+| `history.artists`, `history.albums`, `history.songs` | Yes | Yes, but refused with `filter: "came_back"` | Any |
+| `history.plays` | Yes | Yes | Any |
+| `history.sessions` | Yes: they choose where the first page lands | Yes | Any |
+| `history.neighbors` | Yes | Yes | Required, and a song |
+| `history.search` | Yes | Yes | Refused as `invalid` |
+| `history.session` | No scope | No scope | Takes a `subject` of its own, which marks plays and narrows nothing |
+| `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.recording`, `history.stream` | No scope | No scope | No scope |
+
+A subject narrows the plays first, and what a read lists is then grouped from those plays. `history.artists` under an artist subject therefore lists that artist and every artist credited with them on a play, and a span's `top` of the same kind as its subject does the same.
+
+`HistoryScope`, `TimeOfWeek`, and a `HistorySubject` or `AlbumRef` inside params refuse a field or a `type` they do not know (`STRICT_WITHIN_PARAMS`, `strict_history_subject_opt`). In answers `HistorySubject` and `AlbumRef` stay tolerant, so that a client ignores a field a later contract adds.
+
+### Subjects
+
+A `HistorySubject` names one artist, album or song in History, whether or not the library has files for it. A **library subject** carries the library's ID, and a **key subject** carries the keys of a name that was heard. The doc comment on `HistorySubject` gives both forms and what makes one malformed.
+
+A play is **bound** when it is tied to a recording in the library. It is **unbound** otherwise: an imported play of music the library does not have, or a listen to a file not yet matched to a track.
+
+- **Passed back as it came.** The server writes a subject on every row that names music: the rows of the ranked lists, `PlayedTrack`, `SpanSeries`, `SpanTopItem`, `SubjectSummary`, `SongAlbum` and `NeighborSong`. Every read that takes a subject accepts every subject the server writes, unchanged.
+- **Only a subject says whether music is in the library.** Music in the library is always named by a library subject. A key subject names only what is linked to nothing in the library: an unlinked `heard_artist` row, an unlinked `heard_album` row, or the unbound plays with that `(artistKey, titleKey)`. It never resolves to a library artist, album or song of the same name.
+- **Merged recordings.** A song subject by `recordingId` takes the plays of every recording merged into that one, in every read.
+- **Plays with no subject.** An unbound play is a subject only where its keys are not empty. An imported play with a title and an empty artist, and any unbound artist or album whose normalised key is empty, cannot be named. Such plays stay in the totals and logs (`history.stream`, `history.span`, `history.plays`, `history.sessions`, `history.session`) and are left out wherever a row needs a subject: `history.songs`, `history.search`, `history.neighbors`, a span's `top` and its album and song layers, and the subject fields of `PlayedTrack`.
+- **An album's artist.** A row for an album (`HeardAlbum`, `SongAlbum`, `SpanTopItem`, `SubjectSummary`) carries `artistSubject` only when the album's credited artist has at least one counted play on that album. A compilation, or a record credited to an artist none of whose plays are on it, keeps its `subject` and its artist's name and has no `artistSubject`. A narrowed `history.albums`, or a span's `top`, can also leave it out for an album whose artist does have a play on it (["Known limits" in `docs/internals/history.md`](history.md#known-limits)).
+
+What a read answers for a subject depends on what is wrong with it, if anything:
+
+| The subject | The read answers |
+|---|---|
+| Is malformed: an ID and keys together, neither, an empty key, or an unknown field or `type` | `invalid` |
+| Carries an `artistId`, `ref` or `recordingId` the library does not have | `not_found` |
+| Is well formed and has no plays in scope, or names a key nothing was heard under | An empty answer: no rows and zero plays |
+
+`history.artist` and `history.album` take the same names without the wrapper: `HistoryArtistParams` takes the `artistId` or `key` of an artist subject, and `HistoryAlbumParams` the `ref` or `(artistKey, key)` of an album subject. No page read takes a song. The two page reads count only bound plays of a library artist or album, where a read under a scope counts every play linked to it, so their totals can differ.
+
+### Pictures and colours
+
+`imageId`, `portrait` and `dominantColor` appear on `HeardArtist`, `HeardAlbum`, `HeardSong`, `NeighborSong`, `SongAlbum`, `SpanSeries`, `SpanTopItem`, `SubjectSummary` and `PlayedTrack`, and mean the same on each.
+
+- **They say nothing about the library.** They say that the hub has a picture for the row, and a colour stored for that picture. Whether the music is in the library is told by its subject alone.
+- **An artist's picture may be a cover.** An artist's `imageId` is their portrait, or else a record cover standing in for one. `portrait` is `true` only for a portrait, and nothing says which record's cover stands in.
+- **Cache by `imageId`.** The `imageId` of one subject can differ between reads, because a picture can be replaced. A client keys its picture cache on `imageId` and never on the subject.
+- **A failed load is no picture.** A row can briefly name an image whose bytes are not available.
+- **A colour is never computed for a read.** `dominantColor` is given only when it is already stored: a History read decodes no image. It is left out when the picture has none stored yet or is close to grey.
+
+A list row does not repeat its parent's picture. A client that steps from an album or a song to its artist reads the artist's portrait and colour from `HistorySpan.about` of the artist's own span.
+
+### Tie order
+
+Rows of equal rank come in one order everywhere: in the ranked lists (`history.artists`, `history.albums`, `history.songs`, `history.neighbors`), in `HeardSong.albums`, in a span bucket's `top`, and in `history.search`. The order is by normalised name or title key ascending, then for albums and songs by normalised artist key ascending, then by an ID the server holds for the entity. The order is total, so a page never repeats or skips a tie. A client cannot compute the keys or the ID and takes the order as given; ["Ranked lists" in `docs/internals/history.md`](history.md#ranked-lists) names them.
+
+The series of a layered span are not ranked this way: ["Answer size"](#answer-size) gives their order.
+
+### Paging
+
+| Read | `limit` counts | Default | Most | `limit: 0` | Read on with | There is more while |
+|---|---|---|---|---|---|---|
+| `history.artists`, `history.albums` | Rows | `DEFAULT_HEARD` (100) | `MAX_HEARD` (1,000); more is read as that | An empty page with `total` | `offset` | `offset` and the rows received come to less than `total` |
+| `history.songs`, `history.neighbors` | Rows | `DEFAULT_HEARD` (100) | `MAX_SONGS` (500); more is refused | Refused | `offset` | As above |
+| `history.plays` | Plays | 50 | `MAX_PLAYS` (500); more is refused | Refused | `before` or `after`, a `PlayCursor` | `older` or `newer` is there |
+| `history.sessions` | Sessions | `DEFAULT_SESSIONS` (20) | `MAX_SESSIONS` (50); more is refused. An answer also holds at most `MAX_PLAYS` (500) plays | Refused | `before` or `after`, a `PlayCursor` | `older` or `newer` is there |
+| `history.session` | Plays | `MAX_PLAYS` (500) | `MAX_PLAYS` (500); more is refused | Refused | `beforePlayId` or `afterPlayId`, a play's ID | `olderPlayId` or `newerPlayId` is there |
+| `history.search` | Rows of each kind | `DEFAULT_HISTORY_SEARCH` (5) | `MAX_HISTORY_SEARCH` (20); more is refused | Refused | Nothing: it has no next page | `totals` counts more of a kind than came |
+| `history.recent` | Plays | 20 | `MAX_PLAYS` (500); more is read as that | Read as 1 | `before`, the `next` of the page before | `next` is there |
+| `history.onThisDay` | It has no `limit` | | | | Nothing: it gives every play | Never |
+| `history.span` | It has no `limit` | | | | Nothing: one answer | Never; ["Answer size"](#answer-size) says which series a layered span keeps |
+
+Every refusal in this table is `invalid`. `top.limit` on `history.span` is refused at `0` as well.
+
+- **A short page is not the end.** A page can hold fewer rows than its `limit` while there are more (["Answer size"](#answer-size)), so a client reads the last column and never the page's length.
+- **Offsets.** Advance `offset` by the number of rows received, never by `limit`. `history.artists`, `history.albums`, `history.songs` and `history.neighbors` page this way, and any page of theirs may hold fewer rows than `limit`, so a client that adds `limit` skips rows.
+- **Cursors.** A `PlayCursor` is opaque: a client sends back the one it was given. `history.plays` and `history.sessions` give one for each direction, and `history.session` names a place by a play's ID instead.
+- **Where a first page lands.** `history.plays` and `history.sessions`, called with no cursor, give the newest page, or the oldest page of the range when `scope.fromDate` is set. Either way a page's rows come oldest first.
+- **`seriesBy` lowers the most.** A ranked list asked for `seriesBy` refuses a `limit` over `MAX_SERIES_LIMIT` (100).
+
+### Request bounds
+
+Some requests are refused as `invalid` for what they could ask of the server, whatever the history holds. Each bound is checked from the request alone, before any play is read, so the same request is refused on every library.
+
+| Request | Needs |
+|---|---|
+| `by: "day"` on `history.span`, `seriesBy: "day"` on a ranked list | `scope.fromDate` and `scope.toDate`, a range of at most 366 days with both ends counted (`MAX_SPAN_DAYS`, `MAX_SERIES_DAYS`) |
+| `by: "day_hour"`, `seriesBy: "day_hour"` | Both dates, a range of at most 64 days with both ends counted (`MAX_SPAN_DAY_HOUR_DAYS`) |
+| `by` or `seriesBy` of `year`, `month` or `hour` | No dates |
+| `top` with `by: "day"` | Both dates, a range of at most 64 days (`MAX_SPAN_TOP_BUCKETS`) |
+| `top` with `by: "month"` | Both dates, a range of at most 64 calendar months |
+| `top` with `by: "day_hour"` | Both dates, a range of at most 2 days, which is 48 buckets |
+| `top` with `by: "year"` or `by: "hour"` | No dates |
+| `seriesBy` of any kind | `limit` at most `MAX_SERIES_LIMIT` (100) |
+| `history.songs`, `history.plays`, `history.sessions`, `history.session`, `history.neighbors`, `history.search` | `limit`, when given, from 1 to the maximum on that field. The reads older than contract 20 take one out of range as their fields say |
+
+### Answer size
+
+The server keeps the answer of a History read within one message of `MAX_MESSAGE_BYTES` (1 MiB) by returning fewer of whatever repeats in it: the rows of a list, the series of a layered span, or the entries of every bucket's `top`. It never cuts an item short, and it returns fewer only when all would not fit (`crates/ritornel-history/src/answer.rs`). An answer can still be larger than a message in four cases:
+
+- **One item is that large by itself.** Names have no longest length, and a list that has a row gives at least one. In `history.sessions` the item is a session, with up to 200 plays.
+- **What a span always has is that large.** `about`, every bucket, and the first entry of each bucket's `top` are never left out. `by: "year"`, and `by: "month"` without `top`, have as many buckets as the history is long, and with names of 400 bytes they pass 1 MiB at about 430 years (`year` with `top`) and 480 years (`month`). Any other span has at most 1,536 buckets, or 64 with `top` (["Request bounds"](#request-bounds)).
+- **`history.onThisDay`** gives every play, however many. It has no `limit`, `total` or cursor, so it could not say that plays were left out or give the rest, and a client that counts a year's plays would count wrong. A play takes about 0.6 to 1.2 KB with ordinary names, so it takes about 900 to 1,700 plays on one calendar date, over all years, to pass 1 MiB.
+- **`history.stream`** gives every month and cohort, for the installed clients that draw the whole picture at once and could not tell that part of it was missing. It grows with the years and not with the plays: nineteen years take about 40 KB.
+
+**What a client can count on.** While no name, and no key made from one, takes more than 400 bytes as JSON writes it, no play has more than three `captures`, and the history covers at most 200 years, every answer but those two reads' fits one message, at any `limit` and with every optional field. Plain ASCII takes a byte a character, and other writing two to four. The tightest is a session of 200 plays that the library does not have, each of which repeats its names and their keys eight times. A client that reads `history.onThisDay` must be ready for a larger one. `crates/ritornel-engine/src/history_size/answers.rs` tests each read at that length.
+
+**What is measured** is the whole message, `{"jsonrpc":"2.0","id":…,"result":…}`. The response repeats the request's ID, which a read is not told, so it leaves 256 bytes for that. What this section promises therefore holds for a request whose ID takes at most 256 bytes as JSON writes it, quotes included. A number always does. An answer is therefore shortened when its `result` alone would take more than 1 MiB less 289 bytes.
+
+**Lists.** A list has at most `limit` rows, and stops before the row that would take its answer past the size. A page may therefore hold fewer rows than `limit` while there are more. A client of a read paged by `offset` advances it by the number of rows received, never by `limit`, and ["Paging"](#paging) says how each read tells a client that there is more.
+
+- A cursor, or a play ID, goes on from the last row that was given.
+- A page centred on a play (`aroundPlayId`, or a `history.session` page centred on its `playId`) is shortened from both ends.
+- `history.search` takes the first row of each kind in turn, then the second of each, and so on, and ends a kind at its first row that does not fit. A kind that matched can have no rows, which `totals` shows, but only when its first row does not fit beside the first rows of the kinds before it. A row's size is its bytes as JSON writes them, and a song's row repeats the names of up to ten albums, so long names reach this soonest in songs. It has no next page, so a client that wants what was left out asks with a longer text.
+
+**A span's `top` and layers.** The totals of a span and of its buckets always count everything. A `history.span` answer that would be too large gives up its layers first, from the series with the fewest plays, and shortens `top` only when the answer would not fit with no layers at all. A bucket's `top` is a few named rows that a page shows, while the last of up to a thousand series are slivers that a chart draws as a remainder.
+
+- **`top`** has up to `top.limit` entries in each bucket. When it is shortened, every bucket's is shortened to the same length, the longest that fits and at least one, so that a client can compare them. With names of ordinary length the largest `top` takes about an eighth of a message, and is never shortened.
+- **Layers** keep the series with the most plays in the request's scope that fit what is left, whatever `layers` asks for: at most `MAX_SPAN_SERIES` (1,000), with at most `MAX_SPAN_LAYER_CELLS` (16,384) entries in all buckets' `layers` together, and fewer where long names would take the answer past the size.
+- Series of equal plays are ordered by name and then by a stable ID. A series is there whole, with every bucket it has plays in, or not at all, and none that is left out has more plays than one that is kept.
+- The plays of a series that is left out stay in each bucket's `plays` and in the totals with no layer, as the plays with no album do. A client draws `plays` less the layers it draws as one remainder.
+
+### Spans
+
+`history.span` gives a scope's totals and its buckets that have plays. The doc comments on `HistorySpanParams`, `HistorySpan` and `SpanBucket` say what each field holds, and ["Request bounds"](#request-bounds) which dates each `by` needs.
+
+A bucket is split into layers only when the request asks, and each value of `layers` goes with one kind of scope:
+
+| `layers` | Valid with | A series is | Series come | Plays that get no layer |
+|---|---|---|---|---|
+| Left out | Any scope | Nothing: `series` and every bucket's `layers` are empty | | |
+| `artist_first_played_year` | No `scope.subject` | A cohort: the calendar year in which a play's first-credited artist was first played, over all time | Oldest year first | None. A play credited to several artists is in its first-credited artist's layer alone, so a bucket's layers sum to its `plays` |
+| `albums` | An artist subject | An album | Most plays first | Plays with no album |
+| `songs` | An album subject | A song | Most plays first | Unbound plays with an empty artist or title key |
+
+Any other pairing, and any `layers` with a song subject, is refused as `invalid`. A series left out for size also leaves its plays with no layer (["Answer size"](#answer-size)).
+
+`HistorySpan.about` describes `scope.subject`. It is there whenever the subject resolves, even with no plays in the scope, and is left out when there is no subject or when a key subject names nothing that was heard.
+
+### Ranked lists
+
+A row of `history.artists`, `history.albums` or `history.songs` carries facts of two kinds. Some are of the plays in the request's scope, and some are of all the entity's own plays, whatever `scope.subject` and `scope.timeOfWeek` say. The doc comment on `Heard` says which field is which, and those on `HeardFilter` give each filter's rule: every filter measures the entity's own plays.
+
+A client must therefore not work a filter out again from a row. Take a song on two albums, played from album A in June 2024, from album B in February 2025, and from album A again in September 2025. `history.songs` for 2025 under album A gives the row `lastPlayedBeforeScope` in June 2024 and `firstPlayedDate` in September 2025, which are more than a year apart. `filter: "came_back"` still leaves the song out, because the song itself was played in February 2025 and was not away for a year.
+
+### Sessions
+
+A **listening session** is a run of plays in which each began less than 30 minutes after the one before it ended. Midnight never ends a session. Every play is in a session, whether or not it counts. A play with no instant is a session by itself, and comes at the oldest end of a read with no date bound.
+
+Three reads show sessions. `history.plays` lists plays and marks where sessions begin (`sessionStart`, `sessionStartPlayId`). `history.sessions` lists sessions, each with a header and some of its plays. `history.session` reads one session to its ends.
+
+#### What a session holds
+
+| `history.sessions` | Sessions returned | Plays in each | `matched`, `matchedCount` |
+|---|---|---|---|
+| With `scope.subject` | Those with a play of the subject | Each play of the subject and the `SESSION_MATCH_CONTEXT` (2) plays on either side of it. Windows that touch or overlap are joined | On every play, and in the header |
+| Without | Every session in scope | The session's first plays | Left out |
+
+- **`matched` means one thing.** It says that the play is of the subject, in `history.sessions` and `history.session` alike. Dates and `timeOfWeek` choose which sessions come back and never which plays in one are marked, and `matchedCount` counts the subject's plays in the whole session.
+- **A session holds at most `MAX_SESSION_PLAYS` (200) plays.** Where `matchedCount` is there, the matches that were left out are `matchedCount` less the plays returned with `matched: true`.
+- **An answer holds at most `MAX_PLAYS` (500) plays** over all its sessions, and stops between sessions. It always holds at least one session.
+
+#### Gaps
+
+A client draws a collapsed session from three counts of the plays that were left out, and from nothing else:
+
+| Field | Counts the plays left out | When it is absent |
+|---|---|---|
+| `HistorySession.omittedBefore` | Before the first play returned | The session's start was not reached (["Long sessions"](#long-sessions)) |
+| `HistorySessionPlay.omittedBefore` | Between the window before and this play | None were left out there. It is never on a session's first play |
+| `HistorySession.omittedAfter` | After the last play returned | The session's end was not reached |
+
+The two counts on `HistorySession` are there whenever they are known, and `0` says that nothing was left out. A client draws an absent one as a gap of unknown length. `position` is for information where it is known, and is not what a client draws from.
+
+#### Cursors
+
+- `older` and `newer` on `history.sessions` fall between sessions and run over all dates, whatever dates the first page landed on. They keep the request's `subject` and `timeOfWeek`.
+- A cursor is given only when a session lies beyond it, so none leads to an empty page.
+- A first page whose date range holds no session gives the cursors of the nearest session on each side. Where both sides reach one session that spans the range, `older` opens it and `newer` goes on to the next session after it, or is left out when there is none. No session is reached twice from one landing.
+
+#### Filing a session under a day
+
+A session that began one evening and ran past midnight is on both days' first pages. So that every client files it under the same day, the header carries the first play's own date and offset: a client files the session, and labels it as continued from the day before, by `startedDate`, and formats `startedAtMs` with `startedUtcOffsetMinutes`. Both come from the session's first play even when that play is not among those returned, so they are exact across midnight and a change of daylight-saving time.
+
+#### Opening one session
+
+`history.session` reads one session, or fills a gap of a collapsed one in place. The doc comments on `HistorySessionParams` say how a request names a place and which combinations are refused.
+
+- **Opening** (`playId`). The first page starts at the session's first play when that is within `MAX_SESSION_WALK` plays of `playId`, so `playId` itself can be on a later page. Otherwise the page is centred on `playId`: `(limit - 1) / 2` plays before it and the rest after, with a side that has fewer giving its room to the other. `playCount` and `matchedCount` come on this page only, and only when both ends of the session were reached.
+- **Paging** (`beforePlayId` or `afterPlayId`, with or without `untilPlayId`). A page has no totals. A session of any length is read to both its ends this way, and a gap is filled from either side without repeating a play a client already shows.
+
+#### Long sessions
+
+The server walks at most `MAX_SESSION_WALK` (4,096) plays from a play to find where its session starts or ends.
+
+A session of at most 4,097 plays is therefore exact everywhere: every read, page and direction reports it as one session, and leaves nothing out because of its length. A field can still be absent for a reason its doc comment gives. The main ones are that `matchedCount` needs a subject, that `history.session` gives `playCount` and `matchedCount` on the page that opens a session and on no other, and may give neither `endedAtMs` nor `omittedAfter` on a page that does not look as far as the session's end, that a session of one play with no instant has no `startedAtMs` or `endedAtMs`, and that `startedDate` and `startedUtcOffsetMinutes` need the time zone of the session's first play.
+
+In a longer session a field is left out when the walk did not reach what it needs, so a field that is present is never wrong:
+
+- **On a play.** `sessionStart` is always exact. `sessionStartPlayId` and `position` are left out on a play more than 4,096 plays after its session's start. The server never gives a `sessionStartPlayId` that names a play whose `sessionStart` is `false`.
+- **On a session.** Each field of the header that needs the session's start, its end, or both is left out when the walk did not reach them, as the field's doc comment says. A client files a session with no `startedDate` under the local date of the first play it has, and files it again if paging reaches the start.
+- **Without a subject.** `history.sessions` gives up to 200 plays from the session's start when the start was reached. Otherwise it gives up to 200 plays from the earliest play the walk reached, or from `aroundPlayId` when that was given.
+- **With a subject.** `history.sessions` builds each entry by walking 4,096 plays each way from a play of the subject. The same session can then look different from different matches, or appear more than once:
+  - A session of 4,098 to 8,193 plays with matches near both ends has its start fields when it is reached from a match within 4,096 plays of the start, and lacks them when reached from a later match.
+  - Two matches 4,097 to 8,192 plays apart are each in a view that does not reach the other. Their walks overlap, and a page leaves the second out so that it repeats no play. A client that pages such a session from one end is never told of a match more than 4,096 plays away, and cannot take `older` and `newer` running out to mean that it has seen every match.
+  - Two matches 8,193 or more plays apart have walks that do not overlap. Each is an entry of its own, with unreached ends and totals left out.
+
+`history.session` reads a session of any length to both ends, and leaves out `omittedBefore` or `omittedAfter` while that end is more than 4,096 plays away.
+
+### Compatibility
+
+Contract 20 adds reads and optional fields to History and changes no shape that contract 19 has.
+
+**A client of contract 18 or 19, on a server of contract 20:**
+
+- Every read it knows takes the params it sends and answers in the shape it expects. `history.artists` and `history.albums` read `limit: 0` as an empty page and a `limit` over 1,000 as 1,000, and `history.recent` reads `limit: 0` as 1, where the reads that contract 20 adds refuse a `limit` of `0` or over their maximum.
+- The answers carry optional fields it does not know, which it ignores: `songSubject`, `artistSubject`, `albumSubject`, `imageId` and `dominantColor` on the `PlayedTrack` of `history.recent` and `history.onThisDay`; `subject`, `imageId`, `portrait` and `dominantColor` on `HeardArtist`; `subject`, `artistSubject`, `imageId` and `dominantColor` on `HeardAlbum`; and `days`, `lifetimePlays`, `lifetimeFirstPlayedDate` and `lifetimeLastPlayedDate` on both.
+- A page of `history.recent`, `history.artists` or `history.albums` can be shorter than its `limit` while there are more (["Answer size"](#answer-size)). `next` and `total` say so, as they do for a full page.
+- `history.stream` keeps its shape. Its latest month is included for a listener whose time zone is ahead of the server's and who has played something in a month the server's clock has not reached. A server before contract 20 leaves that month off until its clock reaches it.
+
+**A client of contract 20, on a server of contract 18 or 19, or on a satellite whose hub is one:**
+
+- `history.span`, `history.songs`, `history.plays`, `history.sessions`, `history.session`, `history.neighbors` and `history.search` are not there. `Descriptor::can` says so before a call, and a call made anyway is refused as `unsupported`.
+- On `history.artists` and `history.albums` it must not send `scope`, `filter`, `seriesBy` or `order: "days"`, each marked `x-ritornel-since: 20`. An older server refuses params it does not know as `invalid`.
+- The optional fields above are absent from every answer, and the doc comment on each says so.
+
+**`history.stream` is legacy.** It is the picture of the whole history by month that clients before contract 20 draw, and it keeps its wire shape for them. A contract 20 client draws the same picture from `history.span` with `by: "month"` and `layers: "artist_first_played_year"`, which gives the months, the cohort years, the plays of each month and cohort, and through `todayDate` the range of the calendar. That span agrees with `history.stream` to the play. It does not give the leading artists of each cohort (`StreamLayer.most`, `HistoryStream.artists`), which only `history.stream` has, so a client calls `history.stream` only where it shows those names.
+
+### Example call sequences
+
+The calls below use no cursor or ID that a client builds itself: each comes from an earlier answer.
+
+Landing on a subject, at a date that may hold no session, and drawing each session collapsed:
+
+```text
+page = call("history.sessions", {
+  scope: { subject, fromDate: date, toDate: date },
+  limit: 20,
+})
+for session in page.sessions:
+  drawHeader(session.startedAtMs, session.endedAtMs, session.playCount)
+  if session.omittedBefore === undefined:
+    drawCollapsedGap(unknown)
+  else if session.omittedBefore > 0:
+    drawCollapsedGap(session.omittedBefore)
+  for row in session.plays:
+    if row.omittedBefore:
+      drawCollapsedGap(row.omittedBefore)
+    drawPlay(row, matched = row.matched)
+  if session.omittedAfter === undefined:
+    drawCollapsedGap(unknown)
+  else if session.omittedAfter > 0:
+    drawCollapsedGap(session.omittedAfter)
+  if session.matchedCount !== undefined:
+    omittedMatches = session.matchedCount - count(session.plays, r => r.matched)
+    if omittedMatches > 0:
+      drawNote(`${omittedMatches} more matches in full session`)
+```
+
+Scrolling both ways from that page, whether or not it held a session:
+
+```text
+olderPage = page.older && call("history.sessions", { scope: { subject }, before: page.older, limit: 20 })
+newerPage = page.newer && call("history.sessions", { scope: { subject }, after:  page.newer, limit: 20 })
+```
+
+Opening a session in full:
+
+```text
+function openSession(session, subject):
+  anchor = session.sessionStartPlayId ?? session.plays[0].playId
+  first  = call("history.session", { playId: anchor, subject, limit: 500 })
+  earlier = []
+  id = first.olderPlayId
+  while id:
+    p = call("history.session", { subject, beforePlayId: id, limit: 500 })
+    earlier.unshift(...p.plays)
+    id = p.olderPlayId
+  later = []
+  id = first.newerPlayId
+  while id:
+    p = call("history.session", { subject, afterPlayId: id, limit: 500 })
+    later.push(...p.plays)
+    id = p.newerPlayId
+  return [...earlier, ...first.plays, ...later]
+```
+
+Filling the gap between two plays a client already shows, a page at a time from either side:
+
+```text
+function expandMiddleGapFromLeft(leftPlay, rightPlay, subject, pageSize):
+  p = call("history.session", {
+    afterPlayId: leftPlay.playId,
+    untilPlayId: rightPlay.playId,
+    subject,
+    limit: pageSize,
+  })
+  // p.plays are strictly between the two. p.omittedAfter is what is left of the gap.
+  // While p.newerPlayId is there, it is the next afterPlayId, with the same untilPlayId.
+
+function expandMiddleGapFromRight(leftPlay, rightPlay, subject, pageSize):
+  p = call("history.session", {
+    beforePlayId: rightPlay.playId,
+    untilPlayId: leftPlay.playId,
+    subject,
+    limit: pageSize,
+  })
+  // p.omittedBefore is what is left of the gap.
+  // While p.olderPlayId is there, it is the next beforePlayId, with the same untilPlayId.
+```
+
+Scrolling a day of all music, which is `history.sessions` with no subject:
+
+```text
+dayPage = call("history.sessions", {
+  scope: { fromDate: day, toDate: day },
+  limit: 20,
+})
+// A session with omittedBefore === 0 starts at its first play.
+// openSession(session, undefined) reads the rest of one whose omittedBefore or
+// omittedAfter is undefined, or whose omittedAfter is over 0.
+```
+
+A ranked list with a filter and a series on each row:
+
+```text
+yearNew = call("history.artists", {
+  scope: { fromDate: "2025-01-01", toDate: "2025-12-31" },
+  filter: "new",
+  seriesBy: "month",
+  order: "plays",
+  limit: 20,
+})
+// A row's series is [{ period: "2025-01", plays: ... }, ...].
+
+allTimeQuiet = call("history.artists", {
+  filter: "gone_quiet",
+  seriesBy: "year",
+  limit: 20,
+})
+```
+
+What was played after and before a song:
+
+```text
+playedNext   = call("history.neighbors", { scope: { subject: songSubject }, direction: "next",     limit: 10 })
+playedBefore = call("history.neighbors", { scope: { subject: songSubject }, direction: "previous", limit: 10 })
+```
+
+Searching, then describing the subject that was chosen:
+
+```text
+found = call("history.search", { query: "moss low", scope: { fromDate: "2026-01-01", toDate: "2026-12-31" }, limit: 5 })
+span = call("history.span", { scope: { subject: chosenSubject, fromDate: "2026-01-01", toDate: "2026-12-31" }, by: "month" })
+if span.about:
+  drawSubjectHeader(span.about.name, span.about.artistName, span.about.albumName,
+                    span.about.imageId, span.about.portrait, span.about.dominantColor)
+```
+
+A list of periods with a layered chart on each row, one call for each level and none for each row:
+
+```text
+layersFor(undefined) = "artist_first_played_year"
+layersFor(artist)    = "albums"
+layersFor(album)     = "songs"
+layersFor(song)      = undefined
+
+// All time: a row for each year, with its twelve months.
+yearsSpan = call("history.span", {
+  scope: subject ? { subject } : undefined,
+  by: "month",
+  layers: layersFor(subject),
+})
+for [year, monthBuckets] of groupBy(yearsSpan.buckets, b => b.period.slice(0, 4)):
+  drawTimeRow(year, sum(monthBuckets, b => b.days) + " days", monthBuckets, yearsSpan.series)
+
+// A year: a row for each month, with its days.
+monthsSpan = call("history.span", {
+  scope: { fromDate: `${year}-01-01`, toDate: `${year}-12-31`, subject },
+  by: "day",
+  layers: layersFor(subject),
+})
+for [month, dayBuckets] of groupBy(monthsSpan.buckets, b => b.period.slice(0, 7)):
+  drawTimeRow(month, dayBuckets.length + " days", dayBuckets, monthsSpan.series)
+
+// A month: a row for each day, with its hours and its first and last play.
+daysSpan = call("history.span", {
+  scope: { fromDate: `${month}-01`, toDate: lastDayOfMonth(month), subject },
+  by: "day_hour",
+  layers: layersFor(subject),
+})
+for [day, hourBuckets] of groupBy(daysSpan.buckets, b => b.period.slice(0, 10)):
+  first = minBy(hourBuckets, b => b.firstPlayedAtMs)
+  last  = maxBy(hourBuckets, b => b.lastPlayedAtMs)
+  drawTimeRow(day, `${formatAtOffset(first.firstPlayedAtMs, first.firstUtcOffsetMinutes)} – ${formatAtOffset(last.lastPlayedAtMs, last.lastUtcOffsetMinutes)}`, hourBuckets, daysSpan.series)
+
+// A day: daySpan.previousDate and daySpan.nextDate are the nearest days with plays
+// under the same subject and timeOfWeek, however far away.
+daySpan = call("history.span", { scope: { fromDate: day, toDate: day, subject, timeOfWeek }, by: "hour" })
+```
 
 ## Events and subscriptions
 
@@ -287,7 +734,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Jobs & identity | `jobs.list`, `jobs.get`, `jobs.cancel`, `ops.identityReview` |
 | Browse & media | `artists.list`, `artists.locate`, `albums.list`, `albums.locate`, `tracks.list`, `tracks.locate`, `library.search`, `albums.get`, `artists.get`, `tracks.get`, `media.token` |
 | Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `playback.setMediaTarget`, `queue.window`, `queue.edit`, `player.loadTracks` |
-| History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.recording`, `history.stream`, `history.rebuild`, `history.timeZones`, `history.setTimeZones`, `history.export`, `library.setRating` |
+| History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs`, `history.neighbors`, `history.search`, `history.recording`, `history.stream`, `history.span`, `history.plays`, `history.sessions`, `history.session`, `history.rebuild`, `history.timeZones`, `history.setTimeZones`, `history.export`, `library.setRating` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.run`, `imports.get`, `imports.list` |
 | Curation | `curation.discs`, `curation.lookup`, `curation.list`, `curation.get`, `curation.preview`, `curation.apply`, `curation.answers`, `curation.answer`, `library.editMetadata` |
