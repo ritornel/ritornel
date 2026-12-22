@@ -13532,7 +13532,9 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
         assert_eq!(b.last_played_at_ms, Some(last));
     }
 
-    // --- 5. Differential: layers: first_played_year vs history.stream ---
+    // --- 5. Differential: monthly cohort counts vs history.stream ---
+    // Compares cohort years, monthly totals, and per-month cohort counts only
+    // (leading artists per cohort live only on legacy `history.stream`).
     let stream = history.history_stream(listener, TODAY).unwrap();
     let all_month_cohorts = history
         .history_span(
@@ -17426,8 +17428,14 @@ fn history_songs_limit_500_and_song_album_cap_with_shared_tie_order_and_album_co
     check_pair(&found.songs, "history.search");
 }
 
+/// Compares monthly `history.span` (`layers: "artist_first_played_year"`)
+/// against legacy `history.stream` on what monthly span covers: cohort years,
+/// monthly totals, per-month cohort play counts, and the calendar range via
+/// `todayDate`. Does not compare leading artists per cohort
+/// (`StreamLayer.most`, `HistoryStream.artists`), which only `history.stream`
+/// carries.
 #[test]
-fn history_span_monthly_cohorts_match_history_stream_and_carry_today_date() {
+fn history_span_monthly_cohort_counts_match_history_stream_and_carry_today_date() {
     let rig = rig();
     let history = rig.library.history();
     let listener = history.default_listener().unwrap().unwrap();

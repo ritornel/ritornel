@@ -970,11 +970,16 @@ pub struct StreamLayer {
 }
 
 /// Legacy result of `history.stream`: the listener's whole history as a dense
-/// monthly river in layers by the year each artist was first heard.
+/// monthly river in layers by the year each artist was first heard, together
+/// with the leading artists per cohort (`StreamLayer.most`,
+/// `HistoryStream.artists`).
 ///
-/// Kept for older clients and superseded in contract 20 by `history.span` with
-/// `by: "month"` and `layers: "artist_first_played_year"`; new clients should
-/// not call `history.stream`.
+/// Kept with its pre-contract-20 wire shape for older clients. In contract 20,
+/// `history.span` (`by: "month"`, `layers: "artist_first_played_year"`) covers
+/// the river's months, cohort years, play amounts per month and cohort, and
+/// calendar range via `todayDate`; it does not carry the leading artists per
+/// cohort (`StreamLayer.most`, `HistoryStream.artists`), which only
+/// `history.stream` has.
 ///
 /// Each month shown includes all counted, non-excluded plays with an eligible
 /// local date in that month (instant at or before now). The chart runs through
@@ -1512,6 +1517,10 @@ pub struct SubjectSummary {
 /// hub's current month (`todayDate.slice(0, 7)`) and the latest eligible play's
 /// month (`buckets[buckets.length - 1].period`), filling absent months with
 /// zero plays (when `buckets` is empty, there is no dated history to draw).
+/// That call covers months, cohort years, play amounts per month and cohort,
+/// and the calendar range via `todayDate`; it does not carry the leading
+/// artists per cohort (`StreamLayer.most`, `HistoryStream.artists`), which
+/// only legacy `history.stream` has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

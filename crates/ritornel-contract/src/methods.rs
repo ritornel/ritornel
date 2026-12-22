@@ -609,10 +609,14 @@ methods! {
     RecordingHistoryParams => RecordingHistory, on_satellite: Forward;
 
     /// Legacy `history.stream`: the listener's whole history as a dense
-    /// monthly river in layers by the year each artist was first heard. Kept
-    /// for older clients and superseded in contract 20 by `history.span` with
-    /// `by: "month"` and `layers: "artist_first_played_year"`; new clients
-    /// should not call it.
+    /// monthly river in layers by the year each artist was first heard, plus
+    /// the leading artists per cohort (`StreamLayer.most`,
+    /// `HistoryStream.artists`). Kept with its pre-contract-20 wire shape for
+    /// older clients; for river counts, `history.span` (`by: "month"`,
+    /// `layers: "artist_first_played_year"`) covers months, cohort years, play
+    /// amounts per month and cohort, and the calendar range via `todayDate`,
+    /// but does not carry the leading artists per cohort, which only
+    /// `history.stream` has.
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
 
