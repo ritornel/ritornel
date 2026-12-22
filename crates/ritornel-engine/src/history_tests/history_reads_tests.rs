@@ -15786,18 +15786,18 @@ fn series_by_day_hour_without_when_matches_span_for_artists_albums_and_songs() {
     let listener = history.default_listener().unwrap().unwrap();
     set_zone(&rig.library, listener, "UTC");
 
-    // Bound library record (`rig()` seeds "Amber Window" / "Low Tide" /
-    // "Plain Sight") + unbound scrobbles, including the exact 2025-11-01
+    // Bound library record (`rig()` seeds "Moss Arcade" / "Tin Weather" /
+    // "Paper Kites") + unbound scrobbles, including the exact 2025-11-01
     // 01:00 UTC repro and plays across multiple hours and days.
     let nov1_01 = 1_761_958_800_000i64; // 2025-11-01T01:00:00Z
     let nov1_14 = nov1_01 + 13 * HOUR; // 2025-11-01T14:00:00Z
     let nov2_09 = nov1_01 + DAY + 8 * HOUR; // 2025-11-02T09:00:00Z
 
     let recs = vec![
-        record(nov1_01, "Amber Window", "Plain Sight", 1),
-        record(nov1_01 + 10 * MINUTE, "Amber Window", "Plain Sight", 2),
-        record(nov1_14, "Amber Window", "Plain Sight", 3),
-        record(nov2_09, "Amber Window", "Plain Sight", 4),
+        record(nov1_01, "Moss Arcade", "Paper Kites", 1),
+        record(nov1_01 + 10 * MINUTE, "Moss Arcade", "Paper Kites", 2),
+        record(nov1_14, "Moss Arcade", "Paper Kites", 3),
+        record(nov2_09, "Moss Arcade", "Paper Kites", 4),
         scrobble(nov1_01, "Free Band", Some("Free LP"), "Free Track", 5),
         scrobble(nov1_14, "Free Band", Some("Free LP"), "Free Track", 6),
         scrobble(
@@ -15809,6 +15809,26 @@ fn series_by_day_hour_without_when_matches_span_for_artists_albums_and_songs() {
         ),
     ];
     rig.ingest(&batch(recs, nov1_01 - DAY, NOW));
+
+    // Confirm the fixture plays actually bound to a library recording (4 bound,
+    // 3 unbound) so the bound `seriesBy: day_hour` path is genuinely exercised.
+    let (bound_plays, unbound_plays): (i64, i64) = rig
+        .library
+        .read(|c| {
+            let bound: i64 = c.query_row(
+                "SELECT count(*) FROM play_event WHERE recording_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            let unbound: i64 = c.query_row(
+                "SELECT count(*) FROM play_event WHERE recording_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((bound, unbound))
+        })
+        .unwrap();
+    assert_eq!((bound_plays, unbound_plays), (4, 3));
 
     let date_scope = |subject: Option<HistorySubject>| {
         Some(HistoryScope {
@@ -15870,6 +15890,13 @@ fn series_by_day_hour_without_when_matches_span_for_artists_albums_and_songs() {
         )
         .unwrap();
     assert_eq!(albums.albums.len(), 2);
+    assert!(
+        albums.albums.iter().any(|r| matches!(
+            r.subject,
+            Some(HistorySubject::Album { album: Some(_), .. })
+        )),
+        "expected a bound library album subject"
+    );
     for row in &albums.albums {
         let series = row.heard.series.as_ref().expect("album day_hour series");
         assert!(!series.is_empty(), "album series must not be empty");
@@ -15889,6 +15916,16 @@ fn series_by_day_hour_without_when_matches_span_for_artists_albums_and_songs() {
         )
         .unwrap();
     assert_eq!(songs.songs.len(), 2);
+    assert!(
+        songs.songs.iter().any(|r| matches!(
+            r.subject,
+            HistorySubject::Song {
+                recording_id: Some(_),
+                ..
+            }
+        )),
+        "expected a bound library song subject"
+    );
     for row in &songs.songs {
         let series = row.heard.series.as_ref().expect("song day_hour series");
         assert!(
