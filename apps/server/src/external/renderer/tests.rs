@@ -2864,3 +2864,309 @@ async fn pause_without_polls_then_resume_and_immediate_stopped_is_takeover() {
         entry1_id
     );
 }
+
+#[tokio::test]
+async fn startup_pause_detects_confirmed_takeover_without_sending_stop() {
+    for (state, medium, uri, expected_source) in [
+        ("PLAYING", "THIRD-DLNA", "http://127.0.0.1/other.flac", None),
+        (
+            "PAUSED_PLAYBACK",
+            "THIRD-DLNA",
+            "http://127.0.0.1/other.flac",
+            None,
+        ),
+        ("PLAYING", "AIRPLAY", "wiimu_airplay", Some("AirPlay")),
+        (
+            "PAUSED_PLAYBACK",
+            "SPOTIFY",
+            "spotify:track:123",
+            Some("Spotify"),
+        ),
+    ] {
+        let mut r = Rig::new(false).await;
+        r.output.load(&r.audio, r.facts, &r.meta, 0, 1).unwrap();
+        r.output.play();
+        r.output.pause();
+        r.flush().await;
+        let ours = r.uri();
+        assert!(
+            r.output
+                .queue_next(&r.audio, r.facts, &r.meta, 2)
+                .unwrap()
+                .is_some()
+        );
+        r.flush().await;
+        let next_uri = lock(&r.output.shared)
+            .loaded()
+            .unwrap()
+            .next
+            .as_ref()
+            .unwrap()
+            .track
+            .uri
+            .clone();
+        // Queued next track is not published until playback begins.
+        assert!(!r.live(&next_uri));
+
+        // Stale stopped / transitioning samples during startup pause must be tolerated.
+        for (stale_state, stale_medium, stale_uri) in [
+            ("STOPPED", "THIRD-DLNA", ours.as_str()),
+            ("STOPPED", "THIRD-DLNA", "http://127.0.0.1/previous.flac"),
+            ("NO_MEDIA_PRESENT", "THIRD-DLNA", ""),
+            ("TRANSITIONING", "THIRD-DLNA", ""),
+            ("STOPPED", "SPOTIFY", "spotify:track:stale"),
+        ] {
+            r.mock.set("CurrentTransportState", stale_state);
+            r.mock.set("PlayMedium", stale_medium);
+            r.mock.set("TrackURI", stale_uri);
+            r.poll(5000).await;
+            assert!(
+                r.output.lost().is_none(),
+                "stale sample ({stale_state}, {stale_medium}, {stale_uri}) faulted unexpectedly"
+            );
+            assert!(r.live(&ours));
+        }
+
+        // A confirmed takeover on another source must release control and end the queued span.
+        r.mock.set("CurrentTransportState", state);
+        r.mock.set("PlayMedium", medium);
+        r.mock.set("TrackURI", uri);
+        r.poll(5000).await;
+
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| panic!("takeover ({state}, {medium}, {uri}) was ignored"))
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), expected_source);
+        assert!(!r.live(&ours));
+        assert!(!r.live(&next_uri));
+        assert!(matches!(
+            r.output.drain().as_slice(),
+            [Event::Ended {
+                span: 2,
+                end: End::Replaced,
+                ..
+            }]
+        ));
+
+        // Idle close preserves the unreported fault; unload after takeover sends no Stop.
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent after takeover ({state}, {medium}, {uri})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_pause_during_track_switch_tolerates_stale_own_uri() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    let track_a_uri = r.uri();
+
+    // Switch to track B and pause before the first matching PLAYING sample.
+    r.output.load(&r.audio, r.facts, &r.meta, 0, 2).unwrap();
+    r.output.play();
+    r.output.pause();
+    r.flush().await;
+    let track_b_uri = r.uri();
+    assert_ne!(track_a_uri, track_b_uri);
+
+    // A stale GetPositionInfo still reporting track A's stream URL alongside
+    // PAUSED_PLAYBACK or PLAYING must not trigger a false TakenOver.
+    for state in ["PAUSED_PLAYBACK", "PLAYING"] {
+        r.mock.set("CurrentTransportState", state);
+        r.mock.set("TrackURI", &track_a_uri);
+        r.poll(1000).await;
+        assert!(
+            r.output.lost().is_none(),
+            "stale own URI during track switch faulted under {state}"
+        );
+        assert!(r.live(&track_b_uri));
+    }
+
+    // Once track B actually starts, playback proceeds normally.
+    r.mock.set("TrackURI", &track_b_uri);
+    r.playing().await;
+    assert!(r.output.lost().is_none());
+    assert!(
+        r.output
+            .drain()
+            .iter()
+            .any(|e| matches!(e, Event::Began { span: 2, .. }))
+    );
+
+    // A known external source (AirPlay or Spotify) taking over during paused
+    // startup must still fault even when TrackURI still holds our old own URI.
+    for (medium, expected_source) in [("AIRPLAY", "AirPlay"), ("SPOTIFY", "Spotify")] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.playing().await;
+        let old_uri = r.uri();
+
+        r.output.load(&r.audio, r.facts, &r.meta, 0, 2).unwrap();
+        r.output.play();
+        r.output.pause();
+        r.flush().await;
+        let new_uri = r.uri();
+        assert_ne!(old_uri, new_uri);
+
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("PlayMedium", medium);
+        r.mock.set("TrackURI", &old_uri);
+        r.poll(1000).await;
+
+        let fault = r
+            .output
+            .lost()
+            .unwrap_or_else(|| {
+                panic!("takeover ({medium}) with stale own URI during track switch was ignored")
+            })
+            .fault
+            .unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert_eq!(fault.source.as_deref(), Some(expected_source));
+        assert!(!r.live(&new_uri));
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(
+            r.calls("Stop", "InstanceID").is_empty(),
+            "Stop sent after {medium} takeover with stale own URI"
+        );
+    }
+}
+
+#[tokio::test]
+async fn paused_previous_seek_and_relocate_tolerate_own_uri_and_catch_takeover() {
+    // 1. Paused seek onto the previous track (URI-only reload, activated=false, deadline=None).
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    let first_uri = r.uri();
+    let second_uri = r.queue().await;
+    r.mock.set("TrackURI", &second_uri);
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+
+    r.output.seek(1, 5000, 3).unwrap();
+    r.flush().await;
+    let reloaded_uri = r.uri();
+    assert_ne!(reloaded_uri, first_uri);
+    assert_ne!(reloaded_uri, second_uri);
+
+    // Stale URI from the previous own span is tolerated.
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.mock.set("TrackURI", &second_uri);
+    r.poll(5000).await;
+    assert!(r.output.lost().is_none());
+    assert!(r.live(&reloaded_uri));
+
+    // A genuine foreign source is detected and idle close sends no Stop.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+    r.poll(5000).await;
+    assert_eq!(
+        r.output.lost().unwrap().fault.unwrap().reason,
+        OutputProblemReason::TakenOver
+    );
+    assert!(!r.live(&reloaded_uri));
+    assert!(!r.output.close());
+    r.output.unload();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+
+    // 2. Paused relocate (old URI may have a different endpoint IP).
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+    let pre_relocate_uri = r.uri();
+    let actions = lock(&r.output.shared)
+        .relocate(
+            &r.output.tokens,
+            "127.0.0.2:4747".parse().unwrap(),
+            "127.0.0.2".parse().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(actions.len(), 1);
+    let post_relocate_uri = lock(&r.output.shared).loaded().unwrap().current.uri.clone();
+    assert_ne!(pre_relocate_uri, post_relocate_uri);
+
+    // Pre-relocate URI on the old endpoint is tolerated via `last_uri`.
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.mock.set("TrackURI", &pre_relocate_uri);
+    r.poll(5000).await;
+    assert!(r.output.lost().is_none());
+
+    // A foreign source is still detected and idle close sends no Stop.
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock
+        .set("TrackURI", "http://127.0.0.1/other-controller.flac");
+    r.poll(5000).await;
+    assert_eq!(
+        r.output.lost().unwrap().fault.unwrap().reason,
+        OutputProblemReason::TakenOver
+    );
+    assert!(!r.output.close());
+    r.output.unload();
+    r.flush().await;
+    assert!(r.calls("Stop", "InstanceID").is_empty());
+}
+
+#[tokio::test]
+async fn startup_pause_after_play_and_remote_pause_detect_takeover_without_stop() {
+    for remote_pause in [false, true] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        let ours = r.uri();
+        if remote_pause {
+            r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+            r.poll(1000).await;
+            assert!(r.output.lost().is_none());
+        } else {
+            r.output.pause();
+            r.flush().await;
+        }
+
+        r.mock.set("CurrentTransportState", "PLAYING");
+        r.mock.set("TrackURI", "http://127.0.0.1/foreign.flac");
+        r.poll(5000).await;
+
+        let fault = r.output.lost().unwrap().fault.unwrap();
+        assert_eq!(fault.reason, OutputProblemReason::TakenOver);
+        assert!(!r.live(&ours));
+
+        assert!(!r.output.close());
+        r.output.unload();
+        r.flush().await;
+        assert!(r.calls("Stop", "InstanceID").is_empty());
+
+        // Taking control back later stops the competing source before loading.
+        r.mock.firmware.lock().unwrap().calls.clear();
+        r.load(0).await;
+        let calls: Vec<_> = r
+            .mock
+            .firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
+    }
+}
