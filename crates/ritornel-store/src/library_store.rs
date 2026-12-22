@@ -934,9 +934,24 @@ impl SearchCacheSlot {
     /// Records that `listener` has run `history.search` now (restarting or
     /// extending its keep-warm window).
     pub fn mark_used(&self, listener: i64) {
+        self.mark_used_at(listener, Instant::now());
+    }
+
+    /// Like [`Self::mark_used`], recording an explicit `at` instant for
+    /// deterministic tests.
+    pub fn mark_used_at(&self, listener: i64, at: Instant) {
         if let Ok(mut used) = self.used_listeners.lock() {
-            used.insert(listener, Instant::now());
+            used.insert(listener, at);
         }
+    }
+
+    /// Returns the recorded last-used instant for `listener`, if currently
+    /// tracked for keep-warm.
+    pub fn last_used_at(&self, listener: i64) -> Option<Instant> {
+        self.used_listeners
+            .lock()
+            .ok()
+            .and_then(|used| used.get(&listener).copied())
     }
 
     /// Whether any listener currently has an active keep-warm entry.
