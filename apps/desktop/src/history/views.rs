@@ -742,7 +742,7 @@ fn render_artists_list(
             let art = artist.image_id.map(Id::from);
             let pic = music_pic(thumbs, art, &artist.name, true);
             let sub = secondary_metric(artist.heard.plays, artist.heard.days, sort);
-            let (value, unit) = primary_metric(artist.heard.plays, artist.heard.days, sort);
+            let metric = primary_metric(artist.heard.plays, artist.heard.days, sort);
             let open = artist
                 .artist_id
                 .map(|id| (Id::from(id), SharedString::from(artist.name.clone())));
@@ -752,8 +752,7 @@ fn render_artists_list(
                 pic,
                 artist.name.clone(),
                 sub,
-                value,
-                unit,
+                metric,
                 clickable,
             )
             .when_some(open, |el, (id, name)| {
@@ -797,7 +796,7 @@ fn render_albums_list(
                 &album.artist_name,
                 secondary_metric(album.heard.plays, album.heard.days, sort),
             );
-            let (value, unit) = primary_metric(album.heard.plays, album.heard.days, sort);
+            let metric = primary_metric(album.heard.plays, album.heard.days, sort);
             let tile = album.release_group_id.map(|rg_id| AlbumTile {
                 album: AlbumRef::ReleaseGroup { id: rg_id },
                 title: Some(album.name.clone()),
@@ -820,8 +819,7 @@ fn render_albums_list(
                 pic,
                 title.clone(),
                 sub,
-                value,
-                unit,
+                metric,
                 clickable,
             )
             .when_some(tile, |el, tile| {
@@ -872,14 +870,13 @@ fn render_songs_list(
                 &song.artist_name,
                 secondary_metric(song.heard.plays, song.heard.days, sort),
             );
-            let (value, unit) = primary_metric(song.heard.plays, song.heard.days, sort);
+            let metric = primary_metric(song.heard.plays, song.heard.days, sort);
             lined_row(music_row(
                 ("hist-song", idx),
                 pic,
                 song.title.clone(),
                 sub,
-                value,
-                unit,
+                metric,
                 false,
             ))
         })
@@ -1042,8 +1039,7 @@ fn music_row(
     pic: Div,
     title: String,
     subtitle: String,
-    count: u64,
-    unit: &'static str,
+    metric: Option<(u64, &'static str)>,
     clickable: bool,
 ) -> Stateful<Div> {
     let row_h = WallStyle::List.row_height();
@@ -1093,7 +1089,9 @@ fn music_row(
                     )
                 }),
         )
-        .child(metric_column(count, unit))
+        .when_some(metric, |row, (count, unit)| {
+            row.child(metric_column(count, unit))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1223,10 +1221,10 @@ fn metric_column(count: u64, unit: &'static str) -> Div {
         )
 }
 
-fn primary_metric(plays: u64, days: Option<u64>, sort: HistorySort) -> (u64, &'static str) {
+fn primary_metric(plays: u64, days: Option<u64>, sort: HistorySort) -> Option<(u64, &'static str)> {
     match sort {
-        HistorySort::MostPlayed => (plays, "play"),
-        HistorySort::MostDays => (days.unwrap_or(0), "day"),
+        HistorySort::MostPlayed => Some((plays, "play")),
+        HistorySort::MostDays => days.map(|d| (d, "day")),
     }
 }
 
@@ -1328,7 +1326,7 @@ mod tests {
     fn primary_and_secondary_metrics_swap_with_sort() {
         assert_eq!(
             primary_metric(120, Some(45), HistorySort::MostPlayed),
-            (120, "play")
+            Some((120, "play"))
         );
         assert_eq!(
             secondary_metric(120, Some(45), HistorySort::MostPlayed),
@@ -1336,7 +1334,12 @@ mod tests {
         );
         assert_eq!(
             primary_metric(120, Some(45), HistorySort::MostDays),
-            (45, "day")
+            Some((45, "day"))
+        );
+        assert_eq!(
+            primary_metric(120, None, HistorySort::MostDays),
+            None,
+            "unknown days under MostDays must draw nothing rather than 0"
         );
         assert_eq!(
             secondary_metric(120, Some(45), HistorySort::MostDays),

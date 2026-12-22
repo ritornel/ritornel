@@ -450,10 +450,11 @@ pub(crate) struct HistoryPage {
     unheld: bool,
     revision: u64,
     stream_epoch: u64,
+    span_epoch: u64,
     view_epoch: u64,
     freshness: crate::stage::Freshness,
     reading_stream: Option<Task<()>>,
-    reading_span: Option<Task<()>>,
+    reading_span: Option<((HistoryWhat, HistoryWhen), Task<()>)>,
     reading_lists: ListTasks,
     quiet: Option<Task<()>>,
     pub(super) what: HistoryWhat,
@@ -495,6 +496,7 @@ impl HistoryPage {
                     page.warm = None;
                     page.stream_epoch = page.stream_epoch.wrapping_add(1);
                     page.reading_stream = None;
+                    page.span_epoch = page.span_epoch.wrapping_add(1);
                     page.view_epoch = page.view_epoch.wrapping_add(1);
                     page.reading_span = None;
                     page.reading_lists.clear();
@@ -555,6 +557,7 @@ impl HistoryPage {
             unheld: false,
             revision: 0,
             stream_epoch: 0,
+            span_epoch: 0,
             view_epoch: 0,
             freshness,
             reading_stream: None,
@@ -935,11 +938,26 @@ impl HistoryPage {
             .find_map(|v| v.list_meta(kind).map(|(total, _)| total))
     }
 
-    fn invalidate_view_reads(&mut self) {
-        self.view_epoch = self.view_epoch.wrapping_add(1);
+    fn invalidate_span_read(&mut self) {
+        self.span_epoch = self.span_epoch.wrapping_add(1);
         self.reading_span = None;
+    }
+
+    fn invalidate_list_reads(&mut self) {
+        self.view_epoch = self.view_epoch.wrapping_add(1);
         self.reading_lists.clear();
         self.expand_failed = ExpandedLists::default();
+    }
+
+    fn invalidate_view_reads(&mut self) {
+        self.invalidate_span_read();
+        self.invalidate_list_reads();
+    }
+
+    fn reading_span_for(&self, what: &HistoryWhat, when: HistoryWhen) -> bool {
+        self.reading_span
+            .as_ref()
+            .is_some_and(|((w, t), _)| w == what && *t == when)
     }
 
     fn promote_pending_scroll(&mut self, cx: &gpui::App) {
@@ -984,13 +1002,18 @@ impl HistoryPage {
     /// Keeps in-flight reads that already target this view; otherwise
     /// invalidates stale view reads before applying a cache hit or loading.
     fn sync_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_view_with(false, cx);
+    }
+
+    fn sync_view_with(&mut self, refresh_span: bool, cx: &mut Context<Self>) {
         if self.hub_too_old {
             self.invalidate_view_reads();
             self.view = None;
             self.pending_scroll = None;
             return;
         }
-        if !self.freshness.is_stale()
+        if !refresh_span
+            && !self.freshness.is_stale()
             && self.reading_any_view()
             && let Some(view) = self
                 .view
@@ -1001,15 +1024,22 @@ impl HistoryPage {
             self.start_missing_expansions(&view, cx);
             return;
         }
-        self.invalidate_view_reads();
-        if let Some(cached) = self.find_cached(&self.what, self.when, self.sort) {
+        self.invalidate_list_reads();
+        if refresh_span
+            || self.freshness.is_stale()
+            || !self.reading_span_for(&self.what, self.when)
+        {
+            self.invalidate_span_read();
+        }
+        if !refresh_span && let Some(cached) = self.find_cached(&self.what, self.when, self.sort) {
+            self.invalidate_span_read();
             let expanding = self.start_missing_expansions(&cached, cx);
             self.view = Some(cached);
             if !expanding {
                 self.promote_pending_scroll(cx);
             }
         } else if !self.unheld && !self.freshness.is_stale() {
-            self.load_view(cx);
+            self.load_view(refresh_span, cx);
         }
     }
 
@@ -1081,7 +1111,7 @@ impl HistoryPage {
         self.cache.clear();
         self.invalidate_view_reads();
         self.load_stream(cx);
-        self.sync_view(cx);
+        self.sync_view_with(true, cx);
     }
 
     fn load_stream(&mut self, cx: &mut Context<Self>) {
@@ -1144,11 +1174,27 @@ impl HistoryPage {
         self.invalidate_view_reads();
     }
 
-    fn load_view(&mut self, cx: &mut Context<Self>) {
+    fn load_view(&mut self, refresh_span: bool, cx: &mut Context<Self>) {
         if self.hub_too_old || self.net.is_none() {
             return;
         }
-        if let Some(current) = self.view.as_ref()
+        let span_in_flight = !refresh_span && self.reading_span_for(&self.what, self.when);
+        let same_scope_span = if refresh_span {
+            None
+        } else {
+            self.view
+                .as_ref()
+                .filter(|v| v.what == self.what && v.when == self.when)
+                .and_then(|v| v.span_ready().cloned())
+                .or_else(|| {
+                    self.cache
+                        .iter()
+                        .rev()
+                        .find(|v| v.what == self.what && v.when == self.when)
+                        .and_then(|v| v.span_ready().cloned())
+                })
+        };
+        let mut next = if let Some(current) = self.view.as_ref()
             && current.matches(&self.what, self.when, self.sort)
         {
             let mut next = (**current).clone();
@@ -1158,15 +1204,21 @@ impl HistoryPage {
             next.artists.clear_failed();
             next.albums.clear_failed();
             next.songs.clear_failed();
-            self.view = Some(Arc::new(next));
+            next
         } else {
-            self.view = Some(Arc::new(ViewSnapshot::loading(
-                self.what.clone(),
-                self.when,
-                self.sort,
-            )));
+            ViewSnapshot::loading(self.what.clone(), self.when, self.sort)
+        };
+        if let Some(span) = same_scope_span {
+            next.span = Slot::Ready(span);
+            if !span_in_flight {
+                self.invalidate_span_read();
+            }
         }
-        self.load_span(cx);
+        let need_span = refresh_span || (!matches!(next.span, Slot::Ready(_)) && !span_in_flight);
+        self.view = Some(Arc::new(next));
+        if need_span {
+            self.load_span(cx);
+        }
         for kind in ListKind::ALL {
             let limit = self.expanded.limit(kind);
             self.load_list(kind, limit, ReadKind::Refresh(limit), cx);
@@ -1178,15 +1230,13 @@ impl HistoryPage {
             return;
         }
         let Some(net) = self.net.clone() else { return };
-        let req = ReadScope {
-            epoch: self.view_epoch,
-            what: self.what.clone(),
-            when: self.when,
-            sort: self.sort,
-        };
+        self.span_epoch = self.span_epoch.wrapping_add(1);
+        let epoch = self.span_epoch;
+        let what = self.what.clone();
+        let when = self.when;
         let params = HistorySpanParams {
-            scope: req.when.year().map(year_scope),
-            by: match req.when {
+            scope: when.year().map(year_scope),
+            by: match when {
                 HistoryWhen::AllTime => SpanGranularity::Year,
                 HistoryWhen::Year(_) => SpanGranularity::Day,
             },
@@ -1198,28 +1248,38 @@ impl HistoryPage {
         let read = net
             .rt()
             .spawn(async move { client.call::<HistorySpanCall>(&params).await });
-        self.reading_span = Some(cx.spawn(async move |this, cx| {
+        let key = (what.clone(), when);
+        let task = cx.spawn(async move |this, cx| {
             let answer = flatten_rpc(read.await);
             this.update(cx, |page, cx| {
-                page.finish_span_read(req, answer, cx);
+                page.finish_span_read(epoch, what, when, answer, cx);
             })
             .ok();
-        }));
+        });
+        self.reading_span = Some((key, task));
     }
 
     fn finish_span_read(
         &mut self,
-        req: ReadScope,
+        epoch: u64,
+        what: HistoryWhat,
+        when: HistoryWhen,
         answer: Result<HistorySpan, (String, bool)>,
         cx: &mut Context<Self>,
     ) {
-        if self.view_epoch != req.epoch {
+        if self.span_epoch != epoch {
             return;
         }
         self.reading_span = None;
-        if self.what != req.what || self.when != req.when || self.sort != req.sort {
+        if self.what != what || self.when != when {
             return;
         }
+        let req = ReadScope {
+            epoch: self.view_epoch,
+            what,
+            when,
+            sort: self.sort,
+        };
         match answer {
             Ok(span) => {
                 self.revision = self.revision.max(span.library_revision);
@@ -2884,13 +2944,12 @@ mod tests {
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
-            // First uncached restore (MostDays):
+            // First uncached restore (MostDays reuses AllTime's span):
             GatedReply {
-                method: "history.span",
-                outcome: Ok(tall_span_json(1)),
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(6, 6, 1)),
                 gate: Some(gate_restore),
             },
-            reply("history.artists", rich_artists_json(6, 6, 1)),
             reply("history.albums", rich_albums_json(6, 6, 1)),
             reply(
                 "history.songs",
@@ -3183,7 +3242,7 @@ mod tests {
 
         // Open 2016 (old read is held at hub).
         page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-        let old_epoch = page.read_with(cx, |p, _| p.view_epoch);
+        let old_span_epoch = page.read_with(cx, |p, _| p.span_epoch);
         wait_for(cx, "old 2016 read reached hub", |_| {
             let log = asked.lock().unwrap();
             [
@@ -3227,12 +3286,9 @@ mod tests {
             serde_json::from_value(span_json(10, 4, 1, serde_json::json!([]))).unwrap();
         page.update(cx, |p, cx| {
             p.finish_span_read(
-                ReadScope {
-                    epoch: old_epoch,
-                    what: HistoryWhat::All,
-                    when: HistoryWhen::Year(2016),
-                    sort: HistorySort::MostPlayed,
-                },
+                old_span_epoch,
+                HistoryWhat::All,
+                HistoryWhen::Year(2016),
                 Ok(stale_span),
                 cx,
             );
@@ -3480,13 +3536,13 @@ mod tests {
             ),
             // Expanding Artists to 60 makes the page very tall:
             reply("history.artists", rich_artists_json(60, 60, 1)),
-            // Back to uncached collapsed MostDays visit (shorter than 60-row Artists):
+            // Back to uncached collapsed MostDays visit (shorter than 60-row Artists;
+            // reuses AllTime's span):
             GatedReply {
-                method: "history.span",
-                outcome: Ok(tall_span_json(1)),
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(6, 60, 1)),
                 gate: Some(gate_back),
             },
-            reply("history.artists", rich_artists_json(6, 60, 1)),
             reply("history.albums", rich_albums_json(6, 6, 1)),
             reply(
                 "history.songs",
@@ -4828,18 +4884,14 @@ mod tests {
                 "history.songs",
                 serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
             ),
-            // Most days: span fails while lists succeed (incomplete snapshot):
-            err_reply("history.span", ErrorCode::Internal, "span down"),
+            // Most days (reuses AllTime's span): songs fails while other lists succeed:
             GatedReply {
                 method: "history.artists",
                 outcome: Ok(rich_artists_json(6, 8, 1)),
                 gate: Some(gate_days_artists),
             },
             reply("history.albums", rich_albums_json(6, 10, 1)),
-            reply(
-                "history.songs",
-                serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-            ),
+            err_reply("history.songs", ErrorCode::Internal, "songs down"),
         ];
 
         let (net, _) = gated_hub(replies, None);
@@ -4861,7 +4913,7 @@ mod tests {
         );
 
         let _ = rel_days_artists.send(());
-        wait_for(cx, "Most days settled with failed span", |cx| {
+        wait_for(cx, "Most days settled with failed songs", |cx| {
             is_idle(&page, cx)
         });
         assert!(
@@ -4872,7 +4924,7 @@ mod tests {
                     HistorySort::MostDays
                 )
                 .is_none()),
-            "incomplete view with failed span must never be cached"
+            "incomplete view with failed list must never be cached"
         );
     }
 
@@ -5586,5 +5638,145 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn switching_sort_reuses_visible_span_and_adopts_inflight_span(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_year_span, gate_year_span) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            // 1) AllTime MostPlayed: span succeeds, songs fails (so snapshot is NOT cached).
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(2, 2, 1)),
+            reply("history.albums", empty("albums")),
+            err_reply("history.songs", ErrorCode::Internal, "songs busy"),
+            // Switch to MostDays at AllTime -> MUST reuse visible span (0 new history.span calls!).
+            reply("history.artists", rich_artists_json(2, 2, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // 2) Open Year(2018) with history.span gated in flight:
+            GatedReply {
+                method: "history.span",
+                outcome: Ok(span_json(25, 8, 1, serde_json::json!([]))),
+                gate: Some(gate_year_span),
+            },
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            // Switch back to MostPlayed while 2018's span is still in flight ->
+            // MUST adopt the in-flight span read (still only 1 span call for 2018!).
+            reply("history.artists", rich_artists_json(1, 1, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+        ];
+
+        let (net, asked) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "all time settled with failed songs", |cx| {
+            is_idle(&page, cx)
+        });
+        assert!(
+            page.read_with(cx, |p, _| p.cache.is_empty()),
+            "incomplete snapshot must not be cached"
+        );
+
+        let before_sort = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostDays, cx));
+        // Span stays ready immediately without blanking.
+        assert!(page.read_with(cx, |p, _| {
+            p.view.as_ref().and_then(|v| v.span_ready()).is_some()
+        }));
+        wait_for(cx, "all time MostDays settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            asked.lock().unwrap()[before_sort..]
+                .iter()
+                .filter(|(m, _)| m == "history.span")
+                .count(),
+            0,
+            "switching sort must reuse visible span even when prior snapshot was uncached"
+        );
+
+        // Open Year(2018) (span gated), then switch sort while span is in flight.
+        let before_year = asked.lock().unwrap().len();
+        page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
+        wait_for(cx, "2018 span in flight", |cx| {
+            page.read_with(cx, |p, _| p.reading_span.is_some())
+                && asked.lock().unwrap()[before_year..]
+                    .iter()
+                    .any(|(m, _)| m == "history.span")
+        });
+        page.update(cx, |p, cx| p.set_sort(HistorySort::MostPlayed, cx));
+        let _ = rel_year_span.send(());
+        wait_for(cx, "2018 adopted span settled", |cx| is_idle(&page, cx));
+        assert_eq!(
+            asked.lock().unwrap()[before_year..]
+                .iter()
+                .filter(|(m, _)| m == "history.span")
+                .count(),
+            1,
+            "switching sort mid-load must adopt in-flight span instead of sending a second read"
+        );
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_ref()
+                .and_then(|v| v.span_ready())
+                .map(|s| s.plays)),
+            Some(25)
+        );
+    }
+
+    #[gpui::test]
+    fn collapsing_list_cancels_inflight_expansion_read(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (rel_expand, gate_expand) = oneshot::channel();
+        let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
+        let replies = vec![
+            reply("history.stream", two_year_gap_stream_json(1)),
+            reply("history.span", tall_span_json(1)),
+            reply("history.artists", rich_artists_json(6, 20, 1)),
+            reply("history.albums", empty("albums")),
+            reply("history.songs", empty("songs")),
+            GatedReply {
+                method: "history.artists",
+                outcome: Ok(rich_artists_json(20, 20, 1)),
+                gate: Some(gate_expand),
+            },
+        ];
+
+        let (net, _) = gated_hub(replies, None);
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
+
+        page.update(cx, |p, cx| p.toggle_expand(ListKind::Artists, cx));
+        assert!(page.read_with(cx, |p, _| {
+            matches!(
+                p.reading_lists.slot(ListKind::Artists),
+                Some((_, ReadKind::Expand))
+            )
+        }));
+        // Collapse while expansion is still in flight -> cancels expansion immediately.
+        page.update(cx, |p, cx| p.toggle_expand(ListKind::Artists, cx));
+        assert!(page.read_with(cx, |p, _| !p.expanded.artists
+            && p.reading_lists.slot(ListKind::Artists).is_none()));
+        let _ = rel_expand.send(());
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |p, _| p
+                .view
+                .as_ref()
+                .unwrap()
+                .artists
+                .ready()
+                .map(|s| s.items.len())),
+            Some(6),
+            "late answer from cancelled expansion must not replace collapsed list"
+        );
     }
 }
