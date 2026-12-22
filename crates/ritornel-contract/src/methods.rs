@@ -620,8 +620,10 @@ methods! {
     HistoryStreamCall: "history.stream", Query, needs: [LibraryRead],
     NoParams => HistoryStream, on_satellite: Forward;
 
-    /// `history.span`: play counts, listening days, and month or day buckets
-    /// over a period, optionally scoped to an artist, album, or song.
+    /// `history.span`: play counts, listening days, and `year`, `month`,
+    /// `day`, `day_hour`, or `hour` buckets over an optional scope, with
+    /// `todayDate`, optional subject `about`, adjacent active dates, explicit
+    /// `layers`, and per-bucket `top` subjects.
     HistorySpanCall: "history.span", Query, needs: [LibraryRead],
     HistorySpanParams => HistorySpan, on_satellite: Forward, since: 20;
 
@@ -635,9 +637,10 @@ methods! {
     HistoryPlaysCall: "history.plays", Query, needs: [LibraryRead],
     HistoryPlaysParams => HistoryPlays, on_satellite: Forward, since: 20;
 
-    /// `history.sessions`: listening sessions containing a subject, each with
-    /// its header, nested match windows with neighbours, exact gap counts, and
-    /// bidirectional all-dates cursors.
+    /// `history.sessions`: listening sessions over an optional scope (all
+    /// music or a subject), each with its header, nested plays (collapsed to
+    /// match windows with neighbours and exact gap counts when scoped to a
+    /// subject), and bidirectional all-dates cursors.
     HistorySessionsCall: "history.sessions", Query, needs: [LibraryRead],
     HistorySessionsParams => HistorySessions, on_satellite: Forward, since: 20;
 

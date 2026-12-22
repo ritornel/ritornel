@@ -32,9 +32,9 @@ use crate::history_heard::{
     HeardAlbumTarget, IdMap, LifetimeStats, NO_ARTIST_SLOT, NO_TITLE_KEY, PlayScope,
     ResolvedHeardArtist, SONGS_BOUND_ALL, SONGS_BOUND_PAGE_DETAIL, SONGS_OBS_BY_PLAY,
     SONGS_UNBOUND_ALL, SONGS_UNBOUND_ARTIST_DETAIL, SmallCounts, Tally, best_spelling,
-    build_song_albums, cmp_album_tie, cmp_artist_tie, cmp_song_tie, follow_successor,
+    build_song_albums, cmp_artist_tie, cmp_titled_tie, follow_successor,
     for_each_counted_play, for_each_grouped_play, hydrate_album_art_and_artists, intern_title_key,
-    is_unbound_song_identity, load_artist_images, load_bound_songs_meta, load_entity_successors,
+    is_unbound_pair_identity, load_artist_images, load_bound_songs_meta, load_entity_successors,
     load_heard_album_targets, load_heard_artists, load_live_recording_ids,
     load_recording_fallback_covers, load_scrobble_subject_keys, obs_title, parse_date_range,
     parse_when, resolve_heard_albums_for_songs, resolve_heard_albums_index,
@@ -767,13 +767,13 @@ impl HistorySearchIndex {
         }
         raw_albums.sort_by(|a, b| {
             Reverse(a.plays).cmp(&Reverse(b.plays)).then_with(|| {
-                cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+                cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
             })
         });
         let album_tie_ranks = compute_tie_ranks(raw_albums.len(), |i, j| {
             match (raw_albums.get(i), raw_albums.get(j)) {
                 (Some(a), Some(b)) => {
-                    cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
+                    cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie)
                 }
                 _ => std::cmp::Ordering::Equal,
             }
@@ -963,7 +963,7 @@ impl HistorySearchIndex {
                 .get(title_key_id as usize)
                 .cloned()
                 .unwrap_or_default();
-            if !is_unbound_song_identity(&artist.key, &tkey) {
+            if !is_unbound_pair_identity(&artist.key, &tkey) {
                 continue;
             }
             raw_songs.push(RawSong {
@@ -982,7 +982,7 @@ impl HistorySearchIndex {
         }
         raw_songs.sort_by(|a, b| {
             Reverse(a.plays).cmp(&Reverse(b.plays)).then_with(|| {
-                cmp_song_tie(
+                cmp_titled_tie(
                     &a.title_key,
                     &a.artist_key,
                     a.tie,
@@ -994,7 +994,7 @@ impl HistorySearchIndex {
         });
         let song_tie_ranks = compute_tie_ranks(raw_songs.len(), |i, j| {
             match (raw_songs.get(i), raw_songs.get(j)) {
-                (Some(a), Some(b)) => cmp_song_tie(
+                (Some(a), Some(b)) => cmp_titled_tie(
                     &a.title_key,
                     &a.artist_key,
                     a.tie,

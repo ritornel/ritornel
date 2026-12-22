@@ -2894,7 +2894,7 @@ fn imported_size() {
          month span (by day / day_hour all / day_hour heavy artist / day_hour cohorts): \
          {month_days_span:?} / {month_day_hour_all:?} / {month_day_hour_heavy_artist:?} / \
          {month_day_hour_cohorts:?}\n\
-         year span by day (plain / first_played_year cohorts): \
+         year span by day (plain / artist_first_played_year cohorts): \
          {year_days_all:?} / {year_days_cohorts:?}\n\
          span adjacent dates (day all / bound artist / unbound song / when / unmatched when): \
          {span_adj_day_all:?} / {span_adj_day_artist:?} / {span_adj_day_unbound_song:?} / \
@@ -3211,7 +3211,7 @@ fn imported_size() {
     );
     assert!(
         year_days_cohorts.as_millis() < 100,
-        "year history.span (by day, first_played_year cohorts) too slow: {year_days_cohorts:?}"
+        "year history.span (by day, artist_first_played_year cohorts) too slow: {year_days_cohorts:?}"
     );
     assert!(
         span_adj_day_all.as_millis() < 50,

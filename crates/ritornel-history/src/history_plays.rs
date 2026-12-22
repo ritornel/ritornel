@@ -1339,7 +1339,7 @@ fn compute_first_marks(
         else {
             continue;
         };
-        if !crate::history_heard::is_unbound_song_identity(akey, tkey)
+        if !crate::history_heard::is_unbound_pair_identity(akey, tkey)
             || !seen_unbound_songs.insert((akey.clone(), tkey.clone()))
         {
             continue;

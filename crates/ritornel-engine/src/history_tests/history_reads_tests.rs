@@ -4397,7 +4397,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
 
     let mut subjects_to_roundtrip: Vec<HistorySubject> = Vec::new();
 
-    // 0. Without topKind, bucket.top is None.
+    // 0. Without `top`, bucket.top is None.
     let plain = history
         .history_span(
             listener,
@@ -4412,7 +4412,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
         .unwrap();
     assert!(plain.buckets.iter().all(|b| b.top.is_none()));
 
-    // 1. Top 3 artists per year over all time (default topLimit = 3).
+    // 1. Top 3 artists per year over all time (default top.limit = 3).
     let by_year = history
         .history_span(
             listener,
@@ -4638,7 +4638,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
     assert_eq!(aug2_top[1].plays, 1);
     subjects_to_roundtrip.extend(aug2_top.iter().map(|i| i.subject.clone()));
 
-    // 6. Hour granularity with topKind (all time, artists and songs).
+    // 6. Hour granularity with `top` (all time, artists and songs).
     let hour_artists = history
         .history_span(
             listener,
@@ -4754,7 +4754,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
             }),
             layers: None,
         },
-        // `day` + topKind without dates -> Invalid (even with a subject).
+        // `day` + `top` without dates -> Invalid (even with a subject).
         HistorySpanParams {
             scope: None,
             by: SpanGranularity::Day,
@@ -4790,7 +4790,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
             }),
             layers: None,
         },
-        // `month` + topKind without dates -> Invalid (even with a subject).
+        // `month` + `top` without dates -> Invalid (even with a subject).
         HistorySpanParams {
             scope: Some(HistoryScope {
                 subject: Some(HistorySubject::artist_key("sixtyfive".into())),
@@ -4827,7 +4827,7 @@ fn history_span_top_per_bucket_covers_all_kinds_artwork_roundtrip_and_guards() {
         );
     }
 
-    // 9. Same-kind `topKind`: `topKind: Artists` under an artist subject is defined and
+    // 9. Same-kind `top.kind`: `top.kind: Artists` under an artist subject is defined and
     //    returns the subject (plus any co-credited artists on shared plays).
     let same_kind = history
         .history_span(
@@ -13211,7 +13211,7 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
             TODAY,
         )
         .unwrap();
-    // topKind on day_hour: 3 days (72 > 64) -> Invalid; 2 days (48 <= 64) -> Ok
+    // `top` on day_hour: 3 days (72 > 64) -> Invalid; 2 days (48 <= 64) -> Ok
     let err_top3 = history
         .history_span(
             listener,
@@ -13300,7 +13300,7 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
         )
         .unwrap_err();
     assert!(matches!(err_layers_subj, crate::Error::Invalid(_)));
-    // Confirm item 3: full year by day (365/366 days, no topKind) is unguarded.
+    // Confirm full year by day (365/366 days, no `top`) is allowed.
     let year_day_plain = history
         .history_span(
             listener,
@@ -13629,7 +13629,7 @@ fn span_day_hour_first_last_instants_dst_guards_and_differential() {
         .collect();
     assert_eq!(y2025_cells, stream_2025);
 
-    // Combined `layers: first_played_year` + `topKind: songs` on 2 days works too.
+    // Combined `layers: artist_first_played_year` + `top.kind: songs` on 2 days works too.
     let mar_top_songs_cohorts = history
         .history_span(
             listener,
@@ -14987,7 +14987,7 @@ fn span_previous_and_next_date_boundaries_subjects_when_exclusions_and_scopes() 
     assert_eq!(unknown.previous_date, None);
     assert_eq!(unknown.next_date, None);
 
-    // 10. `scope.when` honoured: weekend evenings (Sat/Sun 20:00..=23:00) match only
+    // 10. `scope.timeOfWeek` honoured: weekend evenings (Sat/Sun 20:00..=23:00) match only
     //     2020-05-10 (Sun 20:15), 2025-03-15 (Sat 21:15), and 2026-01-03 (Sat 21:15).
     let weekend_eve = Some(TimeOfWeek {
         weekdays: Some(vec![Weekday::Saturday, Weekday::Sunday]),
@@ -16798,7 +16798,7 @@ fn span_bucket_first_and_last_utc_offset_minutes_across_travel_dst_and_all_paths
     };
 
     // Exercise every span code path: all-time unfiltered, dated, cohorts,
-    // topKind=artists, topKind=songs, and artist/album/song subjects.
+    // top.kind=artists, top.kind=songs, and artist/album/song subjects.
     let assert_day_buckets = |span: &ritornel_contract::HistorySpan, label: &str| {
         let by_period: std::collections::HashMap<&str, &ritornel_contract::SpanBucket> = span
             .buckets

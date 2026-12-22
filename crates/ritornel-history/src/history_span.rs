@@ -19,9 +19,9 @@ use crate::history_heard::{
     ARTIST_TALLIES_ALL, CountedFilter, DATED_ARTISTS_RANGE, FastHashMap, FastHashSet,
     PLAY_ARTISTS_LOOKUP, PlayScope, ResolvedAlbum, ResolvedHeardArtist, ResolvedSubject,
     SmallCounts, SongInterner, SongPlaySink, UnboundSongPlay, UnboundSongResolver, best_spelling,
-    build_song_albums, canonical_recording, cmp_album_tie, cmp_artist_tie, cmp_song_tie,
+    build_song_albums, calendar_days_between, canonical_recording, cmp_artist_tie, cmp_titled_tie,
     describe_subject, for_each_counted_play, for_each_song_play, format_span_period,
-    hydrate_album_art_and_artists, is_unbound_song_identity, load_artist_images,
+    hydrate_album_art_and_artists, is_unbound_pair_identity, load_artist_images,
     load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers, parse_date_range,
     parse_when, resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
     span_bucket_key, span_needs_hour, unbound_artist_subject, unbound_song_subject,
@@ -347,20 +347,6 @@ struct SpanAcc {
     unbound_titles: HashMap<(String, String), HashMap<String, u64>>,
 }
 
-fn inclusive_calendar_days(from: i64, to: i64) -> Option<i64> {
-    let to_date = |ymd: i64| -> Option<jiff::civil::Date> {
-        jiff::civil::Date::new(
-            i16::try_from(ymd / 10_000).ok()?,
-            i8::try_from((ymd / 100) % 100).ok()?,
-            i8::try_from(ymd % 100).ok()?,
-        )
-        .ok()
-    };
-    let start = to_date(from)?;
-    let end = to_date(to)?;
-    Some(i64::from(start.until(end).ok()?.get_days()) + 1)
-}
-
 fn inclusive_calendar_months(from: i64, to: i64) -> i64 {
     let (fy, fm) = (from / 10_000, (from / 100) % 100);
     let (ty, tm) = (to / 10_000, (to / 100) % 100);
@@ -620,7 +606,7 @@ fn resolve_top_albums(
         items.extend(by_group.into_values());
         items.sort_by(|a, b| {
             b.plays.cmp(&a.plays).then_with(|| {
-                cmp_album_tie(
+                cmp_titled_tie(
                     &a.info.key,
                     &a.info.artist_key,
                     a.tie,
@@ -808,7 +794,7 @@ fn resolve_top_songs(
         }
         rows.sort_by(|a, b| {
             b.plays.cmp(&a.plays).then_with(|| {
-                cmp_song_tie(
+                cmp_titled_tie(
                     &a.title_key,
                     &a.artist_key,
                     a.tie,
@@ -1826,9 +1812,8 @@ fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequ
     // most 366 inclusive calendar days (matching `MAX_SERIES_DAYS`).
     if by == SpanGranularity::Day {
         let span_ok = match (from, to) {
-            (Some(f), Some(t)) => {
-                inclusive_calendar_days(f, t).is_some_and(|d| d <= i64::from(MAX_SPAN_DAYS))
-            }
+            (Some(f), Some(t)) => calendar_days_between(f, t)
+                .is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_DAYS)),
             _ => false,
         };
         if !span_ok {
@@ -1843,8 +1828,8 @@ fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequ
     // spanning at most 64 inclusive calendar days (up to 1,536 sparse cells).
     if by == SpanGranularity::DayHour {
         let span_ok = match (from, to) {
-            (Some(f), Some(t)) => inclusive_calendar_days(f, t)
-                .is_some_and(|d| d <= i64::from(MAX_SPAN_DAY_HOUR_DAYS)),
+            (Some(f), Some(t)) => calendar_days_between(f, t)
+                .is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_DAY_HOUR_DAYS)),
             _ => false,
         };
         if !span_ok {
@@ -1862,8 +1847,8 @@ fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequ
         match by {
             SpanGranularity::Day => {
                 let span_ok = match (from, to) {
-                    (Some(f), Some(t)) => inclusive_calendar_days(f, t)
-                        .is_some_and(|d| d <= i64::from(MAX_SPAN_TOP_BUCKETS)),
+                    (Some(f), Some(t)) => calendar_days_between(f, t)
+                        .is_some_and(|d| d >= 0 && d < i64::from(MAX_SPAN_TOP_BUCKETS)),
                     _ => false,
                 };
                 if !span_ok {
@@ -1889,8 +1874,9 @@ fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequ
             }
             SpanGranularity::DayHour => {
                 let span_ok = match (from, to) {
-                    (Some(f), Some(t)) => inclusive_calendar_days(f, t)
-                        .is_some_and(|d| d.saturating_mul(24) <= i64::from(MAX_SPAN_TOP_BUCKETS)),
+                    (Some(f), Some(t)) => calendar_days_between(f, t).is_some_and(|d| {
+                        d >= 0 && (d + 1).saturating_mul(24) <= i64::from(MAX_SPAN_TOP_BUCKETS)
+                    }),
                     _ => false,
                 };
                 if !span_ok {
@@ -2174,7 +2160,7 @@ fn read_span(
                 .get(hit.title_key_id)
                 .cloned()
                 .unwrap_or_default();
-            if !is_unbound_song_identity(&akey, &tkey) {
+            if !is_unbound_pair_identity(&akey, &tkey) {
                 continue;
             }
             let raw = interner
@@ -2431,7 +2417,7 @@ fn read_span(
                             rec,
                         )?))
                     } else if let Some(info) = unbound.resolve(connection, play.id)?
-                        && is_unbound_song_identity(&info.artist_key, &info.title_key)
+                        && is_unbound_pair_identity(&info.artist_key, &info.title_key)
                     {
                         *acc.unbound_titles
                             .entry((info.artist_key.clone(), info.title_key.clone()))

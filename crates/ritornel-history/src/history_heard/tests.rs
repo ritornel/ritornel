@@ -2991,7 +2991,7 @@ fn all_time_sorted_lists_and_two_pass_songs_match_date_filtered_across_orders_an
         }
     }
     // Check all-time span fast paths against wide-range span across all
-    // unbounded granularities and `topKind: Artists`.
+    // unbounded granularities and `top: { kind: Artists }`.
     for by in [
         ritornel_contract::SpanGranularity::Year,
         ritornel_contract::SpanGranularity::Month,

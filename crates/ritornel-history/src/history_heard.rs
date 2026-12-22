@@ -1596,7 +1596,7 @@ pub(crate) const SONGS_BOUND_ALL: &str = concat!(
 );
 
 /// Variant of [`SONGS_BOUND_ALL`] that also reads `pe.local_hour` for
-/// `history.span(by: "hour", topKind: "songs")`.
+/// `history.span(by: "hour", top: { kind: "songs" })`.
 pub(crate) const SONGS_BOUND_ALL_HOUR: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_hour AS local_hour, pe.utc_offset_minutes AS utc_offset_minutes, ",
@@ -1623,7 +1623,7 @@ pub(crate) const SONGS_UNBOUND_ALL: &str = concat!(
 );
 
 /// Variant of [`SONGS_UNBOUND_ALL`] that also reads `pe.local_hour` for
-/// `history.span(by: "hour", topKind: "songs")`.
+/// `history.span(by: "hour", top: { kind: "songs" })`.
 pub(crate) const SONGS_UNBOUND_ALL_HOUR: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
     "pe.local_hour AS local_hour, pe.utc_offset_minutes AS utc_offset_minutes, ",
@@ -1636,7 +1636,7 @@ pub(crate) const SONGS_UNBOUND_ALL_HOUR: &str = concat!(
 );
 
 /// Variant of [`SONGS_BOUND_ALL`] that also reads `pe.local_dow` and
-/// `pe.local_hour` when `scope.when` or hourly series are requested on the
+/// `pe.local_hour` when `scope.timeOfWeek` or hourly series are requested on the
 /// two-pass song path.
 pub(crate) const SONGS_BOUND_ALL_WHEN: &str = concat!(
     "SELECT pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
@@ -1648,7 +1648,7 @@ pub(crate) const SONGS_BOUND_ALL_WHEN: &str = concat!(
 );
 
 /// Variant of [`SONGS_UNBOUND_ALL`] that also reads `pe.local_dow` and
-/// `pe.local_hour` when `scope.when` or hourly series are requested on the
+/// `pe.local_hour` when `scope.timeOfWeek` or hourly series are requested on the
 /// two-pass song path.
 pub(crate) const SONGS_UNBOUND_ALL_WHEN: &str = concat!(
     "SELECT pe.id AS pe_id, pe.local_date_ymd AS local_date, pe.event_at_ms AS at_ms, ",
@@ -2118,22 +2118,15 @@ pub(crate) fn unbound_artist_subject(key: &str) -> Option<HistorySubject> {
     is_unbound_artist_identity(key).then(|| HistorySubject::artist_key(key.to_owned()))
 }
 
-/// Whether an unbound album's `(artist_key, title_key)` pair identifies an
-/// album subject in History.
+/// Whether an unbound album's or song's `(artist_key, title_key)` pair
+/// identifies a subject in History. Plays with an empty artist key or empty
+/// title/album key remain in listening totals (`history.stream`,
+/// `history.span`, `history.plays`, `history.sessions`, `history.session`),
+/// while the entity is omitted as a subject everywhere (`history.albums`,
+/// `history.songs`, `history.search`, `history.neighbors`, `history.span` top
+/// items and subject-bearing layers, and `PlayedTrack.*Subject`).
 #[inline]
-pub(crate) fn is_unbound_album_identity(artist_key: &str, title_key: &str) -> bool {
-    !artist_key.is_empty() && !title_key.is_empty()
-}
-
-/// Whether an unbound song's `(artist_key, title_key)` pair identifies a song
-/// subject in History. Plays of a song with an empty artist key or empty title
-/// key remain in listening totals (`history.stream`, `history.span`,
-/// `history.plays`, `history.sessions`, `history.session`), while the song is
-/// omitted as a subject everywhere (`history.songs`, `history.search`,
-/// `history.neighbors`, `history.span` top items and song layers, and
-/// `PlayedTrack.songSubject`).
-#[inline]
-pub(crate) fn is_unbound_song_identity(artist_key: &str, title_key: &str) -> bool {
+pub(crate) fn is_unbound_pair_identity(artist_key: &str, title_key: &str) -> bool {
     !artist_key.is_empty() && !title_key.is_empty()
 }
 
@@ -2141,12 +2134,12 @@ pub(crate) fn is_unbound_song_identity(artist_key: &str, title_key: &str) -> boo
 /// is empty.
 #[inline]
 pub(crate) fn unbound_song_subject(artist_key: &str, title_key: &str) -> Option<HistorySubject> {
-    is_unbound_song_identity(artist_key, title_key)
+    is_unbound_pair_identity(artist_key, title_key)
         .then(|| HistorySubject::song_keys(artist_key.to_owned(), title_key.to_owned()))
 }
 
 /// Resolves an unbound play's `(artist_slot, artist_row)` only when its
-/// `(artist_key, title_key)` satisfies [`is_unbound_song_identity`].
+/// `(artist_key, title_key)` satisfies [`is_unbound_pair_identity`].
 #[inline]
 pub(crate) fn resolve_unbound_song_slot(
     row_to_artist_slot: &IdMap<(u32, bool)>,
@@ -2157,13 +2150,13 @@ pub(crate) fn resolve_unbound_song_slot(
     let hid = primary_artist?;
     let (slot, is_unbound) = row_to_artist_slot.get(hid, NO_ARTIST_SLOT)?;
     let artist_key = heard_artists.get(&hid).map_or("", |info| info.key.as_str());
-    is_unbound_song_identity(artist_key, title_key).then_some((slot, (is_unbound, hid)))
+    is_unbound_pair_identity(artist_key, title_key).then_some((slot, (is_unbound, hid)))
 }
 
 /// Canonical tie-break order for artists across `history.artists`,
-/// `history.span(topKind: "artists")`, and `history.search`: normalised artist
-/// key ascending, then canonical tie ID ascending (`artist.id` for library
-/// artists, `-heard_artist.id` for unbound artists).
+/// `history.span(top: { kind: "artists" })`, and `history.search`: normalised
+/// artist key ascending, then canonical tie ID ascending (`artist.id` for
+/// library artists, `-heard_artist.id` for unbound artists).
 #[inline]
 pub(crate) fn cmp_artist_tie(
     a_key: &str,
@@ -2174,33 +2167,14 @@ pub(crate) fn cmp_artist_tie(
     a_key.cmp(b_key).then_with(|| a_tie.cmp(&b_tie))
 }
 
-/// Canonical tie-break order for albums across `history.albums`,
-/// `history.span(topKind: "albums")`, and `history.search`: normalised album
-/// title key ascending, then normalised artist key ascending, then canonical
-/// tie ID ascending (`release_group.id` for library albums, `-heard_album.id`
-/// for unbound albums).
+/// Canonical tie-break order for albums and songs across `history.albums`,
+/// `history.songs`, `history.neighbors`, `history.span(top: { kind: "albums" |
+/// "songs" })`, and `history.search`: normalised title/album key ascending,
+/// then normalised artist key ascending, then canonical tie ID ascending
+/// (`release_group.id` / `recording.id` for library entities,
+/// `-heard_album.id` / `-1` for unbound entities).
 #[inline]
-pub(crate) fn cmp_album_tie(
-    a_key: &str,
-    a_artist_key: &str,
-    a_tie: i64,
-    b_key: &str,
-    b_artist_key: &str,
-    b_tie: i64,
-) -> std::cmp::Ordering {
-    a_key
-        .cmp(b_key)
-        .then_with(|| a_artist_key.cmp(b_artist_key))
-        .then_with(|| a_tie.cmp(&b_tie))
-}
-
-/// Canonical tie-break order for songs across `history.songs`,
-/// `history.neighbors`, `history.span(topKind: "songs")`, and `history.search`:
-/// normalised title key ascending, then normalised artist key ascending, then
-/// canonical tie ID ascending (`recording.id` for bound songs, `-1` for unbound
-/// songs).
-#[inline]
-pub(crate) fn cmp_song_tie(
+pub(crate) fn cmp_titled_tie(
     a_title_key: &str,
     a_artist_key: &str,
     a_tie: i64,
@@ -2619,7 +2593,7 @@ pub(crate) fn resolve_subject(
             artist_key: Some(akey),
             key: Some(key),
         } => {
-            if !is_unbound_album_identity(akey, key) {
+            if !is_unbound_pair_identity(akey, key) {
                 return Err(Error::Invalid("album keys must not be empty"));
             }
             match resolve_album_heard_ids(connection, None, Some(akey), Some(key))? {
@@ -2643,7 +2617,7 @@ pub(crate) fn resolve_subject(
             artist_key: Some(akey),
             title_key: Some(tkey),
         } => {
-            if !is_unbound_song_identity(akey, tkey) {
+            if !is_unbound_pair_identity(akey, tkey) {
                 return Err(Error::Invalid("song keys must not be empty"));
             }
             let mut artists: BTreeSet<i64> = BTreeSet::new();
@@ -4345,7 +4319,7 @@ fn page<T>(mut rows: Vec<Listed<T>>, params: &HeardListParams) -> (Vec<Listed<T>
         TallyRank::of(&a.tally, order)
             .cmp(&TallyRank::of(&b.tally, order))
             .then_with(|| {
-                cmp_song_tie(
+                cmp_titled_tie(
                     &a.title_key,
                     &a.artist_key,
                     a.tie,
@@ -4521,7 +4495,7 @@ fn resolve_heard_albums_inner(
         };
         let key: String = row.get::<_, Option<String>>("nkey")?.unwrap_or_default();
         let name: String = row.get::<_, Option<String>>("nname")?.unwrap_or_default();
-        if !is_unbound_album_identity(&akey, &key) {
+        if !is_unbound_pair_identity(&akey, &key) {
             continue;
         }
         out.insert(
@@ -4635,7 +4609,7 @@ fn resolve_heard_albums_inner(
 
 /// Hydrates page-scoped cover art, stored dominant colour, and verified
 /// credited `artistSubject` for the library release groups on a returned page
-/// of `history.albums` or winning buckets of `history.span(topKind: "albums")`.
+/// of `history.albums` or winning buckets of `history.span(top: { kind: "albums" })`.
 ///
 /// For a library album, `artistSubject` is emitted only when the album's
 /// first-credited artist actually has at least one counted play on that album
@@ -4836,7 +4810,7 @@ pub(crate) fn validate_subject_shape(subject: &HistorySubject) -> Result<(), Err
             artist_key: Some(akey),
             key: Some(key),
         } => {
-            if !is_unbound_album_identity(akey, key) {
+            if !is_unbound_pair_identity(akey, key) {
                 return Err(Error::Invalid("album keys must not be empty"));
             }
             Ok(())
@@ -4854,7 +4828,7 @@ pub(crate) fn validate_subject_shape(subject: &HistorySubject) -> Result<(), Err
             artist_key: Some(akey),
             title_key: Some(tkey),
         } => {
-            if !is_unbound_song_identity(akey, tkey) {
+            if !is_unbound_pair_identity(akey, tkey) {
                 return Err(Error::Invalid("song keys must not be empty"));
             }
             Ok(())
@@ -5700,7 +5674,7 @@ pub(crate) fn load_heard_album_targets(
             let existing_ha: Option<i64> = row.get(c_ex_ha)?;
             let nkey: String = row.get::<_, Option<String>>(c_nkey)?.unwrap_or_default();
             let akey: String = row.get::<_, Option<String>>(c_akey)?.unwrap_or_default();
-            if (ha_id.is_none() || existing_ha.is_some()) && is_unbound_album_identity(&akey, &nkey)
+            if (ha_id.is_none() || existing_ha.is_some()) && is_unbound_pair_identity(&akey, &nkey)
             {
                 targets.insert(hid, HeardAlbumTarget::Unbound);
             }
@@ -6126,7 +6100,7 @@ fn albums(
         a.tally
             .rank(order)
             .cmp(&b.tally.rank(order))
-            .then_with(|| cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
+            .then_with(|| cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
     });
     let mut page_rows: Vec<AlbumWindowRow> = rows
         .into_iter()
@@ -6381,7 +6355,7 @@ pub(crate) struct UnboundSongPlay {
 }
 
 /// Infallible monomorphized sink for [`for_each_song_play`] so `history.songs`
-/// and `history.span(topKind: "songs")` share the scan with zero per-play
+/// and `history.span(top: { kind: "songs" })` share the scan with zero per-play
 /// closure/Result overhead and skip decoding `local_hour` when unneeded.
 pub(crate) trait SongPlaySink {
     const NEED_HOUR: bool;
@@ -6534,7 +6508,7 @@ pub(crate) fn build_song_albums(
         b.album
             .plays
             .cmp(&a.album.plays)
-            .then_with(|| cmp_album_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
+            .then_with(|| cmp_titled_tie(&a.key, &a.artist_key, a.tie, &b.key, &b.artist_key, b.tie))
     });
     let cover = out
         .iter()
@@ -6560,7 +6534,7 @@ pub(crate) const NO_TITLE_KEY: u32 = u32::MAX;
 const NO_TITLE_PAIR: (u32, u32) = (u32::MAX, u32::MAX);
 
 /// Interner for unbound song titles and primary artist keys shared by
-/// `history.songs` and `history.span(topKind: "songs")`, avoiding repeated
+/// `history.songs` and `history.span(top: { kind: "songs" })`, avoiding repeated
 /// Unicode normalization and per-play `String` allocations.
 pub(crate) struct SongInterner {
     pub(crate) heard_artists: HashMap<i64, ResolvedHeardArtist>,
@@ -6674,7 +6648,7 @@ impl SongInterner {
     }
 
     /// Builds an [`UnboundSongPlay`] only when the play's primary artist key
-    /// and title key satisfy [`is_unbound_song_identity`].
+    /// and title key satisfy [`is_unbound_pair_identity`].
     #[inline]
     pub(crate) fn unbound_song_play(
         &self,
@@ -6687,7 +6661,7 @@ impl SongInterner {
             .and_then(|(_, hid)| self.heard_artists.get(&hid))
             .map_or("", |info| info.key.as_str());
         let tkey = self.title_keys.get(title_key_id).map_or("", String::as_str);
-        is_unbound_song_identity(artist_key, tkey).then_some(UnboundSongPlay {
+        is_unbound_pair_identity(artist_key, tkey).then_some(UnboundSongPlay {
             artist_slot,
             artist_row,
             raw_title_id,
@@ -7048,7 +7022,7 @@ fn scan_lifetime_songs<S: SongPlaySink>(
 
 /// Streams every counted play in `(subject, filter)` together with its resolved
 /// song identity (canonical recording ID or interned unbound song), shared by
-/// `history.songs` and `history.span(topKind: "songs")`.
+/// `history.songs` and `history.span(top: { kind: "songs" })`.
 pub(crate) fn for_each_song_play<S: SongPlaySink>(
     connection: &Connection,
     listener: i64,
@@ -7880,7 +7854,7 @@ fn songs_two_pass(
     }
     window_rows.sort_by(|a, b| {
         a.rank.cmp(&b.rank).then_with(|| {
-            cmp_song_tie(
+            cmp_titled_tie(
                 &a.title_key,
                 &a.artist_key,
                 a.tie,
