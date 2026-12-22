@@ -1774,4 +1774,108 @@ mod tests {
         let values = 1000 * size_of::<String>();
         assert_eq!(weight(&payload(tag(0, 1000))), plain + values);
     }
+
+    #[test]
+    fn rescan_does_not_redecode_already_colored_pictures() {
+        use ritornel_store::{LibraryStore, NewJob, OsEntropy, SystemClock};
+        use std::sync::Arc;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(music.join("Alb")).unwrap();
+        let flac = std::fs::read(crate::fixtures().join("a.flac")).unwrap();
+        std::fs::write(music.join("Alb/01.flac"), &flac).unwrap();
+        let cover_img = image::RgbImage::from_pixel(16, 16, image::Rgb([205, 40, 40]));
+        let cover = crate::covers::scale(&image::DynamicImage::ImageRgb8(cover_img), 64).unwrap();
+        std::fs::write(music.join("Alb/cover.jpg"), &cover).unwrap();
+
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let server = ServerStore::open(
+            &scratch.path().join("server.db"),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (store, _) = LibraryStore::create(
+            &scratch.path().join("library.db"),
+            &identity,
+            WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            clock,
+            entropy,
+        )
+        .unwrap();
+        server.claim_library(store.library_id()).unwrap();
+        let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false));
+        library
+            .add_source(
+                WriteRequest {
+                    method: "sources.add",
+                    command: None,
+                    client: None,
+                },
+                "music",
+                |_, _| String::new(),
+            )
+            .unwrap();
+        let source_id = library.sources().unwrap()[0].public_id;
+        server.add_root("music", music.to_str().unwrap()).unwrap();
+
+        let run_once = |cmd_byte: u8| -> usize {
+            let (job, _) = server
+                .start_job(
+                    Command {
+                        id: ritornel_store::Id::from_bytes([cmd_byte; 16]),
+                        fingerprint: Fingerprint::of("scan", &[cmd_byte]),
+                    },
+                    "scan",
+                    NewJob {
+                        kind: "scan",
+                        dedupe_key: "music".to_owned(),
+                        target_kind: "source",
+                        target: source_id,
+                        params_json: "{}".to_owned(),
+                        session: None,
+                    },
+                )
+                .unwrap();
+            let claimed = server
+                .claim_job(ritornel_store::Id::from_bytes([cmd_byte + 10; 16]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.id, job.id);
+            let stop = AtomicBool::new(false);
+            let mut run =
+                ScanRun::open(claimed, &server, &library, ScanSettings::default()).unwrap();
+            loop {
+                assert!(run.prepare(&stop, &mut |_| {}).unwrap());
+                if run.commit(&library).unwrap().is_some() {
+                    break;
+                }
+            }
+            server
+                .finish_job(job.id, ritornel_contract::JobState::Succeeded, None)
+                .unwrap();
+            run.picture_colors.decode_count()
+        };
+
+        // First scan decodes both the embedded picture and the folder cover.
+        assert_eq!(run_once(1), 2);
+
+        // Add a second track sharing the same embedded picture and folder cover
+        // in a new folder with the same cover bytes: `seed_known` must skip
+        // decoding both already-coloured pictures.
+        std::fs::create_dir_all(music.join("Alb2")).unwrap();
+        std::fs::write(music.join("Alb2/02.flac"), &flac).unwrap();
+        std::fs::write(music.join("Alb2/cover.jpg"), &cover).unwrap();
+        assert_eq!(run_once(2), 0);
+
+        library.close().unwrap();
+        server.close().unwrap();
+    }
 }

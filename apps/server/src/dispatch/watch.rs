@@ -278,7 +278,10 @@ impl Core {
                 );
                 true
             }
-            Some(Ok(None)) => true,
+            Some(Ok(None)) => {
+                self.wake_color_fill();
+                true
+            }
             Some(Err(failed)) => {
                 warn!(folder = %folder.name, error = %failed, "a picture folder could not be imported again");
                 false

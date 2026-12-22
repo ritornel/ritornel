@@ -740,21 +740,95 @@ fn remember_image_colors_never_overwrites_existing_color_and_emits_no_invalidati
         Some(first_color)
     );
 
-    // Writing a multi-image batch updates every NULL row and emits no library
-    // invalidation event.
+    // Writing a multi-image batch updates every NULL row, stamps `image.rev`
+    // with the write's own revision, and emits no library invalidation event.
     write(&library, "UPDATE image SET dominant_color = NULL");
     let batch: Vec<_> = rows
         .iter()
         .take(3)
         .map(|(art, color)| (*art, color.unwrap()))
         .collect();
+    let rev_before = library.store.meta().unwrap().revision;
     let told = crate::testing::told(&library.store);
     let updated = library.store.remember_image_colors(batch.clone()).unwrap();
+    let rev_after = library.store.meta().unwrap().revision;
     assert_eq!(updated, 3);
+    assert_eq!(rev_after, rev_before + 1);
     assert_eq!(told.since(), [("image.color", vec![])]);
     for (art, expected) in batch {
         assert_eq!(library.store.image_color(art).unwrap(), Some(expected));
+        let row_rev: i64 = library
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT rev FROM image WHERE public_uuid = ?1",
+                    [art.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(row_rev, rev_after);
     }
+}
+
+#[test]
+fn images_without_color_skips_retired_and_missing_files() {
+    let mut rig = Rig::new();
+    rig.put("Active/01.flac", "b.flac");
+    rig.put("Missing/01.flac", "b.flac");
+    rig.put("Retired/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    std::fs::write(root.join("Active/cover.jpg"), solid_jpeg([205, 40, 40])).unwrap();
+    std::fs::write(root.join("Missing/cover.jpg"), solid_jpeg([40, 205, 40])).unwrap();
+    std::fs::write(root.join("Retired/cover.jpg"), solid_jpeg([40, 40, 205])).unwrap();
+    rig.scan();
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
+            |write| {
+                let conn = write.connection();
+                conn.execute("UPDATE image SET dominant_color = NULL", [])?;
+                conn.execute(
+                    "UPDATE source_item SET missing_since_ms = 1
+                     WHERE provider_key LIKE 'Missing/%'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE source_item SET retired_at_ms = 1
+                     WHERE provider_key LIKE 'Retired/%'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let active_art: Id = rig
+        .library
+        .read(|db| {
+            let uuid: [u8; 16] = db.query_row(
+                "SELECT p.public_uuid
+                 FROM image p
+                 JOIN revision_image rp ON rp.image_id = p.id
+                 JOIN source_item_revision sr ON sr.id = rp.revision_id
+                 JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
+                 WHERE si.provider_key LIKE 'Active/%'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(Id::from_bytes(uuid))
+        })
+        .unwrap();
+
+    let pending = rig.library.images_without_color(0, 16).unwrap();
+    let ids: Vec<Id> = pending.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, vec![active_art]);
 }
 
 #[test]

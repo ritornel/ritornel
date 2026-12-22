@@ -199,9 +199,9 @@ impl Core {
                 return false;
             }
             if self.is_scanning() {
+                self.flush_pending_colors(&mut pending).await;
                 #[cfg(test)]
                 self.note_color_fill_yield();
-                self.flush_pending_colors(&mut pending).await;
                 return false;
             }
             let page = {
@@ -265,9 +265,9 @@ impl Core {
                     return false;
                 }
                 if self.is_scanning() {
+                    self.flush_pending_colors(&mut pending).await;
                     #[cfg(test)]
                     self.note_color_fill_yield();
-                    self.flush_pending_colors(&mut pending).await;
                     return false;
                 }
                 if skip.contains(&art) {
@@ -276,6 +276,11 @@ impl Core {
                 let (send, done) = tokio::sync::oneshot::channel();
                 let worker = Arc::clone(self);
                 let Some(cancel) = self.cover_pool.submit_backfill_color(art, move || {
+                    #[cfg(test)]
+                    assert!(
+                        !worker.color_fill_should_panic(art),
+                        "injected background colour fill panic"
+                    );
                     let outcome = worker.with_library(|server, library| {
                         worker.covers.measure_color(library, server, art)
                     });
@@ -303,6 +308,8 @@ impl Core {
                     Ok(Some(Ok(ColorOutcome::Measured(color)))) => {
                         decoded_any = true;
                         pending.push((art, color));
+                        #[cfg(test)]
+                        self.color_fill_after_measure();
                     }
                     Ok(Some(Ok(ColorOutcome::None | ColorOutcome::Failed))) => {
                         decoded_any = true;

@@ -155,6 +155,18 @@ pub(crate) enum Received {
     Refused,
 }
 
+/// Fault/synchronization hook for deterministic background colour-fill tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ColorFillHook {
+    /// Panic inside the `CoverPool` backfill worker when measuring this image.
+    PanicOn(Id),
+    /// Mark a scan active right after measuring the first picture of a page.
+    ScanAfterFirst { fired: bool },
+    /// Begin server shutdown right after measuring the first picture of a page.
+    ShutdownAfterFirst { fired: bool },
+}
+
 /// Keeps [`Core::active_scans`] elevated while a scan job runs, waking the
 /// background colour-fill pass once the last active scan ends.
 pub(crate) struct ScanGuard<'a>(&'a Core);
@@ -467,6 +479,9 @@ pub(crate) struct Core {
     /// Incremented after each page-open `submit_color` job completes.
     #[cfg(test)]
     page_color_jobs: Arc<tokio_watch::Sender<u64>>,
+    /// Optional fault/synchronization hook for background colour-fill tests.
+    #[cfg(test)]
+    color_fill_hook: Mutex<Option<ColorFillHook>>,
     /// Number of scans currently running; the colour-fill pass yields while > 0.
     active_scans: std::sync::atomic::AtomicUsize,
     /// Orders a job's state check and publication against other publishers.
@@ -644,6 +659,8 @@ impl Core {
             color_fill_yields: tokio_watch::Sender::new(0),
             #[cfg(test)]
             page_color_jobs: Arc::new(tokio_watch::Sender::new(0)),
+            #[cfg(test)]
+            color_fill_hook: Mutex::new(None),
             active_scans: std::sync::atomic::AtomicUsize::new(0),
             job_events: Mutex::default(),
             local_credential,
@@ -753,6 +770,65 @@ impl Core {
     #[cfg(test)]
     pub(super) fn page_color_notifier(&self) -> Arc<tokio_watch::Sender<u64>> {
         Arc::clone(&self.page_color_jobs)
+    }
+
+    /// Installs or clears the background colour-fill test hook.
+    #[cfg(test)]
+    pub(crate) fn set_color_fill_hook(&self, hook: Option<ColorFillHook>) {
+        if let Ok(mut slot) = self.color_fill_hook.lock() {
+            *slot = hook;
+        }
+    }
+
+    /// Whether the test hook requests an injected panic for `art`.
+    #[cfg(test)]
+    pub(super) fn color_fill_should_panic(&self, art: Id) -> bool {
+        self.color_fill_hook.lock().ok().is_some_and(
+            |slot| matches!(*slot, Some(ColorFillHook::PanicOn(target)) if target == art),
+        )
+    }
+
+    /// Runs any post-measure test hook (mid-page scan or shutdown trigger).
+    #[cfg(test)]
+    pub(super) fn color_fill_after_measure(&self) {
+        let action = self
+            .color_fill_hook
+            .lock()
+            .ok()
+            .and_then(|mut slot| match slot.as_mut() {
+                Some(ColorFillHook::ScanAfterFirst { fired }) if !*fired => {
+                    *fired = true;
+                    Some(true)
+                }
+                Some(ColorFillHook::ShutdownAfterFirst { fired }) if !*fired => {
+                    *fired = true;
+                    Some(false)
+                }
+                _ => None,
+            });
+        match action {
+            Some(true) => {
+                self.active_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            Some(false) => {
+                self.begin_shutdown();
+            }
+            None => {}
+        }
+    }
+
+    /// Releases a scan marker acquired by [`ColorFillHook::ScanAfterFirst`].
+    #[cfg(test)]
+    pub(crate) fn release_test_scan(&self) {
+        if self
+            .active_scans
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+            && !self.is_stopping()
+        {
+            self.wake_color_fill();
+        }
     }
 
     /// Signals background server loops and media followers to wind down cleanly.

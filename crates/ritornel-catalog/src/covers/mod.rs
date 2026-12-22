@@ -343,6 +343,10 @@ impl Covers {
 
     /// Remembers in the cover cache that `art`'s hash-verified bytes could not
     /// be decoded, so future passes and page opens do not retry it forever.
+    ///
+    /// This marker is permanent until the cover cache is cleared, so a picture
+    /// marked by a build without its decoder stays uncoloured after an upgrade
+    /// that adds the decoder.
     pub fn mark_color_failed(&self, art: Id) {
         let _ = self.store_file(&self.color_path(art), b"failed\n");
     }
