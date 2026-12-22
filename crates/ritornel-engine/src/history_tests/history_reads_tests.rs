@@ -190,6 +190,839 @@ fn new_history_reads_fail_closed_while_history_rebuild_pending() {
 }
 
 #[test]
+fn request_only_validation_returns_invalid_before_pending_rebuild_for_every_v20_read() {
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "UTC");
+    rig.ingest(&batch(
+        vec![record(NOW - DAY, "Amber Window", "Plain Sight", 0)],
+        NOW - 2 * DAY,
+        NOW,
+    ));
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.mark_rebuild_for_validation",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let missing_artist = HistorySubject::Artist {
+        artist_id: Some(Id::from_bytes([0xAA; 16]).into()),
+        key: None,
+    };
+    let missing_album = HistorySubject::Album {
+        album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+            id: Id::from_bytes([0xAB; 16]).into(),
+        }),
+        artist_key: None,
+        key: None,
+    };
+    let missing_song = HistorySubject::Song {
+        recording_id: Some(Id::from_bytes([0xAC; 16]).into()),
+        artist_key: None,
+        title_key: None,
+    };
+    let bad_subjects = [
+        HistorySubject::Artist {
+            artist_id: None,
+            key: Some(String::new()),
+        },
+        HistorySubject::Artist {
+            artist_id: Some(Id::from_bytes([1; 16]).into()),
+            key: Some("a".into()),
+        },
+        HistorySubject::Album {
+            album: None,
+            artist_key: Some(String::new()),
+            key: Some("b".into()),
+        },
+        HistorySubject::Album {
+            album: Some(ritornel_contract::AlbumRef::ReleaseGroup {
+                id: Id::from_bytes([2; 16]).into(),
+            }),
+            artist_key: Some("a".into()),
+            key: None,
+        },
+        HistorySubject::Song {
+            recording_id: None,
+            artist_key: Some("a".into()),
+            title_key: Some(String::new()),
+        },
+        HistorySubject::Song {
+            recording_id: Some(Id::from_bytes([3; 16]).into()),
+            artist_key: Some("a".into()),
+            title_key: Some("t".into()),
+        },
+    ];
+    let bad_time_of_weeks = [
+        TimeOfWeek {
+            weekdays: Some(Vec::new()),
+            from_hour: None,
+            to_hour: None,
+        },
+        TimeOfWeek {
+            weekdays: None,
+            from_hour: Some(10),
+            to_hour: None,
+        },
+        TimeOfWeek {
+            weekdays: None,
+            from_hour: Some(24),
+            to_hour: Some(25),
+        },
+    ];
+    let dummy_cursor = ritornel_contract::PlayCursor {
+        played_at_ms: Some(NOW),
+        play_id: Id::from_bytes([9; 16]).into(),
+    };
+
+    // 1. history.span: every request-only refusal returns Invalid; valid requests
+    //    (including unknown library IDs whose existence is checked inside the
+    //    snapshot) return HistoryRebuilding.
+    let mut bad_spans = vec![
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Year,
+            top: Some(SpanTopParams {
+                kind: SpanTopKind::Artists,
+                limit: Some(0),
+            }),
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Year,
+            top: Some(SpanTopParams {
+                kind: SpanTopKind::Artists,
+                limit: Some(6),
+            }),
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                subject: Some(missing_artist.clone()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Month,
+            top: None,
+            layers: Some(SpanLayers::ArtistFirstPlayedYear),
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Month,
+            top: None,
+            layers: Some(SpanLayers::Albums),
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                subject: Some(missing_artist.clone()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Month,
+            top: None,
+            layers: Some(SpanLayers::Songs),
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-13-01".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Month,
+            top: None,
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-06-02".into()),
+                to_date: Some("2026-06-01".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Month,
+            top: None,
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: None,
+            by: SpanGranularity::Day,
+            top: None,
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2025-01-01".into()),
+                to_date: Some("2026-01-02".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Day,
+            top: None,
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                to_date: Some("2026-03-06".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::DayHour,
+            top: None,
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                to_date: Some("2026-03-06".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Day,
+            top: Some(SpanTopParams {
+                kind: SpanTopKind::Artists,
+                limit: None,
+            }),
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2020-01-01".into()),
+                to_date: Some("2025-05-01".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Month,
+            top: Some(SpanTopParams {
+                kind: SpanTopKind::Artists,
+                limit: None,
+            }),
+            layers: None,
+        },
+        HistorySpanParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                to_date: Some("2026-01-03".into()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::DayHour,
+            top: Some(SpanTopParams {
+                kind: SpanTopKind::Songs,
+                limit: None,
+            }),
+            layers: None,
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_spans.push(HistorySpanParams {
+            scope: Some(HistoryScope {
+                subject: Some(subj.clone()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Year,
+            top: None,
+            layers: None,
+        });
+    }
+    for tow in &bad_time_of_weeks {
+        bad_spans.push(HistorySpanParams {
+            scope: Some(HistoryScope {
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            }),
+            by: SpanGranularity::Year,
+            top: None,
+            layers: None,
+        });
+    }
+    for bad in bad_spans {
+        assert!(
+            matches!(
+                history.history_span(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "span should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_span(
+            listener,
+            HistorySpanParams {
+                scope: Some(HistoryScope {
+                    subject: Some(missing_artist.clone()),
+                    ..HistoryScope::default()
+                }),
+                by: SpanGranularity::Year,
+                top: None,
+                layers: Some(SpanLayers::Albums),
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+
+    // 2. history.songs (+ v20 optional fields on artists/albums).
+    let mut bad_songs = vec![
+        HeardListParams {
+            limit: Some(0),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            limit: Some(501),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            filter: Some(HeardFilter::New),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            filter: Some(HeardFilter::CameBack),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                time_of_week: Some(TimeOfWeek {
+                    weekdays: Some(vec![Weekday::Monday]),
+                    from_hour: None,
+                    to_hour: None,
+                }),
+                ..HistoryScope::default()
+            }),
+            filter: Some(HeardFilter::CameBack),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            filter: Some(HeardFilter::OnlyThen),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            limit: Some(101),
+            series_by: Some(SpanGranularity::Year),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            series_by: Some(SpanGranularity::Day),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                to_date: Some("2026-03-06".into()),
+                ..HistoryScope::default()
+            }),
+            series_by: Some(SpanGranularity::DayHour),
+            ..HeardListParams::default()
+        },
+        HeardListParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-06-05".into()),
+                to_date: Some("2026-06-01".into()),
+                ..HistoryScope::default()
+            }),
+            ..HeardListParams::default()
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_songs.push(HeardListParams {
+            scope: Some(HistoryScope {
+                subject: Some(subj.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HeardListParams::default()
+        });
+    }
+    for tow in &bad_time_of_weeks {
+        bad_songs.push(HeardListParams {
+            scope: Some(HistoryScope {
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HeardListParams::default()
+        });
+    }
+    for bad in bad_songs {
+        assert!(
+            matches!(
+                history.heard_songs(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "songs should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.heard_songs(
+            listener,
+            HeardListParams {
+                scope: Some(HistoryScope {
+                    subject: Some(missing_album.clone()),
+                    ..HistoryScope::default()
+                }),
+                limit: Some(50),
+                ..HeardListParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+    // Pre-v20 requests on artists/albums keep main's order (HistoryRebuilding),
+    // while invalid v20 scope/filter/seriesBy return Invalid before snapshot.
+    for pre_v20 in [
+        HeardListParams::default(),
+        HeardListParams {
+            limit: Some(0),
+            ..HeardListParams::default()
+        },
+    ] {
+        assert!(matches!(
+            history.heard_artists(listener, pre_v20.clone(), TODAY),
+            Err(Error::HistoryRebuilding)
+        ));
+        assert!(matches!(
+            history.heard_albums(listener, pre_v20, TODAY),
+            Err(Error::HistoryRebuilding)
+        ));
+    }
+    let bad_v20_list = HeardListParams {
+        filter: Some(HeardFilter::New),
+        ..HeardListParams::default()
+    };
+    assert!(matches!(
+        history.heard_artists(listener, bad_v20_list.clone(), TODAY),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        history.heard_albums(listener, bad_v20_list, TODAY),
+        Err(Error::Invalid(_))
+    ));
+
+    // 3. history.plays.
+    let mut bad_plays = vec![
+        HistoryPlaysParams {
+            limit: Some(0),
+            ..HistoryPlaysParams::default()
+        },
+        HistoryPlaysParams {
+            before: Some(dummy_cursor),
+            after: Some(dummy_cursor),
+            ..HistoryPlaysParams::default()
+        },
+        HistoryPlaysParams {
+            around_play_id: Some(Id::from_bytes([4; 16]).into()),
+            before: Some(dummy_cursor),
+            ..HistoryPlaysParams::default()
+        },
+        HistoryPlaysParams {
+            around_play_id: Some(Id::from_bytes([4; 16]).into()),
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                ..HistoryScope::default()
+            }),
+            ..HistoryPlaysParams::default()
+        },
+        HistoryPlaysParams {
+            around_play_id: Some(Id::from_bytes([4; 16]).into()),
+            scope: Some(HistoryScope {
+                time_of_week: Some(TimeOfWeek {
+                    weekdays: Some(vec![Weekday::Sunday]),
+                    from_hour: None,
+                    to_hour: None,
+                }),
+                ..HistoryScope::default()
+            }),
+            ..HistoryPlaysParams::default()
+        },
+        HistoryPlaysParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-02-30".into()),
+                ..HistoryScope::default()
+            }),
+            ..HistoryPlaysParams::default()
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_plays.push(HistoryPlaysParams {
+            scope: Some(HistoryScope {
+                subject: Some(subj.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HistoryPlaysParams::default()
+        });
+    }
+    for tow in &bad_time_of_weeks {
+        bad_plays.push(HistoryPlaysParams {
+            scope: Some(HistoryScope {
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HistoryPlaysParams::default()
+        });
+    }
+    for bad in bad_plays {
+        assert!(
+            matches!(
+                history.history_plays(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "plays should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_plays(
+            listener,
+            HistoryPlaysParams {
+                scope: Some(HistoryScope {
+                    subject: Some(missing_artist.clone()),
+                    ..HistoryScope::default()
+                }),
+                ..HistoryPlaysParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+
+    // 4. history.sessions.
+    let mut bad_sessions = vec![
+        HistorySessionsParams {
+            limit: Some(0),
+            ..HistorySessionsParams::default()
+        },
+        HistorySessionsParams {
+            before: Some(dummy_cursor),
+            after: Some(dummy_cursor),
+            ..HistorySessionsParams::default()
+        },
+        HistorySessionsParams {
+            around_play_id: Some(Id::from_bytes([5; 16]).into()),
+            after: Some(dummy_cursor),
+            ..HistorySessionsParams::default()
+        },
+        HistorySessionsParams {
+            around_play_id: Some(Id::from_bytes([5; 16]).into()),
+            scope: Some(HistoryScope {
+                to_date: Some("2026-01-01".into()),
+                ..HistoryScope::default()
+            }),
+            ..HistorySessionsParams::default()
+        },
+        HistorySessionsParams {
+            before: Some(dummy_cursor),
+            scope: Some(HistoryScope {
+                from_date: Some("2026-01-01".into()),
+                ..HistoryScope::default()
+            }),
+            ..HistorySessionsParams::default()
+        },
+        HistorySessionsParams {
+            scope: Some(HistoryScope {
+                from_date: Some("2026-06-05".into()),
+                to_date: Some("2026-06-01".into()),
+                ..HistoryScope::default()
+            }),
+            ..HistorySessionsParams::default()
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_sessions.push(HistorySessionsParams {
+            scope: Some(HistoryScope {
+                subject: Some(subj.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HistorySessionsParams::default()
+        });
+    }
+    for tow in &bad_time_of_weeks {
+        bad_sessions.push(HistorySessionsParams {
+            scope: Some(HistoryScope {
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            }),
+            ..HistorySessionsParams::default()
+        });
+    }
+    for bad in bad_sessions {
+        assert!(
+            matches!(
+                history.history_sessions(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "sessions should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_sessions(
+            listener,
+            HistorySessionsParams {
+                scope: Some(HistoryScope {
+                    subject: Some(missing_artist.clone()),
+                    ..HistoryScope::default()
+                }),
+                ..HistorySessionsParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+
+    // 5. history.session.
+    let pid = ritornel_contract::PlayId::from(Id::from_bytes([6; 16]));
+    let pid2 = ritornel_contract::PlayId::from(Id::from_bytes([7; 16]));
+    let mut bad_session = vec![
+        HistorySessionParams {
+            play_id: Some(pid),
+            limit: Some(0),
+            ..HistorySessionParams::default()
+        },
+        HistorySessionParams {
+            before_play_id: Some(pid),
+            after_play_id: Some(pid2),
+            ..HistorySessionParams::default()
+        },
+        HistorySessionParams {
+            play_id: Some(pid),
+            after_play_id: Some(pid2),
+            ..HistorySessionParams::default()
+        },
+        HistorySessionParams::default(),
+        HistorySessionParams {
+            play_id: Some(pid),
+            until_play_id: Some(pid2),
+            ..HistorySessionParams::default()
+        },
+        HistorySessionParams {
+            after_play_id: Some(pid),
+            until_play_id: Some(pid),
+            ..HistorySessionParams::default()
+        },
+        HistorySessionParams {
+            before_play_id: Some(pid),
+            until_play_id: Some(pid),
+            ..HistorySessionParams::default()
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_session.push(HistorySessionParams {
+            play_id: Some(pid),
+            subject: Some(subj.clone()),
+            ..HistorySessionParams::default()
+        });
+    }
+    for bad in bad_session {
+        assert!(
+            matches!(
+                history.history_session(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "session should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_session(
+            listener,
+            HistorySessionParams {
+                play_id: Some(pid),
+                subject: Some(missing_song.clone()),
+                ..HistorySessionParams::default()
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+
+    // 6. history.neighbors.
+    let mut bad_neighbors = vec![
+        HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_song.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: Some(0),
+            offset: None,
+        },
+        HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_song.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: Some(501),
+            offset: None,
+        },
+        HistoryNeighborsParams {
+            scope: HistoryScope::default(),
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: None,
+            offset: None,
+        },
+        HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_artist.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Previous,
+            order: None,
+            limit: None,
+            offset: None,
+        },
+        HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_album.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: None,
+            offset: None,
+        },
+        HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_song.clone()),
+                from_date: Some("2026-06-05".into()),
+                to_date: Some("2026-06-01".into()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: None,
+            offset: None,
+        },
+    ];
+    for subj in &bad_subjects {
+        bad_neighbors.push(HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(subj.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: None,
+            offset: None,
+        });
+    }
+    for tow in &bad_time_of_weeks {
+        bad_neighbors.push(HistoryNeighborsParams {
+            scope: HistoryScope {
+                subject: Some(missing_song.clone()),
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            },
+            direction: NeighborDirection::Next,
+            order: None,
+            limit: None,
+            offset: None,
+        });
+    }
+    for bad in bad_neighbors {
+        assert!(
+            matches!(
+                history.history_neighbors(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "neighbors should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_neighbors(
+            listener,
+            HistoryNeighborsParams {
+                scope: HistoryScope {
+                    subject: Some(missing_song),
+                    ..HistoryScope::default()
+                },
+                direction: NeighborDirection::Next,
+                order: None,
+                limit: None,
+                offset: None,
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+
+    // 7. history.search.
+    let mut bad_searches = vec![
+        HistorySearchParams {
+            query: "amber".into(),
+            scope: None,
+            limit: Some(0),
+        },
+        HistorySearchParams {
+            query: "amber".into(),
+            scope: None,
+            limit: Some(21),
+        },
+        HistorySearchParams {
+            query: "amber".into(),
+            scope: Some(HistoryScope {
+                subject: Some(missing_artist),
+                ..HistoryScope::default()
+            }),
+            limit: None,
+        },
+        HistorySearchParams {
+            query: "amber".into(),
+            scope: Some(HistoryScope {
+                from_date: Some("not-a-date".into()),
+                ..HistoryScope::default()
+            }),
+            limit: None,
+        },
+        HistorySearchParams {
+            query: "amber".into(),
+            scope: Some(HistoryScope {
+                from_date: Some("2026-06-05".into()),
+                to_date: Some("2026-06-01".into()),
+                ..HistoryScope::default()
+            }),
+            limit: None,
+        },
+    ];
+    for tow in &bad_time_of_weeks {
+        bad_searches.push(HistorySearchParams {
+            query: "amber".into(),
+            scope: Some(HistoryScope {
+                time_of_week: Some(tow.clone()),
+                ..HistoryScope::default()
+            }),
+            limit: None,
+        });
+    }
+    for bad in bad_searches {
+        assert!(
+            matches!(
+                history.history_search(listener, bad.clone(), TODAY),
+                Err(Error::Invalid(_))
+            ),
+            "search should refuse invalid params before pending rebuild: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        history.history_search(
+            listener,
+            HistorySearchParams {
+                query: "amber".into(),
+                scope: None,
+                limit: Some(10),
+            },
+            TODAY,
+        ),
+        Err(Error::HistoryRebuilding)
+    ));
+}
+
+#[test]
 fn artists_albums_and_songs_filter_by_period_artist_when_and_order_by_days() {
     let rig = rig();
     let history = rig.library.history();

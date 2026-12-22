@@ -20,6 +20,7 @@ use crate::history_heard::{
     HEARD_ARTISTS_BY_KEYS_BATCH, ResolvedSubject, UnboundSongResolver,
     load_heard_artist_ids_for_canonical, parse_date_range, parse_when, primary_artist_row,
     recording_family, resolve_subject, revision, scrobble_subject_title_key, unbound_play_title,
+    validate_subject_shape,
 };
 use crate::history_store::{ListenRecord, PlayCursor, PlayRow, hydrate_plays};
 use crate::{Error, Id, Today};
@@ -3075,16 +3076,19 @@ fn empty_landing_cursors(
     Ok((older, newer))
 }
 
-fn read_sessions(
-    connection: &Connection,
-    listener: Id,
-    params: &HistorySessionsParams,
-    today: Today,
-) -> Result<HistorySessionsResult, Error> {
-    let _whole = HistorySnapshotToken::take(connection)?;
-    let library_revision = revision(connection)?;
-    let listener = crate::history_pages::listener_key(connection, listener)?;
+struct ValidatedSessionsRequest {
+    from: Option<i64>,
+    to: Option<i64>,
+    from_utc_ms: Option<i64>,
+    to_utc_ms: Option<i64>,
+    when: Option<WhenFilter>,
+}
 
+/// Pure request-only validation for `history.sessions`, run before any
+/// listener, snapshot, or library read.
+fn validate_sessions_request(
+    params: &HistorySessionsParams,
+) -> Result<ValidatedSessionsRequest, Error> {
     let scope = params.scope.as_ref();
     if params.limit == Some(0) {
         return Err(Error::Invalid("limit must be at least 1"));
@@ -3105,12 +3109,49 @@ fn read_sessions(
             "date bounds cannot be combined with before or after cursors",
         ));
     }
-
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
+    let from_utc_ms = from.map(utc_day_start_ms).transpose()?;
+    let to_utc_ms = to.map(utc_day_start_ms).transpose()?;
     let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
+    if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
+        validate_subject_shape(subject)?;
+    }
+    Ok(ValidatedSessionsRequest {
+        from,
+        to,
+        from_utc_ms,
+        to_utc_ms,
+        when,
+    })
+}
+
+/// Pure request-only validation for `history.sessions`.
+pub fn validate_history_sessions(params: &HistorySessionsParams) -> Result<(), Error> {
+    validate_sessions_request(params).map(|_| ())
+}
+
+fn read_sessions(
+    connection: &Connection,
+    listener: Id,
+    params: &HistorySessionsParams,
+    validated: ValidatedSessionsRequest,
+    today: Today,
+) -> Result<HistorySessionsResult, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
+
+    let scope = params.scope.as_ref();
+    let ValidatedSessionsRequest {
+        from,
+        to,
+        from_utc_ms,
+        to_utc_ms,
+        when,
+    } = validated;
     let to_cursor = |c: ritornel_contract::PlayCursor| PlayCursor {
         at_ms: c.played_at_ms,
         play_id: c.play_id.into(),
@@ -3203,12 +3244,12 @@ fn read_sessions(
             when_meta: &when_meta,
         }
     } else {
-        let min_ms = match from {
-            Some(d) => utc_day_start_ms(d)?.saturating_sub(ZONE_MARGIN_MS),
+        let min_ms = match from_utc_ms {
+            Some(ms) => ms.saturating_sub(ZONE_MARGIN_MS),
             None => i64::MIN,
         };
-        let max_ms = match to {
-            Some(d) => utc_day_start_ms(d)?
+        let max_ms = match to_utc_ms {
+            Some(ms) => ms
                 .saturating_add(DAY_MS)
                 .saturating_add(ZONE_MARGIN_MS)
                 .min(today.now_ms),
@@ -3332,16 +3373,15 @@ fn read_sessions(
     finish_sessions_page(ctx, chosen, source.all_subject_ids(), older, newer)
 }
 
-fn read_session(
-    connection: &Connection,
-    listener: Id,
-    params: &HistorySessionParams,
-    today: Today,
-) -> Result<HistorySessionResult, Error> {
-    let _whole = HistorySnapshotToken::take(connection)?;
-    let library_revision = revision(connection)?;
-    let listener = crate::history_pages::listener_key(connection, listener)?;
+struct ValidatedSessionRequest {
+    anchor_play_id: Option<ritornel_contract::PlayId>,
+}
 
+/// Pure request-only validation for `history.session`, run before any
+/// listener, snapshot, or library read.
+fn validate_session_request(
+    params: &HistorySessionParams,
+) -> Result<ValidatedSessionRequest, Error> {
     if params.limit == Some(0) {
         return Err(Error::Invalid("limit must be at least 1"));
     }
@@ -3360,11 +3400,42 @@ fn read_session(
         }
         _ => {}
     }
-    if params.until_play_id.is_some() && anchor_play_id.is_none() {
-        return Err(Error::Invalid(
-            "untilPlayId requires beforePlayId or afterPlayId",
-        ));
+    if let Some(until_id) = params.until_play_id {
+        let Some(anchor_id) = anchor_play_id else {
+            return Err(Error::Invalid(
+                "untilPlayId requires beforePlayId or afterPlayId",
+            ));
+        };
+        if until_id == anchor_id {
+            return Err(Error::Invalid(if params.after_play_id.is_some() {
+                "untilPlayId must lie after afterPlayId"
+            } else {
+                "untilPlayId must lie before beforePlayId"
+            }));
+        }
     }
+    if let Some(subject) = params.subject.as_ref() {
+        validate_subject_shape(subject)?;
+    }
+    Ok(ValidatedSessionRequest { anchor_play_id })
+}
+
+/// Pure request-only validation for `history.session`.
+pub fn validate_history_session(params: &HistorySessionParams) -> Result<(), Error> {
+    validate_session_request(params).map(|_| ())
+}
+
+fn read_session(
+    connection: &Connection,
+    listener: Id,
+    params: &HistorySessionParams,
+    validated: ValidatedSessionRequest,
+    today: Today,
+) -> Result<HistorySessionResult, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
+    let anchor_play_id = validated.anchor_play_id;
 
     let resolved_subject = params
         .subject
@@ -3869,16 +3940,17 @@ fn read_session(
     })
 }
 
-fn read_plays(
-    connection: &Connection,
-    listener: Id,
-    params: &HistoryPlaysParams,
-    today: Today,
-) -> Result<HistoryPlaysPage, Error> {
-    let _whole = HistorySnapshotToken::take(connection)?;
-    let library_revision = revision(connection)?;
-    let listener = crate::history_pages::listener_key(connection, listener)?;
+struct ValidatedPlaysRequest {
+    from: Option<i64>,
+    to: Option<i64>,
+    from_utc_ms: Option<i64>,
+    to_utc_ms: Option<i64>,
+    when: Option<WhenFilter>,
+}
 
+/// Pure request-only validation for `history.plays`, run before any listener,
+/// snapshot, or library read.
+fn validate_plays_request(params: &HistoryPlaysParams) -> Result<ValidatedPlaysRequest, Error> {
     let scope = params.scope.as_ref();
     if params.limit == Some(0) {
         return Err(Error::Invalid("limit must be at least 1"));
@@ -3895,21 +3967,56 @@ fn read_plays(
             "aroundPlayId cannot be combined with date bounds, timeOfWeek, or cursors",
         ));
     }
-
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
+    let from_utc_ms = from.map(utc_day_start_ms).transpose()?;
+    let to_utc_ms = to.map(utc_day_start_ms).transpose()?;
     let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
+    if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
+        validate_subject_shape(subject)?;
+    }
+    Ok(ValidatedPlaysRequest {
+        from,
+        to,
+        from_utc_ms,
+        to_utc_ms,
+        when,
+    })
+}
+
+/// Pure request-only validation for `history.plays`.
+pub fn validate_history_plays(params: &HistoryPlaysParams) -> Result<(), Error> {
+    validate_plays_request(params).map(|_| ())
+}
+
+fn read_plays(
+    connection: &Connection,
+    listener: Id,
+    params: &HistoryPlaysParams,
+    validated: ValidatedPlaysRequest,
+    today: Today,
+) -> Result<HistoryPlaysPage, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
+
+    let scope = params.scope.as_ref();
+    let ValidatedPlaysRequest {
+        from,
+        to,
+        from_utc_ms,
+        to_utc_ms,
+        when,
+    } = validated;
     let dated_only = from.is_some() || to.is_some() || when.is_some();
-    let utc_start =
-        |d| start_of_day_ms(d, "UTC").ok_or(Error::Invalid("that calendar date does not exist"));
-    let min_ms = match from {
-        Some(d) => utc_start(d)?.saturating_sub(ZONE_MARGIN_MS),
+    let min_ms = match from_utc_ms {
+        Some(ms) => ms.saturating_sub(ZONE_MARGIN_MS),
         None => i64::MIN,
     };
-    let max_ms = match to {
-        Some(d) => utc_start(d)?
+    let max_ms = match to_utc_ms {
+        Some(ms) => ms
             .saturating_add(DAY_MS)
             .saturating_add(ZONE_MARGIN_MS)
             .min(today.now_ms),
@@ -4084,7 +4191,10 @@ impl crate::History<'_> {
         params: HistoryPlaysParams,
         today: Today,
     ) -> Result<HistoryPlaysPage, Error> {
-        self.read_snapshot(move |connection| read_plays(connection, listener, &params, today))
+        let validated = validate_plays_request(&params)?;
+        self.read_snapshot(move |connection| {
+            read_plays(connection, listener, &params, validated, today)
+        })
     }
 
     /// `history.sessions`: listening sessions containing a subject, each with
@@ -4096,7 +4206,10 @@ impl crate::History<'_> {
         params: HistorySessionsParams,
         today: Today,
     ) -> Result<HistorySessionsResult, Error> {
-        self.read_snapshot(move |connection| read_sessions(connection, listener, &params, today))
+        let validated = validate_sessions_request(&params)?;
+        self.read_snapshot(move |connection| {
+            read_sessions(connection, listener, &params, validated, today)
+        })
     }
 
     /// `history.session`: open one listening session in full from any play
@@ -4107,6 +4220,9 @@ impl crate::History<'_> {
         params: HistorySessionParams,
         today: Today,
     ) -> Result<HistorySessionResult, Error> {
-        self.read_snapshot(move |connection| read_session(connection, listener, &params, today))
+        let validated = validate_session_request(&params)?;
+        self.read_snapshot(move |connection| {
+            read_session(connection, listener, &params, validated, today)
+        })
     }
 }

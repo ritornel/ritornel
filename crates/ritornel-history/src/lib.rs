@@ -76,13 +76,18 @@ pub use device_counter::{
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
-pub use history_heard::find_names_again;
+pub use history_heard::{
+    find_names_again, validate_history_albums, validate_history_artists, validate_history_songs,
+};
+pub use history_neighbors::validate_history_neighbors;
 pub use history_pages::Today;
 pub use history_plays::{
     HistoryPlayEntry, HistoryPlaysPage, HistorySessionEntry, HistorySessionPlayEntry,
-    HistorySessionResult, HistorySessionsResult,
+    HistorySessionResult, HistorySessionsResult, validate_history_plays, validate_history_session,
+    validate_history_sessions,
 };
-pub use history_search::SearchWarmCancel;
+pub use history_search::{SearchWarmCancel, validate_history_search};
+pub use history_span::validate_history_span;
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{

@@ -9,7 +9,7 @@ use ritornel_contract::{
     DEFAULT_HEARD, HeardOrder, HistoryNeighborsParams, HistorySubject, MAX_SONGS,
     NeighborDirection, NeighborOrder, NeighborSong, NeighborSongs, TrackId,
 };
-use ritornel_domain::history::{PlayDisposition, SessionPlay, starts_session};
+use ritornel_domain::history::{PlayDisposition, SessionPlay, WhenFilter, starts_session};
 use ritornel_store::HistorySnapshotToken;
 use rusqlite::Connection;
 
@@ -19,6 +19,7 @@ use crate::history_heard::{
     hydrate_song_window, load_entity_successors, load_live_recording_ids, load_song_lifetime_stats,
     obs_title, parse_date_range, parse_when, recording_family, resolve_subject, revision,
     scrobble_subject_title, scrobble_subject_title_key, select_song_candidates,
+    validate_subject_shape,
 };
 use crate::history_plays::queued_capture_duration;
 use crate::{Error, Id, Today};
@@ -338,12 +339,17 @@ fn neighbor_order_to_heard(order: NeighborOrder) -> HeardOrder {
     }
 }
 
-fn neighbors(
-    connection: &Connection,
-    listener: i64,
+struct ValidatedNeighborsRequest {
+    from: Option<i64>,
+    to: Option<i64>,
+    when: Option<WhenFilter>,
+}
+
+/// Pure request-only validation for `history.neighbors`, run before any
+/// listener, snapshot, or library read.
+fn validate_neighbors_request(
     params: &HistoryNeighborsParams,
-    today: Today,
-) -> Result<NeighborSongs, Error> {
+) -> Result<ValidatedNeighborsRequest, Error> {
     if let Some(limit) = params.limit
         && (limit == 0 || limit > MAX_SONGS)
     {
@@ -364,6 +370,28 @@ fn neighbors(
             "history.neighbors requires a song scope.subject",
         ));
     }
+    validate_subject_shape(subject)?;
+    Ok(ValidatedNeighborsRequest { from, to, when })
+}
+
+/// Pure request-only validation for `history.neighbors`.
+pub fn validate_history_neighbors(params: &HistoryNeighborsParams) -> Result<(), Error> {
+    validate_neighbors_request(params).map(|_| ())
+}
+
+fn neighbors(
+    connection: &Connection,
+    listener: i64,
+    params: &HistoryNeighborsParams,
+    validated: ValidatedNeighborsRequest,
+    today: Today,
+) -> Result<NeighborSongs, Error> {
+    let ValidatedNeighborsRequest { from, to, when } = validated;
+    let Some(subject) = params.scope.subject.as_ref() else {
+        return Err(Error::Invalid(
+            "history.neighbors requires a song scope.subject",
+        ));
+    };
 
     let resolved = resolve_subject(connection, subject)?;
     if matches!(resolved, ResolvedSubject::Empty) {
@@ -659,10 +687,11 @@ impl crate::History<'_> {
         params: HistoryNeighborsParams,
         today: Today,
     ) -> Result<NeighborSongs, Error> {
+        let validated = validate_neighbors_request(&params)?;
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
-            neighbors(connection, listener, &params, today)
+            neighbors(connection, listener, &params, validated, today)
         })
     }
 }

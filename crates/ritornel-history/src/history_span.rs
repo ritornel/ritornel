@@ -25,6 +25,7 @@ use crate::history_heard::{
     load_bound_songs_meta, load_heard_artists, load_recording_fallback_covers, parse_date_range,
     parse_when, resolve_heard_albums_index, resolve_heard_albums_meta, resolve_subject, revision,
     span_bucket_key, span_needs_hour, unbound_artist_subject, unbound_song_subject,
+    validate_subject_shape,
 };
 use crate::history_pages::date;
 use crate::history_plays::{cached_scrobble_title_key, when_masks};
@@ -1767,12 +1768,17 @@ fn populate_all_music_cohorts(
     Ok(())
 }
 
-fn read_span(
-    connection: &Connection,
-    listener: Id,
-    params: &HistorySpanParams,
-    today: Today,
-) -> Result<HistorySpan, Error> {
+struct ValidatedSpanRequest {
+    top_kind: Option<SpanTopKind>,
+    top_limit: usize,
+    from: Option<i64>,
+    to: Option<i64>,
+    when: Option<WhenFilter>,
+}
+
+/// Pure request-only validation for `history.span`, run before any listener,
+/// snapshot, or library read.
+fn validate_span_request(params: &HistorySpanParams) -> Result<ValidatedSpanRequest, Error> {
     let top_kind = params.top.map(|t| t.kind);
     let top_limit = match params.top.and_then(|t| t.limit) {
         Some(0) => return Err(Error::Invalid("top.limit must be between 1 and 5")),
@@ -1783,9 +1789,6 @@ fn read_span(
         None => DEFAULT_SPAN_TOP as usize,
     };
 
-    let _whole = HistorySnapshotToken::take(connection)?;
-    let library_revision = revision(connection)?;
-    let listener = crate::history_pages::listener_key(connection, listener)?;
     let scope = params.scope.as_ref();
     let scope_subject = scope.and_then(|s| s.subject.as_ref());
     match (params.layers, scope_subject) {
@@ -1809,13 +1812,15 @@ fn read_span(
             ));
         }
     }
+    if let Some(subject) = scope_subject {
+        validate_subject_shape(subject)?;
+    }
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
     let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
     let by = params.by;
-    let today_date = date(today.date);
 
     // Request-only date guard for `day`: requires both date bounds spanning at
     // most 366 inclusive calendar days (matching `MAX_SERIES_DAYS`).
@@ -1898,6 +1903,42 @@ fn read_span(
             SpanGranularity::Year | SpanGranularity::Hour => {}
         }
     }
+
+    Ok(ValidatedSpanRequest {
+        top_kind,
+        top_limit,
+        from,
+        to,
+        when,
+    })
+}
+
+/// Pure request-only validation for `history.span`.
+pub fn validate_history_span(params: &HistorySpanParams) -> Result<(), Error> {
+    validate_span_request(params).map(|_| ())
+}
+
+fn read_span(
+    connection: &Connection,
+    listener: Id,
+    params: &HistorySpanParams,
+    validated: ValidatedSpanRequest,
+    today: Today,
+) -> Result<HistorySpan, Error> {
+    let _whole = HistorySnapshotToken::take(connection)?;
+    let library_revision = revision(connection)?;
+    let listener = crate::history_pages::listener_key(connection, listener)?;
+    let scope = params.scope.as_ref();
+    let scope_subject = scope.and_then(|s| s.subject.as_ref());
+    let ValidatedSpanRequest {
+        top_kind,
+        top_limit,
+        from,
+        to,
+        when,
+    } = validated;
+    let by = params.by;
+    let today_date = date(today.date);
     let want_cohorts = params.layers == Some(SpanLayers::ArtistFirstPlayedYear);
     let want_album_layers = params.layers == Some(SpanLayers::Albums);
     let want_song_layers = params.layers == Some(SpanLayers::Songs);
@@ -2524,6 +2565,9 @@ impl crate::History<'_> {
         params: HistorySpanParams,
         today: Today,
     ) -> Result<HistorySpan, Error> {
-        self.read_snapshot(move |connection| read_span(connection, listener, &params, today))
+        let validated = validate_span_request(&params)?;
+        self.read_snapshot(move |connection| {
+            read_span(connection, listener, &params, validated, today)
+        })
     }
 }

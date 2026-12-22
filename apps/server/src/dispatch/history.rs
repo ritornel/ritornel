@@ -290,6 +290,7 @@ impl Core {
         stores: &Stores,
         params: &HeardListParams,
     ) -> Result<HeardArtists, RpcError> {
+        ritornel_engine::validate_history_artists(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -304,6 +305,7 @@ impl Core {
         stores: &Stores,
         params: &HeardListParams,
     ) -> Result<HeardAlbums, RpcError> {
+        ritornel_engine::validate_history_albums(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -318,6 +320,7 @@ impl Core {
         stores: &Stores,
         params: &HeardListParams,
     ) -> Result<HeardSongs, RpcError> {
+        ritornel_engine::validate_history_songs(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -332,6 +335,7 @@ impl Core {
         stores: &Stores,
         params: &HistoryNeighborsParams,
     ) -> Result<NeighborSongs, RpcError> {
+        ritornel_engine::validate_history_neighbors(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -346,6 +350,7 @@ impl Core {
         stores: &Stores,
         params: &HistorySearchParams,
     ) -> Result<HistorySearchResults, RpcError> {
+        ritornel_engine::validate_history_search(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -360,6 +365,7 @@ impl Core {
         stores: &Stores,
         params: &HistorySpanParams,
     ) -> Result<HistorySpan, RpcError> {
+        ritornel_engine::validate_history_span(params).map_err(refused)?;
         let today = self.today();
         self.library(stores, |library| {
             library
@@ -374,6 +380,7 @@ impl Core {
         stores: &Stores,
         params: &HistoryPlaysParams,
     ) -> Result<HistoryPlays, RpcError> {
+        ritornel_engine::validate_history_plays(params).map_err(refused)?;
         let today = self.today();
         let page = self.library(stores, |library| {
             library
@@ -410,6 +417,7 @@ impl Core {
         stores: &Stores,
         params: &HistorySessionsParams,
     ) -> Result<HistorySessions, RpcError> {
+        ritornel_engine::validate_history_sessions(params).map_err(refused)?;
         let today = self.today();
         let page = self.library(stores, |library| {
             library
@@ -469,6 +477,7 @@ impl Core {
         stores: &Stores,
         params: &HistorySessionParams,
     ) -> Result<HistorySessionPage, RpcError> {
+        ritornel_engine::validate_history_session(params).map_err(refused)?;
         let today = self.today();
         let page = self.library(stores, |library| {
             library
@@ -700,5 +709,166 @@ mod tests {
             full_date("2026-02-31").and_then(|day| ritornel_engine::start_of_day_ms(day, "UTC")),
             None
         );
+    }
+
+    #[test]
+    fn v20_history_dispatch_validates_request_before_library_or_listener_lookup() {
+        use std::sync::Arc;
+
+        use ritornel_contract::{
+            HeardFilter, HistoryScope, NeighborDirection, SpanGranularity, SpanLayers,
+        };
+        use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+
+        use crate::data_dir::DataDir;
+        use crate::dispatch::{CoreServices, OpenedStores};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, issued) = server.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            OpenedStores::new(server, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+
+        core.with_stores(|stores| {
+            // Invalid requests fail with Invalid before touching library/listener.
+            assert_eq!(
+                core.history_span(
+                    stores,
+                    &HistorySpanParams {
+                        scope: None,
+                        by: SpanGranularity::Month,
+                        top: None,
+                        layers: Some(SpanLayers::Albums),
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_songs(
+                    stores,
+                    &HeardListParams {
+                        limit: Some(0),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_artists(
+                    stores,
+                    &HeardListParams {
+                        filter: Some(HeardFilter::New),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_albums(
+                    stores,
+                    &HeardListParams {
+                        filter: Some(HeardFilter::OnlyThen),
+                        ..HeardListParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_plays(
+                    stores,
+                    &HistoryPlaysParams {
+                        limit: Some(0),
+                        ..HistoryPlaysParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_sessions(
+                    stores,
+                    &HistorySessionsParams {
+                        limit: Some(0),
+                        ..HistorySessionsParams::default()
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_session(stores, &HistorySessionParams::default())
+                    .unwrap_err()
+                    .data
+                    .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_neighbors(
+                    stores,
+                    &HistoryNeighborsParams {
+                        scope: HistoryScope::default(),
+                        direction: NeighborDirection::Next,
+                        order: None,
+                        limit: None,
+                        offset: None,
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            assert_eq!(
+                core.history_search(
+                    stores,
+                    &HistorySearchParams {
+                        query: "a".into(),
+                        scope: None,
+                        limit: Some(0),
+                    },
+                )
+                .unwrap_err()
+                .data
+                .code,
+                ErrorCode::Invalid
+            );
+            // A valid request proceeds past validation to `self.library`.
+            assert_ne!(
+                core.history_songs(stores, &HeardListParams::default())
+                    .unwrap_err()
+                    .data
+                    .code,
+                ErrorCode::Invalid
+            );
+        })
+        .unwrap();
     }
 }

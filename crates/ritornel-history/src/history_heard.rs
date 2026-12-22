@@ -4805,16 +4805,85 @@ struct HeardScope {
     subject: Option<ResolvedSubject>,
 }
 
-/// Parses a shared `HistoryScope` and validates request-only `filter` /
-/// `seriesBy` guards for ranked lists; returns `Ok(None)` when the valid
-/// subject matched no heard rows (empty list), and propagates
-/// `Error::NotFound` / `Error::Invalid` for missing library IDs or malformed
-/// subjects.
-fn parse_heard_scope(
-    connection: &Connection,
+/// Request-only shape validation for [`HistorySubject`], independent of
+/// library or listener state. Existence of library IDs stays in
+/// [`resolve_subject`] inside a snapshot.
+pub(crate) fn validate_subject_shape(subject: &HistorySubject) -> Result<(), Error> {
+    match subject {
+        HistorySubject::Artist {
+            artist_id: Some(_),
+            key: None,
+        } => Ok(()),
+        HistorySubject::Artist {
+            artist_id: None,
+            key: Some(key),
+        } => {
+            if !is_unbound_artist_identity(key) {
+                return Err(Error::Invalid("artist key must not be empty"));
+            }
+            Ok(())
+        }
+        HistorySubject::Artist { .. } => Err(Error::Invalid(
+            "name the artist by its ID or by its key, and not both",
+        )),
+        HistorySubject::Album {
+            album: Some(_),
+            artist_key: None,
+            key: None,
+        } => Ok(()),
+        HistorySubject::Album {
+            album: None,
+            artist_key: Some(akey),
+            key: Some(key),
+        } => {
+            if !is_unbound_album_identity(akey, key) {
+                return Err(Error::Invalid("album keys must not be empty"));
+            }
+            Ok(())
+        }
+        HistorySubject::Album { .. } => Err(Error::Invalid(
+            "name the album by its ref, or by its artist's key and its own",
+        )),
+        HistorySubject::Song {
+            recording_id: Some(_),
+            artist_key: None,
+            title_key: None,
+        } => Ok(()),
+        HistorySubject::Song {
+            recording_id: None,
+            artist_key: Some(akey),
+            title_key: Some(tkey),
+        } => {
+            if !is_unbound_song_identity(akey, tkey) {
+                return Err(Error::Invalid("song keys must not be empty"));
+            }
+            Ok(())
+        }
+        HistorySubject::Song { .. } => Err(Error::Invalid(
+            "name the song by its recordingId, or by its artistKey and titleKey",
+        )),
+    }
+}
+
+/// Request-only validated fields for a [`HeardListParams`] read.
+struct ValidatedHeardRequest {
+    from: Option<i64>,
+    to: Option<i64>,
+    when: Option<WhenFilter>,
+}
+
+/// Pure request-only validation for `history.artists`, `history.albums`, and
+/// `history.songs`, run before any listener, snapshot, or library read.
+fn validate_heard_list_request(
     params: &HeardListParams,
-    today: Today,
-) -> Result<Option<HeardScope>, Error> {
+    check_song_limit: bool,
+) -> Result<ValidatedHeardRequest, Error> {
+    if check_song_limit
+        && let Some(limit) = params.limit
+        && (limit == 0 || limit > MAX_SONGS)
+    {
+        return Err(Error::Invalid("limit must be between 1 and 500"));
+    }
     let scope = params.scope.as_ref();
     let (from, to) = parse_date_range(
         scope.and_then(|s| s.from_date.as_deref()),
@@ -4822,7 +4891,39 @@ fn parse_heard_scope(
     )?;
     let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
     validate_heard_list_params(params, from, to)?;
-    let subject = match scope.and_then(|s| s.subject.as_ref()) {
+    if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
+        validate_subject_shape(subject)?;
+    }
+    Ok(ValidatedHeardRequest { from, to, when })
+}
+
+/// Pure request-only validation for `history.artists`. Accepts every request
+/// valid on pre-v20 (`scope`, `filter`, and `seriesBy` absent) unconditionally.
+pub fn validate_history_artists(params: &HeardListParams) -> Result<(), Error> {
+    validate_heard_list_request(params, false).map(|_| ())
+}
+
+/// Pure request-only validation for `history.albums`. Accepts every request
+/// valid on pre-v20 (`scope`, `filter`, and `seriesBy` absent) unconditionally.
+pub fn validate_history_albums(params: &HeardListParams) -> Result<(), Error> {
+    validate_heard_list_request(params, false).map(|_| ())
+}
+
+/// Pure request-only validation for `history.songs`.
+pub fn validate_history_songs(params: &HeardListParams) -> Result<(), Error> {
+    validate_heard_list_request(params, true).map(|_| ())
+}
+
+/// Resolves an already-validated [`HeardListParams`] against the snapshot;
+/// returns `Ok(None)` when the valid subject matched no heard rows (empty list)
+/// and propagates `Error::NotFound` for missing library IDs.
+fn resolve_heard_scope(
+    connection: &Connection,
+    params: &HeardListParams,
+    validated: ValidatedHeardRequest,
+    today: Today,
+) -> Result<Option<HeardScope>, Error> {
+    let subject = match params.scope.as_ref().and_then(|s| s.subject.as_ref()) {
         None => None,
         Some(subject) => match resolve_subject(connection, subject)? {
             ResolvedSubject::Empty => return Ok(None),
@@ -4831,9 +4932,9 @@ fn parse_heard_scope(
     };
     Ok(Some(HeardScope {
         filter: CountedFilter {
-            from,
-            to,
-            when,
+            from: validated.from,
+            to: validated.to,
+            when: validated.when,
             today,
         },
         subject,
@@ -5189,9 +5290,12 @@ fn artists(
     connection: &Connection,
     listener: i64,
     params: &HeardListParams,
+    validated: ValidatedHeardRequest,
     today: Today,
 ) -> Result<HeardArtists, Error> {
-    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
+    let Some(HeardScope { filter, subject }) =
+        resolve_heard_scope(connection, params, validated, today)?
+    else {
         return Ok(HeardArtists {
             artists: Vec::new(),
             total: 0,
@@ -5715,9 +5819,12 @@ fn albums(
     connection: &Connection,
     listener: i64,
     params: &HeardListParams,
+    validated: ValidatedHeardRequest,
     today: Today,
 ) -> Result<HeardAlbums, Error> {
-    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
+    let Some(HeardScope { filter, subject }) =
+        resolve_heard_scope(connection, params, validated, today)?
+    else {
         return Ok(HeardAlbums {
             albums: Vec::new(),
             total: 0,
@@ -8752,14 +8859,12 @@ fn songs(
     connection: &Connection,
     listener: i64,
     params: &HeardListParams,
+    validated: ValidatedHeardRequest,
     today: Today,
 ) -> Result<HeardSongs, Error> {
-    if let Some(limit) = params.limit
-        && (limit == 0 || limit > MAX_SONGS)
-    {
-        return Err(Error::Invalid("limit must be between 1 and 500"));
-    }
-    let Some(HeardScope { filter, subject }) = parse_heard_scope(connection, params, today)? else {
+    let Some(HeardScope { filter, subject }) =
+        resolve_heard_scope(connection, params, validated, today)?
+    else {
         return Ok(HeardSongs {
             songs: Vec::new(),
             total: 0,
@@ -9104,10 +9209,11 @@ impl crate::History<'_> {
         params: HeardListParams,
         today: Today,
     ) -> Result<HeardArtists, Error> {
+        let validated = validate_heard_list_request(&params, false)?;
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
-            artists(connection, listener, &params, today)
+            artists(connection, listener, &params, validated, today)
         })
     }
 
@@ -9119,10 +9225,11 @@ impl crate::History<'_> {
         params: HeardListParams,
         today: Today,
     ) -> Result<HeardAlbums, Error> {
+        let validated = validate_heard_list_request(&params, false)?;
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
-            albums(connection, listener, &params, today)
+            albums(connection, listener, &params, validated, today)
         })
     }
 
@@ -9134,10 +9241,11 @@ impl crate::History<'_> {
         params: HeardListParams,
         today: Today,
     ) -> Result<HeardSongs, Error> {
+        let validated = validate_heard_list_request(&params, true)?;
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
             let listener = crate::history_pages::listener_key(connection, listener)?;
-            songs(connection, listener, &params, today)
+            songs(connection, listener, &params, validated, today)
         })
     }
 }

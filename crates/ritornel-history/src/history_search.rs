@@ -2159,13 +2159,16 @@ struct ScopedAlbumSongQuery<'a> {
     song_exact: &'a [u32],
 }
 
-fn read_search(
-    connection: &Connection,
-    cache: &SearchCacheSlot,
-    listener: Id,
-    params: &HistorySearchParams,
-    today: Today,
-) -> Result<HistorySearchResults, Error> {
+struct ValidatedSearchRequest {
+    limit: u32,
+    from: Option<i64>,
+    to: Option<i64>,
+    when: Option<ritornel_domain::history::WhenFilter>,
+}
+
+/// Pure request-only validation for `history.search`, run before any listener,
+/// snapshot, or library read.
+fn validate_search_request(params: &HistorySearchParams) -> Result<ValidatedSearchRequest, Error> {
     let limit = params.limit.unwrap_or(DEFAULT_HISTORY_SEARCH);
     if limit == 0 || limit > MAX_HISTORY_SEARCH {
         return Err(Error::Invalid(
@@ -2183,6 +2186,33 @@ fn read_search(
         scope.and_then(|s| s.to_date.as_deref()),
     )?;
     let when = parse_when(scope.and_then(|s| s.time_of_week.as_ref()))?;
+    Ok(ValidatedSearchRequest {
+        limit,
+        from,
+        to,
+        when,
+    })
+}
+
+/// Pure request-only validation for `history.search`.
+pub fn validate_history_search(params: &HistorySearchParams) -> Result<(), Error> {
+    validate_search_request(params).map(|_| ())
+}
+
+fn read_search(
+    connection: &Connection,
+    cache: &SearchCacheSlot,
+    listener: Id,
+    params: &HistorySearchParams,
+    validated: ValidatedSearchRequest,
+    today: Today,
+) -> Result<HistorySearchResults, Error> {
+    let ValidatedSearchRequest {
+        limit,
+        from,
+        to,
+        when,
+    } = validated;
 
     let library_revision = revision(connection)?;
     let query = SearchQuery::parse(&params.query);
@@ -2450,10 +2480,11 @@ impl crate::History<'_> {
         params: HistorySearchParams,
         today: Today,
     ) -> Result<HistorySearchResults, Error> {
+        let validated = validate_search_request(&params)?;
         let cache = self.search_cache();
         self.read_snapshot(move |connection| {
             let _whole = HistorySnapshotToken::take(connection)?;
-            read_search(connection, &cache, listener, &params, today)
+            read_search(connection, &cache, listener, &params, validated, today)
         })
     }
 
