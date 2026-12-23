@@ -609,6 +609,8 @@ mod tests {
         assert!(waiting.is_finished());
         let failed = ended(waiting).await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather is busy: ask again later");
+        // Nobody knows when the request ahead will end.
+        assert_eq!(failed.retry_after(), None);
         assert_eq!(service.fake.seen().len(), 1);
     }
 

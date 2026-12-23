@@ -208,7 +208,8 @@ impl Client {
                 }
             }
         }
-        Err(Error::busy(why, Some(self.limiter.rests())))
+        let rest = Some(self.limiter.rests()).filter(|rest| !rest.is_zero());
+        Err(Error::busy(why, rest))
     }
 
     /// Sends one request on this turn.
@@ -394,7 +395,9 @@ fn gzipped(headers: &HeaderMap) -> Option<bool> {
     match (codings.next().map(HeaderValue::as_bytes), codings.next()) {
         (None, _) => Some(false),
         (Some(coding), None) if coding.eq_ignore_ascii_case(b"identity") => Some(false),
-        (Some(coding), None) if coding.eq_ignore_ascii_case(b"gzip") => Some(true),
+        (Some(coding), None) if matches!(&coding.to_ascii_lowercase()[..], b"gzip" | b"x-gzip") => {
+            Some(true)
+        }
         _ => None,
     }
 }
@@ -559,7 +562,8 @@ mod tests {
             fake.reply("busy".to_owned(), status, zone.as_slice(), "SENTINEL");
             let failed = get(&client, "busy").await.unwrap_err();
             assert_eq!(failed.to_string(), expected);
-            assert_eq!(failed.retry_after(), Some(Duration::ZERO));
+            // It does not rest, so there is no time to give.
+            assert_eq!(failed.retry_after(), None);
         }
     }
 
@@ -618,6 +622,7 @@ mod tests {
             (&["identity"], b"1"),
             (&["gzip"], ONE),
             (&["GZip"], ONE),
+            (&["x-gzip"], ONE),
         ] {
             let reply = encoded(200, codings, body).await.unwrap();
             assert_eq!(reply.body, "1", "{codings:?}");
