@@ -772,7 +772,7 @@ mod tests {
                 unreachable!("{} has layers", one.key);
             };
             let outline = rgba((outline << 8) | 0xff);
-            for ground in [0x1b1c1fff, 0x2d2e33ff, 0xf7f8faff, 0xffffffff] {
+            for ground in [0x191c22ff, 0x2a2e37ff, 0xf7f8faff, 0xffffffff] {
                 let contrast = crate::accent::contrast(outline, rgba(ground));
                 assert!(contrast >= 3., "{} on {ground:08x}: {contrast}", one.key);
             }

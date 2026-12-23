@@ -55,7 +55,8 @@
 # MusicBrainz lookup priorities, `Retry-After` and the catalogue's declared
 # limits add 178 lines: 149 in the client and 29 in the plugin boundary.
 # Ending a lookup when lookups are turned off adds 5 in the server.
-max_shipped_loc = 228964
+# A primary button's own ground in the dark, worked out for a system accent too, adds 28 shared UI lines.
+max_shipped_loc = 228992
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

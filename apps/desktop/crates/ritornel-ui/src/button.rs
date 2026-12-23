@@ -58,10 +58,10 @@ struct Look {
 fn look(role: Role) -> Look {
     match role {
         Role::Primary => Look {
-            ground: Some(theme::acc()),
-            words: theme::on_accent(),
+            ground: Some(theme::primary()),
+            words: theme::on_primary(),
             edge: None,
-            arc: theme::on_accent(),
+            arc: theme::on_primary(),
         },
         Role::Secondary => Look {
             ground: Some(theme::fill()),
@@ -311,8 +311,8 @@ impl RenderOnce for Button {
                             _ => theme::focus_ring(),
                         })
                         .hover(move |style| match role {
-                            // Darker in the light and lighter in the dark, away
-                            // from its words, rather than fading toward the page.
+                            // Darker in both appearances, away from its white
+                            // words, rather than fading toward the page.
                             Role::Primary => style.bg(theme::primary_hover()),
                             Role::Secondary => theme::hovered_on_fill(style),
                             Role::MediaPrimary | Role::MediaOptions => theme::hovered_solid(style),
@@ -1074,7 +1074,7 @@ mod tests {
         ]
         .map(look);
         let [primary, secondary, quiet, destructive] = looks;
-        assert_eq!(primary.ground, Some(theme::acc()));
+        assert_eq!(primary.ground, Some(theme::primary()));
         assert_eq!(secondary.ground, Some(theme::fill()));
         assert_eq!((quiet.ground, destructive.ground), (None, None));
         assert_eq!(destructive.words, theme::fail_text());

@@ -48,12 +48,16 @@ fn pick((dark, light): Token) -> Rgba {
     }
 }
 
-const BG: Token = (0x1b1c1fff, 0xf7f8faff);
-const BAR_BG: Token = (0x202125ff, 0xf1f3f6ff);
-const SURF: Token = (0x232428ff, 0xedeff3ff);
-const RAISED: Token = (0x2d2e33ff, 0xffffffff);
-/// The app's own accent, where the system leaves it one.
-const ACC: Token = (0x8fb4d9ff, 0x5a61d6ff);
+// Both palettes are of one family: greys that lean toward the accent's
+// blue, lightly, so the ink, the grounds and the accent read as one.
+const BG: Token = (0x191c22ff, 0xf7f8faff);
+const BAR_BG: Token = (0x1e2028ff, 0xf1f3f6ff);
+const SURF: Token = (0x21242cff, 0xedeff3ff);
+const RAISED: Token = (0x2a2e37ff, 0xffffffff);
+/// The app's own accent, where the system leaves it one: an indigo, and in
+/// the dark that indigo as `DARK_LOOK` wears any accent, which a test holds
+/// it to.
+const ACC: Token = (0x9daafdff, 0x5a61d6ff);
 
 pub fn bg() -> Rgba {
     pick(BG)
@@ -69,20 +73,20 @@ pub fn raised() -> Rgba {
     pick(RAISED)
 }
 /// A neutral control's ground, as a secondary button's.
-const FILL: Token = (0xffffff12, 0x1c22300f);
+const FILL: Token = (0xd6deff12, 0x1c22300f);
 
 pub fn fill() -> Rgba {
     pick(FILL)
 }
 pub fn fill2() -> Rgba {
-    pick((0xffffff26, 0x1c223024))
+    pick((0xd6deff26, 0x1c223024))
 }
 pub fn line() -> Rgba {
-    pick((0xffffff17, 0x1c22301a))
+    pick((0xd6deff17, 0x1c22301a))
 }
-const INK: Token = (0xe9e9ecff, 0x1c2230ff);
-const DIM: Token = (0xa8a9b0ff, 0x5a6273ff);
-const FAINT: Token = (0x8d8e97ff, 0x616979ff);
+const INK: Token = (0xe1e4edff, 0x1c2230ff);
+const DIM: Token = (0xa1a8baff, 0x5a6273ff);
+const FAINT: Token = (0x888fa1ff, 0x616979ff);
 
 pub fn ink() -> Rgba {
     pick(INK)
@@ -97,9 +101,9 @@ pub fn faint() -> Rgba {
 /// Overlay scrollbar palette for the active appearance.
 pub fn scrollbar() -> crate::ScrollbarStyle {
     crate::ScrollbarStyle {
-        thumb: pick((0xe9e9ec4d, 0x1c223047)),
-        thumb_hover: pick((0xe9e9ec80, 0x1c223073)),
-        track_hover: pick((0xffffff0a, 0x1c22300a)),
+        thumb: pick((0xe1e4ed4d, 0x1c223047)),
+        thumb_hover: pick((0xe1e4ed80, 0x1c223073)),
+        track_hover: pick((0xd6deff0a, 0x1c22300a)),
     }
 }
 
@@ -108,21 +112,24 @@ pub fn scrollbar() -> crate::ScrollbarStyle {
 // shape says whether it is here (`marks::Mark`), and its words always say
 // it too. A mark (a dot, a ring, a badge) is held to 3:1 on the palette's
 // grounds and text to 4.5:1 on them and on a neutral button's fill, so each
-// colour has a mark and a text form. None of them follows the accent.
+// colour has a mark and a text form. None of them follows the accent. In
+// the dark, what is fine and what waits are no more vivid than the accent
+// as that palette wears it, so neither outshines what is lit; what went
+// wrong may.
 
 /// Fine: here, and nothing to do.
-const OK: Token = (0x3aae86ff, 0x1f8f64ff);
-const OK_TEXT: Token = (0x3aae86ff, 0x17704eff);
-const OK_TINT: Token = (0x3aae8621, 0x1f8f641a);
+const OK: Token = (0x61b996ff, 0x1f8f64ff);
+const OK_TEXT: Token = (0x61b996ff, 0x17704eff);
+const OK_TINT: Token = (0x61b9961f, 0x1f8f641a);
 /// Waiting on you, with nothing lost yet. The light tint is as strong as
 /// keeps amber's own words at 4.5:1 on it, for a pill that says it.
-const NEED: Token = (0xe0ad48ff, 0xc2820aff);
-const NEED_TEXT: Token = (0xe0ad48ff, 0x8f6207ff);
-const NEED_TINT: Token = (0xd9a44121, 0xc2820a1a);
+const NEED: Token = (0xd7b16aff, 0xc2820aff);
+const NEED_TEXT: Token = (0xd7b16aff, 0x8f6207ff);
+const NEED_TINT: Token = (0xd7b16a1f, 0xc2820a1a);
 /// Failed, or losing something until something changes.
-const FAIL: Token = (0xee6a5fff, 0xd23f32ff);
-const FAIL_TEXT: Token = (0xf47c72ff, 0xb52b20ff);
-const FAIL_TINT: Token = (0xee6a5f1f, 0xd23f3217);
+const FAIL: Token = (0xe6726bff, 0xd23f32ff);
+const FAIL_TEXT: Token = (0xef8a82ff, 0xb52b20ff);
+const FAIL_TINT: Token = (0xe6726b1f, 0xd23f3217);
 /// Being done now: the app's own accent, kept when `acc` follows the
 /// system's, so that a red or green accent never reads as a status.
 const WORKING: Token = ACC;
@@ -186,12 +193,17 @@ pub(crate) fn working_tint() -> Rgba {
 // ---- Buttons that carry colour (`button.rs`). Each keeps its words at 4.5:1
 // under the pointer too, so neither fades as a solid control does.
 
-/// Words on the accent: the page's ground in the dark, where the accent is
-/// light, and white in the light, where it is deep. The accent is worked out
-/// to 4.5:1 on both (`accent::derive`).
+/// What is drawn on the accent, as a switch's knob is: the page's ground in
+/// the dark, where the accent is light, and white in the light, where it is
+/// deep. The accent is worked out to 4.5:1 on both (`accent::derive`).
 const ON_ACCENT: Token = (BG.0, RAISED.1);
-/// How far a primary button's accent moves toward the ink under the
-/// pointer: away from its words, which are the ink's opposite.
+/// A primary button's words: white in both appearances, on `primary`.
+const ON_PRIMARY: u32 = RAISED.1;
+/// A primary button's ground in the dark, for the app's own accent:
+/// `accent::solid` of it, which a test holds it to.
+const PRIMARY_DARK: u32 = 0x616ad2ff;
+/// How far a primary button's ground moves toward the light palette's ink
+/// under the pointer: away from its words.
 const PRIMARY_HOVER: f32 = 0.12;
 /// How much red a red thing takes as its ground under the pointer or the
 /// keys, a destructive button or a place whose output failed: as much as
@@ -202,9 +214,25 @@ const FAIL_HOVER: f32 = 0.08;
 pub(crate) fn on_accent() -> Rgba {
     pick(ON_ACCENT)
 }
+/// A primary button's ground, under white words in both appearances. In
+/// the light it is the accent. In the dark the accent is light, to be read
+/// as words and lines, and a ground of it would be the brightest thing in
+/// the window: there it is the accent's hue as deep as white words need
+/// (`accent::solid`), which the page, the bar and a surface show at 3:1.
+pub(crate) fn primary() -> Rgba {
+    if dark() {
+        rgba(PRIMARY.load(Ordering::Relaxed))
+    } else {
+        acc()
+    }
+}
+/// A primary button's words.
+pub(crate) fn on_primary() -> Rgba {
+    rgba(ON_PRIMARY)
+}
 /// A primary button's ground under the pointer.
 pub(crate) fn primary_hover() -> Rgba {
-    mix(acc(), ink(), PRIMARY_HOVER)
+    mix(primary(), rgba(INK.1), PRIMARY_HOVER)
 }
 /// The ground of a red thing under the pointer or the keys (`FAIL_HOVER`).
 pub fn fail_hover() -> Rgba {
@@ -351,6 +379,17 @@ pub(crate) const LIGHT_LOOK: Look = Look {
 
 /// `acc`, worked out for each appearance as the accent changes.
 static ACCENT: [AtomicU32; 2] = [AtomicU32::new(ACC.0), AtomicU32::new(ACC.1)];
+/// `primary` in the dark, worked out with it.
+static PRIMARY: AtomicU32 = AtomicU32::new(PRIMARY_DARK);
+
+/// A primary button's ground in the dark: `system`'s accent made solid, or
+/// the app's own.
+fn primary_dark(system: Option<Rgba>) -> u32 {
+    match system {
+        Some(system) => accent::hex(accent::solid(system, LIGHT_LOOK.chroma)),
+        None => PRIMARY_DARK,
+    }
+}
 
 /// The accent for each appearance, dark first: `system`'s, or the app's own
 /// where the system names none.
@@ -367,10 +406,12 @@ fn accents(system: Option<Rgba>) -> Token {
 /// Updates the palette from the resolved accent, returning whether either appearance changed.
 pub fn set_accent(system: Option<Rgba>) -> bool {
     let (dark, light) = accents(system);
+    let primary = primary_dark(system);
     let [dark_acc, light_acc] = &ACCENT;
     let changed = [
         dark_acc.swap(dark, Ordering::Relaxed) != dark,
         light_acc.swap(light, Ordering::Relaxed) != light,
+        PRIMARY.swap(primary, Ordering::Relaxed) != primary,
     ];
     changed.contains(&true)
 }
@@ -1047,23 +1088,70 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_button_s_words_read_on_the_accent_at_rest_and_under_the_pointer() {
-        let mut both = vec![ACC];
-        for system in [0x007affff, 0xffc600ff, 0xff3b30ff, 0x28cd41ff, 0x8c8c8cff] {
-            both.push(accents(Some(rgba(system))));
-        }
-        for accent in both {
-            for dark in [true, false] {
-                let (ground, words) = (side(accent, dark), side(ON_ACCENT, dark));
-                let hovered = mix(ground, side(INK, dark), PRIMARY_HOVER);
+    fn a_primary_button_s_words_read_on_its_ground_and_the_ground_shows_on_the_palette_s() {
+        for system in SYSTEMS.map(|system| system.map(rgba)) {
+            let grounds = [
+                (true, rgba(primary_dark(system))),
+                (false, rgba(accents(system).1)),
+            ];
+            for (dark, ground) in grounds {
+                let hovered = mix(ground, rgba(INK.1), PRIMARY_HOVER);
                 for (state, under) in [("rest", ground), ("hover", hovered)] {
-                    let ratio = accent::contrast(words, under);
+                    let ratio = accent::contrast(rgba(ON_PRIMARY), under);
+                    assert!(ratio >= 4.5, "{system:?} dark {dark}, {state}: {ratio:.2}");
+                }
+                // Where a primary button is drawn: never on `raised`, where
+                // the dark's falls just short.
+                for on in [BG, BAR_BG, SURF] {
+                    let ratio = accent::contrast(ground, side(on, dark));
                     assert!(
-                        ratio >= 4.5,
-                        "{accent:08x?} dark {dark}, {state}: {ratio:.2}"
+                        ratio >= 3.,
+                        "{system:?} dark {dark} on {on:08x?}: {ratio:.2}"
                     );
                 }
             }
+        }
+    }
+
+    /// The app's own accent, then some a system names.
+    const SYSTEMS: [Option<u32>; 6] = [
+        None,
+        Some(0x007affff),
+        Some(0xffc600ff),
+        Some(0xff3b30ff),
+        Some(0x28cd41ff),
+        Some(0x8c8c8cff),
+    ];
+
+    #[test]
+    fn a_switch_s_knob_shows_on_the_accent() {
+        for system in SYSTEMS.map(|system| system.map(rgba)) {
+            let accent = accents(system);
+            for dark in [true, false] {
+                let ratio = accent::contrast(side(ON_ACCENT, dark), side(accent, dark));
+                assert!(ratio >= 4.5, "{system:?} dark {dark}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dark_palette_s_own_accent_is_the_light_one_s_as_the_dark_wears_it() {
+        let worn = accent::hex(accent::derive(rgba(ACC.1), &DARK_LOOK));
+        assert_eq!(ACC.0, worn, "{:08x} is not {worn:08x}", ACC.0);
+        let solid = accent::hex(accent::solid(rgba(ACC.1), LIGHT_LOOK.chroma));
+        assert_eq!(PRIMARY_DARK, solid, "{PRIMARY_DARK:08x} is not {solid:08x}");
+    }
+
+    #[test]
+    fn what_is_fine_or_waits_is_no_more_vivid_than_the_dark_accent() {
+        let [_, accent, _] = accent::oklch(rgba(ACC.0));
+        for status in [OK, OK_TEXT, NEED, NEED_TEXT] {
+            let [_, chroma, _] = accent::oklch(rgba(status.0));
+            assert!(
+                chroma <= accent,
+                "{:08x}: {chroma:.3} over {accent:.3}",
+                status.0
+            );
         }
     }
 
