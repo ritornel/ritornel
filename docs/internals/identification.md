@@ -22,7 +22,7 @@ library ──► Releases::evidence ──► identify (engine), step by step:
 
 ### By disc
 
-A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's disc IDs are those of the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Layouts that share files are of one disc, whichever of their disc IDs a release has.
+A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's disc IDs are those of the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Layouts that share files are of one disc. The logs and sheets beside it may differ about where its first track starts, and then it has more than one disc ID: each is asked about, and a release that has any of them has the disc.
 
 `identify_by_discs` takes, for each disc in playing order, the releases that have it:
 
@@ -86,6 +86,8 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - **Lengths are required.** Names and titles are shared by other editions, live records and covers. Lengths tell them apart.
 - **Two releases of one scheme that fit are none.** The files name both, and nothing in the test says which they are. A release of a later scheme cannot say either, so it is not asked.
 - **Pressings of one album are not a tie.** The same disc is often sold as several releases. Which of them the listener has does not change which album it is.
+- **Either ID of one disc is enough.** Logs that differ describe the same files, so at most one of their IDs is the disc's. A release need not have them all.
+- **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before.
 - **Releases by identifier are not grouped by album.** A provider's credits do not say which album a release is an edition of, so two that fit are still a tie.
 - **An identifier in the files does not show which edition is owned.** A tagger may have picked any pressing, and no other was looked at.
 - **Files often carry an identifier of each service.** Both name the album, so the first scheme that settles it is enough.
@@ -94,6 +96,9 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 
 - Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped.
 - An edition counts as owned when no other fits, so files of one disc of a larger set count as the edition that is that disc alone.
+- Of two disc IDs for one disc, one may be another album's. When releases of both albums fit, that is a tie.
+- Files whose discs are numbered in another order than the release's do not fit it.
+- Two pressings of one album that the files' tags both name are a tie, as `file_identifier` does not group releases by album. A match by that step names no album.
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.
 - Files without an album tag are on no release of the library, so nothing is looked up for them.
 - An album with two copies of a track in one release has more files than tracks.
