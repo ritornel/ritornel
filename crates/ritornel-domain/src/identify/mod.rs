@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use self::names::{
     in_order, is_placeholder, is_various, likeness, plain, tidy, versions, without_note,
 };
-use self::policy::Thresholds;
-pub use self::policy::{Outcome, Policy, PolicyError, Step};
+pub use self::policy::{DiscId, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
+use self::policy::{Representative, Thresholds};
 
 /// What a thing is called at a service: a scheme, such as
 /// `musicbrainz:release`, and the ID in it.
@@ -78,12 +78,40 @@ pub struct CandidateTrack {
     pub length_ms: Option<u64>,
 }
 
+/// A release that a service says has one of an album's discs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscCandidate {
+    /// The release.
+    pub release: Candidate,
+    /// The album it is an edition of.
+    pub album: Identifier,
+    /// The year it came out, where the service knows.
+    pub year: Option<u16>,
+    /// Which of its media are that disc, by their places from 0.
+    pub media: Vec<usize>,
+}
+
+/// The album that some discs are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByDiscs<'a> {
+    /// The album.
+    pub album: &'a Identifier,
+    /// The release that stands for it: one that fits.
+    pub edition: &'a Candidate,
+    /// Whether the files are of that very release, as no other fits.
+    pub owned: bool,
+}
+
 /// Why no release fits. They are in the order they are found in, so of
 /// several the last came nearest to fitting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Misfit {
     /// There is no release to test.
     NoCandidate,
+    /// The release does not have each of the album's discs as a medium of its
+    /// own.
+    Discs,
     /// The album has too few files to tell by.
     TooFewFiles,
     /// The length of a file, or of any track of the release, is not known.
@@ -101,14 +129,15 @@ pub enum Misfit {
     /// One name says it is a live record, a remix or the like, and the other
     /// does not say the same.
     Version,
-    /// More than one release of a scheme fits.
+    /// More than one release of a scheme fits, or releases of more than one
+    /// album that have the discs.
     SeveralFit,
 }
 
 /// The identifiers to look up for an album whose files each carry `claims`:
 /// by scheme as the step orders them, and in each scheme the one that most
 /// files carry first.
-pub fn identifiers_to_try(claims: &[Vec<Identifier>], step: Step<'_>) -> Vec<Identifier> {
+pub fn identifiers_to_try(claims: &[Vec<Identifier>], step: FileIdentifier<'_>) -> Vec<Identifier> {
     let step = step.settings();
     let mut to_try = Vec::new();
     for scheme in &step.schemes {
@@ -139,13 +168,13 @@ pub fn identifiers_to_try(claims: &[Vec<Identifier>], step: Step<'_>) -> Vec<Ide
 pub fn identify<'a>(
     album: &Album,
     candidates: &'a [Candidate],
-    step: Step<'_>,
+    step: FileIdentifier<'_>,
 ) -> Result<&'a Candidate, Misfit> {
     let mut nearest = Misfit::NoCandidate;
     for scheme in &step.settings().schemes {
         let mut found: Option<&Candidate> = None;
         for candidate in candidates.iter().filter(|of| of.id.scheme == *scheme) {
-            match (fit(album, candidate, step), found) {
+            match (fit(album, candidate, step.limits()), found) {
                 (Ok(()), None) => found = Some(candidate),
                 (Ok(()), Some(found)) if candidate.id != found.id => {
                     return Err(Misfit::SeveralFit);
@@ -161,16 +190,95 @@ pub fn identify<'a>(
     Err(nearest)
 }
 
-/// Whether a release, all of it, is the album.
-pub fn fit(album: &Album, candidate: &Candidate, step: Step<'_>) -> Result<(), Misfit> {
-    let limits = &step.settings().fit;
-    if album.files.len() < limits.min_files {
+/// The album that has `discs`: for each disc of the files, in the order the
+/// files are played in, the releases that have it.
+///
+/// A release must have them all, each as a later medium than the one before,
+/// and fit. Several that fit are pressings of one album or, when they are of
+/// more than one, a tie.
+///
+/// More discs only ever leave fewer releases. So when none fits by the first
+/// few discs, none does by them all.
+pub fn identify_by_discs<'a>(
+    album: &Album,
+    discs: &'a [Vec<DiscCandidate>],
+    step: DiscId<'_>,
+) -> Result<ByDiscs<'a>, Misfit> {
+    let mut nearest = Misfit::NoCandidate;
+    let mut fitting: Vec<&DiscCandidate> = Vec::new();
+    let known = discs.iter().all(|releases| !releases.is_empty());
+    for candidate in discs.first().filter(|_| known).into_iter().flatten() {
+        if fitting
+            .iter()
+            .any(|had| had.release.id == candidate.release.id)
+        {
+            continue;
+        }
+        let tested = if has_each(&candidate.release.id, discs) {
+            fit(album, &candidate.release, step.limits())
+        } else {
+            Err(Misfit::Discs)
+        };
+        match tested {
+            Ok(()) => fitting.push(candidate),
+            Err(misfit) => nearest = nearest.max(misfit),
+        }
+    }
+    let stands = match step.representative() {
+        Representative::Earliest => fitting
+            .iter()
+            .min_by_key(|of| (of.year.is_none(), of.year, &of.release.id)),
+    };
+    let Some(edition) = stands else {
+        return Err(nearest);
+    };
+    if fitting.iter().any(|of| of.album != edition.album) {
+        return Err(Misfit::SeveralFit);
+    }
+    Ok(ByDiscs {
+        album: &edition.album,
+        edition: &edition.release,
+        owned: fitting.len() == 1,
+    })
+}
+
+/// Whether a release has every one of `discs`, each as a later medium than
+/// the one before.
+fn has_each(release: &Identifier, discs: &[Vec<DiscCandidate>]) -> bool {
+    let mut from = 0;
+    discs.iter().all(|releases| {
+        let of_it = releases.iter().filter(|of| of.release.id == *release);
+        let media = of_it.flat_map(|of| &of.media);
+        let next = media.filter(|place| **place >= from).min();
+        next.map(|place| from = place + 1).is_some()
+    })
+}
+
+/// Whether the files alone say enough to tell a release by. When they do not,
+/// none fits, and none need be asked for.
+pub fn tells_enough(album: &Album, limits: Limits<'_>) -> Result<(), Misfit> {
+    if album.files.len() < limits.0.min_files {
         return Err(Misfit::TooFewFiles);
     }
+    if !album.files.iter().all(|file| is_known(file.length_ms)) {
+        return Err(Misfit::UnknownLength);
+    }
+    Ok(())
+}
+
+fn is_known(length_ms: Option<u64>) -> bool {
+    length_ms.is_some_and(|length| length > 0)
+}
+
+/// Whether a release, all of it, is the album.
+pub fn fit(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<(), Misfit> {
+    tells_enough(album, limits)?;
+    let Limits(limits) = limits;
     // Known for every track, also a hidden one that is not compared.
-    let known = |length: Option<u64>| length.is_some_and(|length| length > 0);
-    if !album.files.iter().all(|file| known(file.length_ms))
-        || !candidate.tracks.iter().all(|track| known(track.length_ms))
+    if !candidate
+        .tracks
+        .iter()
+        .all(|track| is_known(track.length_ms))
     {
         return Err(Misfit::UnknownLength);
     }
