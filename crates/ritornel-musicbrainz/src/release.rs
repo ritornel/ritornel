@@ -190,19 +190,14 @@ struct Address {
 /// a work it performs, is on the tracks that hold it, and is read once
 /// however many do.
 pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
-    let release: Release = serde_json::from_str(body).map_err(unexpected)?;
-    for Medium {
-        track_count,
-        tracks,
-        ..
-    } in &release.media
-    {
-        if *track_count != tracks.len() {
-            let came = tracks.len();
-            return Err(unexpected(format!(
-                "{came} of a disc's {track_count} tracks"
-            )));
-        }
+    // Only where it went wrong: serde's own message quotes the reply.
+    let release: Release = serde_json::from_str(body).map_err(|error| {
+        let (line, column) = (error.line(), error.column());
+        unexpected(format_args!("line {line}, column {column}"))
+    })?;
+    let whole = |medium: &Medium| medium.track_count == medium.tracks.len();
+    if !release.media.iter().all(whole) {
+        return Err(unexpected("a disc without all its tracks"));
     }
     let tracks: Vec<_> = release.media.iter().flat_map(Medium::tracks).collect();
 
@@ -264,6 +259,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     })
 }
 
+/// A failure to read the reply. `what` says where, and never holds anything
+/// the reply says, as the message is logged.
 fn unexpected(what: impl fmt::Display) -> Error {
     Error::source(format!(
         "MusicBrainz's release reply is not as expected: {what}"
@@ -918,10 +915,26 @@ mod tests {
     }
 
     #[test]
+    fn failure_does_not_quote_the_reply() {
+        let secret = "https://pim:tin-weather@www.discogs.com/release/123";
+        let mut wrong = to_address("discogs", "");
+        wrong["url"] = json!(secret);
+        let quoting = why(&reply(&[wrong], &[], &[]));
+        let place = "MusicBrainz's release reply is not as expected: line 1, column ";
+        let column = quoting.strip_prefix(place).unwrap();
+        assert!(column.parse::<usize>().is_ok(), "{quoting}");
+
+        let mut long = reply(&[], &[], &[]);
+        long["media"][0]["track-count"] = json!("7".repeat(100_000));
+        let why = why(&long);
+        assert!(!why.contains("77") && why.len() < 100, "{why}");
+    }
+
+    #[test]
     fn disc_without_all_its_tracks_is_a_failure() {
         let mut short = reply(&[], &[], &[track("Low Sun", 21, &[])]);
         short["media"][0]["track-count"] = json!(3);
-        assert!(why(&short).ends_with("1 of a disc's 3 tracks"));
+        assert!(why(&short).ends_with("a disc without all its tracks"));
 
         // An empty disc has no list of tracks, and hidden and data tracks
         // are not counted.

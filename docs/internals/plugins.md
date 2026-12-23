@@ -158,4 +158,4 @@ Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-out
 ## Known limits
 
 - MusicBrainz relationships between a release group and an artist are not read as credits.
-- MusicBrainz leaves recording relationships out of a release with more than 500 recordings, so such a release has no credits. `read_release` fails with a message of its own.
+- `read_release` rejects a release with more than 500 recordings, with a message of its own, because MusicBrainz omits their relationships. The release itself may well have credits.
