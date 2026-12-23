@@ -91,7 +91,7 @@ const APPEARANCE: (&str, &str) = ("org.freedesktop.appearance", "accent-color");
 
 /// The accent the desktop names through its portal's settings (GNOME's and
 /// KDE's do), read now and again as it changes. Without a portal, or with
-/// one that has no accent, the app keeps its own, and nothing is said.
+/// one that has no accent, the app wears `CONTROL_ACCENT`, and nothing is said.
 /// The portal is listened to on GPUI's background executor, as GPUI
 /// listens to it for light and dark, until this is let go.
 pub(crate) fn accents(cx: &gpui::App) -> super::Accents {

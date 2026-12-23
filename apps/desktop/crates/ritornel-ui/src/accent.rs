@@ -205,7 +205,8 @@ pub fn hex(color: Rgba) -> u32 {
     byte(color.r) << 24 | byte(color.g) << 16 | byte(color.b) << 8 | byte(color.a)
 }
 
-/// An accent written `#rrggbb` or `rrggbb`, or `none` where none is named.
+/// An accent written `#rrggbb` or `rrggbb`, or `none` for none named
+/// (`Some(None)`); `None` is anything else.
 pub fn parse(text: &str) -> Option<Option<Rgba>> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("none") {
@@ -241,6 +242,7 @@ mod tests {
     /// Accents the systems offer, bright and pale ones among them.
     const ACCENTS: &[u32] = &[
         0x007affff, // a Mac's blue
+        0x027affff, // AppKit's blue on Multicolor
         0xa550a7ff, // a Mac's purple
         0xf74f9eff, // a Mac's pink
         0xff5257ff, // a Mac's red

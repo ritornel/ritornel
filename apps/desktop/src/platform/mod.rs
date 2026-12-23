@@ -225,8 +225,8 @@ pub(crate) struct Feel {
 pub(crate) use ritornel_ui::elastic::{ScrollDetails, ScrollPhase};
 
 /// The accent colour the system names: its first reading, then each
-/// change, for as long as this is held. `None` is no accent, which leaves
-/// the app its own. Readings may be sent from any thread.
+/// change, for as long as this is held. `None` is no accent, where the app
+/// wears `CONTROL_ACCENT`. Readings may be sent from any thread.
 pub(crate) struct Accents {
     readings: futures::channel::mpsc::UnboundedReceiver<Option<gpui::Rgba>>,
     /// What watches the system for changes, let go with this.
@@ -475,7 +475,7 @@ mod fallback {
         (!tag.is_empty() && tag != "C" && tag != "POSIX").then_some(tag)
     }
 
-    /// No accent of the system's: the app keeps its own.
+    /// No accent of the system's: the app wears `CONTROL_ACCENT`.
     pub(crate) fn accents(_cx: &gpui::App) -> super::Accents {
         let (_, readings) = futures::channel::mpsc::unbounded();
         super::Accents::new(readings, ())

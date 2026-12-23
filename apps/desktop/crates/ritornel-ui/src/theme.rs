@@ -129,7 +129,7 @@ const NEED_TINT: Token = (0xd7b16a1f, 0xc2820a1a);
 const FAIL: Token = (0xe6726bff, 0xd23f32ff);
 const FAIL_TEXT: Token = (0xef8a82ff, 0xb52b20ff);
 const FAIL_TINT: Token = (0xe6726b1f, 0xd23f3217);
-/// Being done now: the app's own accent, kept when `acc` follows the
+/// Being done now: the palette's own accent, kept when `acc` follows the
 /// system's, so that a red or green accent never reads as a status.
 const WORKING: Token = ACC;
 /// The same in words on its own tint, where the light palette's accent
@@ -180,8 +180,8 @@ pub fn working() -> Rgba {
 pub(crate) fn working_text() -> Rgba {
     pick(WORKING_TEXT)
 }
-/// The ground of a pill that says what is being done: the app's own accent
-/// at `LIT_TINT`, whatever the system's.
+/// The ground of a pill that says what is being done: the palette's own
+/// accent at `LIT_TINT`, whatever the system's.
 pub(crate) fn working_tint() -> Rgba {
     Rgba {
         a: LIT_TINT,
@@ -198,7 +198,7 @@ pub(crate) fn working_tint() -> Rgba {
 const ON_ACCENT: Token = (BG.0, RAISED.1);
 /// A primary button's words: white in both appearances, on `primary`.
 const ON_PRIMARY: u32 = RAISED.1;
-/// A primary button's ground in the dark, for the app's own accent:
+/// A primary button's ground in the dark, for the palette's own accent:
 /// `accent::solid` of it, which a test holds it to.
 const PRIMARY_DARK: u32 = 0x616ad2ff;
 /// How far a primary button's ground moves toward the light palette's ink
@@ -1113,9 +1113,13 @@ mod tests {
         }
     }
 
-    /// The app's own accent, then some a system names.
-    const SYSTEMS: [Option<u32>; 6] = [
+    /// The palette's own accent, each system's default, then some a system
+    /// names.
+    const SYSTEMS: [Option<u32>; 9] = [
         None,
+        Some(0x027affff),
+        Some(0x0078d4ff),
+        Some(0x3584e4ff),
         Some(0x007affff),
         Some(0xffc600ff),
         Some(0xff3b30ff),
