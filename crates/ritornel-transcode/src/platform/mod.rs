@@ -10,4 +10,4 @@ mod windows;
 #[cfg(windows)]
 use windows as system;
 
-pub(crate) use system::{encoder_command, spawn_hidden, spawn_in_background};
+pub(crate) use system::{encoder_command, hide, spawn_hidden, spawn_in_background};

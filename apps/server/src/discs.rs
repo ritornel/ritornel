@@ -2,7 +2,7 @@
 //!
 //! Nothing watches a drive. It is looked at when a client asks, so a server
 //! nobody asks does nothing, and a rip under way goes on whoever is asking.
-//! Looking reads only the table of contents the system already holds.
+//! Looking reads only the table of contents.
 //!
 //! A rip is written into one folder of its own, as a new folder for each album
 //! ([`ritornel_rip::write`]): nothing there is ever changed or written over.
@@ -21,7 +21,7 @@ use ritornel_rip::album::{self, Album};
 use ritornel_rip::drive::{Drive, Fault, Model};
 use ritornel_rip::extract::{self, Event, Known, Options, Phase, Rip, State, Watch};
 use ritornel_rip::lookup::{Cover, Lookup};
-use ritornel_rip::platform::{self, Found};
+use ritornel_rip::real::{self, Found};
 use ritornel_rip::toc::DiscToc;
 use ritornel_rip::write::{self, About};
 
@@ -55,11 +55,11 @@ struct System;
 
 impl Host for System {
     fn drives(&self) -> Vec<Found> {
-        platform::drives()
+        real::drives()
     }
 
     fn toc(&self, disc: &str) -> Result<DiscToc, Fault> {
-        platform::toc(disc)
+        real::toc(disc)
     }
 
     fn open(
@@ -67,11 +67,11 @@ impl Host for System {
         model: &Model,
         waiting: &mut dyn FnMut() -> bool,
     ) -> Result<Box<dyn Drive>, Fault> {
-        platform::open_when_ready(model, waiting)
+        real::open_when_ready(model, waiting)
     }
 
     fn eject(&self, disc: &str) -> Result<(), Fault> {
-        platform::eject(disc)
+        real::eject(disc)
     }
 }
 
@@ -180,15 +180,10 @@ impl Discs {
         }
     }
 
-    /// Whether this server has drives to offer at all.
-    pub(crate) fn offered(&self) -> bool {
-        platform::SUPPORTED || cfg!(any(test, feature = "test-hooks"))
-    }
-
     /// The folder rips go in.
     pub(crate) fn folder(&self) -> Option<PathBuf> {
         self.folder.clone().or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME")?);
+            let home = std::env::home_dir().filter(|home| home.is_absolute())?;
             Some(home.join("Music").join("Ritornel Rips"))
         })
     }
@@ -588,7 +583,12 @@ impl Discs {
             drive: &job.model,
             when: &when,
         };
-        match write::write(&mut rip, &about, &job.into.folder) {
+        match write::write(
+            &mut rip,
+            &about,
+            &job.into.folder,
+            &ritornel_transcode::flac_command,
+        ) {
             Ok(folder) => {
                 tracing::info!(folder = %folder.display(), "a disc was ripped");
                 core.auto_scan(&job.into.root, job.into.source, AutoTrigger::Change, None);

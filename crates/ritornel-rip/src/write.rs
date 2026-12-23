@@ -27,6 +27,44 @@ pub struct About<'a> {
     pub when: &'a str,
 }
 
+/// A folder that is taken away again unless it is kept. It is made as any other
+/// is, with the rights new folders have, since it becomes the album's.
+struct Stage(Option<PathBuf>);
+
+impl Stage {
+    fn new(above: &Path) -> io::Result<Self> {
+        for number in 0..1000 {
+            let path = above.join(format!(".ripping-{number}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(Some(path))),
+                // Another rip's, or one that was cut short.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("no name is free for a rip in the making"))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Starts the reference encoder, wherever it is on this system.
+pub type Flac<'a> = dyn Fn() -> Command + Sync + 'a;
+
 /// The date and time now, as the log prints it.
 pub fn now() -> String {
     jiff::ZonedDateTime::now()
@@ -35,13 +73,16 @@ pub fn now() -> String {
 }
 
 /// Writes the rip under `library` and gives the folder.
-pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<PathBuf> {
+pub fn write(
+    rip: &mut Rip,
+    about: &About<'_>,
+    library: &Path,
+    flac: &Flac<'_>,
+) -> io::Result<PathBuf> {
     let place = library.join(folder(rip, about.album));
     let above = place.parent().unwrap_or(library).to_owned();
     fs::create_dir_all(&above)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".ripping-")
-        .tempdir_in(&above)?;
+    let stage = Stage::new(&above)?;
 
     let mut cover_file = None;
     if let Some(cover) = about.cover {
@@ -86,7 +127,7 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
                 .map(|(name, audio, tags)| {
                     let path = stage.path().join(name);
                     let cover = cover_file.as_deref();
-                    scope.spawn(move || encode(audio, tags, cover, &path))
+                    scope.spawn(move || encode(flac, audio, tags, cover, &path))
                 })
                 .collect();
             running.into_iter().try_for_each(|encoding| {
@@ -108,8 +149,6 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
         cue(rip, about.album, &names),
     )?;
 
-    // A temporary folder is its maker's alone; an album is like any other.
-    share(stage.path())?;
     let made = stage.keep();
     for copy in 1.. {
         let mut place = place.clone();
@@ -126,26 +165,16 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
     Err(io::Error::other("no name is free for the album's folder"))
 }
 
-#[cfg(unix)]
-fn share(folder: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-fn share(_folder: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 /// Encodes one file with the reference encoder, which decodes it again as it
 /// goes, then reads back what reached the disk and compares it.
 fn encode(
+    flac: &Flac<'_>,
     audio: &[u8],
     tags: &[(&str, String)],
     cover: Option<&Path>,
     path: &Path,
 ) -> io::Result<()> {
-    let mut command = Command::new("flac");
+    let mut command = flac();
     command.args([
         "--silent",
         "--best",
@@ -182,7 +211,7 @@ fn encode(
     }
     fed?;
 
-    let mut decoder = Command::new("flac")
+    let mut decoder = flac()
         .args(["--silent", "--decode", "--stdout", "--force-raw-format"])
         .args(["--endian=little", "--sign=signed"])
         .arg(path)
@@ -259,8 +288,16 @@ fn plain(name: &str) -> String {
         plain.pop();
     }
     let plain = plain.trim().trim_end_matches('.').trim_end();
+    // Names Windows keeps for devices, whatever follows a dot.
+    let stem = plain.split('.').next().unwrap_or_default().trim_end();
+    let numbered = stem.len() == 4 && stem.ends_with(|c: char| c.is_ascii_digit());
+    let device = match stem.to_ascii_uppercase().as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        stem => numbered && (stem.starts_with("COM") || stem.starts_with("LPT")),
+    };
     match plain.strip_prefix('.') {
         Some(rest) => format!("_{rest}"),
+        None if device => format!("_{plain}"),
         None if plain.is_empty() => "_".to_owned(),
         None => plain.to_owned(),
     }
@@ -728,7 +765,11 @@ INDEX 01 00:00:00\n";
             folder(&rip, Some(&album)),
             Path::new("Orla Finch/Is It- 'Tides'_ (1999)/Disc 2")
         );
-        assert_eq!(plain("AUX..."), "AUX");
+        assert_eq!(plain("Fin..."), "Fin");
+        for device in ["Con", "aux.", "NUL.x", "Com1"] {
+            assert!(plain(device).starts_with('_'), "{device}");
+        }
+        assert_eq!(plain("Confetti"), "Confetti");
         assert_eq!(plain(" . "), "_");
         assert!(plain(&"é".repeat(300)).len() <= 180);
     }

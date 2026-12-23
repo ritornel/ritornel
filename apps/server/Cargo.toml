@@ -32,9 +32,9 @@ lastfm = ["dep:ritornel-lastfm"]
 # `ritornel-sync`. A headless hub built without it links no USB MTP code.
 # See docs/internals/plugins.md.
 mtp = ["portable-sync", "ritornel-sync/mtp"]
-# CD drives and ripping, through `ritornel-rip`. It links nothing of the
-# system's, and has no drive to offer but on macOS so far.
-discs = ["dep:ritornel-rip"]
+# CD drives and ripping, through `ritornel-rip`, on macOS, Linux and Windows.
+# It links no system library, and encodes with the transcoder's flac.
+discs = ["dep:ritornel-rip", "transcode"]
 # MusicBrainz: asking it about the library's discs, through
 # `ritornel-musicbrainz`, once the library's switch allows it. The hub is
 # built with it, portable sync and all cover formats, and still links no

@@ -2388,6 +2388,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-cdrom"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ritornel-client"
 version = "0.3.0"
 dependencies = [
@@ -2633,8 +2641,8 @@ dependencies = [
  "clap",
  "crc32fast",
  "jiff",
- "libc",
  "reqwest",
+ "ritornel-cdrom",
  "ritornel-domain",
  "ritornel-musicbrainz",
  "ritornel-source",

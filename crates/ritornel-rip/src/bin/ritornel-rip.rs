@@ -1,5 +1,8 @@
 //! A tool that rips the disc in a drive into a folder of FLAC files.
 
+// What it has to say goes to the terminal.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +13,7 @@ use ritornel_rip::album::{self, Album};
 use ritornel_rip::drive::Drive;
 use ritornel_rip::extract::{self, Event, Options, Phase, Rip, State, Watch};
 use ritornel_rip::lookup::Lookup;
-use ritornel_rip::platform;
+use ritornel_rip::real;
 use ritornel_rip::sim::{IMAGE_OFFSET, SimDrive};
 use ritornel_rip::toc::{DiscToc, msf};
 use ritornel_rip::write::{self, About};
@@ -182,7 +185,8 @@ fn run(args: &Args) -> Result<bool, Failure> {
             when: &when,
         };
         let began = Instant::now();
-        let folder = write::write(&mut rip, &about, &args.to)?;
+        let flac = || std::process::Command::new("flac");
+        let folder = write::write(&mut rip, &about, &args.to, &flac)?;
         println!(
             "\nEncoded and read back in {}\n{}",
             clock(began.elapsed()),
@@ -200,13 +204,13 @@ fn open(args: &Args) -> Result<Box<dyn Drive>, Failure> {
             &args.damage,
         )?));
     }
-    let found = platform::drives()
+    let found = real::drives()
         .into_iter()
         .filter(|drive| drive.disc.is_some())
         .find(|drive| args.drive.is_none() || drive.disc == args.drive)
         .ok_or("no drive holds an audio CD")?;
     let mut said = false;
-    let drive = platform::open_when_ready(&found.model, || {
+    let drive = real::open_when_ready(&found.model, || {
         if !std::mem::replace(&mut said, true) {
             println!("The drive is not ready yet, waiting for it");
         }

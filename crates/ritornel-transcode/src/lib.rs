@@ -39,6 +39,14 @@ pub use selection::{SourceChoice, SourceCopy, choose_source};
 /// The most bits a sample a FLAC encode holds: what the decoder's samples do.
 pub(crate) const DEEPEST_FLAC: u16 = 24;
 
+/// The reference FLAC encoder, found where every encoder is looked for, for a
+/// caller that has its own use for it.
+pub fn flac_command() -> std::process::Command {
+    let mut command = platform::encoder_command("flac");
+    platform::hide(&mut command);
+    command
+}
+
 /// Whether audio, by its codec and the bits a sample where those are known,
 /// holds more than a FLAC encode does. Floating point always does.
 pub fn deeper_than_flac(codec: &str, bits: Option<i64>) -> bool {

@@ -14,6 +14,8 @@ sim = []
 [dependencies]
 # A disc's MusicBrainz ID, computed where the library computes it.
 ritornel-domain.workspace = true
+# The machine's drives, and all the unsafe code it takes to read them.
+ritornel-cdrom.workspace = true
 # CTDB's checksums, and how two reads of a sector are compared.
 crc32fast = "1.5.0"
 # CTDB replies in XML.
@@ -37,23 +39,5 @@ clap = { version = "4.6.7", default-features = false, features = ["std", "derive
 name = "ritornel-rip"
 required-features = ["sim"]
 
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2.186"
-
-# The workspace's lints, but for unsafe code: the drive's ioctls need it, and
-# only `platform` may allow it.
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-missing_debug_implementations = "warn"
-unreachable_pub = "warn"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-await_holding_lock = "deny"
-dbg_macro = "warn"
-todo = "warn"
-unwrap_used = "warn"
-expect_used = "warn"
-panic = "warn"
-indexing_slicing = "warn"
+[lints]
+workspace = true

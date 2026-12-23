@@ -22,6 +22,8 @@ pub enum Damage {
     Lies(Range<u32>),
     /// Cannot be read at all.
     Dead(Range<u32>),
+    /// Makes the drive go away each time it is read, to be back at once.
+    Deadly(Range<u32>),
 }
 
 #[derive(Debug)]
@@ -64,6 +66,7 @@ impl std::str::FromStr for Damage {
             let sectors = from.parse().ok()?..to.parse().ok()?;
             Some(match kind {
                 "dead" => Self::Dead(sectors),
+                "deadly" => Self::Deadly(sectors),
                 "lies" => Self::Lies(sectors),
                 "flaky" => Self::Flaky {
                     sectors,
@@ -222,6 +225,15 @@ impl Drive for SimDrive {
             return Err(Fault::Gone);
         }
         let asked = sector..sector + count;
+        let over = |s: &Range<u32>| s.start < asked.end && asked.start < s.end;
+        if self
+            .damage
+            .iter()
+            .any(|d| matches!(d, Damage::Deadly(s) if over(s)))
+        {
+            self.gone = 1;
+            return Err(Fault::Gone);
+        }
         let dead = self
             .damage
             .iter()

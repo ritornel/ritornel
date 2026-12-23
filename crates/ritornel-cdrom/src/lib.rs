@@ -1,0 +1,183 @@
+//! The machine's CD drives, behind one set of safe functions: [`drives`],
+//! [`Disc`] and [`eject`]. It hands over bytes as a drive gave them and says
+//! nothing of what they mean, which is `ritornel-rip`'s to know.
+//!
+//! macOS has CD ioctls of its own (`mac`). Linux and Windows pass commands on
+//! to the drive, and share the commands and the reading of its complaints
+//! (`mmc`), each with a small file for how a command is sent (`linux`,
+//! `windows`). Every `unsafe` block is in one of those three files.
+
+// Tests may unwrap and index, as in the rest of the workspace.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+use std::fmt;
+use std::io;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(any(test, target_os = "linux", windows))]
+mod mmc;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as system;
+#[cfg(target_os = "macos")]
+use mac as system;
+#[cfg(windows)]
+use windows as system;
+
+/// The most one read may ask for. Many USB adapters carry no more at once.
+pub const MOST_BYTES: u32 = 64 * 1024;
+
+const AUDIO_BYTES: u32 = 2352;
+const C2_BYTES: u32 = 294;
+const SUBCHANNEL_BYTES: u32 = 96;
+
+/// A drive, and what [`Disc::open`] and [`eject`] take for the disc in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub vendor: String,
+    pub product: String,
+    pub revision: String,
+    /// `None` if the drive holds no disc.
+    pub disc: Option<String>,
+}
+
+/// Every CD drive of the machine.
+pub fn drives() -> Vec<Found> {
+    system::drives()
+}
+
+/// Lets go of a disc and opens the drive.
+pub fn eject(disc: &str) -> Result<(), Failed> {
+    system::eject(disc)
+}
+
+/// What to read beside the audio of each sector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Beside {
+    /// The drive's error pointers: a bit for each byte of audio.
+    pub c2: bool,
+    /// All eight subchannels, raw.
+    pub subchannel: bool,
+}
+
+impl Beside {
+    /// The bytes one sector takes with these beside it.
+    pub fn sector_bytes(self) -> u32 {
+        AUDIO_BYTES
+            + if self.c2 { C2_BYTES } else { 0 }
+            + if self.subchannel { SUBCHANNEL_BYTES } else { 0 }
+    }
+}
+
+/// Why nothing was read.
+#[derive(Debug)]
+pub enum Failed {
+    /// The drive tried and could not read there.
+    Unreadable,
+    /// The drive, or the disc in it, is not there any more, not there yet, or
+    /// may have been changed for another.
+    Gone,
+    Other(io::Error),
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable => write!(f, "the drive could not read the disc there"),
+            Self::Gone => write!(f, "the drive or its disc went away"),
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Failed {}
+
+fn invalid(why: &'static str) -> Failed {
+    Failed::Other(io::Error::new(io::ErrorKind::InvalidInput, why))
+}
+
+/// The disc in a drive, open for reading.
+#[derive(Debug)]
+pub struct Disc(system::Device);
+
+impl Disc {
+    /// Opens a disc by the name [`drives`] gave it. Anything that is not the
+    /// name of a CD drive or its disc is refused.
+    pub fn open(name: &str) -> Result<Self, Failed> {
+        system::Device::open(name).map(Self)
+    }
+
+    /// The disc's full table of contents, as the drive gives it.
+    pub fn table_of_contents(&self) -> Result<Vec<u8>, Failed> {
+        self.0.table_of_contents()
+    }
+
+    /// Reads `count` sectors of audio from `sector` on, with what is wanted
+    /// beside each: all of them, or none. At most [`MOST_BYTES`] at once.
+    pub fn read(&self, sector: u32, count: u32, beside: Beside) -> Result<Vec<u8>, Failed> {
+        let length = beside
+            .sector_bytes()
+            .checked_mul(count)
+            .filter(|length| (1..=MOST_BYTES).contains(length))
+            .ok_or_else(|| invalid("no sectors, or more than one read may ask for"))?;
+        let mut bytes = vec![0; length as usize];
+        self.0.read(sector, count, beside, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Asks for a speed as a multiple of playing speed, or for the fastest. A
+    /// drive may take no notice.
+    pub fn set_speed(&self, times: Option<u16>) -> Result<(), Failed> {
+        self.0.set_speed(times)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sector_takes_room_for_what_is_beside_it() {
+        let bytes = |c2, subchannel| Beside { c2, subchannel }.sector_bytes();
+        assert_eq!(bytes(false, false), 2352);
+        assert_eq!(bytes(true, false), 2646);
+        assert_eq!(bytes(true, true), 2742);
+    }
+
+    #[test]
+    fn name_of_anything_but_a_disc_is_refused() {
+        for name in [
+            "",
+            "null",
+            "../null",
+            "/dev/null",
+            "disk",
+            "sr",
+            "C:\\",
+            "disk1s1",
+            "sr0/..",
+        ] {
+            assert!(matches!(Disc::open(name), Err(Failed::Other(_))), "{name}");
+        }
+    }
+
+    #[test]
+    fn listing_drives_works_whether_or_not_there_are_any() {
+        for drive in drives() {
+            assert!(!drive.product.is_empty());
+        }
+    }
+}

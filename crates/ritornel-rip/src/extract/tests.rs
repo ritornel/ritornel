@@ -266,6 +266,21 @@ fn drive_that_goes_away_is_waited_for() {
 }
 
 #[test]
+fn damage_that_drives_the_drive_away_each_time_does_not_hold_the_rip_forever() {
+    let disc = disc();
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Deadly(900..902)];
+    let options = Options {
+        rereads: 2,
+        ..options()
+    };
+    let known = accurate(&disc);
+    let rip = rip(&mut drive, options, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert_eq!(rip.tracks[1].doubtful, 2);
+    assert!(rip.tracks[0].proof.found() && rip.tracks[2].proof.found());
+}
+
+#[test]
 fn sectors_that_cannot_be_read_are_reported() {
     let disc = disc();
     let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);

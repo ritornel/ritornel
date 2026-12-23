@@ -30,8 +30,11 @@ use crate::spool::Spool;
 use crate::subcode::Notes;
 use crate::toc::{DiscToc, Entry, SECTOR_SAMPLES};
 
-/// Sectors asked for at a time: about 64 KiB, which every drive will do.
-const CHUNK: u32 = 27;
+/// The most bytes asked for at a time.
+const CHUNK_BYTES: u32 = ritornel_cdrom::MOST_BYTES;
+/// Times a drive may go away over the same sectors before they are taken for
+/// what drives it away.
+const LOSSES: u32 = 3;
 /// Sectors read before the one that matters, so that the drive is on course.
 const RUN_UP: u32 = 3;
 /// Sectors stepped through on the way past the end of the disc.
@@ -405,17 +408,24 @@ impl Ripper<'_> {
     /// Reads some sectors, waiting for the drive if it goes away. `None` if
     /// they cannot be read.
     fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Option<Block>, Error> {
-        loop {
+        for lost in 0.. {
             match self.drive.read(sector, count, extras) {
                 Ok(block) => {
                     self.sectors_read += u64::from(count);
                     return Ok(Some(block));
                 }
                 Err(Fault::Unreadable) => return Ok(None),
-                Err(Fault::Gone) => self.wait_for_drive()?,
+                Err(Fault::Gone) => {
+                    self.wait_for_drive()?;
+                    // Some damage makes a drive start itself again each time.
+                    if lost >= LOSSES {
+                        return Ok(None);
+                    }
+                }
                 Err(refused @ Fault::Refused(_)) => return Err(Error::Drive(refused)),
             }
         }
+        Ok(None)
     }
 
     fn wait_for_drive(&mut self) -> Result<(), Error> {
@@ -511,8 +521,8 @@ impl Ripper<'_> {
             } else {
                 sectors.end
             };
-            let next = (at + CHUNK).min(limit);
             let extras = self.extras_at(at, true);
+            let next = (at + chunk(extras)).min(limit);
             self.each_sector(at..next, extras, &mut |rip, sector, read| {
                 rip.take_first(sector, read)
             })?;
@@ -704,7 +714,7 @@ impl Ripper<'_> {
         self.tell(Event::Phase(Phase::ReadingAgain))?;
         // The end of the disc may still be in the drive's cache.
         self.turn_cache_over(self.from)?;
-        for run in self.stretches(&wanted, 0, CHUNK) {
+        for run in self.stretches(&wanted, 0, chunk(self.extras)) {
             let extras = self.extras_at(run.start, false);
             self.each_sector(run.clone(), extras, &mut |rip, sector, read| {
                 let first = rip.kept.prints.get(rip.at(sector)).copied();
@@ -751,7 +761,7 @@ impl Ripper<'_> {
         };
         let mut at = from;
         while at < from + cache {
-            let next = (at + CHUNK).min(from + cache);
+            let next = (at + chunk(Extras::default())).min(from + cache);
             // Whether it can be read does not matter.
             self.read(at, next - at, Extras::default())?;
             at = next;
@@ -782,7 +792,7 @@ impl Ripper<'_> {
                 _ => {}
             }
             let wanted: Vec<u32> = self.readings.keys().copied().collect();
-            for run in self.stretches(&wanted, 2, CHUNK - RUN_UP) {
+            for run in self.stretches(&wanted, 2, chunk(self.extras) - RUN_UP) {
                 let extras = self.extras_at(run.start, false);
                 // A track may have been proven while others were read.
                 if run
@@ -1087,6 +1097,11 @@ impl Ripper<'_> {
         }
         Ok((crc.finalize(), f32::from(peak) / 32_768.0))
     }
+}
+
+/// Sectors asked for at a time with these beside the audio.
+fn chunk(extras: Extras) -> u32 {
+    CHUNK_BYTES / extras.sector_bytes() as u32
 }
 
 /// Samples as the bytes of a file, left first and low byte first.
