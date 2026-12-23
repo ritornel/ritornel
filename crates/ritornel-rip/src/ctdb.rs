@@ -14,6 +14,8 @@ use serde::Serialize;
 use crate::gf::{Field, Times};
 use crate::toc::DiscToc;
 
+/// The most checks a column of the parity is known to have.
+const MOST_CHECKS: usize = 16;
 /// Words in a row of the parity's layout: ten sectors of left and right.
 pub const ROW_WORDS: usize = ROW_SAMPLES * 2;
 const ROW_SAMPLES: usize = 10 * crate::toc::SECTOR_SAMPLES;
@@ -66,7 +68,7 @@ pub fn parse(reply: &str, toc: &DiscToc) -> Result<Vec<Entry>, roxmltree::Error>
                 checks: node.attribute("npar")?.parse().ok()?,
                 parity: node
                     .attribute("hasparity")
-                    .filter(|url| usable && url.starts_with("http"))
+                    .filter(|url| usable && of_the_service(url))
                     .map(str::to_owned),
             })
         })
@@ -75,13 +77,21 @@ pub fn parse(reply: &str, toc: &DiscToc) -> Result<Vec<Entry>, roxmltree::Error>
     Ok(entries)
 }
 
+/// Whether an address is one of the service's own, which nothing it says is
+/// fetched from elsewhere. It answers no HTTPS.
+fn of_the_service(url: &str) -> bool {
+    let host = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next());
+    host.is_some_and(|host| host == "cuetools.net" || host.ends_with(".cuetools.net"))
+}
+
 /// How many people's rips of a track gave this sum.
 pub fn confidence(entries: &[Entry], track: usize, sum: u32) -> u32 {
     entries
         .iter()
         .filter(|entry| entry.tracks.get(track) == Some(&sum))
-        .map(|entry| entry.confidence)
-        .sum()
+        .fold(0, |sum, entry| sum.saturating_add(entry.confidence))
 }
 
 /// The checks of every column, all columns of the first check first.
@@ -100,7 +110,8 @@ impl Checks {
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
-        (count > 0 && words.len() == count * ROW_WORDS).then_some(Self { count, words })
+        ((1..=MOST_CHECKS).contains(&count) && words.len() == count * ROW_WORDS)
+            .then_some(Self { count, words })
     }
 
     pub fn count(&self) -> usize {
@@ -278,7 +289,7 @@ mod tests {
     fn reply_is_read_most_confident_first() {
         let reply = r#"<ctdb xmlns="http://db.cuetools.net/ns/mmd-1.0#">
             <entry confidence="2" crc32="0000000a" id="1" npar="8" parity="AA==" stride="5880" toc="0:400:803" trackcrcs="1 2"/>
-            <entry confidence="90" crc32="0000000b" id="2" hasparity="http://p.example/2" npar="16" stride="5880" toc="0:400:803" trackcrcs="1 3"/>
+            <entry confidence="90" crc32="0000000b" id="2" hasparity="http://p.cuetools.net/2" npar="16" stride="5880" toc="0:400:803" trackcrcs="1 3"/>
             <entry confidence="99" crc32="0000000c" id="3" npar="16" stride="5880" toc="0:401:803" trackcrcs="1 3"/>
         </ctdb>"#;
         let entries = parse(reply, &toc()).unwrap();
@@ -286,7 +297,10 @@ mod tests {
             entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
             ["2", "1"]
         );
-        assert_eq!(entries[0].parity.as_deref(), Some("http://p.example/2"));
+        assert_eq!(
+            entries[0].parity.as_deref(),
+            Some("http://p.cuetools.net/2")
+        );
         assert_eq!(entries[1].parity, None);
         assert_eq!(confidence(&entries, 0, 1), 92);
         assert_eq!(confidence(&entries, 1, 3), 90);
@@ -341,5 +355,38 @@ mod tests {
         assert_eq!(covered.start, ROW_SAMPLES);
         assert_eq!(covered.len() % ROW_SAMPLES, 0);
         assert!(samples - covered.end >= ROW_SAMPLES);
+    }
+
+    #[test]
+    fn parity_is_fetched_from_the_service_alone() {
+        assert!(of_the_service("http://p.cuetools.net/7"));
+        for url in [
+            "http://cuetools.net.example/7",
+            "http://evilcuetools.net/7",
+            "http://127.0.0.1/p.cuetools.net/7",
+            "file:///p.cuetools.net/7",
+        ] {
+            assert!(!of_the_service(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn parity_with_an_impossible_number_of_checks_is_refused() {
+        for count in [0, MOST_CHECKS + 1, 1 << 60] {
+            assert_eq!(Checks::from_file(&[], count), None);
+        }
+    }
+
+    #[test]
+    fn counts_of_rips_do_not_run_over() {
+        let entry = Entry {
+            id: String::new(),
+            confidence: u32::MAX,
+            disc: 0,
+            tracks: vec![1],
+            checks: 16,
+            parity: None,
+        };
+        assert_eq!(confidence(&[entry.clone(), entry], 0, 1), u32::MAX);
     }
 }

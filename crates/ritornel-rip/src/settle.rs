@@ -35,10 +35,10 @@ impl Reading {
 /// How sure the readings of a sector make it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Enough whole readings, with no error flagged, are the same.
+    /// Every sample was read the same often enough, and a whole reading with
+    /// no error flagged says the same.
     Agreed(Vec<u8>),
-    /// No whole reading was good enough, but every sample was read the same
-    /// often enough.
+    /// Every sample was, though never all of them at once.
     Voted(Vec<u8>),
     /// The best that can be made of it, and how many samples are in doubt.
     Doubtful(Vec<u8>, usize),
@@ -66,13 +66,6 @@ fn count<T: Eq + std::hash::Hash + Ord + Copy>(
 
 /// Settles a sector. `enough` is how many readings must agree.
 pub fn settle(readings: &[Reading], enough: usize) -> Outcome {
-    let clean = readings.iter().filter(|r| r.clean());
-    if let Some((audio, first, second)) = count(clean.map(|r| r.audio.as_slice()))
-        && wins(first, second, enough)
-    {
-        return Outcome::Agreed(audio.to_vec());
-    }
-
     // A sample is taken only from readings that do not flag it, if there are
     // any: a flagged one holds whatever the drive made up to hide the gap.
     let mut audio = Vec::with_capacity(SECTOR_BYTES);
@@ -92,10 +85,13 @@ pub fn settle(readings: &[Reading], enough: usize) -> Outcome {
         audio.extend(best);
         doubtful += usize::from(!sure);
     }
-    if doubtful == 0 {
-        Outcome::Voted(audio)
+    if doubtful > 0 {
+        return Outcome::Doubtful(audio, doubtful);
+    }
+    if readings.iter().any(|r| r.clean() && r.audio == audio) {
+        Outcome::Agreed(audio)
     } else {
-        Outcome::Doubtful(audio, doubtful)
+        Outcome::Voted(audio)
     }
 }
 
@@ -161,5 +157,17 @@ mod tests {
             panic!("a sample no reading was sure of was settled");
         };
         assert_eq!(best[12..], audio[12..]);
+    }
+
+    #[test]
+    fn whole_sector_read_wrong_often_does_not_outvote_its_samples() {
+        let wrong = reading(&[42; SECTOR_BYTES], &[], false);
+        let mut readings = vec![wrong; 5];
+        // Each is wrong in a place of its own, and right in all others.
+        readings.extend((0..8).map(|at| reading(&[0; SECTOR_BYTES], &[at * 4], false)));
+        let Outcome::Doubtful(audio, _) = settle(&readings, 5) else {
+            panic!("it was settled");
+        };
+        assert_eq!(audio, [0; SECTOR_BYTES]);
     }
 }

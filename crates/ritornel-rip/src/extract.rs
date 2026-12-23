@@ -39,8 +39,9 @@ const LOSSES: u32 = 3;
 const RUN_UP: u32 = 3;
 /// Sectors stepped through on the way past the end of the disc.
 const STEPS: u32 = 10;
-/// An entry with fewer rips behind it is not trusted to repair from.
-const REPAIR_CONFIDENCE: u32 = 2;
+/// What fewer rips than this say is not trusted against the disc in hand: not
+/// to repair it from, nor to call a track wrong.
+const TRUSTED: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -149,11 +150,12 @@ pub struct Track {
     /// The loudest sample, as a share of the loudest there can be.
     pub peak: f32,
     pub proof: Proof,
-    /// Whether most of the disc matches other people's rips and this track
-    /// does not: a sign of an error that comes back the same every time.
+    /// Whether rips that are the same elsewhere on the disc differ in this
+    /// track: a sign of an error that comes back the same every time.
     pub odd_one_out: bool,
     /// Sectors that took more than one reading to settle, those settled
-    /// sample by sample among them, and those still in doubt.
+    /// sample by sample among them, and those still in doubt. Track 1 answers
+    /// for what is hidden before it.
     pub reread: u32,
     pub voted: u32,
     pub doubtful: u32,
@@ -167,9 +169,10 @@ pub struct Track {
 }
 
 impl Track {
-    /// Whether every sample is vouched for, and nothing speaks against it.
+    /// Whether every sample is vouched for, and nothing speaks against it. A
+    /// database's word covers only part of the disc's first and last track.
     pub fn sure(&self) -> bool {
-        self.proof.found() || (self.doubtful == 0 && !self.odd_one_out)
+        self.doubtful == 0 && (self.proof.found() || !self.odd_one_out)
     }
 }
 
@@ -226,9 +229,21 @@ struct Kept {
     rereads: BTreeMap<u32, u32>,
     voted: Vec<u32>,
     notes: Notes,
-    proofs: Vec<Proof>,
+    /// What a database says of each track, where it knows it.
+    vouched: Vec<Option<Vouched>>,
     /// The samples put right.
     repairs: Vec<i64>,
+}
+
+/// A database's word for a track.
+#[derive(Debug, Clone)]
+struct Vouched {
+    proof: Proof,
+    /// The samples its sum covers, and so vouches for.
+    samples: Range<i64>,
+    /// The sums as they were found.
+    sums: Sums,
+    crc: u32,
 }
 
 #[derive(Debug)]
@@ -261,15 +276,18 @@ impl From<io::Error> for Error {
 /// Fetches the parity of an entry.
 pub type FetchParity<'a> = dyn FnMut(&ctdb::Entry) -> Option<Vec<u8>> + 'a;
 
-/// Reads the whole disc.
+/// Reads the whole of the disc with this table of contents.
 pub fn rip(
     drive: &mut dyn Drive,
+    toc: &DiscToc,
     options: Options,
     known: &Known,
     parity: &mut FetchParity<'_>,
     watch: &mut dyn Watch,
 ) -> Result<Rip, Error> {
-    let toc = drive.toc().map_err(Error::Drive)?;
+    if drive.toc().map_err(Error::Drive)? != *toc {
+        return Err(Error::Drive(Fault::AnotherDisc));
+    }
     let audio = toc.audio();
     let (Some((first, _)), Some((_, end))) = (audio.first(), audio.last()) else {
         return Err(Error::NoAudio);
@@ -298,21 +316,27 @@ pub fn rip(
         readings: BTreeMap::new(),
         kept: Kept {
             prints: vec![0; (to - from) as usize],
-            proofs: vec![Proof::default(); audio.len()],
+            vouched: vec![None; audio.len()],
             ..Kept::default()
         },
         audio,
-        toc,
+        toc: toc.clone(),
         field: Field::default(),
         repaired_from: None,
-        // A drive that reads early would have to start before the disc does.
-        beyond_reach: (-(i64::from(start) * SECTOR_SAMPLES as i64 + i64::from(options.offset)))
-            .max(0) as u32,
+        beyond_reach: early(from, options.offset),
         times_away: 0,
-        sectors_read: 0,
+        read_at: vec![0; (to - from) as usize],
+        loads: 0,
+        filler: from,
     };
     ripper.read_once(ripper.from..ripper.to)?;
     ripper.go_on(parity)
+}
+
+/// Samples that a drive which reads early would have to start before the disc
+/// does to give.
+fn early(from: u32, offset: i32) -> u32 {
+    (-(i64::from(from) * SECTOR_SAMPLES as i64 + i64::from(offset))).max(0) as u32
 }
 
 /// Reads again the tracks of a rip that are not sure, such as once the disc
@@ -341,19 +365,29 @@ pub fn again(
         to: rip.first_sector + rip.states.len() as u32,
         end: audio.last().map_or(0, |(_, end)| *end),
         spool: rip.spool,
-        states: rip.states,
         readings: BTreeMap::new(),
         audio,
         toc: rip.toc,
         field: Field::default(),
         kept: rip.kept,
         repaired_from: rip.repaired_from,
-        beyond_reach: 0,
+        beyond_reach: rip.beyond_reach,
         times_away: rip.times_away,
-        sectors_read: 0,
+        read_at: vec![0; rip.states.len()],
+        loads: 0,
+        filler: rip.first_sector,
+        states: rip.states,
     };
     for track in unsure {
-        let sectors = ripper.spool.sectors_of(ripper.samples_of(track));
+        let mut samples = ripper.samples_of(track);
+        if track == 0 && rip.hidden.is_some() {
+            samples.start = 0;
+        }
+        if track + 1 == ripper.audio.len() {
+            ripper.beyond_reach = early(ripper.from, ripper.options.offset);
+        }
+        let sectors = ripper.spool.sectors_of(samples);
+        ripper.forget(sectors.clone())?;
         ripper
             .kept
             .rereads
@@ -362,6 +396,7 @@ pub fn again(
         ripper.mark(sectors.clone(), State::Unread)?;
         ripper.read_once(sectors)?;
     }
+    ripper.check_unproven()?;
     ripper.go_on(parity)
 }
 
@@ -389,8 +424,12 @@ struct Ripper<'a> {
     repaired_from: Option<String>,
     beyond_reach: u32,
     times_away: u32,
-    /// Sectors read so far, to know when the drive's cache has turned over.
-    sectors_read: u64,
+    /// How many sectors the drive has read into its cache, and how many it
+    /// had when it last gave each sector. 0 is one it never gave.
+    loads: u64,
+    read_at: Vec<u64>,
+    /// The next sector to read only to turn the cache over.
+    filler: u32,
 }
 
 impl Ripper<'_> {
@@ -415,9 +454,15 @@ impl Ripper<'_> {
 
     fn mark(&mut self, sectors: Range<u32>, state: State) -> Result<(), Error> {
         let range = self.at(sectors.start)..self.at(sectors.end);
-        if let Some(states) = self.states.get_mut(range.clone()) {
+        if let Some(states) = self.states.get_mut(range) {
             states.fill(state);
         }
+        self.show(sectors)
+    }
+
+    /// Tells how these sectors stand.
+    fn show(&mut self, sectors: Range<u32>) -> Result<(), Error> {
+        let range = self.at(sectors.start)..self.at(sectors.end);
         let states = self.states.get(range).unwrap_or_default().to_vec();
         self.tell(Event::Sectors(sectors.start, &states))
     }
@@ -428,7 +473,14 @@ impl Ripper<'_> {
         for lost in 0.. {
             match self.drive.read(sector, count, extras) {
                 Ok(block) => {
-                    self.sectors_read += u64::from(count);
+                    for sector in sector..sector + count {
+                        // One it still held pushes no other out.
+                        self.loads += u64::from(!self.held(sector));
+                        let (at, loads) = (self.at(sector), self.loads);
+                        if let Some(last) = self.read_at.get_mut(at) {
+                            *last = loads;
+                        }
+                    }
                     return Ok(Some(block));
                 }
                 Err(Fault::Unreadable) => return Ok(None),
@@ -443,6 +495,21 @@ impl Ripper<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the drive can still hold a sector in its cache.
+    fn held(&self, sector: u32) -> bool {
+        let last = self.read_at.get(self.at(sector)).copied().unwrap_or(0);
+        last > 0 && self.loads - last < u64::from(self.options.cache)
+    }
+
+    /// Makes sure of the disc after a while in which nothing was read, when
+    /// another could have been put in unnoticed.
+    fn same_disc(&mut self) -> Result<(), Error> {
+        if self.drive.toc().ok().as_ref() == Some(&self.toc) {
+            return Ok(());
+        }
+        self.wait_for_drive()
     }
 
     /// Waits until the drive is back with the disc, or the rip is stopped:
@@ -537,12 +604,7 @@ impl Ripper<'_> {
             self.each_sector(at..next, extras, &mut |rip, sector, read| {
                 rip.take_first(sector, read)
             })?;
-            let states = self
-                .states
-                .get(self.at(at)..self.at(next))
-                .unwrap_or_default()
-                .to_vec();
-            self.tell(Event::Sectors(at, &states))?;
+            self.show(at..next)?;
             at = next;
             // Each track is checked as soon as the last of it is in.
             while let Some((_, end)) = self.audio.get(checked).copied() {
@@ -656,29 +718,127 @@ impl Ripper<'_> {
     /// later than its table of contents says.
     fn check(&mut self, track: usize, shift: i32) -> Result<bool, Error> {
         let (sums, crc) = self.sum(track, shift)?;
-        let found = Proof {
+        let proof = Proof {
             accurate_rip: accuraterip::find(sums, track, shift, &self.known.pressings),
             ctdb: ctdb::confidence(&self.known.entries, track, crc),
         };
-        if !found.found() {
+        if !proof.found() {
             return Ok(false);
         }
-        if let Some(proof) = self.kept.proofs.get_mut(track) {
-            *proof = found;
+        // AccurateRip's sum covers a little more of the disc than CTDB's.
+        let covered = if proof.accurate_rip.is_some() {
+            let samples = self.samples_of(track);
+            let length = (samples.end - samples.start) as usize;
+            let covered = accuraterip::covered(length, self.place(track));
+            samples.start + covered.start as i64..samples.start + covered.end as i64
+        } else {
+            self.covered_of(track)
+        };
+        let samples = covered.start + i64::from(shift)..covered.end + i64::from(shift);
+        let sectors = self.spool.sectors_of(samples.clone());
+        if let Some(vouched) = self.kept.vouched.get_mut(track) {
+            *vouched = Some(Vouched {
+                proof,
+                samples,
+                sums,
+                crc,
+            });
         }
+        for sector in sectors.clone() {
+            // The sectors at each end are shared with the tracks beside it.
+            if self.vouched_for(self.samples_in(sector)) {
+                let at = self.at(sector);
+                if let Some(state) = self.states.get_mut(at) {
+                    *state = State::Proven;
+                }
+                self.readings.remove(&sector);
+            }
+        }
+        self.show(sectors)?;
         let number = self.audio.get(track).map_or(0, |(entry, _)| entry.number);
-        // What no sum covers is not proven by one. AccurateRip's cover a little
-        // more, which is read again all the same.
-        let covered = self.spool.sectors_of(self.covered_of(track));
-        // The sectors at each end are shared with the neighbours.
-        self.mark(covered.clone(), State::Proven)?;
-        self.readings.retain(|sector, _| !covered.contains(sector));
-        self.tell(Event::Proven(number, found))?;
+        self.tell(Event::Proven(number, proof))?;
         Ok(true)
     }
 
     fn proven(&self, track: usize) -> bool {
-        self.kept.proofs.get(track).is_some_and(Proof::found)
+        matches!(self.kept.vouched.get(track), Some(Some(_)))
+    }
+
+    /// The samples of a sector as the drive counts them.
+    fn samples_in(&self, sector: u32) -> Range<i64> {
+        let first = self.spool.sample_of(sector);
+        first..first + SECTOR_SAMPLES as i64
+    }
+
+    /// Whether the databases' sums cover all of these samples between them.
+    fn vouched_for(&self, samples: Range<i64>) -> bool {
+        let mut at = samples.start;
+        for vouched in self.kept.vouched.iter().flatten() {
+            if vouched.samples.start <= at {
+                at = at.max(vouched.samples.end);
+            }
+        }
+        at >= samples.end
+    }
+
+    /// Whether a sector is in doubt within these samples.
+    fn doubts(&self, sector: u32, samples: &Range<i64>) -> bool {
+        let own = self.samples_in(sector);
+        let shared = own.start.max(samples.start)..own.end.min(samples.end);
+        self.readings.contains_key(&sector) && !shared.is_empty() && !self.vouched_for(shared)
+    }
+
+    /// Takes back every sum that covers any of these sectors, which are to be
+    /// read again: a sector can hold the end of one track and the start of the
+    /// next.
+    fn forget(&mut self, sectors: Range<u32>) -> Result<(), Error> {
+        let samples = self.samples_in(sectors.start).start..self.samples_in(sectors.end).start;
+        for track in 0..self.audio.len() {
+            let Some(slot) = self.kept.vouched.get_mut(track) else {
+                continue;
+            };
+            let covered = slot.as_ref().map(|vouched| vouched.samples.clone());
+            let Some(covered) = covered
+                .filter(|covered| covered.start < samples.end && samples.start < covered.end)
+            else {
+                continue;
+            };
+            *slot = None;
+            self.mark(self.spool.sectors_of(covered), State::Settled)?;
+        }
+        Ok(())
+    }
+
+    /// Whether rips that are the same as this one in another track differ in
+    /// this one. A silent track is the same on any disc, and says nothing.
+    fn odd_one_out(&self, track: usize) -> bool {
+        let same = |of: &dyn Fn(usize, &Vouched) -> bool| {
+            self.kept
+                .vouched
+                .iter()
+                .enumerate()
+                .any(|(track, vouched)| {
+                    vouched.as_ref().is_some_and(|vouched| {
+                        (vouched.sums.v1, vouched.sums.v2) != (0, 0) && of(track, vouched)
+                    })
+                })
+        };
+        let pressing = self.known.pressings.iter().any(|pressing| {
+            let entry = |track: usize| pressing.tracks.get(track);
+            entry(track).is_some_and(|entry| u32::from(entry.confidence) >= TRUSTED)
+                && same(&|track, vouched| {
+                    entry(track).is_some_and(|entry| {
+                        entry.confidence > 0
+                            && (entry.sum == vouched.sums.v1 || entry.sum == vouched.sums.v2)
+                    })
+                })
+        });
+        !self.proven(track)
+            && (pressing
+                || self.known.entries.iter().any(|entry| {
+                    entry.confidence >= TRUSTED
+                        && same(&|track, vouched| entry.tracks.get(track) == Some(&vouched.crc))
+                }))
     }
 
     /// Whether the disc is one the databases know with its audio shifted.
@@ -723,9 +883,15 @@ impl Ripper<'_> {
             return Ok(());
         }
         self.tell(Event::Phase(Phase::ReadingAgain))?;
-        // The end of the disc may still be in the drive's cache.
-        self.turn_cache_over(self.from)?;
+        self.same_disc()?;
         for run in self.stretches(&wanted, 0, chunk(self.extras)) {
+            if !self.turn_cache_over(&run)? {
+                for sector in run.clone() {
+                    self.doubt(sector)?;
+                }
+                self.mark(run, State::Suspect)?;
+                continue;
+            }
             let extras = self.extras_at(run.start, false);
             self.each_sector(run.clone(), extras, &mut |rip, sector, read| {
                 let first = rip.kept.prints.get(rip.at(sector)).copied();
@@ -733,13 +899,7 @@ impl Ripper<'_> {
                     !read.flagged() && first == Some(crc32fast::hash(read.audio))
                 });
                 if !same {
-                    // The first reading was good enough for a while.
-                    let audio = rip.spool.read(sector)?;
-                    let c2 = rip.extras.c2.then(|| vec![0; C2_BYTES]);
-                    rip.readings
-                        .entry(sector)
-                        .or_default()
-                        .push(Reading { audio, c2 });
+                    rip.doubt(sector)?;
                     if let Some(read) = read {
                         rip.keep(sector, read);
                     }
@@ -750,34 +910,48 @@ impl Ripper<'_> {
                 }
                 Ok(())
             })?;
-            let states = self
-                .states
-                .get(self.at(run.start)..self.at(run.end))
-                .unwrap_or_default()
-                .to_vec();
-            self.tell(Event::Sectors(run.start, &states))?;
+            self.show(run)?;
         }
         Ok(())
     }
 
-    /// Reads something far from a sector until the drive's cache holds
-    /// nothing near it.
-    fn turn_cache_over(&mut self, sector: u32) -> Result<(), Error> {
-        let middle = self.from + (self.to - self.from) / 2;
-        let cache = self.options.cache.min((self.to - self.from) / 3);
-        let from = if sector < middle {
-            self.end.saturating_sub(cache)
-        } else {
-            self.from
-        };
-        let mut at = from;
-        while at < from + cache {
-            let next = (at + chunk(Extras::default())).min(from + cache);
-            // Whether it can be read does not matter.
-            self.read(at, next - at, Extras::default())?;
-            at = next;
-        }
+    /// Puts the first reading of a sector, good enough for a while, among
+    /// those that it takes to settle it.
+    fn doubt(&mut self, sector: u32) -> Result<(), Error> {
+        let audio = self.spool.read(sector)?;
+        let c2 = self.extras.c2.then(|| vec![0; C2_BYTES]);
+        self.readings
+            .entry(sector)
+            .or_default()
+            .push(Reading { audio, c2 });
         Ok(())
+    }
+
+    /// Has the next read of these sectors come from the disc and not from the
+    /// drive's cache, by reading others until it can hold them no longer.
+    /// `false` if the disc has too few others.
+    fn turn_cache_over(&mut self, sectors: &Range<u32>) -> Result<bool, Error> {
+        // A drive reads on past what it is asked for, as far as its cache goes.
+        let near = sectors.start.saturating_sub(self.options.cache)..sectors.end + RUN_UP;
+        let mut left = self.end - self.from;
+        while sectors.clone().any(|sector| self.held(sector)) {
+            if left == 0 {
+                return Ok(false);
+            }
+            if self.filler >= self.end {
+                self.filler = self.from;
+            }
+            let next = (self.filler + chunk(Extras::default())).min(self.end);
+            let stretch = self.filler..next;
+            self.filler = next;
+            left = left.saturating_sub(stretch.len() as u32);
+            let apart = stretch.end <= near.start || near.end <= stretch.start;
+            // Damage takes long to read, and gives nothing.
+            if apart && self.readings.range(stretch.clone()).next().is_none() {
+                self.read(stretch.start, stretch.len() as u32, Extras::default())?;
+            }
+        }
+        Ok(true)
     }
 
     /// Reads each suspect sector until its readings settle it.
@@ -786,12 +960,12 @@ impl Ripper<'_> {
             return Ok(());
         }
         self.tell(Event::Phase(Phase::Settling))?;
+        self.same_disc()?;
         let enough = if self.extras.c2 {
             self.options.agree
         } else {
             self.options.agree_blind
         };
-        let mut last_read: BTreeMap<u32, u64> = BTreeMap::new();
         for pass in 0..self.options.rereads {
             // A slower drive often reads better, and a drive that will not
             // slow down is no worse off.
@@ -812,11 +986,8 @@ impl Ripper<'_> {
                 {
                     continue;
                 }
-                let since = last_read
-                    .get(&run.start)
-                    .map_or(0, |at| self.sectors_read - at);
-                if since < u64::from(self.options.cache) {
-                    self.turn_cache_over(run.start)?;
+                if !self.turn_cache_over(&run)? {
+                    continue;
                 }
                 let from = if run.start < self.end {
                     run.start.saturating_sub(RUN_UP).max(self.from)
@@ -832,7 +1003,6 @@ impl Ripper<'_> {
                     }
                     Ok(())
                 })?;
-                last_read.insert(run.start, self.sectors_read);
                 for sector in run {
                     self.try_to_settle(sector, enough)?;
                 }
@@ -877,9 +1047,10 @@ impl Ripper<'_> {
         let mut shifts = vec![0];
         shifts.extend(
             self.kept
-                .proofs
+                .vouched
                 .iter()
-                .filter_map(|p| Some(p.accurate_rip?.shift)),
+                .flatten()
+                .filter_map(|vouched| Some(vouched.proof.accurate_rip?.shift)),
         );
         shifts.sort_unstable();
         shifts.dedup();
@@ -914,7 +1085,7 @@ impl Ripper<'_> {
                 .zip(&sums)
                 .filter(|(a, b)| a == b)
                 .count();
-            if entry.confidence < REPAIR_CONFIDENCE
+            if entry.confidence < TRUSTED
                 || entry.parity.is_none()
                 || (doubtful.is_empty() && shared == 0)
             {
@@ -975,6 +1146,13 @@ impl Ripper<'_> {
                 u32::from(value) << (word % 2 * 16);
         }
         let changes: Vec<(i64, u32)> = changes.into_iter().collect();
+        // A rip that differs where this one is vouched for is another disc's.
+        if changes
+            .iter()
+            .any(|(sample, _)| self.vouched_for(*sample..*sample + 1))
+        {
+            return Ok(false);
+        }
         self.spool.alter(&changes)?;
         // Decoding can be fooled at its limit, but not the disc's checksum.
         if self.disc_crc()? != entry.disc {
@@ -982,21 +1160,6 @@ impl Ripper<'_> {
             return Ok(false);
         }
         self.kept.repairs = changes.iter().map(|(sample, _)| *sample).collect();
-        let covered = self
-            .spool
-            .sectors_of(start + covered.start as i64..start + covered.end as i64);
-        self.readings.retain(|sector, _| !covered.contains(sector));
-        for sector in doubtful.iter().filter(|sector| covered.contains(sector)) {
-            self.mark(*sector..sector + 1, State::Repaired)?;
-        }
-        let mut last = None;
-        for (sample, _) in &changes {
-            let sector = self.spool.sectors_of(*sample..sample + 1).start;
-            if last != Some(sector) {
-                self.mark(sector..sector + 1, State::Repaired)?;
-                last = Some(sector);
-            }
-        }
         Ok(true)
     }
 
@@ -1023,13 +1186,14 @@ impl Ripper<'_> {
                 last = Some(sector);
             }
         }
-        let proven = self
-            .kept
-            .proofs
-            .iter()
-            .filter(|proof| proof.found())
-            .count();
-        let known = proven * 2 >= self.audio.len();
+        let hidden = self.toc.hidden_sectors();
+        let hidden = if hidden > 0 {
+            let (_, peak) = self.measure(0..i64::from(hidden) * SECTOR_SAMPLES as i64)?;
+            // A few discs leave hiss at the lowest level there.
+            (peak > 4.0 / 32_768.0).then_some(0..hidden)
+        } else {
+            None
+        };
         let mut tracks = Vec::new();
         for (track, (entry, end)) in self.audio.clone().into_iter().enumerate() {
             let samples = self.samples_of(track);
@@ -1037,17 +1201,27 @@ impl Ripper<'_> {
             let (crc, peak) = self.measure(samples.clone())?;
             let sectors = self.spool.sectors_of(samples.clone());
             let within = |sector: &u32| sectors.contains(sector);
+            let from = if track == 0 && hidden.is_some() {
+                0
+            } else {
+                samples.start
+            };
+            let answers_for = from..samples.end;
+            let doubts = |sector: &&u32| self.doubts(**sector, &answers_for);
             tracks.push(Track {
                 entry,
                 end,
                 sums,
                 crc,
                 peak,
-                proof: self.kept.proofs.get(track).copied().unwrap_or_default(),
-                odd_one_out: known && !self.proven(track),
+                proof: match self.kept.vouched.get(track) {
+                    Some(Some(vouched)) => vouched.proof,
+                    _ => Proof::default(),
+                },
+                odd_one_out: self.odd_one_out(track),
                 reread: self.kept.rereads.keys().filter(|s| within(s)).count() as u32,
                 voted: self.kept.voted.iter().filter(|s| within(s)).count() as u32,
-                doubtful: self.readings.keys().filter(|s| within(s)).count() as u32,
+                doubtful: self.readings.keys().filter(doubts).count() as u32,
                 repaired: self
                     .kept
                     .repairs
@@ -1064,14 +1238,6 @@ impl Ripper<'_> {
                 pre_emphasis: entry.pre_emphasis || self.kept.notes.pre_emphasis(entry.number),
             });
         }
-        let hidden = self.toc.hidden_sectors();
-        let hidden = if hidden > 0 {
-            let (_, peak) = self.measure(0..i64::from(hidden) * SECTOR_SAMPLES as i64)?;
-            // A few discs leave hiss at the lowest level there.
-            (peak > 4.0 / 32_768.0).then_some(0..hidden)
-        } else {
-            None
-        };
         let disc_crc = self.disc_crc()?;
         Ok(Rip {
             tracks,

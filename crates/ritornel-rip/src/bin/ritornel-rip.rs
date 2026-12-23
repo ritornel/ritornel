@@ -154,7 +154,14 @@ fn run(args: &Args) -> Result<bool, Failure> {
                 None
             })
     };
-    let mut rip = extract::rip(drive.as_mut(), options, &known, &mut parity, &mut screen)?;
+    let mut rip = extract::rip(
+        drive.as_mut(),
+        &toc,
+        options,
+        &known,
+        &mut parity,
+        &mut screen,
+    )?;
     screen.draw();
     println!("\nRead in {}\n", clock(began.elapsed()));
 

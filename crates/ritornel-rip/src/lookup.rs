@@ -20,7 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 /// The most a reply may hold: a cover is the largest.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const DRIVE_OFFSETS: &str = "http://www.accuraterip.com/accuraterip/DriveOffsets.bin";
+const DRIVE_OFFSETS: &str = "https://www.accuraterip.com/accuraterip/DriveOffsets.bin";
 
 #[derive(Debug)]
 pub struct Lookup {
@@ -154,10 +154,12 @@ impl Lookup {
         Ok(None)
     }
 
-    /// How many samples late a drive reads, from AccurateRip's list.
+    /// How many samples late a drive reads, from AccurateRip's list. One off by
+    /// more than its sums allow for is not believed.
     pub async fn offset(&self, model: &Model) -> Result<Option<i32>, Failed> {
         let list = self.get("AccurateRip", DRIVE_OFFSETS).await?;
-        Ok(list.and_then(|list| find_offset(&list.bytes, model)))
+        let offset = list.and_then(|list| find_offset(&list.bytes, model));
+        Ok(offset.filter(|offset| offset.unsigned_abs() as usize <= accuraterip::REACH))
     }
 }
 

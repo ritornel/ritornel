@@ -633,10 +633,11 @@ mod tests {
             c2: true,
             subcode: true,
         };
-        let mut drive = SimDrive::new(toc, audio, 0, extras);
+        let mut drive = SimDrive::new(toc.clone(), audio, 0, extras);
         let known = Known::default();
         let rip = rip(
             &mut drive,
+            &toc,
             Options::default(),
             &known,
             &mut |_| None,

@@ -9,6 +9,8 @@
 //! some samples. Each entry also carries a short sum of one sector (the
 //! probe), which finds the shift without summing every track at every one.
 
+use std::ops::Range;
+
 use serde::Serialize;
 
 use crate::toc::{AccurateRipId, SECTOR_SAMPLES};
@@ -18,7 +20,8 @@ use crate::toc::{AccurateRipId, SECTOR_SAMPLES};
 const EDGE: usize = 5 * SECTOR_SAMPLES;
 /// The sector of each track that the probe is of.
 const PROBE_SECTOR: usize = 450;
-/// The furthest shift looked for: just under what the ends leave out.
+/// The furthest shift looked for, and the furthest a drive can be off and still
+/// be checked: just under what the ends leave out.
 pub const REACH: usize = EDGE - 1;
 
 /// What the database holds for one track of one pressing.
@@ -63,7 +66,7 @@ pub struct Place {
 /// Where the database keeps a disc.
 pub fn url(id: AccurateRipId) -> String {
     format!(
-        "http://www.accuraterip.com/accuraterip/{:x}/{:x}/{:x}/dBAR-{:03}-{:08x}-{:08x}-{:08x}.bin",
+        "https://www.accuraterip.com/accuraterip/{:x}/{:x}/{:x}/dBAR-{:03}-{:08x}-{:08x}-{:08x}.bin",
         id.id1 & 15,
         (id.id1 >> 4) & 15,
         (id.id1 >> 8) & 15,
@@ -123,11 +126,19 @@ pub struct Summing {
     high: u32,
 }
 
+/// The part of a track of this many samples that its sums cover.
+pub fn covered(length: usize, place: Place) -> Range<usize> {
+    let from = if place.first { EDGE - 1 } else { 0 };
+    let to = length.saturating_sub(if place.last { EDGE } else { 0 });
+    from.min(to)..to
+}
+
 impl Summing {
     pub fn new(length: usize, place: Place) -> Self {
+        let covered = covered(length, place);
         Self {
-            from: if place.first { EDGE - 1 } else { 0 },
-            to: length.saturating_sub(if place.last { EDGE } else { 0 }),
+            from: covered.start,
+            to: covered.end,
             at: 0,
             low: 0,
             high: 0,

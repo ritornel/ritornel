@@ -134,7 +134,7 @@ impl Watch for Quiet {
 }
 
 fn run(drive: &mut SimDrive, known: &Known) -> Result<Rip, Error> {
-    rip(drive, options(), known, &mut |_| None, &mut Quiet)
+    rip(drive, &toc(), options(), known, &mut |_| None, &mut Quiet)
 }
 
 /// The disc as it was ripped, whole.
@@ -200,7 +200,15 @@ fn negative_offset_is_taken_out() {
         ..options()
     };
     let known = accurate(&disc);
-    let mut rip = rip(&mut drive, options, &known, &mut |_| None, &mut Quiet).unwrap();
+    let mut rip = rip(
+        &mut drive,
+        &toc(),
+        options,
+        &known,
+        &mut |_| None,
+        &mut Quiet,
+    )
+    .unwrap();
     assert!(ripped(&mut rip)[700..] == disc[700..]);
     assert_eq!(rip.beyond_reach, 700);
     assert!(rip.tracks.iter().all(|t| t.proof.found()));
@@ -275,7 +283,15 @@ fn damage_that_drives_the_drive_away_each_time_does_not_hold_the_rip_forever() {
         ..options()
     };
     let known = accurate(&disc);
-    let rip = rip(&mut drive, options, &known, &mut |_| None, &mut Quiet).unwrap();
+    let rip = rip(
+        &mut drive,
+        &toc(),
+        options,
+        &known,
+        &mut |_| None,
+        &mut Quiet,
+    )
+    .unwrap();
     assert_eq!(rip.tracks[1].doubtful, 2);
     assert!(rip.tracks[0].proof.found() && rip.tracks[2].proof.found());
 }
@@ -322,7 +338,15 @@ fn lost_stretch_comes_back_from_parity() {
         fetched += 1;
         Some(parity.clone())
     };
-    let mut rip = rip(&mut drive, options(), &known, &mut fetch, &mut Quiet).unwrap();
+    let mut rip = rip(
+        &mut drive,
+        &toc(),
+        options(),
+        &known,
+        &mut fetch,
+        &mut Quiet,
+    )
+    .unwrap();
     assert_eq!(fetched, 1);
     assert_exact(&mut rip, &disc);
     assert_eq!(rip.repaired_from.as_deref(), Some("7"));
@@ -338,7 +362,15 @@ fn error_the_drive_repeats_and_never_flags_is_found_by_parity() {
     let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
     drive.damage = vec![Damage::Lies(1300..1310)];
     let mut fetch = |_: &ctdb::Entry| Some(parity.clone());
-    let mut rip = rip(&mut drive, options(), &known, &mut fetch, &mut Quiet).unwrap();
+    let mut rip = rip(
+        &mut drive,
+        &toc(),
+        options(),
+        &known,
+        &mut fetch,
+        &mut Quiet,
+    )
+    .unwrap();
     assert_exact(&mut rip, &disc);
     assert!(rip.tracks[2].proof.found());
 }
@@ -360,7 +392,15 @@ fn different_recording_is_never_repaired_into_the_known_one() {
     let (known, _) = ctdb(&noise(5, disc.len()));
     let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
     let mut fetch = |_: &ctdb::Entry| panic!("parity was asked for");
-    let mut rip = rip(&mut drive, options(), &known, &mut fetch, &mut Quiet).unwrap();
+    let mut rip = rip(
+        &mut drive,
+        &toc(),
+        options(),
+        &known,
+        &mut fetch,
+        &mut Quiet,
+    )
+    .unwrap();
     assert_exact(&mut rip, &disc);
     assert_eq!(rip.repaired_from, None);
 }
@@ -399,6 +439,7 @@ fn another_disc_put_in_is_not_read_in_its_place() {
     let other = DiscToc::checked(toc().entries, LEAD_OUT + 1).unwrap();
     let mut rip = rip(
         &mut Swap(drive, other, 3),
+        &toc(),
         options(),
         &accurate(&disc),
         &mut |_| None,
@@ -423,6 +464,7 @@ fn rip_can_be_stopped_while_its_drive_is_away() {
     drive.leaves_at = Some((20, u32::MAX));
     let done = rip(
         &mut drive,
+        &toc(),
         options(),
         &Known::default(),
         &mut |_| None,
@@ -453,13 +495,176 @@ fn audio_hidden_before_the_first_track_is_kept() {
     let mut entries = toc().entries;
     entries[0].start = 300;
     let toc = DiscToc::checked(entries, LEAD_OUT).unwrap();
+    let whole = |drive: &mut SimDrive| {
+        let known = Known::default();
+        rip(drive, &toc, options(), &known, &mut |_| None, &mut Quiet)
+    };
     let mut disc = disc();
     let mut drive = SimDrive::new(toc.clone(), disc.clone(), OFFSET, C2);
-    let mut rip = run(&mut drive, &Known::default()).unwrap();
+    let mut rip = whole(&mut drive).unwrap();
     assert_eq!(rip.hidden, Some(0..300));
     assert_exact(&mut rip, &disc);
 
     disc[..300 * SECTOR_SAMPLES].fill(0);
-    let mut drive = SimDrive::new(toc, disc, OFFSET, C2);
-    assert_eq!(run(&mut drive, &Known::default()).unwrap().hidden, None);
+    let mut drive = SimDrive::new(toc.clone(), disc, OFFSET, C2);
+    assert_eq!(whole(&mut drive).unwrap().hidden, None);
+}
+
+#[test]
+fn disc_is_not_read_as_another() {
+    let mut drive = SimDrive::new(toc(), disc(), OFFSET, C2);
+    let other = DiscToc::checked(toc().entries, LEAD_OUT + 1).unwrap();
+    let known = Known::default();
+    let done = rip(
+        &mut drive,
+        &other,
+        options(),
+        &known,
+        &mut |_| None,
+        &mut Quiet,
+    );
+    assert!(matches!(done, Err(Error::Drive(Fault::AnotherDisc))));
+    assert_eq!(drive.reads, 0);
+}
+
+#[test]
+fn damage_that_no_sum_covers_is_in_doubt() {
+    let disc = disc();
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(0..1)];
+    let rip = run(&mut drive, &accurate(&disc)).unwrap();
+    assert!(rip.tracks[0].proof.found());
+    assert_eq!(rip.tracks[0].doubtful, 1);
+    assert!(!rip.tracks[0].sure());
+}
+
+#[test]
+fn damage_between_the_sums_of_two_pressings_is_in_doubt() {
+    let disc = disc();
+    let mut other = noise(99, 667);
+    other.extend(&disc[..disc.len() - 667]);
+    let known = Known {
+        pressings: pressings(&[&other, &disc]),
+        entries: Vec::new(),
+    };
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    // The end of track 1, which the sum of the other pressing leaves out.
+    drive.damage = vec![Damage::Dead(599..600)];
+    let rip = run(&mut drive, &known).unwrap();
+    assert_eq!(rip.tracks[0].proof.accurate_rip.unwrap().shift, -667);
+    assert_eq!(rip.tracks[1].proof.accurate_rip.unwrap().shift, 0);
+    assert_eq!(rip.tracks[0].doubtful, 1);
+}
+
+#[test]
+fn damage_in_what_is_hidden_is_track_ones() {
+    let mut entries = toc().entries;
+    entries[0].start = 300;
+    let toc = DiscToc::checked(entries, LEAD_OUT).unwrap();
+    let mut drive = SimDrive::new(toc.clone(), disc(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(80..81)];
+    let known = Known::default();
+    let rip = rip(
+        &mut drive,
+        &toc,
+        options(),
+        &known,
+        &mut |_| None,
+        &mut Quiet,
+    )
+    .unwrap();
+    let sure: Vec<bool> = rip.tracks.iter().map(Track::sure).collect();
+    assert_eq!(sure, [false, true, true]);
+
+    drive.damage.clear();
+    let rip = again(&mut drive, rip, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert!(rip.tracks.iter().all(Track::sure));
+}
+
+#[test]
+fn track_is_checked_again_when_the_one_after_it_is_read_again() {
+    let disc = disc();
+    let known = accurate(&disc);
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(900..901)];
+    let rip = run(&mut drive, &known).unwrap();
+    assert!(rip.tracks[0].sure() && !rip.tracks[1].sure());
+    assert_eq!(rip.beyond_reach, OFFSET as u32);
+
+    // The last samples of track 1 are in the first sector of track 2.
+    drive.damage = vec![Damage::Lies(600..601)];
+    let rip = again(&mut drive, rip, &known, &mut |_| None, &mut Quiet).unwrap();
+    let sure: Vec<bool> = rip.tracks.iter().map(Track::sure).collect();
+    assert_eq!(sure, [false, false, true]);
+    assert_eq!(rip.beyond_reach, OFFSET as u32);
+
+    drive.damage.clear();
+    let mut rip = again(&mut drive, rip, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert_exact(&mut rip, &disc);
+    assert!(rip.tracks.iter().all(|track| track.proof.found()));
+}
+
+#[test]
+fn repair_never_changes_what_is_vouched_for() {
+    let disc = disc();
+    let mut other = disc.clone();
+    other[500 * SECTOR_SAMPLES] ^= 42;
+    let (mut known, parity) = ctdb(&other);
+    known.pressings = pressings(&[&disc]);
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(900..901)];
+    let mut fetch = |_: &ctdb::Entry| Some(parity.clone());
+    let mut rip = rip(
+        &mut drive,
+        &toc(),
+        options(),
+        &known,
+        &mut fetch,
+        &mut Quiet,
+    )
+    .unwrap();
+    assert_eq!(rip.repaired_from, None);
+    assert_eq!(
+        ripped(&mut rip)[..600 * SECTOR_SAMPLES],
+        disc[..600 * SECTOR_SAMPLES]
+    );
+    assert!(!rip.tracks[1].sure());
+}
+
+#[test]
+fn end_of_the_disc_is_not_read_again_from_the_cache() {
+    let disc = disc();
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, BLIND);
+    drive.cache = 100;
+    drive.damage = vec![Damage::Flaky {
+        sectors: 1800..1801,
+        share: 0.001,
+        flagged: false,
+    }];
+    let mut rip = run(&mut drive, &accurate(&disc)).unwrap();
+    assert_exact(&mut rip, &disc);
+    assert!(rip.tracks[2].reread > 0);
+}
+
+#[test]
+fn disc_that_fits_in_the_cache_is_in_doubt() {
+    let toc = crate::sim::table(&[0, 1200]).unwrap();
+    let mut drive = SimDrive::new(toc.clone(), disc(), OFFSET, C2);
+    let options = Options {
+        cache: 1300,
+        ..options()
+    };
+    let known = Known::default();
+    let rip = rip(&mut drive, &toc, options, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert!(!rip.tracks[0].sure());
+}
+
+#[test]
+fn most_of_a_disc_differing_from_the_rips_it_matches_is_suspected() {
+    let disc = disc();
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Lies(710..711), Damage::Lies(1500..1501)];
+    let rip = run(&mut drive, &accurate(&disc)).unwrap();
+    let sure: Vec<bool> = rip.tracks.iter().map(Track::sure).collect();
+    assert_eq!(sure, [true, false, false]);
 }

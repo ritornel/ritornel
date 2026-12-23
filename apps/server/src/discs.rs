@@ -598,6 +598,7 @@ impl Discs {
         };
         extract::rip(
             drive.as_mut(),
+            &job.disc.toc,
             options,
             &job.disc.known,
             &mut parity,
