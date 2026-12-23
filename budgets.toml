@@ -52,7 +52,10 @@
 # The desktop History tab on contract 20 (every level from All time to the Day
 # scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays)
 # raises it to 228,781.
-max_shipped_loc = 228781
+# MusicBrainz lookup priorities, `Retry-After` and the catalogue's declared
+# limits add 178 lines: 149 in the client and 29 in the plugin boundary.
+# Ending a lookup when lookups are turned off adds 5 in the server.
+max_shipped_loc = 228964
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -234,7 +237,9 @@ shipped = true
 # Disc ID lookup pagination past MusicBrainz's 25-release page cap (paced
 # follow-up fetches, off-worker JSON merge, repeated-release check, and
 # combined size cap) adds 132 lines (194 -> 326).
-max_loc = 326
+# One limiter for interactive and background lookups, which replaces the
+# pacing lock, and `Retry-After` in both its forms add 149 lines (326 -> 475).
+max_loc = 475
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

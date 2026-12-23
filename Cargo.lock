@@ -2572,6 +2572,7 @@ dependencies = [
 name = "ritornel-musicbrainz"
 version = "0.3.0"
 dependencies = [
+ "httpdate",
  "reqwest",
  "ritornel-source",
  "serde_json",

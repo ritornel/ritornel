@@ -516,6 +516,9 @@ pub(crate) struct Core {
     /// Held by a lookup from its receipt's check to its commit, so that no
     /// two lookups ask the same thing at once.
     lookup: tokio::sync::Mutex<()>,
+    /// Told each time lookups are turned off, once that is committed, which
+    /// ends a lookup that waits to send a request.
+    lookups_off: tokio_watch::Sender<()>,
     /// Held by a yes, an undo or a keep-apart from its check that no scan
     /// runs to the end of its write, and by the job worker while it claims
     /// a job, so that no scan is claimed between the two.
@@ -709,6 +712,7 @@ impl Core {
             pulls,
             staging,
             lookup: tokio::sync::Mutex::new(()),
+            lookups_off: tokio_watch::Sender::new(()),
             answering: Mutex::new(()),
             signs: Mutex::default(),
             rewrites: Mutex::default(),

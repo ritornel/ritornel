@@ -18,7 +18,7 @@ use ritornel_contract::{
     SetLibrarySettingsParams, Setting, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
-use ritornel_source::Catalogue;
+use ritornel_source::{Catalogue, Priority};
 
 use super::playback::refused;
 use super::{Core, Stores, command_write, fingerprint, lock, revision};
@@ -415,7 +415,10 @@ impl Core {
     }
 
     /// `library.setSettings`: the change and its receipt are kept in the
-    /// library together.
+    /// library together. Turning lookups off signals the lookup before this
+    /// returns, and one that is waiting ends as `lookups_off`. A request may
+    /// still start if the lookup has already checked for that signal in its
+    /// current poll.
     pub(super) fn library_set_settings(
         &self,
         stores: &Stores,
@@ -441,6 +444,11 @@ impl Core {
                 })
                 .map_err(refused)
         })?;
+        // The change is committed before the lookup is told of it, so a
+        // request whose turn opens in between may still be sent.
+        if !enabled && !written.replayed {
+            self.lookups_off.send_replace(());
+        }
         stored(LibrarySetSettings::NAME, &written.result_json)
     }
 
@@ -503,10 +511,11 @@ impl Core {
     /// `curation.lookup`: asks the catalogue about the discs of one
     /// album, and keeps each reply. One lookup runs at a time, from its
     /// receipt's check to its commit, so the same question is never sent
-    /// twice at once. The library's switch is read again before each
-    /// request, so a lookup turned off on the way stops there. The replies
-    /// and the receipt are kept in one write: a call sent again with its
-    /// key is answered from the receipt and asks nothing.
+    /// twice at once. A lookup that is waiting to send a request, or for its
+    /// reply, when the library's switch is turned off ends there and keeps
+    /// nothing. One that has every reply by then goes on to keep them. The
+    /// replies and the receipt are kept in one write: a call sent again with
+    /// its key is answered from the receipt and asks nothing.
     ///
     /// Awaits the catalogue natively on the Tokio runtime and offloads SQLite
     /// steps and JSON reply validation to the blocking pool, so a lookup never
@@ -544,6 +553,8 @@ impl Core {
             )
             .with_reason(ErrorReason::LookupsOff)
         };
+        // Watched from before the switch is read, so no change is missed.
+        let mut turned_off = self.lookups_off.subscribe();
         if !self
             .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
             .await?
@@ -571,7 +582,7 @@ impl Core {
         };
         let question = catalogue.disc(first);
         let asked = Asked {
-            catalog: catalogue.name(),
+            catalog: catalogue.description().key,
             kind: question.kind,
             includes: question.includes,
         };
@@ -588,14 +599,16 @@ impl Core {
                 outcomes.push((LookupOutcome::Kept, None));
                 continue;
             }
-            if !self
-                .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
-                .await?
-            {
-                return Err(off());
-            }
             let question = catalogue.disc(disc);
-            let reply = match catalogue.ask(&question).await {
+            let asked = tokio::select! {
+                // Looked at first, so a turn that opens with the signal already
+                // sent is not taken. A signal sent later in the same poll is
+                // seen at the next one.
+                biased;
+                _ = turned_off.changed() => return Err(off()),
+                asked = catalogue.ask(&question, Priority::Interactive) => asked,
+            };
+            let reply = match asked {
                 Ok(reply) => {
                     // MusicBrainz replies can be up to 16 MiB of JSON; validate
                     // off async workers so parsing never stalls unrelated tasks.
@@ -672,7 +685,7 @@ mod tests {
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
     use ritornel_engine::{OsEntropy, ScanSettings, ServerStore, SystemClock, run_scan};
-    use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
+    use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
     use serde_json::{Value, json};
 
     use super::Core;
@@ -684,6 +697,14 @@ mod tests {
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
     const REPLY: &str = include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
+
+    /// What the catalogues of these tests say they are.
+    const RECORDED: Description = Description {
+        key: "musicbrainz",
+        name: "MusicBrainz",
+        pace: std::time::Duration::ZERO,
+        concurrency: 1,
+    };
 
     /// A catalogue of recorded replies: what it was asked, and whether it
     /// fails.
@@ -701,8 +722,8 @@ mod tests {
     }
 
     impl Catalogue for Recorded {
-        fn name(&self) -> &'static str {
-            "musicbrainz"
+        fn description(&self) -> &'static Description {
+            &RECORDED
         }
 
         fn disc(&self, disc_id: &str) -> Question {
@@ -713,7 +734,13 @@ mod tests {
             }
         }
 
-        fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+        fn ask<'a>(
+            &'a self,
+            question: &'a Question,
+            priority: Priority,
+        ) -> BoxFuture<'a, Result<Reply, Error>> {
+            // A listener asked for every lookup the server makes.
+            assert_eq!(priority, Priority::Interactive);
             let key = question.key.clone();
             Box::pin(async move {
                 self.asked.lock().unwrap().push(key.clone());
@@ -1294,6 +1321,211 @@ mod tests {
         assert_eq!(seen[0].user_agent, USER_AGENT);
     }
 
+    #[cfg(feature = "musicbrainz")]
+    #[tokio::test]
+    async fn busy_reply_leaves_the_kept_reply_current() {
+        use ritornel_musicbrainz::fake::FakeMusicBrainz;
+
+        let fake = FakeMusicBrainz::start();
+        fake.reply(DISC, 200, REPLY);
+        let (core, _scratch, session) = hub_with_clock(
+            super::catalogue(Some(&fake.base_url())),
+            Arc::new(SystemClock),
+        );
+        switch(&core, &session, 2, true);
+        let kept = lookup(&core, &session, 3, false).await.unwrap();
+        assert_eq!(kept["discs"][0]["outcome"], "replied");
+
+        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "7")], "slow down");
+        let busy = lookup(&core, &session, 4, true).await.unwrap();
+        assert_eq!(busy["discs"][0]["outcome"], "failed");
+        assert_eq!(
+            busy["discs"][0]["failure"],
+            "MusicBrainz is busy (503): ask again later"
+        );
+        assert_eq!(busy["discs"][0]["albums"], kept["discs"][0]["albums"]);
+        // The first reply is still the current one, so nothing is asked.
+        let after = lookup(&core, &session, 5, false).await.unwrap();
+        assert_eq!(after["discs"][0]["outcome"], "kept");
+        assert_eq!(after["discs"][0]["albums"], kept["discs"][0]["albums"]);
+        assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn turning_lookups_off_goes_before_a_turn_that_opens_with_it() {
+        let catalogue = Arc::new(Recorded::default());
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (open, gate) = tokio::sync::oneshot::channel();
+        *catalogue.gate.lock().unwrap() = Some((entered, gate));
+        let (core, _scratch, session) = hub(Some(catalogue));
+        switch(&core, &session, 2, true);
+        let looking = tokio::spawn({
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            async move { lookup(&core, &session, 3, false).await }
+        });
+        waiting.await.expect("lookup never reached the catalogue");
+        // Nothing else runs between the two on this one thread, so the
+        // lookup finds both when it is next polled.
+        open.send(()).unwrap();
+        switch(&core, &session, 4, false);
+        let (_, details) = looking.await.unwrap().unwrap_err();
+        assert_eq!(details["reason"], "lookups_off");
+    }
+
+    #[tokio::test]
+    async fn replayed_switch_off_leaves_a_waiting_lookup() {
+        let catalogue = Arc::new(Recorded::default());
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (open, gate) = tokio::sync::oneshot::channel();
+        *catalogue.gate.lock().unwrap() = Some((entered, gate));
+        let (core, _scratch, session) = hub(Some(catalogue));
+        switch(&core, &session, 2, false);
+        switch(&core, &session, 3, true);
+        let looking = tokio::spawn({
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            async move { lookup(&core, &session, 4, false).await }
+        });
+        waiting.await.expect("lookup never reached the catalogue");
+        // The first command again: it changes nothing, and lookups stay on.
+        switch(&core, &session, 2, false);
+        open.send(()).unwrap();
+        let done = looking.await.unwrap().unwrap();
+        assert_eq!(done["discs"][0]["outcome"], "not_found");
+    }
+
+    /// The client, a fake for it to ask and a hub, for tests that pause
+    /// the clock. Lookups are on.
+    #[cfg(feature = "musicbrainz")]
+    struct PausedHub {
+        fake: ritornel_musicbrainz::fake::FakeMusicBrainz,
+        catalogue: Arc<dyn Catalogue>,
+        core: Arc<Core>,
+        session: Arc<Session>,
+        _scratch: Scratch,
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    impl PausedHub {
+        fn start() -> Self {
+            let fake = ritornel_musicbrainz::fake::FakeMusicBrainz::start();
+            let catalogue = super::catalogue(Some(&fake.base_url())).unwrap();
+            let (core, scratch, session) =
+                hub_with_clock(Some(Arc::clone(&catalogue)), Arc::new(SystemClock));
+            switch(&core, &session, 2, true);
+            Self {
+                fake,
+                catalogue,
+                core,
+                session,
+                _scratch: scratch,
+            }
+        }
+
+        fn lookup(&self, byte: u8, again: bool) -> Looking {
+            let (core, session) = (Arc::clone(&self.core), Arc::clone(&self.session));
+            tokio::spawn(async move { lookup(&core, &session, byte, again).await })
+        }
+
+        /// Turns lookups off while `looking` waits for its turn, and checks
+        /// that it ends as refused once the turn would have come.
+        async fn turn_off(&self, looking: Looking) {
+            pass(601).await;
+            assert!(!looking.is_finished());
+            switch(&self.core, &self.session, 0x0f, false);
+            pass(3600).await;
+            let (code, details) = ended(looking).await.unwrap_err();
+            assert_eq!(code, ErrorCode::Unavailable);
+            assert_eq!(details["reason"], "lookups_off");
+        }
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    type Looking = tokio::task::JoinHandle<Result<Value, (ErrorCode, Value)>>;
+
+    /// Moves the paused clock, once every task waits for time to pass. No
+    /// request may be under way but one the fake holds.
+    #[cfg(feature = "musicbrainz")]
+    async fn pass(seconds: u64) {
+        // sleep: a paused clock moves only once every other task waits and no
+        // blocking one runs, so a lookup has reached its wait by then.
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    }
+
+    /// Runs the other tasks until `done` with a paused clock standing
+    /// still, which would run a request's timeout out if this waited.
+    #[cfg(feature = "musicbrainz")]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never {what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    async fn ended<T>(asking: tokio::task::JoinHandle<T>) -> T {
+        until("ended", || asking.is_finished()).await;
+        asking.await.unwrap()
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    #[tokio::test(start_paused = true)]
+    async fn turning_lookups_off_ends_one_that_waits_out_a_cooldown() {
+        let hub = PausedHub::start();
+        hub.fake.reply_page(DISC, 0, 200, REPLY);
+        let kept = ended(hub.lookup(3, false)).await.unwrap();
+        assert_eq!(kept["discs"][0]["outcome"], "replied");
+        let busy = [("Retry-After", "3600")];
+        hub.fake.reply_page_with(DISC, 0, 503, &busy, "slow down");
+        let failed = ended(hub.lookup(4, true)).await.unwrap();
+        assert_eq!(failed["discs"][0]["outcome"], "failed");
+        hub.fake
+            .reply_page(DISC, 0, 404, r#"{"error":"Not Found"}"#);
+
+        hub.turn_off(hub.lookup(5, true)).await;
+        assert_eq!(hub.fake.seen().len(), 2);
+        // The first reply is still the current one.
+        switch(&hub.core, &hub.session, 6, true);
+        let after = ended(hub.lookup(7, false)).await.unwrap();
+        assert_eq!(after["discs"][0]["outcome"], "kept");
+        assert_eq!(after["discs"][0]["albums"], kept["discs"][0]["albums"]);
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    #[tokio::test(start_paused = true)]
+    async fn turning_lookups_off_ends_one_that_waits_for_a_later_page() {
+        const OTHER: &str = "FernDepot.PaperTides.Disc01-";
+        let hub = PausedHub::start();
+        let releases: Vec<Value> = (0..25).map(|n| json!({ "id": n.to_string() })).collect();
+        let page = json!({ "id": DISC, "releases": releases }).to_string();
+        hub.fake.reply_page(DISC, 0, 200, &page);
+        let busy = [("Retry-After", "3600")];
+        hub.fake.reply_page_with(OTHER, 0, 503, &busy, "slow down");
+
+        // Another lookup, queued during the first page, is told to wait
+        // before the second page has its turn.
+        let held = hub.fake.hold(DISC);
+        let looking = hub.lookup(3, false);
+        until("asked for the first page", || hub.fake.seen().len() == 1).await;
+        let catalogue = Arc::clone(&hub.catalogue);
+        let other = tokio::spawn(async move {
+            let question = catalogue.disc(OTHER);
+            catalogue.ask(&question, Priority::Interactive).await
+        });
+        pass(1).await;
+        drop(held);
+        assert!(ended(other).await.unwrap_err().retry_after().is_some());
+
+        hub.turn_off(looking).await;
+        assert_eq!(hub.fake.seen().len(), 2);
+        // Nothing was kept of the first page, so the disc is asked again.
+        switch(&hub.core, &hub.session, 6, true);
+        hub.fake
+            .reply_page(DISC, 0, 404, r#"{"error":"Not Found"}"#);
+        let after = ended(hub.lookup(7, false)).await.unwrap();
+        assert_eq!(after["discs"][0]["outcome"], "not_found");
+    }
+
     #[test]
     fn lookup_does_not_starve_blocking_pool_work_on_single_blocking_thread() {
         /// Catalogue that spawns a blocking task (as reqwest's DNS resolver
@@ -1302,8 +1534,8 @@ mod tests {
         struct DnsLikeCatalogue;
 
         impl Catalogue for DnsLikeCatalogue {
-            fn name(&self) -> &'static str {
-                "musicbrainz"
+            fn description(&self) -> &'static Description {
+                &RECORDED
             }
 
             fn disc(&self, disc_id: &str) -> Question {
@@ -1314,7 +1546,11 @@ mod tests {
                 }
             }
 
-            fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+            fn ask<'a>(
+                &'a self,
+                _: &'a Question,
+                _: Priority,
+            ) -> BoxFuture<'a, Result<Reply, Error>> {
                 Box::pin(async move {
                     let body = tokio::task::spawn_blocking(|| REPLY.to_owned())
                         .await
