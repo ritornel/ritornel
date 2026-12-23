@@ -34,7 +34,8 @@ use crate::{Catalog, Error, WriteRequest, Written};
 const _: () = assert!(ritornel_store::NORMALIZER_VERSION == NORMALIZER_VERSION);
 
 pub(crate) use evidence::{
-    EvidenceCache, StoredValue, disagree, evidence_key, file_value, method, paths_of,
+    EvidenceCache, InRamDisc, StoredValue, disagree, evidence_key, file_value, method, paths_of,
+    read_discs,
 };
 pub(crate) use plan::Plan;
 #[cfg(feature = "test-helpers")]

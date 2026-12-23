@@ -1,0 +1,182 @@
+//! What an album's release is identified by: what its files say, and the
+//! discs that the rip logs and CUE sheets beside them describe. It only
+//! reads. See docs/internals/identification.md.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use ritornel_domain::Facts;
+use ritornel_domain::identify::{Album, File, Identifier};
+use ritornel_store::{cold, migrate, sqlite};
+use rusqlite::Connection;
+
+use crate::resolver_task::{InRamDisc, load_in, read_discs, rows};
+use crate::{Error, Id};
+
+/// The scheme of the release IDs that files are tagged with.
+const RELEASE: &str = "musicbrainz:release";
+
+/// What one release of the library is identified by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// What its files say, in playing order.
+    pub album: Album,
+    /// The identifiers that each of those files carries.
+    pub identifiers: Vec<Vec<Identifier>>,
+    /// Its discs, in the order their files are played in: for each, the disc
+    /// IDs that are known for it. There is more than one when the logs and
+    /// sheets beside a disc's files differ about where its first track starts.
+    pub discs: Vec<Vec<String>>,
+}
+
+/// The library's releases with what each is identified by, as one read of
+/// the library found them.
+#[derive(Debug)]
+pub struct Releases {
+    /// The files of each release that are there, in playing order.
+    files: BTreeMap<Id, Vec<i64>>,
+    facts: HashMap<i64, Facts>,
+    discs: Arc<Vec<InRamDisc>>,
+}
+
+impl Releases {
+    /// Reads them from the library at `path`, which nothing is writing. The
+    /// library is not changed, and one that has yet to be migrated is
+    /// refused.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let connection = sqlite::open_read_only_in_place(path)?;
+        migrate::verify(&connection, migrate::LIBRARY)?;
+        cold::register(&connection)?;
+        Self::read(&connection)
+    }
+
+    /// Reads them on `connection`, which writes nothing.
+    pub fn read(connection: &Connection) -> Result<Self, Error> {
+        let mut files: BTreeMap<Id, Vec<i64>> = BTreeMap::new();
+        for (release, file) in rows(
+            connection,
+            "SELECT r.public_uuid, si.id
+             FROM placement a
+             JOIN source_item si ON si.id = a.source_item_id
+             JOIN track ta ON ta.id = a.track_id
+             LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+             JOIN release r ON r.id = coalesce(srel.successor_id, ta.release_id)
+             WHERE si.item_kind = 'file'
+               AND si.retired_at_ms IS NULL
+               AND si.missing_since_ms IS NULL
+             ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
+                      ta.display_track_number IS NULL, ta.display_track_number, ta.id, si.id",
+            |row| {
+                let release: [u8; 16] = row.get("public_uuid")?;
+                Ok((Id::from_bytes(release), row.get("id")?))
+            },
+        )? {
+            files.entry(release).or_default().push(file);
+        }
+        // With the corrections made to the files' tags.
+        let (library, _) = load_in(connection)?;
+        let items = library.items.into_iter();
+        Ok(Self {
+            files,
+            facts: items.map(|item| (item.id.raw(), item.facts)).collect(),
+            discs: read_discs(connection)?,
+        })
+    }
+
+    /// Every release that has files.
+    pub fn ids(&self) -> impl Iterator<Item = Id> {
+        self.files.keys().copied()
+    }
+
+    /// What a release is identified by, if it has files.
+    pub fn evidence(&self, release: Id) -> Option<Evidence> {
+        let items = self.files.get(&release)?;
+        let nothing = Facts::default();
+        let facts: Vec<&Facts> = items
+            .iter()
+            .map(|item| self.facts.get(item).unwrap_or(&nothing))
+            .collect();
+        let album = Album {
+            names: most_first(facts.iter().filter_map(|of| of.album.clone())),
+            artists: most_first(facts.iter().map(|of| together(&of.album_artist))),
+            files: facts.iter().map(|of| file(of)).collect(),
+        };
+        let identifiers = facts.iter().map(|of| {
+            let release = of.release_mbid.iter().map(|value| Identifier {
+                scheme: RELEASE.to_owned(),
+                value: value.clone(),
+            });
+            release.collect()
+        });
+        Some(Evidence {
+            identifiers: identifiers.collect(),
+            album,
+            discs: discs(items, &self.discs),
+        })
+    }
+}
+
+fn file(facts: &Facts) -> File {
+    let title = facts.title.as_ref().or(facts.title_inferred.as_ref());
+    File {
+        title: title.cloned().unwrap_or_default(),
+        artist: together(&facts.artist),
+        length_ms: facts.duration_ms.and_then(|length| length.try_into().ok()),
+    }
+}
+
+/// The values of one tag, as a tag of one value would have them.
+fn together(names: &[String]) -> String {
+    names.join(" & ")
+}
+
+/// Each name that is given, the one given most often first.
+fn most_first(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut counted: Vec<(String, usize)> = Vec::new();
+    for name in names.filter(|name| !name.is_empty()) {
+        match counted.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, times)) => *times += 1,
+            None => counted.push((name, 1)),
+        }
+    }
+    counted.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
+    counted.into_iter().map(|(name, _)| name).collect()
+}
+
+/// The disc IDs of each disc that `files` hold, by the layouts that place
+/// every track on one of those files and on no other. Layouts that share a
+/// file are of one disc. One that may not be the disc's, or that is of a
+/// single file with the whole disc in it, is left out.
+fn discs(files: &[i64], layouts: &[InRamDisc]) -> Vec<Vec<String>> {
+    let places: HashMap<i64, usize> = (0..)
+        .zip(files)
+        .map(|(place, item)| (*item, place))
+        .collect();
+    // The places of a disc's files, and its IDs.
+    let mut discs: Vec<(HashSet<usize>, Vec<String>)> = Vec::new();
+    for layout in layouts
+        .iter()
+        .filter(|of| !of.provisional && !of.whole_file)
+    {
+        let items = layout.items.iter();
+        let Some(on) = items
+            .map(|(_, item)| places.get(item).copied())
+            .collect::<Option<HashSet<usize>>>()
+            .filter(|on| !on.is_empty())
+        else {
+            continue;
+        };
+        match discs.iter_mut().find(|(had, _)| !had.is_disjoint(&on)) {
+            Some((had, ids)) => {
+                had.extend(on);
+                if !ids.contains(&layout.disc_id) {
+                    ids.push(layout.disc_id.clone());
+                }
+            }
+            None => discs.push((on, vec![layout.disc_id.clone()])),
+        }
+    }
+    discs.sort_by_key(|(on, _)| on.iter().min().copied());
+    discs.into_iter().map(|(_, ids)| ids).collect()
+}
