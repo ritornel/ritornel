@@ -105,6 +105,22 @@ impl MusicBrainz {
     }
 }
 
+/// Whether a reply is MusicBrainz's own answer that it has nothing by an ID:
+/// its JSON for a 404. Any other 404 is from something else, or is about the
+/// request, and is a failure.
+fn is_not_found(reply: &Reply) -> Result<bool, Error> {
+    if reply.status != 404 {
+        return Ok(false);
+    }
+    let body: Option<Value> = serde_json::from_str(&reply.body).ok();
+    if body.is_some_and(|body| body.get("error").and_then(Value::as_str) == Some("Not Found")) {
+        return Ok(true);
+    }
+    Err(Error::source(
+        "MusicBrainz's reply that there is nothing was not its own (404)",
+    ))
+}
+
 /// Whether text is a disc ID: 28 characters of MusicBrainz's alphabet.
 fn is_disc_id(text: &str) -> bool {
     text.len() == 28

@@ -14,7 +14,7 @@ use ritornel_source::{
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz};
+use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz, is_not_found};
 
 /// What a release lookup asks to be included: its tracks' recordings, its
 /// album, and the relationships of each of them and of the works recorded
@@ -489,7 +489,7 @@ impl Relation {
 }
 
 /// Whether text is a MusicBrainz ID: a UUID in its usual form.
-fn is_mbid(text: &str) -> bool {
+pub(crate) fn is_mbid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -536,7 +536,7 @@ impl MusicBrainz {
         let mut lookup = self.client.join(priority);
         let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
         drop(lookup);
-        if reply.status == 404 {
+        if is_not_found(&reply)? {
             return Ok(None);
         }
         tokio::task::spawn_blocking(move || read_release(&reply.body))
@@ -1111,6 +1111,26 @@ mod tests {
         }
         for body in ["", "[]", "{}", r#"{"error":"Not Found"}"#] {
             read_release(body).unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_musicbrainzs_own_not_found_is_no_release() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let known = include_str!("../../../fixtures/musicbrainz/not-found.json");
+        fake.reply(&mbid(1), 404, known);
+        assert_eq!(ask(&musicbrainz, RELEASE, &mbid(1)).await, Ok(None));
+        for other in [
+            r#"{"error":"no route to upstream"}"#,
+            r#"["upstream missing"]"#,
+        ] {
+            fake.reply(&mbid(1), 404, other);
+            let failed = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
+            assert!(
+                failed.to_string().ends_with("not its own (404)"),
+                "{failed}"
+            );
         }
     }
 
