@@ -66,6 +66,7 @@ pub(super) const CAPABILITIES: &[(&str, &str)] = &[
     ("devices", capability::DEVICES),
     ("curationLookup", capability::CURATION_LOOKUP),
     ("lastfm", capability::LASTFM),
+    ("discs", capability::DISCS),
 ];
 
 const HEADER: &str = "\

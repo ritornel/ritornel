@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 
+use super::Found;
 use crate::drive::{Block, Drive, Extras, Fault, Model, Order};
 use crate::toc::DiscToc;
 
@@ -60,8 +61,8 @@ struct MacDrive {
     order: Order,
 }
 
-/// The drives with a disc in them, each by the name `open` takes.
-pub fn drives() -> Vec<(String, Model)> {
+/// Every drive, with its disc if it holds one.
+pub fn drives() -> Vec<Found> {
     // Each kind of drive with its disc below it, in the order the registry
     // holds them: a drive's names, then its disc's.
     ["IOCompactDiscServices", "IODVDServices", "IOBDServices"]
@@ -76,20 +77,25 @@ pub fn drives() -> Vec<(String, Model)> {
         .collect()
 }
 
-fn parse_registry(text: &str) -> Vec<(String, Model)> {
+fn parse_registry(text: &str) -> Vec<Found> {
     let value = |line: &str, key: &str| {
         let (_, rest) = line.split_once(&format!("\"{key}\"=\""))?;
-        rest.split_once('"').map(|(value, _)| value.to_owned())
+        rest.split_once('"')
+            .map(|(value, _)| value.trim().to_owned())
     };
-    let mut model = None;
     let mut in_disc = false;
-    let mut found: Vec<(String, Model)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     for line in text.lines() {
-        if line.contains("\"Device Characteristics\"") {
-            model = value(line, "Product Name").map(|product| Model {
-                vendor: value(line, "Vendor Name").unwrap_or_default(),
-                product,
-                revision: value(line, "Product Revision Level").unwrap_or_default(),
+        if line.contains("\"Device Characteristics\"")
+            && let Some(product) = value(line, "Product Name")
+        {
+            found.push(Found {
+                model: Model {
+                    vendor: value(line, "Vendor Name").unwrap_or_default(),
+                    product,
+                    revision: value(line, "Product Revision Level").unwrap_or_default(),
+                },
+                disc: None,
             });
         }
         if line.contains("+-o ") {
@@ -98,20 +104,39 @@ fn parse_registry(text: &str) -> Vec<(String, Model)> {
         if in_disc
             && let Some((_, rest)) = line.split_once("\"BSD Name\" = \"")
             && let Some((name, _)) = rest.split_once('"')
-            && let Some(model) = &model
-            && !found.iter().any(|(had, _)| had == name)
+            && let Some(drive) = found.last_mut()
+            && drive.disc.is_none()
         {
-            found.push((name.to_owned(), model.clone()));
+            drive.disc = Some(name.to_owned());
         }
     }
     found
 }
 
+/// The table of contents of the disc in a drive, which the system already
+/// holds: nothing is read, so a disc at rest stays at rest.
+pub fn toc(disc: &str) -> Result<DiscToc, Fault> {
+    read_toc(&device(disc)?)
+}
+
+/// Lets go of a disc and opens the drive.
+pub fn eject(disc: &str) -> Result<(), Fault> {
+    let done = Command::new("/usr/sbin/diskutil")
+        .args(["eject", disc])
+        .output()
+        .map_err(|error| Fault::Refused(error.to_string()))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+    Err(Fault::Refused(why))
+}
+
 pub fn open(name: &str) -> Result<Box<dyn Drive>, Fault> {
     let model = drives()
         .into_iter()
-        .find(|(had, _)| had == name)
-        .map(|(_, model)| model)
+        .find(|drive| drive.disc.as_deref() == Some(name))
+        .map(|drive| drive.model)
         .ok_or(Fault::Gone)?;
     let mut drive = MacDrive {
         device: device(name)?,
@@ -130,6 +155,30 @@ fn device(name: &str) -> Result<File, Fault> {
         .custom_flags(libc::O_NONBLOCK)
         .open(format!("/dev/r{name}"))
         .map_err(|error| fault(&error))
+}
+
+fn read_toc(device: &File) -> Result<DiscToc, Fault> {
+    let mut buffer = vec![0_u8; 4096];
+    let mut ask = CdReadToc {
+        // The full table, with every session.
+        format: 2,
+        as_time: 1,
+        reserved_low: [0; 5],
+        session: 0,
+        reserved_high: [0; 6],
+        length: 4096,
+        buffer: buffer.as_mut_ptr(),
+    };
+    // SAFETY: `ask` is laid out as `dk_cd_read_toc_t`, and its buffer
+    // holds the length it gives and outlives the call.
+    #[allow(unsafe_code)]
+    let done = unsafe { libc::ioctl(device.as_raw_fd(), CD_READ_TOC, &raw mut ask) };
+    if done < 0 {
+        return Err(fault(&std::io::Error::last_os_error()));
+    }
+    buffer.truncate(usize::from(ask.length));
+    DiscToc::from_full(&buffer)
+        .ok_or_else(|| Fault::Refused("the disc's table of contents makes no sense".to_owned()))
 }
 
 fn fault(error: &std::io::Error) -> Fault {
@@ -183,27 +232,7 @@ impl Drive for MacDrive {
     }
 
     fn toc(&mut self) -> Result<DiscToc, Fault> {
-        let mut buffer = vec![0_u8; 4096];
-        let mut ask = CdReadToc {
-            // The full table, with every session.
-            format: 2,
-            as_time: 1,
-            reserved_low: [0; 5],
-            session: 0,
-            reserved_high: [0; 6],
-            length: 4096,
-            buffer: buffer.as_mut_ptr(),
-        };
-        // SAFETY: `ask` is laid out as `dk_cd_read_toc_t`, and its buffer
-        // holds the length it gives and outlives the call.
-        #[allow(unsafe_code)]
-        let done = unsafe { libc::ioctl(self.device.as_raw_fd(), CD_READ_TOC, &raw mut ask) };
-        if done < 0 {
-            return Err(fault(&std::io::Error::last_os_error()));
-        }
-        buffer.truncate(usize::from(ask.length));
-        DiscToc::from_full(&buffer)
-            .ok_or_else(|| Fault::Refused("the disc's table of contents makes no sense".to_owned()))
+        read_toc(&self.device)
     }
 
     fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
@@ -250,9 +279,10 @@ impl Drive for MacDrive {
 
     fn reopen(&mut self) -> Result<(), Fault> {
         // It may come back under another name, but it is the same model.
-        let (name, _) = drives()
+        let name = drives()
             .into_iter()
-            .find(|(_, model)| *model == self.model)
+            .find(|drive| drive.model == self.model)
+            .and_then(|drive| drive.disc)
             .ok_or(Fault::Gone)?;
         self.device = device(&name)?;
         self.name = name;
@@ -281,10 +311,13 @@ mod tests {
   |   |   "BSD Name" = "disk4"
   |   +-o Audio Track  <class IOMedia, id 0x3>
   |     |   "BSD Name" = "disk4s1"
++-o IODVDServices  <class IODVDServices, id 0x4, registered>
+  |   "Device Characteristics" = {"Product Name"="CDRW Z","Vendor Name"="Acme","Product Revision Level"="2"}
 "#;
         let found = parse_registry(text);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, "disk4");
-        assert_eq!(found[0].1.to_string(), "Acme DVDRW X1");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].disc.as_deref(), Some("disk4"));
+        assert_eq!(found[0].model.to_string(), "Acme DVDRW X1");
+        assert_eq!(found[1].disc, None);
     }
 }

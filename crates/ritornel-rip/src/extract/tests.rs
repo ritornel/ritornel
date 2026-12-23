@@ -277,6 +277,24 @@ fn sectors_that_cannot_be_read_are_reported() {
 }
 
 #[test]
+fn cleaned_disc_needs_only_its_bad_track_read_again() {
+    let disc = disc();
+    let known = accurate(&disc);
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(900..903)];
+    let rip = run(&mut drive, &known).unwrap();
+    assert!(!rip.tracks[1].sure());
+
+    drive.damage.clear();
+    let before = drive.sectors;
+    let mut rip = again(&mut drive, rip, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert_exact(&mut rip, &disc);
+    assert!(rip.tracks.iter().all(|track| track.proof.found()));
+    assert_eq!(rip.tracks[1].reread, 0);
+    assert!(drive.sectors - before < 700, "{}", drive.sectors - before);
+}
+
+#[test]
 fn lost_stretch_comes_back_from_parity() {
     let disc = disc();
     let (known, parity) = ctdb(&disc);

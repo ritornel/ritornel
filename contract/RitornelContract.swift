@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 22
+public let CONTRACT_VERSION = 23
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -296,6 +296,12 @@ public enum MethodName: String, CaseIterable, Sendable {
     case devicesSet = "devices.set"
     case devicesSync = "devices.sync"
     case devicesUnmanaged = "devices.unmanaged"
+    case discsCover = "discs.cover"
+    case discsEject = "discs.eject"
+    case discsKeep = "discs.keep"
+    case discsList = "discs.list"
+    case discsRip = "discs.rip"
+    case discsStop = "discs.stop"
     case eventsSubscribe = "events.subscribe"
     case eventsUnsubscribe = "events.unsubscribe"
     case healthDismiss = "health.dismiss"
@@ -412,6 +418,7 @@ public enum LinkAccess: String, CaseIterable, Sendable {
 public enum Capability: String, CaseIterable, Sendable {
     case curationLookup = "curation.lookup"
     case devices = "devices"
+    case discs = "discs"
     case lastfm = "lastfm"
     case link = "link"
     case playback = "playback"
@@ -432,6 +439,7 @@ public let ROUTES: [String: String] = [
 public let CAPABILITIES: [String: String] = [
     "curationLookup": "curation.lookup",
     "devices": "devices",
+    "discs": "discs",
     "lastfm": "lastfm",
     "link": "link",
     "playback": "playback",
@@ -441,6 +449,7 @@ public let CAPABILITIES: [String: String] = [
 public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
     .curationLookup: .init(since: 18, forwarded: true),
     .devices: .init(since: 18, forwarded: true),
+    .discs: .init(since: 23, forwarded: true),
     .lastfm: .init(since: 18, forwarded: true),
     .link: .init(since: 18, forwarded: false),
     .playback: .init(since: 18, forwarded: false),
@@ -476,6 +485,12 @@ public let METHODS: [MethodName: MethodInfo] = [
     .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
     .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
     .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .discsCover: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsKeep: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsRip: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsStop: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
     .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -1255,6 +1270,35 @@ public enum DeviceUnit: String, Codable, Hashable, Sendable {
 public enum DeviceWhenFull: String, Codable, Hashable, Sendable {
     case ask = "ask"
     case fill = "fill"
+}
+
+public struct DiscCommandParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var drive: String
+    public init(commandId: RitornelID<IDKinds.command>, drive: String) {
+        self.commandId = commandId
+        self.drive = drive
+    }
+}
+
+public struct DiscCoverParams: Codable, Hashable, Sendable {
+    public var drive: String
+    public init(drive: String) {
+        self.drive = drive
+    }
+}
+
+public struct DiscRipParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var discId: String
+    public var drive: String
+    public var edition: String?
+    public init(commandId: RitornelID<IDKinds.command>, discId: String, drive: String, edition: String? = nil) {
+        self.commandId = commandId
+        self.discId = discId
+        self.drive = drive
+        self.edition = edition
+    }
 }
 
 public struct DiscsParams: Codable, Hashable, Sendable {
@@ -5837,12 +5881,125 @@ public struct Disc: Codable, Hashable, Sendable {
     }
 }
 
+public struct DiscCover: Codable, Hashable, Sendable {
+    public var discId: String
+    public var hex: String
+    public var mime: String
+    public init(discId: String, hex: String, mime: String) {
+        self.discId = discId
+        self.hex = hex
+        self.mime = mime
+    }
+}
+
+public struct DiscDrive: Codable, Hashable, Sendable {
+    public var away: Bool
+    public var disc: DiscInDrive?
+    public var drive: String
+    public var name: String
+    public var problem: String?
+    public var state: DiscDriveState
+    public init(away: Bool, disc: DiscInDrive? = nil, drive: String, name: String, problem: String? = nil, state: DiscDriveState) {
+        self.away = away
+        self.disc = disc
+        self.drive = drive
+        self.name = name
+        self.problem = problem
+        self.state = state
+    }
+}
+
+public enum DiscDriveState: RawRepresentable, Codable, Hashable, Sendable {
+    case empty
+    case identifying
+    case ready
+    case ripping
+    case adding
+    case added
+    case held
+    case failed
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "empty": self = .empty
+        case "identifying": self = .identifying
+        case "ready": self = .ready
+        case "ripping": self = .ripping
+        case "adding": self = .adding
+        case "added": self = .added
+        case "held": self = .held
+        case "failed": self = .failed
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .empty: return "empty"
+        case .identifying: return "identifying"
+        case .ready: return "ready"
+        case .ripping: return "ripping"
+        case .adding: return "adding"
+        case .added: return "added"
+        case .held: return "held"
+        case .failed: return "failed"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct DiscDrives: Codable, Hashable, Sendable {
+    public var drives: [DiscDrive]
+    public init(drives: [DiscDrive]) {
+        self.drives = drives
+    }
+}
+
+public struct DiscEdition: Codable, Hashable, Sendable {
+    public var artist: String
+    public var barcode: String?
+    public var country: String?
+    public var date: String?
+    public var mbReleaseId: String
+    public var title: String
+    public var titles: [String]
+    public init(artist: String, barcode: String? = nil, country: String? = nil, date: String? = nil, mbReleaseId: String, title: String, titles: [String]) {
+        self.artist = artist
+        self.barcode = barcode
+        self.country = country
+        self.date = date
+        self.mbReleaseId = mbReleaseId
+        self.title = title
+        self.titles = titles
+    }
+}
+
 public struct DiscFile: Codable, Hashable, Sendable {
     public var path: String
     public var position: Int64
     public init(path: String, position: Int64) {
         self.path = path
         self.position = position
+    }
+}
+
+public struct DiscInDrive: Codable, Hashable, Sendable {
+    public var discId: String
+    public var edition: String?
+    public var editions: [DiscEdition]
+    public var hasCover: Bool
+    public var inLibrary: Bool
+    public var knownRips: Int64
+    public var remainingDurationMs: Int64?
+    public var tracks: [DiscTrack]
+    public init(discId: String, edition: String? = nil, editions: [DiscEdition], hasCover: Bool, inLibrary: Bool, knownRips: Int64, remainingDurationMs: Int64? = nil, tracks: [DiscTrack]) {
+        self.discId = discId
+        self.edition = edition
+        self.editions = editions
+        self.hasCover = hasCover
+        self.inLibrary = inLibrary
+        self.knownRips = knownRips
+        self.remainingDurationMs = remainingDurationMs
+        self.tracks = tracks
     }
 }
 
@@ -5869,6 +6026,60 @@ public struct DiscLookup: Codable, Hashable, Sendable {
         self.discId = discId
         self.failure = failure
         self.outcome = outcome
+    }
+}
+
+public struct DiscTrack: Codable, Hashable, Sendable {
+    public var accurateRip: Int64
+    public var ctdb: Int64
+    public var damagedDurationMs: Int64
+    public var durationMs: Int64
+    public var number: Int64
+    public var readDurationMs: Int64
+    public var state: DiscTrackState
+    public init(accurateRip: Int64, ctdb: Int64, damagedDurationMs: Int64, durationMs: Int64, number: Int64, readDurationMs: Int64, state: DiscTrackState) {
+        self.accurateRip = accurateRip
+        self.ctdb = ctdb
+        self.damagedDurationMs = damagedDurationMs
+        self.durationMs = durationMs
+        self.number = number
+        self.readDurationMs = readDurationMs
+        self.state = state
+    }
+}
+
+public enum DiscTrackState: RawRepresentable, Codable, Hashable, Sendable {
+    case waiting
+    case reading
+    case read
+    case verified
+    case consistent
+    case repaired
+    case uncertain
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "waiting": self = .waiting
+        case "reading": self = .reading
+        case "read": self = .read
+        case "verified": self = .verified
+        case "consistent": self = .consistent
+        case "repaired": self = .repaired
+        case "uncertain": self = .uncertain
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .waiting: return "waiting"
+        case .reading: return "reading"
+        case .read: return "read"
+        case .verified: return "verified"
+        case .consistent: return "consistent"
+        case .repaired: return "repaired"
+        case .uncertain: return "uncertain"
+        case let .unrecognized(s): return s
+        }
     }
 }
 

@@ -27,6 +27,13 @@ pub struct About<'a> {
     pub when: &'a str,
 }
 
+/// The date and time now, as the log prints it.
+pub fn now() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M %:z")
+        .to_string()
+}
+
 /// Writes the rip under `library` and gives the folder.
 pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<PathBuf> {
     let place = library.join(folder(rip, about.album));

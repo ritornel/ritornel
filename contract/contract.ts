@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 22;
+export const CONTRACT_VERSION = 23;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -44,6 +44,7 @@ export const CAPABILITIES = {
   devices: "devices",
   curationLookup: "curation.lookup",
   lastfm: "lastfm",
+  discs: "discs",
 } as const;
 
 /** A known capability flag from {@link CAPABILITIES}. */
@@ -57,6 +58,7 @@ export const CAPABILITY_INFO = {
   "devices": { since: 18, forwarded: true },
   "curation.lookup": { since: 18, forwarded: true },
   "lastfm": { since: 18, forwarded: true },
+  "discs": { since: 23, forwarded: true },
 } as const;
 
 /** The method of every event notification. */
@@ -227,6 +229,12 @@ export const METHODS = {
   "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
+  "discs.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.cover": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.rip": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.stop": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.keep": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
 } as const;
 
 /** Every topic a client can subscribe to. */
@@ -363,6 +371,12 @@ export type MethodMap = {
   "devices.sync": { params: DeviceSyncParams; result: DeviceStarted };
   "devices.eject": { params: DeviceCommandParams; result: Receipt };
   "devices.forget": { params: DeviceCommandParams; result: Receipt };
+  "discs.list": { params: NoParams; result: DiscDrives };
+  "discs.cover": { params: DiscCoverParams; result: DiscCover };
+  "discs.rip": { params: DiscRipParams; result: Receipt };
+  "discs.stop": { params: DiscCommandParams; result: Receipt };
+  "discs.keep": { params: DiscCommandParams; result: Receipt };
+  "discs.eject": { params: DiscCommandParams; result: Receipt };
 };
 
 /** The name of a method. */
@@ -3763,6 +3777,128 @@ export type Disc = {
 };
 
 /**
+ * The params of a command about one drive.
+ */
+export type DiscCommandParams = {
+  /**
+   * The command.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The drive.
+   */
+  drive: string,
+};
+
+/**
+ * The result of `discs.cover`: the front of the disc's album.
+ */
+export type DiscCover = {
+  /**
+   * The disc it is of, by its MusicBrainz disc ID.
+   */
+  discId: string,
+  /**
+   * What kind of picture it is, such as `image/jpeg`.
+   */
+  mime: string,
+  /**
+   * Its bytes, in hexadecimal.
+   */
+  hex: string,
+};
+
+/**
+ * The params of `discs.cover`.
+ */
+export type DiscCoverParams = {
+  /**
+   * The drive.
+   */
+  drive: string,
+};
+
+/**
+ * A CD drive.
+ */
+export type DiscDrive = {
+  /**
+   * The drive, for as long as the server runs.
+   */
+  drive: string,
+  /**
+   * What its maker calls it.
+   */
+  name: string,
+  /**
+   * How it stands.
+   */
+  state: Open<DiscDriveState>,
+  /**
+   * Whether it stopped answering during a rip, which goes on once it is
+   * back.
+   */
+  away: boolean,
+  /**
+   * What went wrong, in a sentence.
+   */
+  problem?: string,
+  /**
+   * The disc in it.
+   */
+  disc?: DiscInDrive,
+};
+
+/**
+ * How a drive stands.
+ */
+export type DiscDriveState = "empty" | "identifying" | "ready" | "ripping" | "adding" | "added" | "held" | "failed" | (string & {});
+
+/**
+ * The result of `discs.list`.
+ */
+export type DiscDrives = {
+  /**
+   * Every CD drive of the hub's machine.
+   */
+  drives: Array<DiscDrive>,
+};
+
+/**
+ * A release a disc can be.
+ */
+export type DiscEdition = {
+  /**
+   * Its MusicBrainz release ID.
+   */
+  mbReleaseId: string,
+  /**
+   * The album's title.
+   */
+  title: string,
+  /**
+   * The album's artist, as printed.
+   */
+  artist: string,
+  /**
+   * When it came out, as far as is known: a year, a month or a day.
+   */
+  date?: string,
+  /**
+   * Where it came out, as a country code.
+   */
+  country?: string,
+  /**
+   * Its barcode.
+   */
+  barcode?: string,
+  /**
+   * The title of each track.
+   */
+  titles: Array<string>,
+};
+
+/**
  * One file at one position of a disc.
  */
 export type DiscFile = {
@@ -3775,6 +3911,45 @@ export type DiscFile = {
    * The file, by its path under its root.
    */
   path: string,
+};
+
+/**
+ * An audio CD in a drive.
+ */
+export type DiscInDrive = {
+  /**
+   * Its MusicBrainz disc ID.
+   */
+  discId: string,
+  /**
+   * The releases it can be, the likeliest first. None if MusicBrainz knows
+   * none, or did not answer.
+   */
+  editions: Array<DiscEdition>,
+  /**
+   * The release it is ripped as.
+   */
+  edition?: string,
+  /**
+   * Whether the library already has a rip of this disc.
+   */
+  inLibrary: boolean,
+  /**
+   * How many other people's rips of it are known.
+   */
+  knownRips: number,
+  /**
+   * Whether `discs.cover` has a picture of it.
+   */
+  hasCover: boolean,
+  /**
+   * Its tracks, in order.
+   */
+  tracks: Array<DiscTrack>,
+  /**
+   * How long the rip still takes, once that can be told.
+   */
+  remainingDurationMs?: number,
 };
 
 /**
@@ -3820,6 +3995,68 @@ export type DiscLookup = {
    */
   albums: Array<CatalogAlbum>,
 };
+
+/**
+ * The params of `discs.rip`.
+ */
+export type DiscRipParams = {
+  /**
+   * The command.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The drive.
+   */
+  drive: string,
+  /**
+   * The disc that was shown, by its MusicBrainz disc ID. Another in the
+   * drive is refused.
+   */
+  discId: string,
+  /**
+   * The release it is ripped as. Left out, the likeliest.
+   */
+  edition?: string,
+};
+
+/**
+ * A track of a disc.
+ */
+export type DiscTrack = {
+  /**
+   * Its number on the disc.
+   */
+  number: number,
+  /**
+   * How long it is.
+   */
+  durationMs: number,
+  /**
+   * How much of it has been read.
+   */
+  readDurationMs: number,
+  /**
+   * How it stands.
+   */
+  state: Open<DiscTrackState>,
+  /**
+   * How many rips in AccurateRip are the same.
+   */
+  accurateRip: number,
+  /**
+   * How many rips in CTDB are the same.
+   */
+  ctdb: number,
+  /**
+   * How much of it is not certain, or was put right.
+   */
+  damagedDurationMs: number,
+};
+
+/**
+ * How a track of a disc stands.
+ */
+export type DiscTrackState = "waiting" | "reading" | "read" | "verified" | "consistent" | "repaired" | "uncertain" | (string & {});
 
 /**
  * The params of `curation.discs`.
@@ -14422,7 +14659,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"23":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

@@ -1,0 +1,1189 @@
+//! The CD drives of this machine: what is in them, and ripping it.
+//!
+//! Nothing watches a drive. It is looked at when a client asks, so a server
+//! nobody asks does nothing, and a rip under way goes on whoever is asking.
+//! Looking reads only the table of contents the system already holds.
+//!
+//! A rip is written into one folder of its own, as a new folder for each album
+//! ([`ritornel_rip::write`]): nothing there is ever changed or written over.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ritornel_contract::{
+    AutoTrigger, DiscDrive, DiscDriveState, DiscDrives, DiscEdition, DiscInDrive, DiscTrack,
+    DiscTrackState, Id,
+};
+use ritornel_rip::album::{self, Album};
+use ritornel_rip::drive::{Drive, Fault, Model};
+use ritornel_rip::extract::{self, Event, Known, Options, Phase, Rip, State, Watch};
+use ritornel_rip::lookup::{Cover, Lookup};
+use ritornel_rip::platform::{self, Found};
+use ritornel_rip::toc::DiscToc;
+use ritornel_rip::write::{self, About};
+
+use crate::dispatch::Core;
+
+/// The least time between two looks at the drives.
+const LOOK: Duration = Duration::from_secs(2);
+/// How long a disc or a drive must be gone to be taken for gone: a drive that
+/// drops off the bus as it spins up is back with its disc well within this.
+const GONE: Duration = Duration::from_secs(6);
+const DRIVE_GONE: Duration = Duration::from_secs(45);
+/// How many commands are remembered, so that one sent again is not done again.
+const COMMANDS: usize = 64;
+
+/// What reaches the drives: the system, or a test's own.
+pub(crate) trait Host: std::fmt::Debug + Send + Sync {
+    fn drives(&self) -> Vec<Found>;
+    fn toc(&self, disc: &str) -> Result<DiscToc, Fault>;
+    fn open(
+        &self,
+        model: &Model,
+        waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Drive>, Fault>;
+    fn eject(&self, disc: &str) -> Result<(), Fault>;
+}
+
+#[derive(Debug)]
+struct System;
+
+impl Host for System {
+    fn drives(&self) -> Vec<Found> {
+        platform::drives()
+    }
+
+    fn toc(&self, disc: &str) -> Result<DiscToc, Fault> {
+        platform::toc(disc)
+    }
+
+    fn open(
+        &self,
+        model: &Model,
+        waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Drive>, Fault> {
+        platform::open_when_ready(model, waiting)
+    }
+
+    fn eject(&self, disc: &str) -> Result<(), Fault> {
+        platform::eject(disc)
+    }
+}
+
+/// How this run reaches CD drives, and where it puts what it rips.
+#[derive(Debug, Clone, Default)]
+pub struct DiscsRun {
+    /// The folder rips are kept in. With none it is `Ritornel Rips` in the
+    /// person's own music folder.
+    pub folder: Option<PathBuf>,
+    /// A disc read from a file, in a drive that is not there.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub image: Option<Image>,
+}
+
+/// A disc of raw audio, for the tests.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub audio: PathBuf,
+    /// Each track's start, then the lead-out.
+    pub toc: Vec<u32>,
+    /// What is wrong with it, the first time it is read. Each time after,
+    /// it has been cleaned.
+    pub damage: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Discs {
+    host: Arc<dyn Host>,
+    folder: Option<PathBuf>,
+    state: Mutex<Seen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    slots: Vec<Slot>,
+    looked: Option<Instant>,
+    looking: bool,
+    commands: VecDeque<Id>,
+}
+
+/// One drive.
+#[derive(Debug)]
+struct Slot {
+    id: String,
+    model: Model,
+    /// The system's name for the disc in it.
+    disc_name: Option<String>,
+    seen: Instant,
+    /// Since when it has held no disc.
+    empty_since: Option<Instant>,
+    state: DiscDriveState,
+    away: bool,
+    problem: Option<String>,
+    disc: Option<Loaded>,
+    held: Option<Rip>,
+    stop: Arc<AtomicBool>,
+}
+
+/// What is known of a disc.
+#[derive(Debug, Clone)]
+struct Loaded {
+    toc: DiscToc,
+    id: String,
+    albums: Vec<Album>,
+    edition: Option<String>,
+    known: Known,
+    cover: Option<Cover>,
+    in_library: bool,
+    tracks: Vec<DiscTrack>,
+    remaining: Option<Duration>,
+}
+
+/// Why a command was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    NoDrive,
+    /// A rip is under way.
+    Busy,
+    /// The disc in the drive is not the one named, or none is.
+    AnotherDisc,
+    /// There is nothing for the command to act on.
+    NothingToDo,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Discs {
+    pub(crate) fn new(run: DiscsRun) -> Self {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(image) = run.image {
+            return Self {
+                host: Arc::new(simulated::Simulated::new(image)),
+                folder: run.folder,
+                state: Mutex::default(),
+            };
+        }
+        Self {
+            host: Arc::new(System),
+            folder: run.folder,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Whether this server has drives to offer at all.
+    pub(crate) fn offered(&self) -> bool {
+        platform::SUPPORTED || cfg!(any(test, feature = "test-hooks"))
+    }
+
+    /// The folder rips go in.
+    pub(crate) fn folder(&self) -> Option<PathBuf> {
+        self.folder.clone().or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            Some(home.join("Music").join("Ritornel Rips"))
+        })
+    }
+
+    /// Every drive as it was last seen, looking again if that is a while ago.
+    pub(crate) fn list(core: &Arc<Core>) -> DiscDrives {
+        let discs = core.discs();
+        let mut seen = lock(&discs.state);
+        if !seen.looking && seen.looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            seen.looking = true;
+            let looking = Arc::clone(core);
+            let begun = std::thread::Builder::new()
+                .name("ritornel-discs".to_owned())
+                .spawn(move || looking.discs().look(&looking));
+            seen.looking = begun.is_ok();
+        }
+        DiscDrives {
+            drives: seen.slots.iter().map(Slot::shown).collect(),
+        }
+    }
+
+    fn look(&self, core: &Arc<Core>) {
+        let found = self.host.drives();
+        // A table of contents that cannot be had is asked for again next time.
+        let tables: Vec<Option<DiscToc>> = found
+            .iter()
+            .map(|drive| self.host.toc(drive.disc.as_ref()?).ok())
+            .collect();
+        let mut identify = Vec::new();
+        let mut seen = lock(&self.state);
+        let now = Instant::now();
+        for (at, (drive, toc)) in found.into_iter().zip(tables).enumerate() {
+            let same = |slot: &&mut Slot| slot.model == drive.model;
+            if seen.slots.iter_mut().find(same).is_none() {
+                seen.slots.push(Slot::new(drive.model.clone(), at));
+            }
+            let Some(slot) = seen.slots.iter_mut().find(same) else {
+                continue;
+            };
+            slot.seen = now;
+            if slot.busy() {
+                continue;
+            }
+            slot.disc_name.clone_from(&drive.disc);
+            match toc {
+                Some(toc) => {
+                    slot.empty_since = None;
+                    if slot.disc.as_ref().is_none_or(|disc| disc.toc != toc) {
+                        slot.load(toc.clone());
+                        identify.push((slot.id.clone(), toc));
+                    }
+                }
+                None if drive.disc.is_none() => {
+                    let since = *slot.empty_since.get_or_insert(now);
+                    // A rip that is held waits for its disc to be cleaned.
+                    if since.elapsed() >= GONE && slot.held.is_none() {
+                        slot.empty();
+                    }
+                }
+                None => {}
+            }
+        }
+        seen.slots
+            .retain(|slot| slot.busy() || slot.held.is_some() || slot.seen.elapsed() < DRIVE_GONE);
+        seen.looked = Some(now);
+        seen.looking = false;
+        drop(seen);
+        for (drive, toc) in identify {
+            self.identify(core, &drive, &toc);
+        }
+    }
+
+    /// Finds out what a disc is and what others have ripped of it.
+    fn identify(&self, core: &Arc<Core>, drive: &str, toc: &DiscToc) {
+        let looked_up = core.runtime().zip(Lookup::new().ok()).map(|(on, lookup)| {
+            on.block_on(async {
+                let ((known, failed), albums) = tokio::join!(lookup.known(toc), lookup.albums(toc));
+                for failure in failed {
+                    tracing::warn!(%failure, "a disc's other rips are not all known");
+                }
+                let mut albums = albums.unwrap_or_else(|failure| {
+                    tracing::warn!(%failure, "a disc's album is not known");
+                    Vec::new()
+                });
+                album::rank(&mut albums, None);
+                let cover = match albums.first() {
+                    Some(album) => lookup.cover(album).await.ok().flatten(),
+                    None => None,
+                };
+                (known, albums, cover)
+            })
+        });
+        let (known, albums, cover) = looked_up.unwrap_or_default();
+        let in_library = toc.musicbrainz().is_some_and(|id| core.has_disc(&id));
+        self.with(drive, |slot| {
+            let Some(disc) = slot.disc.as_mut().filter(|disc| disc.toc == *toc) else {
+                return;
+            };
+            disc.edition = albums.first().map(|album| album.release_id.clone());
+            disc.albums = albums;
+            disc.known = known;
+            disc.cover = cover;
+            disc.in_library = in_library;
+            if slot.state == DiscDriveState::Identifying {
+                slot.state = DiscDriveState::Ready;
+            }
+        });
+    }
+
+    fn with<T>(&self, drive: &str, work: impl FnOnce(&mut Slot) -> T) -> Option<T> {
+        lock(&self.state)
+            .slots
+            .iter_mut()
+            .find(|slot| slot.id == drive)
+            .map(work)
+    }
+
+    /// Does a command once, however often it is sent.
+    fn once<T: Default>(
+        &self,
+        command: Id,
+        drive: &str,
+        work: impl FnOnce(&mut Slot) -> Result<T, Refusal>,
+    ) -> Result<Option<T>, Refusal> {
+        let mut seen = lock(&self.state);
+        if seen.commands.contains(&command) {
+            return Ok(None);
+        }
+        let slot = seen
+            .slots
+            .iter_mut()
+            .find(|slot| slot.id == drive)
+            .ok_or(Refusal::NoDrive)?;
+        let done = work(slot)?;
+        seen.commands.push_back(command);
+        if seen.commands.len() > COMMANDS {
+            seen.commands.pop_front();
+        }
+        Ok(Some(done))
+    }
+
+    pub(crate) fn cover(&self, drive: &str) -> Option<(String, Cover)> {
+        self.with(drive, |slot| {
+            let disc = slot.disc.as_ref()?;
+            Some((disc.id.clone(), disc.cover.clone()?))
+        })?
+    }
+
+    /// Starts a rip, or goes on with one that is held. `into` is the folder it
+    /// goes in and the library's source that folder is in.
+    pub(crate) fn rip(
+        core: &Arc<Core>,
+        command: Id,
+        drive: &str,
+        disc: &str,
+        edition: Option<&str>,
+        into: Place,
+    ) -> Result<(), Refusal> {
+        let begun = core.discs().once(command, drive, |slot| {
+            if slot.busy() {
+                return Err(Refusal::Busy);
+            }
+            let Some(loaded) = slot.disc.as_mut().filter(|loaded| loaded.id == disc) else {
+                return Err(Refusal::AnotherDisc);
+            };
+            if let Some(edition) = edition
+                && loaded.albums.iter().any(|a| a.release_id == edition)
+            {
+                loaded.edition = Some(edition.to_owned());
+            }
+            slot.state = DiscDriveState::Ripping;
+            slot.problem = None;
+            slot.stop = Arc::default();
+            let held = slot.held.take();
+            for track in &mut loaded.tracks {
+                if held.is_none() || track.state == DiscTrackState::Uncertain {
+                    *track = waiting(track);
+                }
+            }
+            Ok(Some(Job {
+                drive: slot.id.clone(),
+                model: slot.model.clone(),
+                disc: loaded.clone(),
+                stop: Arc::clone(&slot.stop),
+                held,
+                into,
+            }))
+        })?;
+        if let Some(Some(job)) = begun {
+            core.discs().begin(core, job, Discs::run);
+        }
+        Ok(())
+    }
+
+    /// Adds a rip that is held to the library as it is.
+    pub(crate) fn keep(
+        core: &Arc<Core>,
+        command: Id,
+        drive: &str,
+        into: Place,
+    ) -> Result<(), Refusal> {
+        let begun = core.discs().once(command, drive, |slot| {
+            let (Some(held), Some(disc)) = (slot.held.take(), slot.disc.clone()) else {
+                return Err(Refusal::NothingToDo);
+            };
+            slot.state = DiscDriveState::Adding;
+            Ok(Some(Job {
+                drive: slot.id.clone(),
+                model: slot.model.clone(),
+                disc,
+                stop: Arc::default(),
+                held: Some(held),
+                into,
+            }))
+        })?;
+        if let Some(Some(job)) = begun {
+            core.discs().begin(core, job, |discs, core, mut job| {
+                if let Some(rip) = job.held.take() {
+                    discs.add(core, &job, rip);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn begin(&self, core: &Arc<Core>, job: Job, work: fn(&Discs, &Arc<Core>, Job)) {
+        let drive = job.drive.clone();
+        let working = Arc::clone(core);
+        let begun = std::thread::Builder::new()
+            .name("ritornel-rip".to_owned())
+            .spawn(move || work(working.discs(), &working, job));
+        if let Err(error) = begun {
+            self.fail(&drive, format!("The rip could not start: {error}."));
+        }
+    }
+
+    pub(crate) fn stop(&self, command: Id, drive: &str) -> Result<(), Refusal> {
+        self.once(command, drive, |slot| {
+            if slot.state != DiscDriveState::Ripping {
+                return Err(Refusal::NothingToDo);
+            }
+            slot.stop.store(true, Ordering::Release);
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn eject(&self, command: Id, drive: &str) -> Result<Result<(), Fault>, Refusal> {
+        let disc = self.once(command, drive, |slot| {
+            if slot.busy() {
+                return Err(Refusal::Busy);
+            }
+            slot.disc_name.clone().map(Some).ok_or(Refusal::NothingToDo)
+        })?;
+        let Some(Some(disc)) = disc else {
+            return Ok(Ok(()));
+        };
+        let ejected = self.host.eject(&disc);
+        if ejected.is_ok() {
+            self.with(drive, |slot| {
+                slot.disc_name = None;
+                if slot.held.is_none() {
+                    slot.empty();
+                }
+            });
+        }
+        Ok(ejected)
+    }
+
+    fn fail(&self, drive: &str, problem: String) {
+        tracing::warn!(problem, "a disc was not ripped");
+        self.with(drive, |slot| {
+            slot.state = DiscDriveState::Failed;
+            slot.away = false;
+            slot.problem = Some(problem);
+        });
+    }
+
+    fn run(&self, core: &Arc<Core>, mut job: Job) {
+        match self.read(core, &mut job) {
+            Ok(rip) => {
+                let sure = rip.tracks.iter().all(extract::Track::sure);
+                self.with(&job.drive, |slot| {
+                    slot.away = false;
+                    if let Some(disc) = &mut slot.disc {
+                        disc.remaining = None;
+                        disc.tracks = rip.tracks.iter().map(judged).collect();
+                    }
+                });
+                if sure {
+                    self.with(&job.drive, |slot| slot.state = DiscDriveState::Adding);
+                    self.add(core, &job, rip);
+                } else {
+                    self.with(&job.drive, |slot| {
+                        slot.state = DiscDriveState::Held;
+                        slot.held = Some(rip);
+                    });
+                }
+            }
+            Err(extract::Error::Stopped) => {
+                self.with(&job.drive, |slot| {
+                    slot.state = DiscDriveState::Ready;
+                    slot.away = false;
+                    if let Some(disc) = &mut slot.disc {
+                        disc.remaining = None;
+                        for track in &mut disc.tracks {
+                            *track = waiting(track);
+                        }
+                    }
+                });
+            }
+            Err(error) => self.fail(&job.drive, format!("The rip ended: {error}.")),
+        }
+    }
+
+    fn read(&self, core: &Arc<Core>, job: &mut Job) -> Result<Rip, extract::Error> {
+        let stop = Arc::clone(&job.stop);
+        let mut drive = self
+            .host
+            .open(&job.model, &mut || {
+                self.with(&job.drive, |slot| slot.away = true);
+                !stop.load(Ordering::Acquire)
+            })
+            .map_err(|fault| match stop.load(Ordering::Acquire) {
+                true => extract::Error::Stopped,
+                false => extract::Error::Drive(fault),
+            })?;
+        self.with(&job.drive, |slot| slot.away = false);
+        if drive.toc().map_err(extract::Error::Drive)? != job.disc.toc {
+            return Err(extract::Error::AnotherDisc);
+        }
+        let online = core.runtime().zip(Lookup::new().ok());
+        let mut parity = |entry: &ritornel_rip::ctdb::Entry| {
+            let (on, lookup) = online.as_ref()?;
+            on.block_on(lookup.parity(entry)).ok().flatten()
+        };
+        let mut progress = Progress::new(self, job);
+        if let Some(held) = job.held.take() {
+            let known = &job.disc.known;
+            return extract::again(drive.as_mut(), held, known, &mut parity, &mut progress);
+        }
+        let listed = online
+            .as_ref()
+            .and_then(|(on, lookup)| on.block_on(lookup.offset(&job.model)).ok().flatten());
+        if listed.is_none() {
+            tracing::warn!(drive = %job.model, "the drive's read offset is not known");
+        }
+        let options = Options {
+            offset: listed.unwrap_or_else(|| self.host_offset()),
+            ..Options::default()
+        };
+        extract::rip(
+            drive.as_mut(),
+            options,
+            &job.disc.known,
+            &mut parity,
+            &mut progress,
+        )
+    }
+
+    /// The offset of a drive AccurateRip does not list.
+    #[allow(clippy::unused_self)]
+    fn host_offset(&self) -> i32 {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return ritornel_rip::sim::IMAGE_OFFSET;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        return 0;
+    }
+
+    /// Writes a rip out and has the library scan it.
+    fn add(&self, core: &Arc<Core>, job: &Job, mut rip: Rip) {
+        let album = job
+            .disc
+            .albums
+            .iter()
+            .find(|album| Some(&album.release_id) == job.disc.edition.as_ref());
+        let when = write::now();
+        let about = About {
+            album,
+            cover: job.disc.cover.as_ref(),
+            drive: &job.model,
+            when: &when,
+        };
+        match write::write(&mut rip, &about, &job.into.folder) {
+            Ok(folder) => {
+                tracing::info!(folder = %folder.display(), "a disc was ripped");
+                core.auto_scan(&job.into.root, job.into.source, AutoTrigger::Change, None);
+                self.with(&job.drive, |slot| {
+                    slot.state = DiscDriveState::Added;
+                    if let Some(disc) = &mut slot.disc {
+                        disc.in_library = true;
+                    }
+                });
+            }
+            Err(error) => {
+                // What took minutes to read is not thrown away.
+                self.with(&job.drive, |slot| slot.held = Some(rip));
+                self.fail(&job.drive, format!("The rip could not be saved: {error}."));
+            }
+        }
+    }
+}
+
+/// Where rips go, and the source of the library that is.
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    pub(crate) folder: PathBuf,
+    pub(crate) root: String,
+    pub(crate) source: Id,
+}
+
+#[derive(Debug)]
+struct Job {
+    drive: String,
+    model: Model,
+    disc: Loaded,
+    stop: Arc<AtomicBool>,
+    held: Option<Rip>,
+    into: Place,
+}
+
+impl Slot {
+    fn new(model: Model, at: usize) -> Self {
+        Self {
+            id: format!("drive-{at}"),
+            model,
+            disc_name: None,
+            seen: Instant::now(),
+            empty_since: None,
+            state: DiscDriveState::Empty,
+            away: false,
+            problem: None,
+            disc: None,
+            held: None,
+            stop: Arc::default(),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.state, DiscDriveState::Ripping | DiscDriveState::Adding)
+    }
+
+    fn load(&mut self, toc: DiscToc) {
+        let tracks = toc
+            .audio()
+            .iter()
+            .map(|(entry, end)| DiscTrack {
+                number: entry.number.into(),
+                duration_ms: ms(end - entry.start),
+                read_duration_ms: 0,
+                state: DiscTrackState::Waiting,
+                accurate_rip: 0,
+                ctdb: 0,
+                damaged_duration_ms: 0,
+            })
+            .collect::<Vec<_>>();
+        self.held = None;
+        self.problem = None;
+        self.state = DiscDriveState::Identifying;
+        if tracks.is_empty() {
+            self.state = DiscDriveState::Failed;
+            self.problem = Some("The disc holds no audio.".to_owned());
+        }
+        self.disc = Some(Loaded {
+            id: toc.musicbrainz().unwrap_or_default(),
+            toc,
+            albums: Vec::new(),
+            edition: None,
+            known: Known::default(),
+            cover: None,
+            in_library: false,
+            tracks,
+            remaining: None,
+        });
+    }
+
+    fn empty(&mut self) {
+        self.state = DiscDriveState::Empty;
+        self.disc = None;
+        self.problem = None;
+    }
+
+    fn shown(&self) -> DiscDrive {
+        DiscDrive {
+            drive: self.id.clone(),
+            name: name(&self.model),
+            state: self.state.clone(),
+            away: self.away,
+            problem: self.problem.clone(),
+            disc: self.disc.as_ref().map(Loaded::shown),
+        }
+    }
+}
+
+/// A drive's maker and its model number. What kinds of disc it takes, which
+/// most drives put before the number, says nothing here.
+fn name(model: &Model) -> String {
+    let kinds = |word: &&str| {
+        let kind = word
+            .trim_end_matches(['W', 'M'])
+            .trim_end_matches(['R', 'O', '-', '+', '/']);
+        !matches!(kind, "DVD" | "CD" | "BD" | "DVD-RAM") || word.chars().any(|c| c.is_ascii_digit())
+    };
+    let product: Vec<&str> = model.product.split_whitespace().filter(kinds).collect();
+    let product = if product.is_empty() {
+        model.product.trim().to_owned()
+    } else {
+        product.join(" ")
+    };
+    format!("{} {product}", model.vendor.trim())
+        .trim()
+        .to_owned()
+}
+
+impl Loaded {
+    fn shown(&self) -> DiscInDrive {
+        DiscInDrive {
+            disc_id: self.id.clone(),
+            editions: self.albums.iter().map(edition).collect(),
+            edition: self.edition.clone(),
+            in_library: self.in_library,
+            known_rips: self
+                .known
+                .entries
+                .iter()
+                .map(|entry| entry.confidence)
+                .sum(),
+            has_cover: self.cover.is_some(),
+            tracks: self.tracks.clone(),
+            remaining_duration_ms: self
+                .remaining
+                .and_then(|left| u64::try_from(left.as_millis()).ok()),
+        }
+    }
+}
+
+fn edition(album: &Album) -> DiscEdition {
+    DiscEdition {
+        mb_release_id: album.release_id.clone(),
+        title: album.title.clone(),
+        artist: album.artist.text.clone(),
+        date: album.date.clone(),
+        country: album.country.clone(),
+        barcode: album.barcode.clone(),
+        titles: album.songs.iter().map(|song| song.title.clone()).collect(),
+    }
+}
+
+fn waiting(track: &DiscTrack) -> DiscTrack {
+    DiscTrack {
+        read_duration_ms: 0,
+        state: DiscTrackState::Waiting,
+        accurate_rip: 0,
+        ctdb: 0,
+        damaged_duration_ms: 0,
+        ..track.clone()
+    }
+}
+
+/// Sectors as milliseconds.
+fn ms(sectors: u32) -> u64 {
+    u64::from(sectors) * 1000 / 75
+}
+
+/// A track as its rip ended.
+fn judged(track: &extract::Track) -> DiscTrack {
+    let state = if !track.sure() {
+        DiscTrackState::Uncertain
+    } else if track.repaired > 0 {
+        DiscTrackState::Repaired
+    } else if track.proof.found() {
+        DiscTrackState::Verified
+    } else {
+        DiscTrackState::Consistent
+    };
+    let duration_ms = ms(track.end - track.entry.start);
+    DiscTrack {
+        number: track.entry.number.into(),
+        duration_ms,
+        read_duration_ms: duration_ms,
+        state,
+        accurate_rip: track.proof.accurate_rip.map_or(0, |found| found.confidence),
+        ctdb: track.proof.ctdb,
+        damaged_duration_ms: ms(track.doubtful) + u64::from(track.repaired) * 10 / 441,
+    }
+}
+
+/// Keeps a drive's slot up to date as its disc is read.
+struct Progress<'a> {
+    discs: &'a Discs,
+    drive: String,
+    stop: Arc<AtomicBool>,
+    phase: Phase,
+    began: Instant,
+    /// Each track's sectors, and how many there are in those to be read.
+    tracks: Vec<(u32, u32)>,
+    total: u32,
+    read: u32,
+}
+
+impl<'a> Progress<'a> {
+    fn new(discs: &'a Discs, job: &Job) -> Self {
+        let tracks: Vec<(u32, u32)> = job
+            .disc
+            .toc
+            .audio()
+            .iter()
+            .map(|(entry, end)| (entry.start, *end))
+            .collect();
+        let total = tracks
+            .iter()
+            .zip(&job.disc.tracks)
+            .filter(|(_, track)| track.state == DiscTrackState::Waiting)
+            .map(|((start, end), _)| end - start)
+            .sum();
+        Self {
+            discs,
+            drive: job.drive.clone(),
+            stop: Arc::clone(&job.stop),
+            phase: Phase::Reading,
+            began: Instant::now(),
+            tracks,
+            total,
+            read: 0,
+        }
+    }
+
+    fn read(&mut self, from: u32, states: &[State]) {
+        if states.first() == Some(&State::Unread) {
+            return;
+        }
+        let to = from + states.len() as u32;
+        self.read += states.len() as u32;
+        let elapsed = self.began.elapsed();
+        let left = self.total.saturating_sub(self.read);
+        // The first seconds, as the disc comes up to speed, say little.
+        let remaining = (elapsed > Duration::from_secs(5))
+            .then(|| elapsed.mul_f64(f64::from(left) / f64::from(self.read.max(1))));
+        self.discs.with(&self.drive, |slot| {
+            let Some(disc) = &mut slot.disc else { return };
+            disc.remaining = remaining;
+            for ((start, end), track) in self.tracks.iter().zip(&mut disc.tracks) {
+                let working = matches!(
+                    track.state,
+                    DiscTrackState::Waiting | DiscTrackState::Reading
+                );
+                if !working || to <= *start || from >= *end {
+                    continue;
+                }
+                track.read_duration_ms = ms(to.min(*end) - start);
+                track.state = if to >= *end {
+                    DiscTrackState::Read
+                } else {
+                    DiscTrackState::Reading
+                };
+            }
+        });
+    }
+}
+
+impl Watch for Progress<'_> {
+    fn on(&mut self, event: Event<'_>) -> bool {
+        match event {
+            Event::Phase(phase) => {
+                self.phase = phase;
+                self.discs.with(&self.drive, |slot| {
+                    if let Some(disc) = &mut slot.disc {
+                        disc.remaining = None;
+                    }
+                });
+            }
+            Event::Sectors(from, states) if self.phase == Phase::Reading => {
+                self.read(from, states);
+            }
+            Event::Sectors(..) => {}
+            Event::Proven(number, proof) => {
+                self.discs.with(&self.drive, |slot| {
+                    let tracks = slot.disc.iter_mut().flat_map(|disc| &mut disc.tracks);
+                    for track in tracks.filter(|track| track.number == u32::from(number)) {
+                        track.state = DiscTrackState::Verified;
+                        track.read_duration_ms = track.duration_ms;
+                        track.accurate_rip = proof.accurate_rip.map_or(0, |f| f.confidence);
+                        track.ctdb = proof.ctdb;
+                    }
+                });
+            }
+            Event::Away(away) => {
+                self.discs.with(&self.drive, |slot| slot.away = away);
+            }
+        }
+        !self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// The source of the library that holds a folder, if any does: its name and
+/// where it is.
+pub(crate) fn holder<'a>(
+    folder: &Path,
+    sources: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Option<&'a str> {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let folder = real(folder);
+    sources
+        .into_iter()
+        .find(|(_, path)| folder.starts_with(real(path)))
+        .map(|(name, _)| name)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+mod simulated {
+    use super::*;
+    use ritornel_rip::sim::{SimDrive, table};
+
+    /// A drive that holds one disc, read from a file.
+    #[derive(Debug)]
+    pub(super) struct Simulated {
+        image: Image,
+        opened: AtomicBool,
+        ejected: AtomicBool,
+    }
+
+    impl Simulated {
+        pub(super) fn new(image: Image) -> Self {
+            Self {
+                image,
+                opened: AtomicBool::new(false),
+                ejected: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Host for Simulated {
+        fn drives(&self) -> Vec<Found> {
+            vec![Found {
+                model: Model {
+                    vendor: "Test".to_owned(),
+                    product: "DVD+/-RW Z1".to_owned(),
+                    revision: "1".to_owned(),
+                },
+                disc: (!self.ejected.load(Ordering::Acquire)).then(|| "disk0".to_owned()),
+            }]
+        }
+
+        fn toc(&self, _disc: &str) -> Result<DiscToc, Fault> {
+            table(&self.image.toc).ok_or(Fault::Unreadable)
+        }
+
+        fn open(
+            &self,
+            _model: &Model,
+            _waiting: &mut dyn FnMut() -> bool,
+        ) -> Result<Box<dyn Drive>, Fault> {
+            let again = self.opened.swap(true, Ordering::AcqRel);
+            let damage: &[String] = if again { &[] } else { &self.image.damage };
+            SimDrive::of_image(&self.image.audio, &self.image.toc, damage)
+                .map(|drive| Box::new(drive) as Box<dyn Drive>)
+                .map_err(|error| Fault::Refused(error.to_string()))
+        }
+
+        fn eject(&self, _disc: &str) -> Result<(), Fault> {
+            self.ejected.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::dispatch::CoreServices;
+    use crate::session::SessionGrant;
+    use crate::testing::{Scratch, core_with};
+    use ritornel_contract::{CommandId, Frame, Request, RequestId};
+
+    const WAIT: Duration = Duration::from_secs(60);
+    const TOC: [u32; 4] = [0, 200, 400, 603];
+
+    struct Rig {
+        core: Arc<Core>,
+        session: Arc<crate::session::Session>,
+        rips: PathBuf,
+        commands: std::cell::Cell<u8>,
+        _scratch: (Scratch, Scratch),
+    }
+
+    impl Rig {
+        fn new(damage: &[&str]) -> Self {
+            let files = Scratch::new();
+            let audio = files.path().join("disc.pcm");
+            let samples: Vec<u8> = (0..603 * 588_u32)
+                .flat_map(|n| (n.wrapping_mul(0x9E37_79B1) & 0x0FFF_0FFF).to_le_bytes())
+                .collect();
+            std::fs::write(&audio, samples).unwrap();
+            let rips = files.path().join("rips");
+            let (core, scratch) = core_with(CoreServices {
+                discs: DiscsRun {
+                    folder: Some(rips.clone()),
+                    image: Some(Image {
+                        audio,
+                        toc: TOC.to_vec(),
+                        damage: damage.iter().map(|d| (*d).to_owned()).collect(),
+                    }),
+                },
+                ..CoreServices::default()
+            });
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let rig = Self {
+                core,
+                session,
+                rips,
+                commands: std::cell::Cell::new(1),
+                _scratch: (files, scratch),
+            };
+            let hello = json!({
+                "name": "test",
+                "kind": "cli",
+                "version": "1.2.3",
+                "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+            });
+            rig.send("server.hello", hello).unwrap();
+            rig.ok("library.create", json!({}));
+            rig
+        }
+
+        fn call(&self, method: &str, mut params: Value) -> Result<Value, Value> {
+            if !method.ends_with(".list") && params.get("commandId").is_none() {
+                let command = self.commands.get();
+                self.commands.set(command + 1);
+                params["commandId"] = json!(CommandId::from(Id::from_bytes([command; 16])));
+            }
+            self.send(method, params)
+        }
+
+        fn send(&self, method: &str, params: Value) -> Result<Value, Value> {
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = self.core.dispatch(&self.session, request) else {
+                panic!("a request gets a response");
+            };
+            response
+                .outcome
+                .map_err(|error| json!({ "code": error.data.code, "message": error.message }))
+        }
+
+        fn ok(&self, method: &str, params: Value) -> Value {
+            self.call(method, params)
+                .unwrap_or_else(|error| panic!("{method} was refused: {error}"))
+        }
+
+        /// The drive once it stands so.
+        fn once(&self, state: &str) -> Value {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let drive = self.ok("discs.list", json!({}))["drives"][0].clone();
+                if drive["state"] == state {
+                    return drive;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the drive never was {state}: {drive}"
+                );
+                std::thread::sleep(Duration::from_millis(20)); // sleep: a drive tells no one
+            }
+        }
+
+        fn rip(&self, drive: &Value) -> Value {
+            let disc = &drive["disc"]["discId"];
+            self.ok(
+                "discs.rip",
+                json!({ "drive": drive["drive"], "discId": disc }),
+            )
+        }
+
+        fn albums(&self) -> Vec<PathBuf> {
+            let Ok(artists) = std::fs::read_dir(&self.rips) else {
+                return Vec::new();
+            };
+            artists
+                .flat_map(|artist| std::fs::read_dir(artist.unwrap().path()).unwrap())
+                .map(|album| album.unwrap().path())
+                .collect()
+        }
+    }
+
+    fn states(drive: &Value) -> Vec<&str> {
+        let tracks = drive["disc"]["tracks"].as_array().unwrap();
+        tracks
+            .iter()
+            .map(|t| t["state"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Encoding needs the reference encoder, which a build machine may lack.
+    fn no_encoder() -> bool {
+        std::process::Command::new("flac")
+            .arg("--version")
+            .output()
+            .is_err()
+    }
+
+    #[test]
+    fn disc_is_ripped_into_a_folder_the_library_then_has() {
+        if no_encoder() {
+            return;
+        }
+        let rig = Rig::new(&[]);
+        let drive = rig.once("ready");
+        assert_eq!(drive["name"], "Test Z1");
+        assert_eq!(states(&drive), ["waiting"; 3]);
+        assert!(
+            !rig.rips.exists(),
+            "a folder was made before it was asked for"
+        );
+
+        rig.rip(&drive);
+        let drive = rig.once("added");
+        assert_eq!(states(&drive), ["consistent"; 3]);
+        assert_eq!(drive["disc"]["inLibrary"], true);
+        assert_eq!(rig.albums().len(), 1);
+        let sources = rig.ok("sources.list", json!({}));
+        assert_eq!(sources["sources"][0]["name"], "Ritornel Rips");
+    }
+
+    #[test]
+    fn rip_in_doubt_is_held_until_its_disc_is_cleaned() {
+        if no_encoder() {
+            return;
+        }
+        let rig = Rig::new(&["dead:250-260"]);
+        rig.rip(&rig.once("ready"));
+        let drive = rig.once("held");
+        assert_eq!(states(&drive), ["consistent", "uncertain", "consistent"]);
+        assert_eq!(drive["disc"]["tracks"][1]["damagedDurationMs"], 133);
+        assert!(rig.albums().is_empty(), "a rip in doubt was added unasked");
+
+        rig.rip(&drive);
+        let drive = rig.once("added");
+        assert_eq!(states(&drive), ["consistent"; 3]);
+        assert_eq!(rig.albums().len(), 1);
+    }
+
+    #[test]
+    fn rip_in_doubt_is_added_when_asked() {
+        if no_encoder() {
+            return;
+        }
+        let rig = Rig::new(&["dead:250-260"]);
+        rig.rip(&rig.once("ready"));
+        let drive = rig.once("held");
+        let keep = json!({
+            "drive": drive["drive"],
+            "commandId": CommandId::from(Id::from_bytes([0x77; 16])),
+        });
+        rig.ok("discs.keep", keep.clone());
+        let drive = rig.once("added");
+        assert_eq!(states(&drive)[1], "uncertain");
+        // Sent again, as after a lost reply, it adds nothing more.
+        rig.ok("discs.keep", keep);
+        assert_eq!(rig.albums().len(), 1);
+    }
+
+    #[test]
+    fn another_disc_than_the_one_shown_is_not_ripped() {
+        let rig = Rig::new(&[]);
+        let drive = rig.once("ready");
+        let wrong = json!({ "drive": drive["drive"], "discId": "another" });
+        let refused = rig.call("discs.rip", wrong).unwrap_err();
+        assert_eq!(refused["code"], "conflict");
+        rig.once("ready");
+    }
+
+    #[test]
+    fn drive_is_named_by_its_maker_and_model() {
+        let named = |vendor: &str, product: &str| {
+            name(&Model {
+                vendor: vendor.to_owned(),
+                product: product.to_owned(),
+                revision: String::new(),
+            })
+        };
+        assert_eq!(named("Acme", "DVD+/-RW AB316"), "Acme AB316");
+        assert_eq!(named("HL-DT-ST", "BD-RE BU40N"), "HL-DT-ST BD-RE BU40N");
+        assert_eq!(named("ACME", "DVD-ROM"), "ACME DVD-ROM");
+    }
+
+    #[test]
+    fn folder_inside_a_source_is_that_sources() {
+        let files = Scratch::new();
+        let music = files.path().join("music");
+        std::fs::create_dir_all(music.join("rips")).unwrap();
+        let other = files.path().join("other");
+        let sources = [("Other", other.as_path()), ("Music", music.as_path())];
+        assert_eq!(holder(&music.join("rips"), sources), Some("Music"));
+        assert_eq!(holder(files.path(), sources), None);
+    }
+}

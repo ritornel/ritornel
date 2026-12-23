@@ -191,6 +191,21 @@ pub struct Rip {
     pub first_sector: u32,
     pub states: Vec<State>,
     pub spool: Spool,
+    kept: Kept,
+}
+
+/// What a rip keeps of its making, to go on from.
+#[derive(Debug, Default)]
+struct Kept {
+    /// A checksum of each sector as it was first read.
+    prints: Vec<u32>,
+    /// How many readings each sector that needed more than two took.
+    rereads: BTreeMap<u32, u32>,
+    voted: Vec<u32>,
+    notes: Notes,
+    proofs: Vec<Proof>,
+    /// The samples put right.
+    repairs: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -257,19 +272,18 @@ pub fn rip(
         extras,
         spool: Spool::new(from..to, options.offset)?,
         states: vec![State::Unread; (to - from) as usize],
-        prints: vec![0; (to - from) as usize],
         from,
         to,
         end: *end,
         readings: BTreeMap::new(),
-        rereads: BTreeMap::new(),
-        voted: Vec::new(),
-        notes: Notes::default(),
-        proofs: vec![Proof::default(); audio.len()],
+        kept: Kept {
+            prints: vec![0; (to - from) as usize],
+            proofs: vec![Proof::default(); audio.len()],
+            ..Kept::default()
+        },
         audio,
         toc,
         field: Field::default(),
-        repairs: Vec::new(),
         repaired_from: None,
         // A drive that reads early would have to start before the disc does.
         beyond_reach: (-(i64::from(start) * SECTOR_SAMPLES as i64 + i64::from(options.offset)))
@@ -277,12 +291,58 @@ pub fn rip(
         times_away: 0,
         sectors_read: 0,
     };
-    ripper.read_once()?;
-    ripper.look_for_other_pressings()?;
-    ripper.read_again()?;
-    ripper.settle_suspects()?;
-    ripper.repair(parity)?;
-    ripper.finish()
+    ripper.read_once(ripper.from..ripper.to)?;
+    ripper.go_on(parity)
+}
+
+/// Reads again the tracks of a rip that are not sure, such as once the disc
+/// has been cleaned.
+pub fn again(
+    drive: &mut dyn Drive,
+    rip: Rip,
+    known: &Known,
+    parity: &mut FetchParity<'_>,
+    watch: &mut dyn Watch,
+) -> Result<Rip, Error> {
+    if drive.toc().map_err(Error::Drive)? != rip.toc {
+        return Err(Error::AnotherDisc);
+    }
+    let unsure: Vec<usize> = (0..rip.tracks.len())
+        .filter(|at| rip.tracks.get(*at).is_some_and(|track| !track.sure()))
+        .collect();
+    let audio = rip.toc.audio();
+    let mut ripper = Ripper {
+        drive,
+        options: rip.options,
+        known,
+        watch,
+        extras: rip.extras,
+        from: rip.first_sector,
+        to: rip.first_sector + rip.states.len() as u32,
+        end: audio.last().map_or(0, |(_, end)| *end),
+        spool: rip.spool,
+        states: rip.states,
+        readings: BTreeMap::new(),
+        audio,
+        toc: rip.toc,
+        field: Field::default(),
+        kept: rip.kept,
+        repaired_from: rip.repaired_from,
+        beyond_reach: 0,
+        times_away: rip.times_away,
+        sectors_read: 0,
+    };
+    for track in unsure {
+        let sectors = ripper.spool.sectors_of(ripper.samples_of(track));
+        ripper
+            .kept
+            .rereads
+            .retain(|sector, _| !sectors.contains(sector));
+        ripper.kept.voted.retain(|sector| !sectors.contains(sector));
+        ripper.mark(sectors.clone(), State::Unread)?;
+        ripper.read_once(sectors)?;
+    }
+    ripper.go_on(parity)
 }
 
 /// What is done with each sector read, or that could not be.
@@ -302,18 +362,10 @@ struct Ripper<'a> {
     to: u32,
     end: u32,
     states: Vec<State>,
-    /// A checksum of each sector as it was first read.
-    prints: Vec<u32>,
     /// Every reading of each sector not settled yet.
     readings: BTreeMap<u32, Vec<Reading>>,
-    /// How many readings each sector that needed more than two took.
-    rereads: BTreeMap<u32, u32>,
-    voted: Vec<u32>,
-    notes: Notes,
-    proofs: Vec<Proof>,
+    kept: Kept,
     field: Field,
-    /// The samples put right.
-    repairs: Vec<i64>,
     repaired_from: Option<String>,
     beyond_reach: u32,
     times_away: u32,
@@ -435,18 +487,29 @@ impl Ripper<'_> {
         stretches
     }
 
-    /// The first reading of the whole disc.
-    fn read_once(&mut self) -> Result<(), Error> {
+    /// Everything after the first reading.
+    fn go_on(mut self, parity: &mut FetchParity<'_>) -> Result<Rip, Error> {
+        self.look_for_other_pressings()?;
+        self.read_again()?;
+        self.settle_suspects()?;
+        self.repair(parity)?;
+        self.finish()
+    }
+
+    /// The first reading of some sectors.
+    fn read_once(&mut self, sectors: Range<u32>) -> Result<(), Error> {
         self.tell(Event::Phase(Phase::Reading))?;
         self.drive.set_speed(None);
-        let mut checked = 0;
-        let mut at = self.from;
-        while at < self.to {
+        let mut at = sectors.start;
+        let mut checked = (0..self.audio.len())
+            .find(|track| self.spool.sectors_of(self.samples_of(*track)).end > at)
+            .unwrap_or(self.audio.len());
+        while at < sectors.end {
             // The last sector may be the lead-out's, which is asked for alone.
             let limit = if at < self.end {
-                self.end.min(self.to)
+                self.end.min(sectors.end)
             } else {
-                self.to
+                sectors.end
             };
             let next = (at + CHUNK).min(limit);
             let extras = self.extras_at(at, true);
@@ -478,11 +541,11 @@ impl Ripper<'_> {
         let state = match read {
             Some(read) => {
                 self.spool.write(sector, read.audio)?;
-                if let Some(print) = self.prints.get_mut(at) {
+                if let Some(print) = self.kept.prints.get_mut(at) {
                     *print = crc32fast::hash(read.audio);
                 }
                 if let Some(subcode) = read.subcode {
-                    self.notes.note(sector, subcode);
+                    self.kept.notes.note(sector, subcode);
                 }
                 if read.flagged() {
                     self.keep(sector, read);
@@ -568,7 +631,7 @@ impl Ripper<'_> {
         if !found.found() {
             return Ok(false);
         }
-        if let Some(proof) = self.proofs.get_mut(track) {
+        if let Some(proof) = self.kept.proofs.get_mut(track) {
             *proof = found;
         }
         let number = self.audio.get(track).map_or(0, |(entry, _)| entry.number);
@@ -587,7 +650,7 @@ impl Ripper<'_> {
     }
 
     fn proven(&self, track: usize) -> bool {
-        self.proofs.get(track).is_some_and(Proof::found)
+        self.kept.proofs.get(track).is_some_and(Proof::found)
     }
 
     /// Whether the disc is one the databases know with its audio shifted.
@@ -637,7 +700,7 @@ impl Ripper<'_> {
         for run in self.stretches(&wanted, 0, CHUNK) {
             let extras = self.extras_at(run.start, false);
             self.each_sector(run.clone(), extras, &mut |rip, sector, read| {
-                let first = rip.prints.get(rip.at(sector)).copied();
+                let first = rip.kept.prints.get(rip.at(sector)).copied();
                 let same = read.is_some_and(|read| {
                     !read.flagged() && first == Some(crc32fast::hash(read.audio))
                 });
@@ -734,7 +797,7 @@ impl Ripper<'_> {
                 };
                 self.each_sector(from..run.end, extras, &mut |rip, sector, read| {
                     if rip.readings.contains_key(&sector) {
-                        *rip.rereads.entry(sector).or_default() += 1;
+                        *rip.kept.rereads.entry(sector).or_default() += 1;
                         if let Some(read) = read {
                             rip.keep(sector, read);
                         }
@@ -767,7 +830,7 @@ impl Ripper<'_> {
         let (audio, settled) = match settle(readings, enough) {
             Outcome::Agreed(audio) => (audio, true),
             Outcome::Voted(audio) => {
-                self.voted.push(sector);
+                self.kept.voted.push(sector);
                 (audio, true)
             }
             Outcome::Doubtful(audio, _) => (audio, false),
@@ -785,7 +848,8 @@ impl Ripper<'_> {
     fn check_unproven(&mut self) -> Result<(), Error> {
         let mut shifts = vec![0];
         shifts.extend(
-            self.proofs
+            self.kept
+                .proofs
                 .iter()
                 .filter_map(|p| Some(p.accurate_rip?.shift)),
         );
@@ -889,7 +953,7 @@ impl Ripper<'_> {
             self.spool.alter(&changes)?;
             return Ok(false);
         }
-        self.repairs = changes.iter().map(|(sample, _)| *sample).collect();
+        self.kept.repairs = changes.iter().map(|(sample, _)| *sample).collect();
         let covered = self
             .spool
             .sectors_of(start + covered.start as i64..start + covered.end as i64);
@@ -924,14 +988,19 @@ impl Ripper<'_> {
     fn finish(mut self) -> Result<Rip, Error> {
         // A repaired sector stays shown as one, though its track is proven.
         let mut last = None;
-        for sample in self.repairs.clone() {
+        for sample in self.kept.repairs.clone() {
             let sector = self.spool.sectors_of(sample..sample + 1).start;
             if last != Some(sector) {
                 self.mark(sector..sector + 1, State::Repaired)?;
                 last = Some(sector);
             }
         }
-        let proven = self.proofs.iter().filter(|proof| proof.found()).count();
+        let proven = self
+            .kept
+            .proofs
+            .iter()
+            .filter(|proof| proof.found())
+            .count();
         let known = proven * 2 >= self.audio.len();
         let mut tracks = Vec::new();
         for (track, (entry, end)) in self.audio.clone().into_iter().enumerate() {
@@ -946,19 +1015,25 @@ impl Ripper<'_> {
                 sums,
                 crc,
                 peak,
-                proof: self.proofs.get(track).copied().unwrap_or_default(),
+                proof: self.kept.proofs.get(track).copied().unwrap_or_default(),
                 odd_one_out: known && !self.proven(track),
-                reread: self.rereads.keys().filter(|s| within(s)).count() as u32,
-                voted: self.voted.iter().filter(|s| within(s)).count() as u32,
+                reread: self.kept.rereads.keys().filter(|s| within(s)).count() as u32,
+                voted: self.kept.voted.iter().filter(|s| within(s)).count() as u32,
                 doubtful: self.readings.keys().filter(|s| within(s)).count() as u32,
-                repaired: self.repairs.iter().filter(|s| samples.contains(s)).count() as u32,
+                repaired: self
+                    .kept
+                    .repairs
+                    .iter()
+                    .filter(|s| samples.contains(s))
+                    .count() as u32,
                 gap: self
+                    .kept
                     .notes
                     .gap(entry.number)
                     .filter(|gap| *gap < entry.start),
-                indexes: self.notes.later_indexes(entry.number),
-                isrc: self.notes.isrc(entry.number).map(str::to_owned),
-                pre_emphasis: entry.pre_emphasis || self.notes.pre_emphasis(entry.number),
+                indexes: self.kept.notes.later_indexes(entry.number),
+                isrc: self.kept.notes.isrc(entry.number).map(str::to_owned),
+                pre_emphasis: entry.pre_emphasis || self.kept.notes.pre_emphasis(entry.number),
             });
         }
         let hidden = self.toc.hidden_sectors();
@@ -974,7 +1049,7 @@ impl Ripper<'_> {
             tracks,
             hidden,
             disc_crc,
-            barcode: self.notes.barcode().map(str::to_owned),
+            barcode: self.kept.notes.barcode().map(str::to_owned),
             toc: self.toc,
             options: self.options,
             extras: self.extras,
@@ -984,6 +1059,7 @@ impl Ripper<'_> {
             first_sector: self.from,
             states: self.states,
             spool: self.spool,
+            kept: self.kept,
         })
     }
 

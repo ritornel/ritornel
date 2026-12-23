@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ritornel_rip::album::{self, Album};
-use ritornel_rip::drive::{Drive, Extras, Fault};
+use ritornel_rip::drive::Drive;
 use ritornel_rip::extract::{self, Event, Options, Phase, Rip, State, Watch};
 use ritornel_rip::lookup::Lookup;
 use ritornel_rip::platform;
-use ritornel_rip::sim::{Damage, SimDrive};
-use ritornel_rip::toc::{DiscToc, Entry, msf};
+use ritornel_rip::sim::{IMAGE_OFFSET, SimDrive};
+use ritornel_rip::toc::{DiscToc, msf};
 use ritornel_rip::write::{self, About};
 
 /// Rips an audio CD exactly, checked against other people's rips.
@@ -174,9 +174,7 @@ fn run(args: &Args) -> Result<bool, Failure> {
                 }),
             None => None,
         };
-        let when = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%d %H:%M %:z")
-            .to_string();
+        let when = write::now();
         let about = About {
             album: chosen,
             cover: cover.as_ref(),
@@ -194,80 +192,27 @@ fn run(args: &Args) -> Result<bool, Failure> {
     Ok(rip.tracks.iter().all(extract::Track::sure))
 }
 
-/// What a simulated drive is off by, so that taking it out is exercised too.
-const IMAGE_OFFSET: i32 = 6;
-
 fn open(args: &Args) -> Result<Box<dyn Drive>, Failure> {
     if let Some(image) = &args.image {
-        let (lead_out, starts) = args.toc.split_last().ok_or("no table of contents")?;
-        let entry = |(number, start): (u8, &u32)| Entry {
-            number,
-            start: *start,
-            data: false,
-            pre_emphasis: false,
-            copy_permitted: false,
-        };
-        let toc = DiscToc::checked((1..).zip(starts).map(entry).collect(), *lead_out)
-            .ok_or("no disc has that table of contents")?;
-        let audio = std::fs::read(image)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|sample| u32::from_le_bytes(*sample))
-            .collect();
-        let extras = Extras {
-            c2: true,
-            subcode: true,
-        };
-        let mut drive = SimDrive::new(toc, audio, IMAGE_OFFSET, extras);
-        drive.damage = args
-            .damage
-            .iter()
-            .map(|d| damage(d))
-            .collect::<Result<_, _>>()?;
-        return Ok(Box::new(drive));
+        return Ok(Box::new(SimDrive::of_image(
+            image,
+            &args.toc,
+            &args.damage,
+        )?));
     }
-    let first = || platform::drives().into_iter().next().map(|(name, _)| name);
-    let mut name = match &args.drive {
-        Some(name) => name.clone(),
-        None => first().ok_or("no drive holds an audio CD")?,
-    };
-    // A drive that takes its power from the computer may drop off as it spins
-    // up, and be back with its disc some seconds later.
-    let began = Instant::now();
-    loop {
-        match platform::open(&name) {
-            Ok(drive) => return Ok(drive),
-            Err(Fault::Unreadable | Fault::Gone) if began.elapsed() < SPIN_UP => {
-                if began.elapsed() < Duration::from_secs(1) {
-                    println!("The drive is not ready yet, waiting for it");
-                }
-                std::thread::sleep(Duration::from_secs(1));
-                // It may come back under another name.
-                name = first().unwrap_or(name);
-            }
-            Err(fault) => return Err(fault.into()),
+    let found = platform::drives()
+        .into_iter()
+        .filter(|drive| drive.disc.is_some())
+        .find(|drive| args.drive.is_none() || drive.disc == args.drive)
+        .ok_or("no drive holds an audio CD")?;
+    let mut said = false;
+    let drive = platform::open_when_ready(&found.model, || {
+        if !std::mem::replace(&mut said, true) {
+            println!("The drive is not ready yet, waiting for it");
         }
-    }
-}
-
-const SPIN_UP: Duration = Duration::from_secs(60);
-
-fn damage(text: &str) -> Result<Damage, Failure> {
-    let wrong = || format!("{text} is not damage: dead:100-200, lies:100-200, flaky:100-200");
-    let (kind, sectors) = text.split_once(':').ok_or_else(wrong)?;
-    let (from, to) = sectors.split_once('-').ok_or_else(wrong)?;
-    let sectors = from.parse()?..to.parse()?;
-    match kind {
-        "dead" => Ok(Damage::Dead(sectors)),
-        "lies" => Ok(Damage::Lies(sectors)),
-        "flaky" => Ok(Damage::Flaky {
-            sectors,
-            share: 0.02,
-            flagged: true,
-        }),
-        _ => Err(wrong().into()),
-    }
+        true
+    })?;
+    Ok(drive)
 }
 
 fn yes(on: bool) -> &'static str {

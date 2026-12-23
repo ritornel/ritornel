@@ -32,6 +32,7 @@ pub(crate) const LISTEN_VAR: &str = "RITORNEL_LISTEN";
 
 /// The environment variable that names where backups go.
 pub(crate) const BACKUP_DIR_VAR: &str = "RITORNEL_BACKUP_DIR";
+pub(crate) const RIPS_DIR_VAR: &str = "RITORNEL_RIPS_DIR";
 
 /// The environment variable that sets the server's name.
 pub(crate) const NAME_VAR: &str = "RITORNEL_NAME";
@@ -304,6 +305,9 @@ pub(crate) struct Settings {
     /// The folder backups are written to: an absolute path outside the
     /// data directory. With none there is no backup.
     pub(crate) backup_dir: Option<PathBuf>,
+    /// The folder CDs are ripped into, as an absolute path. With none it is a
+    /// folder of its own in the person's music folder.
+    pub(crate) rips_dir: Option<PathBuf>,
     /// What the server is called, in place of the name it has stored,
     /// at every start. With none the stored name stands.
     pub(crate) name: Option<String>,
@@ -388,6 +392,7 @@ struct File {
     log_level: Option<String>,
     listen: Option<String>,
     backup_dir: Option<String>,
+    rips_dir: Option<String>,
     name: Option<String>,
     cache_budget: Option<String>,
     volume_curve: Option<String>,
@@ -533,6 +538,8 @@ pub enum ConfigError {
     Listen(Origin),
     /// The backup folder is not an absolute path.
     BackupRelative(Origin),
+    /// The folder for rips is not an absolute path.
+    RipsRelative(Origin),
     /// The backup folder is the data directory or inside it, where a
     /// backup would be lost with what it copies.
     BackupInside(Origin),
@@ -572,6 +579,11 @@ impl fmt::Display for ConfigError {
                  and a port, such as private:{DEFAULT_PORT}: the server listens on loopback or \
                  the private network only",
                 origin.place("--listen", LISTEN_VAR, "listen")
+            ),
+            Self::RipsRelative(origin) => write!(
+                f,
+                "{} is not an absolute path to a folder",
+                origin.place("", RIPS_DIR_VAR, "rips_dir")
             ),
             Self::BackupRelative(origin) => write!(
                 f,
@@ -619,6 +631,7 @@ impl std::error::Error for ConfigError {
             | Self::LogLevel(_)
             | Self::Listen(_)
             | Self::BackupRelative(_)
+            | Self::RipsRelative(_)
             | Self::BackupInside(_)
             | Self::Name(_)
             | Self::CacheBudget(_)
@@ -734,6 +747,14 @@ fn resolve(
         }
         None => None,
     };
+    let rips_dir = match chosen(None, env(RIPS_DIR_VAR), file.rips_dir) {
+        Some((text, origin)) => Some(
+            text.map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or(ConfigError::RipsRelative(origin))?,
+        ),
+        None => None,
+    };
     let name = match chosen(flags.name.as_deref(), env(NAME_VAR), file.name) {
         Some((text, origin)) => {
             origins.name = Some(origin);
@@ -800,6 +821,7 @@ fn resolve(
         log_level,
         listen,
         backup_dir,
+        rips_dir,
         name,
         cache_bytes,
         volume_curve,
@@ -1533,6 +1555,7 @@ mod tests {
                 log_level: Level::INFO,
                 listen: Listen::DEFAULT,
                 backup_dir: None,
+                rips_dir: None,
                 name: None,
                 transcode: Default::default(),
                 cache_bytes: None,

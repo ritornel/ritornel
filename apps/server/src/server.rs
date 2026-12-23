@@ -429,6 +429,8 @@ impl Server {
                 keep_awake: run.keep_awake,
                 #[cfg(feature = "portable-sync")]
                 devices: run.devices,
+                #[cfg(feature = "discs")]
+                discs: run.discs,
             },
         )?;
         core.tidy_audio_cache(player.as_ref());

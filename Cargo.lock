@@ -2669,6 +2669,7 @@ dependencies = [
  "ritornel-lastfm",
  "ritornel-musicbrainz",
  "ritornel-playback",
+ "ritornel-rip",
  "ritornel-server",
  "ritornel-source",
  "ritornel-store",

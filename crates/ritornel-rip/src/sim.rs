@@ -1,10 +1,12 @@
 //! A drive that is not there: a disc held in memory, read with the faults
 //! asked for.
 
+use std::io;
 use std::ops::Range;
+use std::path::Path;
 
 use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Model, Order};
-use crate::toc::{DiscToc, SECTOR_BYTES, SECTOR_SAMPLES};
+use crate::toc::{DiscToc, Entry, SECTOR_BYTES, SECTOR_SAMPLES};
 
 /// What is wrong with a stretch of the disc, or how the drive reads it.
 #[derive(Debug, Clone)]
@@ -48,7 +50,70 @@ pub struct SimDrive {
     random: u32,
 }
 
+/// What the drive of an image is off by, so that taking it out is exercised.
+pub const IMAGE_OFFSET: i32 = 6;
+
+impl std::str::FromStr for Damage {
+    type Err = io::Error;
+
+    /// `dead:`, `lies:` or `flaky:`, then the sectors, as `100-200`.
+    fn from_str(text: &str) -> io::Result<Self> {
+        let parts = || {
+            let (kind, sectors) = text.split_once(':')?;
+            let (from, to) = sectors.split_once('-')?;
+            let sectors = from.parse().ok()?..to.parse().ok()?;
+            Some(match kind {
+                "dead" => Self::Dead(sectors),
+                "lies" => Self::Lies(sectors),
+                "flaky" => Self::Flaky {
+                    sectors,
+                    share: 0.02,
+                    flagged: true,
+                },
+                _ => return None,
+            })
+        };
+        parts().ok_or_else(|| {
+            io::Error::other(format!(
+                "{text} is not damage: dead:100-200, lies:100-200 or flaky:100-200"
+            ))
+        })
+    }
+}
+
+/// A table of audio tracks alone: each start, then the lead-out.
+pub fn table(sectors: &[u32]) -> Option<DiscToc> {
+    let (lead_out, starts) = sectors.split_last()?;
+    let entry = |(number, start): (u8, &u32)| Entry {
+        number,
+        start: *start,
+        data: false,
+        pre_emphasis: false,
+        copy_permitted: false,
+    };
+    DiscToc::checked((1..).zip(starts).map(entry).collect(), *lead_out)
+}
+
 impl SimDrive {
+    /// A drive with a disc of raw audio from a file.
+    pub fn of_image(image: &Path, toc: &[u32], damage: &[String]) -> io::Result<Self> {
+        let toc =
+            table(toc).ok_or_else(|| io::Error::other("no disc has that table of contents"))?;
+        let audio = std::fs::read(image)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|sample| u32::from_le_bytes(*sample))
+            .collect();
+        let extras = Extras {
+            c2: true,
+            subcode: true,
+        };
+        let mut drive = Self::new(toc, audio, IMAGE_OFFSET, extras);
+        drive.damage = damage.iter().map(|d| d.parse()).collect::<Result<_, _>>()?;
+        Ok(drive)
+    }
+
     /// A faultless drive that reads this many samples late.
     pub fn new(toc: DiscToc, audio: Vec<u32>, offset: i32, extras: Extras) -> Self {
         Self {

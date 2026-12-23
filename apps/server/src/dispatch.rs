@@ -73,6 +73,11 @@ enum DeviceMethod {
     Sync,
 }
 mod album_credits;
+#[cfg(feature = "discs")]
+mod discs;
+#[cfg(not(feature = "discs"))]
+#[path = "dispatch/no_discs.rs"]
+mod discs;
 mod export;
 mod external;
 mod handoff;
@@ -193,6 +198,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
     matches!(
         method,
         DevicesEject::NAME
+            | methods::DiscsEject::NAME
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
@@ -299,6 +305,8 @@ pub(crate) struct CoreServices {
     pub(crate) keep_awake: bool,
     #[cfg(feature = "portable-sync")]
     pub(crate) devices: crate::devices::DevicesRun,
+    #[cfg(feature = "discs")]
+    pub(crate) discs: crate::discs::DiscsRun,
 }
 
 /// Releases one in-flight detached RPC or hub-call slot when dropped.
@@ -427,6 +435,9 @@ pub(crate) struct Core {
     /// The players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     synced: crate::devices::Devices,
+    /// The CD drives of this machine.
+    #[cfg(feature = "discs")]
+    discs: crate::discs::Discs,
     #[cfg(feature = "upnp")]
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     #[cfg(feature = "upnp")]
@@ -599,8 +610,10 @@ impl Core {
         let OpenedStores { server, library } = opened;
         let stores = Stores::new(server);
         let started_at_ms = clock.now_ms();
-        #[cfg(feature = "portable-sync")]
+        #[cfg(any(feature = "portable-sync", feature = "discs"))]
         let mut services = services;
+        #[cfg(feature = "discs")]
+        let discs = crate::discs::Discs::new(std::mem::take(&mut services.discs));
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Devices::new(
             std::mem::take(&mut services.devices),
@@ -683,6 +696,8 @@ impl Core {
             lookup_hints,
             #[cfg(feature = "portable-sync")]
             synced,
+            #[cfg(feature = "discs")]
+            discs,
             #[cfg(feature = "upnp")]
             devices: tokio_watch::channel(Default::default()).0,
             #[cfg(feature = "upnp")]
@@ -1359,6 +1374,9 @@ impl Core {
         }
         if cfg!(feature = "lastfm") && matches!(role, ServerRole::Hub) {
             capabilities.push(capability::LASTFM.to_owned());
+        }
+        if self.offers_discs() && matches!(role, ServerRole::Hub) {
+            capabilities.push(capability::DISCS.to_owned());
         }
         capabilities
     }
@@ -2288,6 +2306,26 @@ impl Core {
                 self.run_with_handles::<methods::DevicesForget>(external, params, |handles, p| {
                     self.devices_forget(handles, session, p)
                 })
+            }
+            MethodId::DiscsList => run::<methods::DiscsList>(params, |_| self.discs_list()),
+            MethodId::DiscsCover => {
+                run::<methods::DiscsCover>(params, |params| self.discs_cover(&params))
+            }
+            MethodId::DiscsRip => {
+                self.run_stored::<methods::DiscsRip>(external, params, |stores, params| {
+                    self.discs_rip(stores, session, &params)
+                })
+            }
+            MethodId::DiscsKeep => {
+                self.run_stored::<methods::DiscsKeep>(external, params, |stores, params| {
+                    self.discs_keep(stores, session, &params)
+                })
+            }
+            MethodId::DiscsStop => {
+                run::<methods::DiscsStop>(params, |params| self.discs_stop(&params))
+            }
+            MethodId::DiscsEject => {
+                run::<methods::DiscsEject>(params, |params| self.discs_eject(&params))
             }
             MethodId::LibraryScan => {
                 self.run_stored::<methods::LibraryScan>(external, params, |stores, params| {

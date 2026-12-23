@@ -134,6 +134,11 @@ pub(crate) fn configured(settings: &Settings) -> Run {
                 .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
+        #[cfg(feature = "discs")]
+        discs: crate::DiscsRun {
+            folder: settings.rips_dir.clone(),
+            ..crate::DiscsRun::default()
+        },
         scan: Default::default(),
         playback: Default::default(),
         lastfm: Default::default(),
@@ -290,6 +295,21 @@ fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
     run.lastfm.fail_after_batch =
         number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
     run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
+    #[cfg(feature = "discs")]
+    if let (Some(audio), Some(toc)) = (text("RITORNEL_TEST_DISC"), text("RITORNEL_TEST_DISC_TOC")) {
+        let words = |text: String| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        run.discs.image = Some(crate::Image {
+            audio: audio.into(),
+            toc: words(toc).iter().filter_map(|n| n.parse().ok()).collect(),
+            damage: text("RITORNEL_TEST_DISC_DAMAGE")
+                .map(words)
+                .unwrap_or_default(),
+        });
+    }
 }
 
 /// The Last.fm API key and secret, read from the environment as

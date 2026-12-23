@@ -4904,6 +4904,178 @@
           ],
           "type": "object"
         },
+        "DiscCover": {
+          "description": "The result of `discs.cover`: the front of the disc's album.",
+          "properties": {
+            "discId": {
+              "description": "The disc it is of, by its MusicBrainz disc ID.",
+              "type": "string"
+            },
+            "hex": {
+              "description": "Its bytes, in hexadecimal.",
+              "type": "string"
+            },
+            "mime": {
+              "description": "What kind of picture it is, such as `image/jpeg`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "discId",
+            "mime",
+            "hex"
+          ],
+          "type": "object"
+        },
+        "DiscDrive": {
+          "description": "A CD drive.",
+          "properties": {
+            "away": {
+              "description": "Whether it stopped answering during a rip, which goes on once it is back.",
+              "type": "boolean"
+            },
+            "disc": {
+              "$ref": "#/$defs/fromServer/$defs/DiscInDrive",
+              "description": "The disc in it."
+            },
+            "drive": {
+              "description": "The drive, for as long as the server runs.",
+              "type": "string"
+            },
+            "name": {
+              "description": "What its maker calls it.",
+              "type": "string"
+            },
+            "problem": {
+              "description": "What went wrong, in a sentence.",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveState",
+              "description": "How it stands."
+            }
+          },
+          "required": [
+            "drive",
+            "name",
+            "state",
+            "away"
+          ],
+          "type": "object"
+        },
+        "DiscDriveState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "empty",
+                  "description": "No disc is in it.",
+                  "type": "string"
+                },
+                {
+                  "const": "identifying",
+                  "description": "What the disc is, is being looked up.",
+                  "type": "string"
+                },
+                {
+                  "const": "ready",
+                  "description": "Its disc can be ripped.",
+                  "type": "string"
+                },
+                {
+                  "const": "ripping",
+                  "description": "Its disc is being ripped.",
+                  "type": "string"
+                },
+                {
+                  "const": "adding",
+                  "description": "The rip is being written and added to the library.",
+                  "type": "string"
+                },
+                {
+                  "const": "added",
+                  "description": "The rip is in the library.",
+                  "type": "string"
+                },
+                {
+                  "const": "held",
+                  "description": "The rip is held, since not every track is certain: `discs.rip` reads those tracks again, and `discs.keep` adds it as it is. It is held while the disc is out to be cleaned, until another goes in.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "The disc cannot be ripped, or the rip failed, and `problem` says why.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How a drive stands.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscDrives": {
+          "description": "The result of `discs.list`.",
+          "properties": {
+            "drives": {
+              "description": "Every CD drive of the hub's machine.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscDrive"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "drives"
+          ],
+          "type": "object"
+        },
+        "DiscEdition": {
+          "description": "A release a disc can be.",
+          "properties": {
+            "artist": {
+              "description": "The album's artist, as printed.",
+              "type": "string"
+            },
+            "barcode": {
+              "description": "Its barcode.",
+              "type": "string"
+            },
+            "country": {
+              "description": "Where it came out, as a country code.",
+              "type": "string"
+            },
+            "date": {
+              "description": "When it came out, as far as is known: a year, a month or a day.",
+              "type": "string"
+            },
+            "mbReleaseId": {
+              "description": "Its MusicBrainz release ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "title": {
+              "description": "The album's title.",
+              "type": "string"
+            },
+            "titles": {
+              "description": "The title of each track.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mbReleaseId",
+            "title",
+            "artist",
+            "titles"
+          ],
+          "type": "object"
+        },
         "DiscFile": {
           "description": "One file at one position of a disc.",
           "properties": {
@@ -4921,6 +5093,62 @@
           "required": [
             "position",
             "path"
+          ],
+          "type": "object"
+        },
+        "DiscInDrive": {
+          "description": "An audio CD in a drive.",
+          "properties": {
+            "discId": {
+              "description": "Its MusicBrainz disc ID.",
+              "type": "string"
+            },
+            "edition": {
+              "description": "The release it is ripped as.",
+              "type": "string"
+            },
+            "editions": {
+              "description": "The releases it can be, the likeliest first. None if MusicBrainz knows none, or did not answer.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscEdition"
+              },
+              "type": "array"
+            },
+            "hasCover": {
+              "description": "Whether `discs.cover` has a picture of it.",
+              "type": "boolean"
+            },
+            "inLibrary": {
+              "description": "Whether the library already has a rip of this disc.",
+              "type": "boolean"
+            },
+            "knownRips": {
+              "description": "How many other people's rips of it are known.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "remainingDurationMs": {
+              "description": "How long the rip still takes, once that can be told.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tracks": {
+              "description": "Its tracks, in order.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscTrack"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "discId",
+            "editions",
+            "inLibrary",
+            "knownRips",
+            "hasCover",
+            "tracks"
           ],
           "type": "object"
         },
@@ -4990,6 +5218,109 @@
             "albums"
           ],
           "type": "object"
+        },
+        "DiscTrack": {
+          "description": "A track of a disc.",
+          "properties": {
+            "accurateRip": {
+              "description": "How many rips in AccurateRip are the same.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ctdb": {
+              "description": "How many rips in CTDB are the same.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "damagedDurationMs": {
+              "description": "How much of it is not certain, or was put right.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "durationMs": {
+              "description": "How long it is.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "number": {
+              "description": "Its number on the disc.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "readDurationMs": {
+              "description": "How much of it has been read.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/DiscTrackState",
+              "description": "How it stands."
+            }
+          },
+          "required": [
+            "number",
+            "durationMs",
+            "readDurationMs",
+            "state",
+            "accurateRip",
+            "ctdb",
+            "damagedDurationMs"
+          ],
+          "type": "object"
+        },
+        "DiscTrackState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "waiting",
+                  "description": "Not read yet.",
+                  "type": "string"
+                },
+                {
+                  "const": "reading",
+                  "description": "Being read.",
+                  "type": "string"
+                },
+                {
+                  "const": "read",
+                  "description": "Read, and not yet vouched for.",
+                  "type": "string"
+                },
+                {
+                  "const": "verified",
+                  "description": "Other people's rips are the same.",
+                  "type": "string"
+                },
+                {
+                  "const": "consistent",
+                  "description": "No one else's rip is known, but it reads the same every time.",
+                  "type": "string"
+                },
+                {
+                  "const": "repaired",
+                  "description": "Damaged, and put right from other people's rips.",
+                  "type": "string"
+                },
+                {
+                  "const": "uncertain",
+                  "description": "Not every sample is certain.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How a track of a disc stands.",
+          "x-ritornel-enum-class": "open"
         },
         "Dismissed": {
           "description": "The result of `health.dismiss`: the receipt, and the record as the status now says it.",
@@ -19461,6 +19792,74 @@
             }
           ]
         },
+        "DiscCommandParams": {
+          "additionalProperties": false,
+          "description": "The params of a command about one drive.",
+          "properties": {
+            "commandId": {
+              "description": "The command.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "drive": {
+              "description": "The drive.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commandId",
+            "drive"
+          ],
+          "type": "object"
+        },
+        "DiscCoverParams": {
+          "additionalProperties": false,
+          "description": "The params of `discs.cover`.",
+          "properties": {
+            "drive": {
+              "description": "The drive.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "drive"
+          ],
+          "type": "object"
+        },
+        "DiscRipParams": {
+          "additionalProperties": false,
+          "description": "The params of `discs.rip`.",
+          "properties": {
+            "commandId": {
+              "description": "The command.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "discId": {
+              "description": "The disc that was shown, by its MusicBrainz disc ID. Another in the drive is refused.",
+              "type": "string"
+            },
+            "drive": {
+              "description": "The drive.",
+              "type": "string"
+            },
+            "edition": {
+              "description": "The release it is ripped as. Left out, the likeliest.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "commandId",
+            "drive",
+            "discId"
+          ],
+          "type": "object"
+        },
         "DiscsParams": {
           "additionalProperties": false,
           "description": "The params of `curation.discs`.",
@@ -25645,6 +26044,7 @@
   "capabilities": {
     "curationLookup": "curation.lookup",
     "devices": "devices",
+    "discs": "discs",
     "lastfm": "lastfm",
     "link": "link",
     "playback": "playback",
@@ -25658,6 +26058,10 @@
     "devices": {
       "forwarded": true,
       "since": 18
+    },
+    "discs": {
+      "forwarded": true,
+      "since": 23
     },
     "lastfm": {
       "forwarded": true,
@@ -25676,7 +26080,7 @@
       "since": 18
     }
   },
-  "contractVersion": 22,
+  "contractVersion": 23,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -26232,6 +26636,120 @@
         "$ref": "#/$defs/fromServer/$defs/DeviceUnmanaged"
       },
       "since": 18
+    },
+    "discs.cover": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCoverParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscCover"
+      },
+      "since": 23
+    },
+    "discs.eject": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCommandParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
+    },
+    "discs.keep": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCommandParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
+    },
+    "discs.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/NoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscDrives"
+      },
+      "since": 23
+    },
+    "discs.rip": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscRipParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
+    },
+    "discs.stop": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCommandParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
     },
     "events.subscribe": {
       "kind": "session",

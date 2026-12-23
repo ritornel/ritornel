@@ -1076,6 +1076,36 @@ methods! {
     /// reason `busy` while a run is open.
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
     DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
+
+    /// `discs.list`: every CD drive of the hub's machine, with the disc in
+    /// it and how its rip stands. A drive is looked at when this is called,
+    /// at most every other second, so a page that shows drives calls it
+    /// again and again while it is seen.
+    DiscsList: "discs.list", Query, needs: [LibraryRead],
+    NoParams => DiscDrives, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.cover`: the front of the album in a drive.
+    DiscsCover: "discs.cover", Query, needs: [LibraryRead],
+    DiscCoverParams => DiscCover, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.rip`: rips the disc in a drive into the folder kept for rips,
+    /// which becomes one of the library's the first time. Of a rip that is
+    /// held, it reads again only the tracks that are not certain.
+    DiscsRip: "discs.rip", Command, needs: [LibraryWrite],
+    DiscRipParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.stop`: ends a rip and keeps nothing of it.
+    DiscsStop: "discs.stop", Command, needs: [LibraryWrite],
+    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.keep`: adds a rip that is held to the library as it is.
+    DiscsKeep: "discs.keep", Command, needs: [LibraryWrite],
+    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.eject`: opens a drive. It is refused as `conflict` with the
+    /// reason `busy` during a rip.
+    DiscsEject: "discs.eject", Command, needs: [LibraryWrite],
+    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -1223,6 +1253,12 @@ mod tests {
                 "devices.sync",
                 "devices.eject",
                 "devices.forget",
+                "discs.list",
+                "discs.cover",
+                "discs.rip",
+                "discs.stop",
+                "discs.keep",
+                "discs.eject",
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

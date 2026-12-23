@@ -87,6 +87,9 @@ pub struct Run {
     /// How this run reaches the players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     pub devices: crate::devices::DevicesRun,
+    /// How this run reaches the machine's CD drives.
+    #[cfg(feature = "discs")]
+    pub discs: crate::discs::DiscsRun,
 }
 
 /// The running worker.
