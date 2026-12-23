@@ -7,7 +7,9 @@
 //!
 //! It is a [`CreditSource`](ritornel_source::CreditSource) too, over the same
 //! client and limits: it asks about a release by its MusicBrainz ID, reads
-//! the reply here ([`read_release`]), and hands over its credits.
+//! the reply here ([`read_release`]), and hands over its credits. And it is a
+//! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
+//! same disc lookup here ([`read_disc`]), for what tells an album by it.
 //!
 //! What leaves the machine is the disc ID or release ID and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
@@ -25,6 +27,7 @@
     )
 )]
 
+mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod release;
@@ -37,6 +40,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::disc::read_disc;
 pub use crate::release::{RELEASE_INCLUDES, read_release};
 
 /// Where MusicBrainz's web service is.
@@ -75,7 +79,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 const PAGE_LIMIT: usize = 25;
 
 /// The most pages one disc lookup may fetch before giving up.
-const MAX_PAGES: usize = 100;
+const MAX_PAGES: u32 = 100;
 
 /// MusicBrainz, asked on the caller's Tokio runtime.
 #[derive(Debug)]
@@ -127,7 +131,7 @@ impl Catalogue for MusicBrainz {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>> {
-        Box::pin(self.ask_disc(question, priority))
+        Box::pin(async move { Ok(self.ask_disc(question, priority).await?.0) })
     }
 
     fn stop(&self) {
@@ -149,7 +153,12 @@ impl MusicBrainz {
         url
     }
 
-    async fn ask_disc(&self, question: &Question, priority: Priority) -> Result<Reply, Error> {
+    /// The reply, and how many requests it took.
+    async fn ask_disc(
+        &self,
+        question: &Question,
+        priority: Priority,
+    ) -> Result<(Reply, u32), Error> {
         if question.kind != "disc"
             || question.includes != DISC_INCLUDES
             || !is_disc_id(&question.key)
@@ -161,14 +170,14 @@ impl MusicBrainz {
             .get(&Self::disc_path(question, 0), MAX_REPLY_BYTES)
             .await?;
         if first.status != 200 {
-            return Ok(first);
+            return Ok((first, 1));
         }
         let disc_id = question.key.clone();
         let (first, paged) = tokio::task::spawn_blocking(move || start_paging(first, &disc_id))
             .await
             .map_err(|_| Error::source("MusicBrainz reply task stopped"))?;
         let Some(mut state) = paged else {
-            return Ok(first);
+            return Ok((first, 1));
         };
         let mut fetched_bytes = first.body.len();
         for page in 1..MAX_PAGES {
@@ -190,12 +199,12 @@ impl MusicBrainz {
                     .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
             state = next_state;
             if page_len == 0 && page == 1 {
-                return Ok(first);
+                return Ok((first, 2));
             }
             if page_len < PAGE_LIMIT {
                 // No request follows, so those waiting need not wait for this.
                 drop(lookup);
-                return encode_merged(state.merged).await;
+                return Ok((encode_merged(state.merged).await?, page + 1));
             }
         }
         Err(Error::source("MusicBrainz returned too many pages"))

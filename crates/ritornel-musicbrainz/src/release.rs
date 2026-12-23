@@ -23,7 +23,7 @@ pub const RELEASE_INCLUDES: &str = "artist-credits+recordings+release-groups\
     +url-rels+artist-rels+work-rels\
     +recording-level-rels+work-level-rels+release-group-level-rels";
 
-const RELEASE: &str = "musicbrainz:release";
+pub(crate) const RELEASE: &str = "musicbrainz:release";
 const RECORDING: &str = "musicbrainz:recording";
 const ARTIST: &str = "musicbrainz:artist";
 const DISCOGS_RELEASE: &str = "discogs:release";
@@ -132,7 +132,7 @@ struct ReleaseGroup {
 }
 
 #[derive(Deserialize)]
-struct ArtistCredit {
+pub(crate) struct ArtistCredit {
     name: String,
     artist: Artist,
 }
@@ -148,9 +148,9 @@ struct Artist {
 /// when it is empty.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Medium {
+pub(crate) struct Medium {
     #[serde(default, deserialize_with = "text")]
-    format: Option<String>,
+    pub(crate) format: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
     pregap: Option<ReleaseTrack>,
@@ -234,8 +234,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         let (line, column) = (error.line(), error.column());
         unexpected(format_args!("line {line}, column {column}"))
     })?;
-    let whole = |medium: &Medium| medium.track_count == medium.tracks.len();
-    if !release.media.iter().all(whole) {
+    if !release.media.iter().all(Medium::is_whole) {
         return Err(unexpected("a disc without all its tracks"));
     }
     let tracks: Vec<_> = release.media.iter().flat_map(Medium::tracks).collect();
@@ -357,7 +356,7 @@ fn credits_in(relations: &[Relation], scope: &Scope) -> impl Iterator<Item = Cre
     })
 }
 
-fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
+pub(crate) fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
     let contributors = credited.iter().map(|of| of.artist.credited(&of.name));
     contributors.collect()
 }
@@ -409,6 +408,18 @@ fn is_language(text: &str) -> bool {
 }
 
 impl Medium {
+    /// Whether it came with all its tracks.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.track_count == self.tracks.len()
+    }
+
+    /// What its tracks say, in order.
+    pub(crate) fn read(&self) -> Vec<Track> {
+        self.tracks()
+            .map(|(kind, track)| track.read(kind))
+            .collect()
+    }
+
     /// Its tracks in order.
     fn tracks(&self) -> impl Iterator<Item = (TrackKind, &ReleaseTrack)> {
         let of_kind = |kind| move |track| (kind, track);
