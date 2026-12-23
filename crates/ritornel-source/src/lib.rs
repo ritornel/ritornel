@@ -6,7 +6,9 @@
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
 //! MusicBrainz (`ritornel-musicbrainz`) is the first. [`CreditSource`] says
-//! who made a release; MusicBrainz is the first of these too.
+//! who made a release; MusicBrainz is one, and Discogs (`ritornel-discogs`)
+//! another. One that can list an album's editions gives an
+//! [`EditionSource`] too.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -19,6 +21,7 @@
 //!
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
+//! Two implement [`CreditSource`], but nothing in the server calls it yet.
 
 #[cfg(feature = "client")]
 pub mod client;

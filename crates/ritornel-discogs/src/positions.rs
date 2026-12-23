@@ -52,17 +52,26 @@ impl Positions {
         (digits && place < self.0.len()).then_some(place)
     }
 
-    /// A range written `A1-A4`, at the first hyphen with a line either side.
+    /// A range written `A1-A4`, at the first hyphen with the position of a
+    /// line either side. A side or a disc is no end of one: `1-3` may as well
+    /// be a track that is not there.
     fn hyphenated(&self, range: &str) -> Vec<usize> {
-        range
-            .match_indices('-')
-            .find_map(|(at, _)| self.between(range.get(..at)?, range.get(at + 1..)?))
+        let ends = range.match_indices('-').find_map(|(at, _)| {
+            let ends = (range.get(..at)?, range.get(at + 1..)?);
+            let is_line = |end| !self.at(end).is_empty();
+            (is_line(ends.0) && is_line(ends.1)).then_some(ends)
+        });
+        ends.and_then(|(first, last)| self.between(first, last))
             .unwrap_or_default()
     }
 
     /// Every line from the first that either end names to the last, if both
-    /// name one.
+    /// name one. A position that several lines have does not say which of
+    /// them the range ends at.
     fn between(&self, first: &str, last: &str) -> Option<Vec<usize>> {
+        if self.at(first).len() > 1 || self.at(last).len() > 1 {
+            return None;
+        }
         let (first, last) = (self.named(first), self.named(last));
         if first.is_empty() || last.is_empty() {
             return None;
@@ -72,6 +81,17 @@ impl Positions {
         Some((*from..=*to).collect())
     }
 
+    /// The lines with a position that this holds for.
+    fn having(&self, has: impl Fn(&str) -> bool) -> Vec<usize> {
+        let lines = self.0.iter().enumerate().filter(|(_, line)| has(line));
+        lines.map(|(place, _)| place).collect()
+    }
+
+    /// The lines with this very position.
+    fn at(&self, position: &str) -> Vec<usize> {
+        self.having(|line| line == position)
+    }
+
     /// The lines with this position; or else, for a side such as `A`, those
     /// on it; or else, for a track such as `14`, its parts, such as `14a`
     /// and `14-1`.
@@ -79,11 +99,7 @@ impl Positions {
         if position.is_empty() {
             return Vec::new();
         }
-        let having = |has: &dyn Fn(&str) -> bool| -> Vec<usize> {
-            let lines = self.0.iter().enumerate().filter(|(_, line)| has(line));
-            lines.map(|(place, _)| place).collect()
-        };
-        let exact = having(&|line| line == position);
+        let exact = self.at(position);
         if !exact.is_empty() {
             return exact;
         }
@@ -91,7 +107,7 @@ impl Positions {
         if let [letter] = side.as_bytes()
             && letter.is_ascii_alphabetic()
         {
-            let on_side = having(&|line| {
+            let on_side = self.having(|line| {
                 let number = line.strip_prefix(side);
                 number.is_some_and(|number| number.starts_with(is_digit))
             });
@@ -102,7 +118,7 @@ impl Positions {
         if !position.ends_with(is_digit) {
             return Vec::new();
         }
-        having(&|line| {
+        self.having(|line| {
             let part = line.strip_prefix(position);
             part.is_some_and(|part| part.starts_with(|c: char| c == '-' || c.is_alphabetic()))
         })
@@ -209,6 +225,34 @@ mod tests {
         // A hyphen may join two tracks, or a disc and a track.
         names(&["1", "2", "3", "4"], &[("1-3", &[0, 1, 2]), ("01", &[0])]);
         names(&["CD1-1", "CD1-2"], &[("CD1-1 to CD1-2", &[0, 1])]);
+    }
+
+    #[test]
+    fn hyphen_that_names_no_line_is_no_range_of_discs() {
+        names(
+            &["1-1", "1-2", "2-1", "2-2", "3-1", "3-2"],
+            &[("1.3", &[]), ("1-3", &[]), ("1 to 3", &[0, 1, 2, 3, 4, 5])],
+        );
+        names(&["1-1", "1-2", "1-3", "2-1", "2-2"], &[("1-2-1", &[])]);
+        names(&["A1", "A2", "B1"], &[("A-B", &[]), ("A-B1", &[])]);
+        // Two lines without a position are no ends either.
+        names(&["", "1", ""], &[("-", &[]), ("1-", &[]), ("-1", &[])]);
+    }
+
+    #[test]
+    fn range_from_or_to_a_position_of_two_lines_is_unreadable() {
+        names(
+            &["1", "2", "3", "1", "2", "3", "4"],
+            &[
+                ("1 to 2", &[]),
+                ("1-2", &[]),
+                ("3 to 4", &[]),
+                ("4 to 3", &[]),
+                // By itself it is on each of them.
+                ("2", &[1, 4]),
+                ("1 to 2, 4", &[6]),
+            ],
+        );
     }
 
     #[test]

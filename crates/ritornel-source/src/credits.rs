@@ -115,8 +115,8 @@ pub enum TrackKind {
     Pregap,
     /// Among its data, such as a video.
     Data,
-    /// No track, but a line of the track list with no position of its own:
-    /// a heading, or the name of a work whose parts follow.
+    /// No track, but a line of the track list: a heading, or the name of a
+    /// work whose parts follow.
     Heading,
 }
 
@@ -145,12 +145,12 @@ pub struct Pressing {
 }
 
 impl Pressing {
-    /// A pressing with these formats, in order, and what `country` and the
-    /// date `released` say, if anything.
+    /// A pressing with these formats, in order, and what `country` and `year`
+    /// say, if anything. A year has four digits.
     pub fn new(
         formats: impl IntoIterator<Item = String>,
         country: Option<String>,
-        released: &str,
+        year: Option<u16>,
     ) -> Self {
         let mut named = Vec::new();
         for format in formats {
@@ -158,14 +158,18 @@ impl Pressing {
                 named.push(format);
             }
         }
-        // A date starts with its year, and one that is not known is empty or
-        // starts with zeros.
-        let year = released.get(..4).and_then(|year| year.parse().ok());
         Self {
             formats: named,
             country: country.filter(|country| !country.is_empty()),
-            year: year.filter(|year| *year >= 1000),
+            year: year.filter(|year| (1000..=9999).contains(year)),
         }
+    }
+
+    /// The year of a date that starts with one, such as `1987` or
+    /// `1987-10-00`.
+    pub fn year_of(date: &str) -> Option<u16> {
+        let (year, _) = date.split_once('-').unwrap_or((date, ""));
+        year.parse().ok().filter(|_| year.len() == 4)
     }
 }
 
@@ -290,4 +294,26 @@ pub trait EditionSource: Send + Sync {
         album: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Vec<Edition>>, Error>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn year_has_four_digits() {
+        let year = |date| Pressing::new([], None, Pressing::year_of(date)).year;
+        for date in ["1987", "1987-10", "1987-10-00"] {
+            assert_eq!(year(date), Some(1987), "{date}");
+        }
+        assert_eq!((year("1000"), year("9999")), (Some(1000), Some(9999)));
+        for date in [
+            "", "0", "0000", "0999", "87", "987-10", "19870", "01987", "+987", "1987/10", "in 1987",
+        ] {
+            assert_eq!(year(date), None, "{date}");
+        }
+        for number in [0, 999, 10_000, 19_870] {
+            assert_eq!(Pressing::new([], None, Some(number)).year, None, "{number}");
+        }
+    }
 }

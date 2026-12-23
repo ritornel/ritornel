@@ -43,13 +43,13 @@ Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind`
 
 The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz and Discogs use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
 
-- **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, gives a listener's request its turn before a background one, and holds every request back for as long as a busy reply (429 or 503) asks. A lookup of several pages keeps its `Place` in the queue.
+- **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, gives a listener's request its turn before a background one, and holds every request back for as long as a busy reply (429 or 503) asks. A `Lookup` of several pages keeps its place in the queue.
 - **One request is sent once, to one host.** Redirects are not followed and nothing is retried. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
 - **A reply is JSON of a limited size,** with status 200 or 404. Anything else is a failure.
 
 Its `fake` feature adds the loopback service that the plugins' tests ask.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins implement them. `ritornel-device` now serves both mounted-volume families and USB MTP families.
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, but nothing in the server calls it yet. `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ### Credits
 
@@ -96,8 +96,8 @@ Every request goes through one limiter, 1.05 seconds apart, which stays within t
 
 - **A release** is one request. `read_release` reads its credits as evidence of an edition.
 - **The editions of a master** are read across pages of 100. The first page says how many pages and editions there are. A later page that says otherwise, an edition listed twice, a page of another size, or a total that does not add up is a failure, and so is a list of more than 100 pages. A list in which one edition took the place of another between two requests is not noticed when the total stays the same and none is listed twice.
-- **Lines:** the track list includes headings and the names of works with parts, marked `TrackKind::Heading` when they have no position but others do.
-- **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` and a digit), a line (`#3`), a range (`A1 to A4`) or a list of these. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
+- **Lines:** the track list includes headings and the names of works with parts, marked `TrackKind::Heading`. Discogs says what each line is (`type_`): a `track`, a `heading`, or an `index`, which names a work and whose parts are lines of their own.
+- **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` and a digit), a line (`#3`), a range (`A1 to A4`) or a list of these. A hyphen makes a range only between the positions of two lines, since `1-3` may be a track. A range that ends at a position of several lines cannot be read. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
 - **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class. A role that no pattern matches is a `player`.
 - **Names** are as printed on the release, without the number Discogs tells artists of one name apart by. An artist with no page there has no ID.
 - **Album artists** are the release's own.
@@ -155,7 +155,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 | Crate or feature | Role |
 |---|---|
-| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `ExternalId`, `Error`). Zero workspace dependencies. |
+| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `Edition`, `ExternalId`, `Error`). Its `client` feature adds the HTTP client and limiter of the web-service plugins, and `fake` a loopback service for their tests. Zero workspace dependencies. |
 | `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, its capabilities (`MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`), and data types (`Description`, `ObjectKeyKind`, `MetadataMode`, `PlaySource`, `Attachment`, `MtpEndpoint`, `TrackMetadata`, `CarryUsage`, `ObjectUsage`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
 | `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Enabled with `portable-sync` (included in default and headless hub builds), since a mounted volume needs no system library. |
 | `crates/ritornel-device-zune` | Microsoft Zune as an MTPZ device family: `ZuneDriver`, `ZuneSession` (`ObjectDbStorage` and `PlayCounterSource`), bundled MTPZ session handshake, out-of-band `0xBA03` album/cover management, and `UseCount`/`Rating` counter reads on `mtp-rs`. |
@@ -167,7 +167,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
 | `ritornel-server` feature `mtp` | Default-on feature (`portable-sync`, `ritornel-sync/mtp`) that wires USB MTP discovery (`SystemMtp`), hotplug watching, and `ZuneDriver` into `apps/server`. Disabling it removes all `ritornel-device-zune` and `mtp-rs` code from the binary. |
 
-`Lastfm` inside `ritornel-lastfm` and `MusicBrainz` inside `ritornel-musicbrainz` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
+`Lastfm` inside `ritornel-lastfm`, `MusicBrainz` inside `ritornel-musicbrainz` and `Discogs` inside `ritornel-discogs` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
 Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 

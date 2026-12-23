@@ -41,7 +41,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 2,
+    reader_version: 3,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -272,7 +272,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         pressing: Pressing::new(
             release.media.iter().filter_map(|of| of.format.clone()),
             release.country,
-            release.date.as_deref().unwrap_or_default(),
+            release.date.as_deref().and_then(Pressing::year_of),
         ),
         tracks: tracks.iter().map(|(kind, of)| of.read(*kind)).collect(),
         credits,

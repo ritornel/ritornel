@@ -74,12 +74,15 @@ const CREDITS: CreditDescription = CreditDescription {
     reader_version: reply::READER_VERSION,
 };
 
-/// The most a reply may hold. Even a large box set's is far smaller. It is
+/// The most a release may hold. Even a large box set's is far smaller. It is
 /// small enough to read where the request was made.
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most editions on a page.
 const PER_PAGE: usize = 100;
+
+/// The most a page may hold: ten times what a full one does.
+const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
 /// The most pages one list may take before giving up.
 const MAX_PAGES: usize = 100;
@@ -177,7 +180,7 @@ async fn ask_page(
     page: usize,
 ) -> Result<Option<(Pagination, Vec<Edition>)>, Error> {
     let path = format!("masters/{master}/versions?page={page}&per_page={PER_PAGE}");
-    let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+    let reply = lookup.get(&path, MAX_PAGE_BYTES).await?;
     if reply.status == 404 {
         return Ok(None);
     }

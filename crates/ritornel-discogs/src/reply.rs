@@ -18,7 +18,7 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 1;
+pub(crate) const READER_VERSION: u32 = 2;
 
 /// The parts of a release that are read. What Discogs always gives is
 /// required, so that a reply without it is a failure and never a release
@@ -57,9 +57,21 @@ struct ExtraArtist {
     tracks: String,
 }
 
-/// A track, a heading, or a work whose parts are its `sub_tracks`.
+/// What Discogs says a line of its track list is.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LineKind {
+    Track,
+    Heading,
+    /// The name of a work whose parts are its `sub_tracks`.
+    Index,
+}
+
+/// A line of the track list.
 #[derive(Deserialize)]
 struct Line {
+    #[serde(rename = "type_")]
+    kind: LineKind,
     position: String,
     title: String,
     #[serde(default)]
@@ -86,8 +98,6 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         line.collect(&mut lines);
     }
     let positions = Positions::new(lines.iter().map(|line| line.position.as_str()));
-    // A track list with no positions at all is all tracks.
-    let positioned = lines.iter().any(|line| line.has_position());
 
     let mut credits = Vec::new();
     for extra in &release.extraartists {
@@ -105,7 +115,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     let artists: Vec<_> = release.artists.iter().map(Artist::credited).collect();
-    let year = release.year.unwrap_or_default().to_string();
+    let year = release.year.and_then(|year| year.try_into().ok());
     let formats = release.formats.into_iter().map(|format| format.name);
     let master = release.master_id.filter(|id| *id != 0);
     Ok(ReleaseCredits {
@@ -113,16 +123,15 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         title: release.title,
         album_artists: artists.clone(),
         artists,
-        pressing: Pressing::new(formats, release.country, &year),
+        pressing: Pressing::new(formats, release.country, year),
         tracks: lines
             .iter()
             .map(|line| Track {
                 title: line.title.clone(),
                 length: length(&line.duration),
-                kind: if positioned && !line.has_position() {
-                    TrackKind::Heading
-                } else {
-                    TrackKind::Ordinary
+                kind: match line.kind {
+                    LineKind::Track => TrackKind::Ordinary,
+                    LineKind::Heading | LineKind::Index => TrackKind::Heading,
                 },
                 recording: None,
             })
@@ -143,10 +152,6 @@ impl Line {
         for part in &self.sub_tracks {
             part.collect(lines);
         }
-    }
-
-    fn has_position(&self) -> bool {
-        !self.position.trim().is_empty()
     }
 }
 
@@ -243,7 +248,7 @@ pub(crate) fn read_editions(body: &str) -> Result<(Pagination, Vec<Edition>), Er
         pressing: Pressing::new(
             version.major_formats,
             version.country,
-            version.released.as_deref().unwrap_or_default(),
+            version.released.as_deref().and_then(Pressing::year_of),
         ),
     });
     Ok((page.pagination, editions.collect()))
@@ -377,8 +382,11 @@ mod tests {
     #[test]
     fn unknown_facts_are_none() {
         let mut bare = reply(&[], &two_sides());
-        bare["year"] = json!(0);
         bare["country"] = json!("");
+        for no_year in [json!(0), json!(999), json!(19_870), json!(198_700)] {
+            bare["year"] = no_year;
+            assert_eq!(read(&bare).pressing.year, None);
+        }
         for no_master in [json!(0), Value::Null] {
             bare["master_id"] = no_master;
             assert_eq!(read(&bare).links, []);
@@ -394,7 +402,7 @@ mod tests {
     #[test]
     fn credit_is_on_the_album_or_on_its_tracks() {
         let extras = [
-            extra(10, "Wren Calloway", "Producer", ""),
+            extra(10, "Wren Calloway", "Producer", " "),
             extra(11, "Ivo Tamsin", "Mixed By", "A2 to B1"),
             extra(12, "Odile Farrow", "Cello", "A1, B2"),
         ];
@@ -517,9 +525,24 @@ mod tests {
     }
 
     #[test]
-    fn track_list_without_positions_is_all_tracks() {
-        let read = read(&reply(&[], &[track("", "Relay"), track("", "Static")]));
-        assert!(read.tracks.iter().all(|of| of.kind == TrackKind::Ordinary));
+    fn line_is_what_discogs_says_whatever_its_position() {
+        let of_kind = |position: &str, kind: &str| {
+            let mut line = track(position, "Relay");
+            line["type_"] = json!(kind);
+            line
+        };
+        let lines = [
+            of_kind("", "track"),
+            of_kind("A1", "track"),
+            of_kind("A2", "index"),
+            of_kind("A3", "heading"),
+        ];
+        let read = read(&reply(&[], &lines));
+        let kinds: Vec<_> = read.tracks.iter().map(|of| of.kind).collect();
+        use TrackKind::{Heading, Ordinary};
+        assert_eq!(kinds, [Ordinary, Ordinary, Heading, Heading]);
+        // A kind that is not known is not guessed at.
+        read_release(&reply(&[], &[of_kind("A1", "medley")]).to_string()).unwrap_err();
     }
 
     #[test]
@@ -626,6 +649,7 @@ mod tests {
             "/extraartists/0/role",
             "/extraartists/0/tracks",
             "/tracklist",
+            "/tracklist/0/type_",
             "/tracklist/0/position",
             "/tracklist/0/extraartists/0/tracks",
             "/formats",

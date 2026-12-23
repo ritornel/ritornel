@@ -230,6 +230,7 @@ async fn only_a_number_of_the_right_scheme_is_sent() {
         (RELEASE, "0"),
         // The same release, but another ID as text.
         (RELEASE, "070010001"),
+        (RELEASE, "12345678901234567890"),
         (RELEASE, ""),
         (RELEASE, "1/../2"),
         (RELEASE, "70010001?page=2"),
@@ -329,6 +330,31 @@ async fn stopped_source_asks_nothing() {
     let stopped = ask(&discogs, MOSS).await.unwrap_err();
     assert_eq!(stopped.to_string(), "Discogs lookup stopped");
     assert!(fake.seen().is_empty());
+}
+
+#[tokio::test]
+async fn page_of_editions_has_a_size_of_its_own() {
+    let fake = FakeDiscogs::start();
+    let padded = |bytes: usize| {
+        let page = page(1, 1, 1, [1000]);
+        let space = " ".repeat(bytes - page.len());
+        format!("{page}{space}")
+    };
+    fake.versions(ALBUM, 1, &padded(1024 * 1024));
+    let discogs = discogs(&fake);
+    list(&discogs, ALBUM, Interactive).await.unwrap();
+    fake.versions(ALBUM, 1, &padded(1024 * 1024 + 1));
+    let failed = list(&discogs, ALBUM, Interactive).await.unwrap_err();
+    assert_eq!(failed.to_string(), "Discogs's reply was too large");
+}
+
+#[test]
+fn service_is_asked_at_its_own_pace() {
+    let discogs = format!("{:?}", Discogs::new(&token(), None).unwrap());
+    assert!(
+        discogs.contains("pace: 1.05s, concurrency: 1,"),
+        "{discogs}"
+    );
 }
 
 #[test]
