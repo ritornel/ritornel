@@ -93,8 +93,18 @@ fn parse_registry(text: &str) -> Vec<Found> {
             .map(|(value, _)| value.trim().to_owned())
     };
     let mut in_disc = false;
+    // A drive that went away stays listed for as long as anything holds it
+    // open, beside the same drive come back.
+    let mut left = false;
     let mut found: Vec<Found> = Vec::new();
     for line in text.lines() {
+        if line.contains("+-o ") {
+            left = line.contains(", inactive");
+            in_disc = line.contains("<class IOCDMedia,");
+        }
+        if left {
+            continue;
+        }
         if line.contains("\"Device Characteristics\"")
             && let Some(product) = value(line, "Product Name")
         {
@@ -104,9 +114,6 @@ fn parse_registry(text: &str) -> Vec<Found> {
                 revision: value(line, "Product Revision Level").unwrap_or_default(),
                 disc: None,
             });
-        }
-        if line.contains("+-o ") {
-            in_disc = line.contains("<class IOCDMedia,");
         }
         if in_disc
             && let Some((_, rest)) = line.split_once("\"BSD Name\" = \"")
@@ -284,5 +291,24 @@ mod tests {
             ("Acme", "DVDRW X1")
         );
         assert_eq!(found[1].disc, None);
+    }
+
+    #[test]
+    fn drive_that_went_away_is_not_listed() {
+        let drive = |state: &str, disc: &str| {
+            format!(
+                r#"
++-o IODVDServices  <class IODVDServices, id 0x1, {state}, busy 0 (1 ms), retain 7>
+  |   "Device Characteristics" = {{"Product Name"="DVDRW X1","Vendor Name"="Acme","Product Revision Level"="1.0"}}
+  +-o Acme DVDRW X1 Media  <class IOCDMedia, id 0x2, {state}, busy 0 (1 ms), retain 9>
+  |   |   "BSD Name" = "{disc}"
+"#
+            )
+        };
+        let text = drive("!registered, !matched, inactive", "disk4")
+            + &drive("registered, matched, active", "disk5");
+        let found = parse_registry(&text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].disc.as_deref(), Some("disk5"));
     }
 }

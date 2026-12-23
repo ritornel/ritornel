@@ -82,14 +82,14 @@ pub fn open_when_ready(
 fn find(model: &Model) -> Result<String, Fault> {
     drives()
         .into_iter()
-        .find(|drive| drive.model == *model)
-        .and_then(|drive| drive.disc)
+        .filter(|drive| drive.model == *model)
+        .find_map(|drive| drive.disc)
         .ok_or(Fault::Gone)
 }
 
 fn open(disc: &str, model: Model) -> Result<RealDrive, Fault> {
     let mut drive = RealDrive {
-        disc: Disc::open(disc).map_err(fault)?,
+        disc: Some(Disc::open(disc).map_err(fault)?),
         model,
         extras: Extras::default(),
         order: Order::C2First,
@@ -100,7 +100,8 @@ fn open(disc: &str, model: Model) -> Result<RealDrive, Fault> {
 
 #[derive(Debug)]
 struct RealDrive {
-    disc: Disc,
+    /// `None` while the drive is away.
+    disc: Option<Disc>,
     model: Model,
     extras: Extras,
     order: Order,
@@ -149,7 +150,7 @@ impl Drive for RealDrive {
     }
 
     fn toc(&mut self) -> Result<DiscToc, Fault> {
-        table(&self.disc)
+        table(self.disc.as_ref().ok_or(Fault::Gone)?)
     }
 
     fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
@@ -157,8 +158,9 @@ impl Drive for RealDrive {
             c2: extras.c2,
             subchannel: extras.subcode,
         };
+        let disc = self.disc.as_ref().ok_or(Fault::Gone)?;
         Ok(Block {
-            bytes: self.disc.read(sector, count, beside).map_err(fault)?,
+            bytes: disc.read(sector, count, beside).map_err(fault)?,
             extras,
             order: self.order,
         })
@@ -166,11 +168,13 @@ impl Drive for RealDrive {
 
     fn set_speed(&mut self, times: Option<u16>) {
         // A drive that will not change its speed is left at the one it has.
-        let _ = self.disc.set_speed(times);
+        let _ = self.disc.as_ref().map(|disc| disc.set_speed(times));
     }
 
     fn reopen(&mut self) -> Result<(), Fault> {
-        self.disc = Disc::open(&find(&self.model)?).map_err(fault)?;
+        // The system cannot clear away a drive that is still held open.
+        self.disc = None;
+        self.disc = Some(Disc::open(&find(&self.model)?).map_err(fault)?);
         // Reading at once keeps the disc from spinning down again.
         self.toc().map(|_| ())
     }
