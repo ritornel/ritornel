@@ -8,10 +8,11 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_BAD_UNIT, ERROR_CRC, ERROR_DEVICE_NOT_CONNECTED,
-    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_IO_DEVICE,
-    ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY,
-    ERROR_PATH_NOT_FOUND, ERROR_SECTOR_NOT_FOUND, ERROR_SEM_TIMEOUT, ERROR_WRONG_DISK,
+    ERROR_ACCESS_DENIED, ERROR_BAD_UNIT, ERROR_CRC, ERROR_DEV_NOT_EXIST,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE,
+    ERROR_IO_DEVICE, ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_SUCH_DEVICE,
+    ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_SECTOR_NOT_FOUND, ERROR_SEM_TIMEOUT,
+    ERROR_WRONG_DISK,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::Storage::IscsiDisc::{
@@ -27,6 +28,8 @@ use crate::{Beside, Failed, Found, invalid};
 
 /// A drive tries a damaged spot for a long while before it gives up.
 const TIMEOUT_SECONDS: u32 = 60;
+/// What Windows calls the drive that it shows a mounted ISO in.
+const MOUNTED_ISO: (&str, &str) = ("Msft", "Virtual DVD-ROM");
 /// An answer starts on a page, which suits every adapter's demands.
 const PAGE: usize = 4096;
 
@@ -51,6 +54,8 @@ fn failed(error: io::Error) -> Failed {
             | ERROR_GEN_FAILURE
             | ERROR_WRONG_DISK
             | ERROR_NO_SUCH_DEVICE
+            // What a drive that vanished gives whoever still holds it open.
+            | ERROR_DEV_NOT_EXIST
             | ERROR_MEDIA_CHANGED
             | ERROR_NO_MEDIA_IN_DRIVE
             | ERROR_DEVICE_NOT_CONNECTED,
@@ -101,6 +106,9 @@ pub(crate) fn drives() -> Vec<Found> {
                 disc: holds.then_some(name),
             }
         })
+        // A mounted ISO is a drive of Windows' own making, which can hold no
+        // audio.
+        .filter(|drive| (drive.vendor.as_str(), drive.product.as_str()) != MOUNTED_ISO)
         .collect()
 }
 
@@ -228,5 +236,18 @@ impl mmc::Send for Device {
         }
         answer.copy_from_slice(page);
         Ok(Sent::Done(ask.command.DataTransferLength as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_that_vanished_is_gone() {
+        for code in [ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED] {
+            let error = io::Error::from_raw_os_error(code.cast_signed());
+            assert!(matches!(failed(error), Failed::Gone), "{code}");
+        }
     }
 }

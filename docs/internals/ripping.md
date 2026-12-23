@@ -12,7 +12,9 @@ A server rips audio CDs in the drives of its own machine into FLAC files and add
 | Reading | `DKIOCCDREAD` and `DKIOCCDREADTOC` on the disc's raw device | `SG_IO` on `/dev/sr*` | `IOCTL_SCSI_PASS_THROUGH_DIRECT` on `\\.\D:` |
 | Speed | `DKIOCCDSETSPEED` | `CDROM_SELECT_SPEED` | `SET CD SPEED` |
 | Eject | `diskutil eject` | `CDROMEJECT` | `IOCTL_STORAGE_EJECT_MEDIA` |
-| Who may read | The person at the machine | The person at the machine, or the drive's group (`cdrom` or `optical`) | Anyone |
+| Who may read | The person at the machine | The person at the machine, or the drive's group (`cdrom` or `optical`) | An account with read and write access to the drive |
+
+The virtual drive that Windows shows a mounted ISO in is left out, since it can hold no audio.
 
 Linux and Windows pass the drive the commands of the MMC standard, which `mmc.rs` builds for both, along with the reading of a drive's complaints.
 
