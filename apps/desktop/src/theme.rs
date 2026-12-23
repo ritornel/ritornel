@@ -30,10 +30,11 @@ fn control_accent(system: Option<Rgba>) -> u32 {
     })
 }
 
-/// Follows the system's accent, `None` where it leaves the app its own;
-/// whether that changed the palette. `RITORNEL_GPUI_ACCENT=#rrggbb` or
-/// `none` holds one, for a developer's pictures, without changing the
-/// system's.
+/// Follows the system's accent, and where it names none (`None`) its
+/// default (`platform::CONTROL_ACCENT`), so the app wears what the system's
+/// own controls do; whether that changed the palette.
+/// `RITORNEL_GPUI_ACCENT=#rrggbb` or `none` holds one, for a developer's
+/// pictures, without changing the system's.
 pub(crate) fn follow_accent(system: Option<Rgba>) -> bool {
     static HELD: OnceLock<Option<Option<Rgba>>> = OnceLock::new();
     let held = HELD.get_or_init(|| {
@@ -45,7 +46,7 @@ pub(crate) fn follow_accent(system: Option<Rgba>) -> bool {
 
     let control = control_accent(system);
     let changed = SYSTEM_ACCENT.swap(control, Ordering::Relaxed) != control;
-    set_accent(system) || changed
+    set_accent(system.or(Some(rgba(crate::platform::CONTROL_ACCENT)))) || changed
 }
 
 /// Interior pixels of a cached soft-colour tile; a 1-texel repeated border

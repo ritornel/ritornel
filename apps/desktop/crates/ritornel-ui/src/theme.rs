@@ -52,9 +52,10 @@ const BG: Token = (0x1b1c1fff, 0xf7f8faff);
 const BAR_BG: Token = (0x202125ff, 0xf1f3f6ff);
 const SURF: Token = (0x232428ff, 0xedeff3ff);
 const RAISED: Token = (0x2d2e33ff, 0xffffffff);
-/// The app's own accent, where the system leaves it one: an indigo, and in
+/// The palette's own accent, where no accent is named: an indigo, and in
 /// the dark that indigo as `DARK_LOOK` wears any accent, which a test holds
-/// it to.
+/// it to. The app always names one, the system's or its default, so there
+/// this is what `working` wears.
 const ACC: Token = (0x9daafdff, 0x5a61d6ff);
 
 pub fn bg() -> Rgba {
@@ -321,8 +322,8 @@ impl Status {
         (light, dark)
     }
 }
-/// What is lit: the system's accent as the palette wears it (`accent.rs`),
-/// or the app's own.
+/// What is lit: the accent named, as the palette wears it (`accent.rs`),
+/// or the palette's own.
 pub fn acc() -> Rgba {
     let [dark, light] = &ACCENT;
     pick((dark.load(Ordering::Relaxed), light.load(Ordering::Relaxed)))
@@ -382,7 +383,7 @@ static ACCENT: [AtomicU32; 2] = [AtomicU32::new(ACC.0), AtomicU32::new(ACC.1)];
 static PRIMARY: AtomicU32 = AtomicU32::new(PRIMARY_DARK);
 
 /// A primary button's ground in the dark: `system`'s accent made solid, or
-/// the app's own.
+/// the palette's own.
 fn primary_dark(system: Option<Rgba>) -> u32 {
     match system {
         Some(system) => accent::hex(accent::solid(system, LIGHT_LOOK.chroma)),
@@ -390,8 +391,8 @@ fn primary_dark(system: Option<Rgba>) -> u32 {
     }
 }
 
-/// The accent for each appearance, dark first: `system`'s, or the app's own
-/// where the system names none.
+/// The accent for each appearance, dark first: `system`'s, or the palette's
+/// own where none is named.
 fn accents(system: Option<Rgba>) -> Token {
     match system {
         Some(system) => (

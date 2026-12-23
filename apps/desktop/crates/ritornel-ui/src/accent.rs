@@ -205,7 +205,7 @@ pub fn hex(color: Rgba) -> u32 {
     byte(color.r) << 24 | byte(color.g) << 16 | byte(color.b) << 8 | byte(color.a)
 }
 
-/// An accent written `#rrggbb` or `rrggbb`, or `none` for the app's own.
+/// An accent written `#rrggbb` or `rrggbb`, or `none` where none is named.
 pub fn parse(text: &str) -> Option<Option<Rgba>> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("none") {

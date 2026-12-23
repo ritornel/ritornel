@@ -413,8 +413,8 @@ mod fallback {
     /// What a button that shows a folder in the system's file manager says.
     pub(crate) const SHOW_FOLDER: &str = "Show in File Manager";
 
-    /// The accent the Settings window's controls wear where the system names
-    /// none, as `0xrrggbbaa`: on Linux, where the portal reports no accent,
+    /// The accent the app and the Settings window's controls wear where the
+    /// system names none, as `0xrrggbbaa`: on Linux, where the portal reports no accent,
     /// the app's fallback of GNOME's default blue, since nothing names the
     /// desktop's own.
     pub(crate) const CONTROL_ACCENT: u32 = 0x3584e4ff;

@@ -276,9 +276,9 @@ pub(crate) fn install_dock_menu(
 
 /// The accent chosen in System Settings › Appearance, read now and again
 /// whenever AppKit says the system's colours have changed. Multicolor, the
-/// first choice there, leaves each app its own accent, as Apple's guidance
-/// asks: the system then writes no `AppleAccentColor`, and the app keeps its
-/// own.
+/// first choice there, names none: the system then writes no
+/// `AppleAccentColor`, and the app wears `CONTROL_ACCENT`, as AppKit's own
+/// controls do.
 pub(crate) fn accents(_cx: &gpui::App) -> super::Accents {
     let (sender, readings) = futures::channel::mpsc::unbounded();
     let first = sender.clone();
@@ -372,7 +372,8 @@ pub(crate) const FITTING_SHOWS: bool = true;
 pub(crate) const SHOW_FOLDER: &str = "Show in Finder";
 
 /// The accent AppKit's controls wear on Multicolor, where the system names
-/// none (`accents`): its blue, as a switch that is on draws it.
+/// none (`accents`), and so the app's there: its blue, as a switch that is
+/// on draws it.
 pub(crate) const CONTROL_ACCENT: u32 = 0x027affff;
 
 /// What the picker calls the computer the app runs on.
