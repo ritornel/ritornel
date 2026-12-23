@@ -69,7 +69,7 @@ Nothing in the server calls `release_credits` yet.
 
 - **Credits:** each relationship to an artist on the release, its tracks' recordings or the works they perform is one credit. Those on a recording or a work are on the tracks that hold it. `class_of` maps relationship types to classes, and a type it does not know is kept as `other`. The attribute `executive` makes any credit `business`.
 - **Role:** the relationship type, qualified by its attributes.
-- **Links:** the Discogs releases and masters linked from the release or its release group, read only from Discogs addresses.
+- **Links:** the Discogs releases and masters linked from the release or its release group, read only from Discogs addresses with an ID that Discogs could be asked by.
 - **Album artists:** those of the release group.
 
 ## Devices
@@ -125,7 +125,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 | Crate or feature | Role |
 |---|---|
-| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `Error`). Zero workspace dependencies. |
+| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `ExternalId`, `Error`). Zero workspace dependencies. |
 | `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, its capabilities (`MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`), and data types (`Description`, `ObjectKeyKind`, `MetadataMode`, `PlaySource`, `Attachment`, `MtpEndpoint`, `TrackMetadata`, `CarryUsage`, `ObjectUsage`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
 | `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Enabled with `portable-sync` (included in default and headless hub builds), since a mounted volume needs no system library. |
 | `crates/ritornel-device-zune` | Microsoft Zune as an MTPZ device family: `ZuneDriver`, `ZuneSession` (`ObjectDbStorage` and `PlayCounterSource`), bundled MTPZ session handshake, out-of-band `0xBA03` album/cover management, and `UseCount`/`Rating` counter reads on `mtp-rs`. |

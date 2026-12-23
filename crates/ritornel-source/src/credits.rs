@@ -131,10 +131,9 @@ pub struct Track {
 /// What a source says about one release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseCredits {
-    /// The edition all of this is from, where the source names one. It may
-    /// not be the one asked about, which the service may have merged into
-    /// another.
-    pub edition: Option<ExternalId>,
+    /// The edition all of this is from. It may not be the one asked about,
+    /// which the service may have merged into another.
+    pub edition: ExternalId,
     /// The release's title.
     pub title: String,
     /// The artists this release is credited to.

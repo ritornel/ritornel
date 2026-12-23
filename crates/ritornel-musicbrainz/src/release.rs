@@ -40,7 +40,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 1,
+    reader_version: 2,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -249,7 +249,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     Ok(ReleaseCredits {
-        edition: Some(ExternalId::new(RELEASE, &release.id)),
+        edition: ExternalId::new(RELEASE, &release.id),
         title: release.title.clone(),
         artists: contributors(&release.artist_credit),
         album_artists: contributors(&group.artist_credit),
@@ -308,7 +308,7 @@ fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
 
 /// The release or master at a Discogs address: `/release/1234`, with or
 /// without a language before it and a title after it, as in
-/// `/pt_BR/master/1234-Low-Sun`.
+/// `/pt_BR/master/1234-Low-Sun`, and with or without a slash at the end.
 fn discogs_id(address: &str) -> Option<ExternalId> {
     let address = url::Url::parse(address).ok()?;
     let at_discogs = matches!(address.scheme(), "http" | "https")
@@ -316,7 +316,10 @@ fn discogs_id(address: &str) -> Option<ExternalId> {
     if !at_discogs {
         return None;
     }
-    let segments: Vec<&str> = address.path_segments()?.collect();
+    let mut segments: Vec<&str> = address.path_segments()?.collect();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
     let (kind, page) = match segments[..] {
         [kind, page] => (kind, page),
         [language, kind, page] if is_language(language) => (kind, page),
@@ -328,7 +331,10 @@ fn discogs_id(address: &str) -> Option<ExternalId> {
         _ => return None,
     };
     let (number, _) = page.split_once('-').unwrap_or((page, ""));
-    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    // As a request for it takes one.
+    let is_number = !number.starts_with('0')
+        && (1..=19).contains(&number.len())
+        && number.bytes().all(|byte| byte.is_ascii_digit());
     is_number.then(|| ExternalId::new(scheme, number))
 }
 
@@ -398,9 +404,13 @@ impl Relation {
             credited_as: self
                 .attribute_credits
                 .get(name)
-                .filter(|credited_as| *credited_as != name)
+                .filter(|credited_as| !credited_as.is_empty() && *credited_as != name)
                 .cloned(),
-            value: self.attribute_values.get(name).cloned(),
+            value: self
+                .attribute_values
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .cloned(),
         });
         Role {
             name: self.kind.clone(),
@@ -723,9 +733,11 @@ mod tests {
 
     #[test]
     fn qualifiers_keep_their_credited_spelling_and_text() {
-        let mut played = by("instrument", &["violin", "solo", "task"], 13, "Bram Ostler");
-        played["attribute-credits"] = json!({"violin": "second violin", "solo": "solo"});
-        played["attribute-values"] = json!({"task": "tape loops, bells"});
+        let named = ["violin", "solo", "task", "guest"];
+        let mut played = by("instrument", &named, 13, "Bram Ostler");
+        played["attribute-credits"] =
+            json!({"violin": "second violin", "solo": "solo", "guest": ""});
+        played["attribute-values"] = json!({"task": "tape loops, bells", "guest": ""});
         let qualifier = |name: &str, credited_as: Option<&str>, value: Option<&str>| Qualifier {
             name: name.to_owned(),
             credited_as: credited_as.map(str::to_owned),
@@ -739,6 +751,7 @@ mod tests {
                     qualifier("violin", Some("second violin"), None),
                     qualifier("solo", None, None),
                     qualifier("task", None, Some("tape loops, bells")),
+                    qualifier("guest", None, None),
                 ],
             }
         );
@@ -846,6 +859,12 @@ mod tests {
             ("http://discogs.com/release/123-Tin-Weather", "123"),
             ("https://www.discogs.com/de/release/123", "123"),
             ("https://www.discogs.com/pt_BR/release/123-X", "123"),
+            ("https://www.discogs.com/release/123/", "123"),
+            ("https://www.discogs.com/de/release/123-X/", "123"),
+            (
+                "https://www.discogs.com/release/1234567890123456789",
+                "1234567890123456789",
+            ),
         ] {
             let expected = ExternalId::new("discogs:release", number);
             assert_eq!(discogs_id(page), Some(expected), "{page}");
@@ -859,6 +878,11 @@ mod tests {
             "https://www.discogs.com/release/123/foo",
             "https://www.discogs.com/release/tin-weather",
             "https://www.discogs.com/release/",
+            "https://www.discogs.com/release//",
+            "https://www.discogs.com/release/123//",
+            "https://www.discogs.com/release/0",
+            "https://www.discogs.com/release/0123",
+            "https://www.discogs.com/release/12345678901234567890",
             "https://www.discogs.com/label/123",
             "release/123",
         ] {
@@ -972,6 +996,15 @@ mod tests {
     }
 
     #[test]
+    fn service_is_asked_at_its_own_pace() {
+        let musicbrainz = format!("{:?}", MusicBrainz::new(None).unwrap());
+        assert!(
+            musicbrainz.contains("pace: 1s, concurrency: 1,"),
+            "{musicbrainz}"
+        );
+    }
+
+    #[test]
     fn declares_recording_evidence_by_release_id() {
         let source: &dyn CreditSource = &MusicBrainz::new(None).unwrap();
         assert_eq!(source.description().key, "musicbrainz");
@@ -1026,7 +1059,7 @@ mod tests {
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         let found = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap();
         let edition = ExternalId::new("musicbrainz:release", mbid(5));
-        assert_eq!(found.unwrap().edition, Some(edition));
+        assert_eq!(found.unwrap().edition, edition);
     }
 
     #[tokio::test]
@@ -1061,11 +1094,13 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         let slashed = mbid(1).replace("-0000", "/0000");
+        let not_hex = mbid(1).replace('4', "g");
         for (scheme, value) in [
             ("musicbrainz:recording", mbid(1).as_str()),
             ("discogs:release", "70010001"),
             (RELEASE, "../artist"),
             (RELEASE, &slashed),
+            (RELEASE, &not_hex),
         ] {
             ask(&musicbrainz, scheme, value).await.unwrap_err();
         }
