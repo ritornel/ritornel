@@ -38,7 +38,7 @@ The audio goes to an unnamed file as it is read. It is 0.8 GB at most, and on Li
 
 `write::write` encodes the tracks with `flac-codec`, several at once, and reads each file back with Symphonia, the decoder that plays it. The folder is made under a `.ripping-` name beside its place and moved there whole, so a scan never finds half an album. Nothing that is already there is written over: a second rip of an album gets a number after its name.
 
-An album takes its names from the MusicBrainz release that has the disc ID, and its cover from the Cover Art Archive. The folder also holds the rip's log and its CUE sheet, which give the library the disc ID, the gaps between tracks and the ISRCs. Audio hidden before track 1 is kept as track 0.
+An album takes its names from the MusicBrainz release that has the disc ID: the one that was chosen, else the one with the barcode that is on the disc, else the likeliest, and its cover from the Cover Art Archive. The folder also holds the rip's log and its CUE sheet, which give the library the disc ID, the gaps between tracks and the ISRCs. Audio hidden before track 1 is kept as track 0.
 
 ## The server's part
 
@@ -51,14 +51,14 @@ A drive tells no one when a disc goes in, so a client asks `discs.list` again an
 | `ready` | The disc can be ripped |
 | `ripping`, `adding` | Being read, and then encoded |
 | `added` | The album is in the library |
-| `held` | At least one track is not sure, and nothing is written yet |
+| `held` | At least one track is not sure, or the album could not be written |
 | `failed` | `problem` says why |
 
-A held rip waits for a choice. `discs.rip` reads its unsure tracks again, such as once the disc has been cleaned, and `discs.keep` adds the album as it is. If reading again fails or is stopped, the rip is held as it was.
+A held rip waits for a choice. `discs.rip` reads its unsure tracks again, such as once the disc has been cleaned, `discs.keep` adds the album as it is, and `discs.stop` drops it. A rip that could not be written is held as well, for `discs.keep` to write again. If reading again fails or is stopped, the rip is held as it was.
 
 A command is done once, however often it is sent, for as long as the server runs. A server that stops ends the rips under way, and gives one that is being written a few seconds to finish.
 
-Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `rips_dir` in `config.toml` or `RITORNEL_RIPS_DIR` names. The first rip makes the folder a source of the library, unless a source already holds it. That takes the `folders:manage` permission, which a session on another computer may lack.
+Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `--rips-dir`, `RITORNEL_RIPS_DIR` or `rips_dir` in `config.toml` names. The first rip makes the folder a source of the library, unless a source already holds it. That takes the `folders:manage` permission, which a session on another computer may lack.
 
 `ritornelctl discs` does the same from a terminal, such as for a hub with no screen: `list`, `rip` (which follows the rip to its end), `stop`, `keep` and `eject`.
 

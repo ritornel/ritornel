@@ -48,6 +48,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         log_level: args.log_level.clone(),
         listen: args.listen.clone(),
         backup_dir: args.backup_dir.clone(),
+        rips_dir: args.rips_dir.clone(),
         name: args.name.clone(),
         cache_budget: args.cache_budget.clone(),
         volume_curve: args.volume_curve.clone(),

@@ -173,6 +173,7 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Listen address | `--listen` | `RITORNEL_LISTEN` | `127.0.0.1:4747` (fallback: OS port); or `private:<port>` |
 | Log level | `--log-level` | `RITORNEL_LOG_LEVEL` | `info` |
 | Backup folder | `--backup-dir` | `RITORNEL_BACKUP_DIR` | None (backups disabled until set) |
+| Folder for rips | `--rips-dir` | `RITORNEL_RIPS_DIR` | `Ritornel Rips` in the account's `Music` folder (see the [ripping guide](ripping.md)) |
 | Server name | `--name` | `RITORNEL_NAME` | None (stored name, or computer name over default) |
 | Transcode workers | `--transcode-workers` | `RITORNEL_TRANSCODE_WORKERS` | Available cores minus one, minimum one |
 | Transcode cache budget | `--transcode-cache-budget` | `RITORNEL_TRANSCODE_CACHE_BUDGET` | `10 GiB` |

@@ -72,7 +72,7 @@ A link changes with `link.manage` (`type: "join" | "unlink" | "rotate"`), needin
 
 See ["Ending and renewing a link" in `docs/internals/linking.md`](linking.md#ending-and-renewing-a-link) for what each revokes, closes and keeps.
 
-A satellite forwards library reads and writes (including `library.scan` on existing hub roots) to the hub, and every `devices.*` call but `devices.addFolder`, while refusing calls that manage hub folders, transcode caches, or Last.fm credentials with `unsupported` (`hub_only`).
+A satellite forwards library reads and writes (including `library.scan` on existing hub roots) to the hub, every `devices.*` call but `devices.addFolder`, and the `discs.*` calls, whose drives are the hub's, while refusing calls that manage hub folders, transcode caches, or Last.fm credentials with `unsupported` (`hub_only`).
 
 A satellite sends `link.event` on its current player presence connection. The params name a `topic` of `playback`, `progress`, `queue`, or `began`. The first three carry the same fields as the corresponding client event. The hub takes the player ID from the authenticated session and overwrites any player ID in the payload. A `began` report carries `trackId` and `durationMs` for each track start, including repeat-one. `link.event` is internal to the link. Presence summaries continue to travel in `link.ping`. On connection and after the live buffer overflows, the satellite sends its current playback state, queue revision and current entry's position before continuing with new reports. Missed track starts are lost. A refresh never creates a `began` report.
 
@@ -671,6 +671,12 @@ Portable players and folders the library is synced to have one capability, `devi
 
 The `devices` event names the device, its revision, the kinds of change (`state`, `settings`, `plan`, `actions`, `music`, `plays`) and, during a run, the run whole. Events are coalesced by device, at most four a second.
 
+## CD drives
+
+The CD drives of the hub's machine have one capability, `discs`, and six calls, with wire types in `disc.rs`. They have no topic, since a drive tells no one when a disc goes in: a client asks `discs.list` again and again while it shows a drive, and only then. Each call has the server look at the drives, at most every 2 seconds, and is answered at once with what was last seen. `looking` says that a look is under way, so a client that asks once asks until it is false.
+
+A track's `readDurationMs` counts the whole of its reading, which is two passes for a disc no one else has ripped, and `phase` says what the rip is doing. `discs.cover` gives a JPEG of at most 400 pixels, so that it always fits in a message. The [ripping guide](ripping.md) says what each state means.
+
 ## Media
 
 Cover art and artist portraits are served over plain HTTP at `GET /v1/images/{imageId}/{size}`:
@@ -744,6 +750,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Identification | `identification.list`, `identification.choose`, `identification.refuse`, `identification.undo` |
 | Online lookups | `lookups.status` |
 | Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.music`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
+| CD drives | `discs.list`, `discs.cover`, `discs.rip`, `discs.stop`, `discs.keep`, `discs.eject` |
 | Inspection | `ops.db`, `ops.table`, `ops.entity`, `ops.play`, `ops.conflicts`, `ops.runtime`, `ops.revisions` |
 
 ## Identification calls

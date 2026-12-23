@@ -3,7 +3,7 @@
 //! ```text
 //! ritornel-server serve [--data-dir <dir>] [--listen <address>] [--owned]
 //!                       [--log-level <level>] [--output <output>]
-//!                       [--backup-dir <dir>] [--name <name>]
+//!                       [--backup-dir <dir>] [--name <name>] [--rips-dir <dir>]
 //!                       [--cache-budget <size>] [--volume-curve <curve>]
 //!                       [--no-volumes] [--no-media-session] [--no-watch]
 //!                       [--no-lookups]
@@ -34,7 +34,7 @@ The Ritornel server. It owns a data directory and the databases in it.
 Usage:
   ritornel-server serve [--data-dir <dir>] [--listen <address>] [--owned]
                         [--log-level <level>] [--output <output>]
-                        [--backup-dir <dir>] [--name <name>]
+                        [--backup-dir <dir>] [--name <name>] [--rips-dir <dir>]
                         [--cache-budget <size>] [--volume-curve <curve>]
                         [--no-volumes] [--no-media-session] [--no-watch]
                         [--no-lookups]
@@ -96,6 +96,9 @@ Options:
                         own in it, taken by `ritornelctl backup` and before
                         a database is migrated. With none named there is no
                         backup, and `ritornelctl status` says so
+  --rips-dir <dir>      The folder CDs are ripped into, which the first rip
+                        adds to the library. The default is Ritornel Rips in
+                        your Music folder
   --name <name>         What this server is called where it is listed, such
                         as the room its speakers are in. Given, it replaces
                         the name the server has stored at every start; the
@@ -135,6 +138,7 @@ Environment:
   RITORNEL_LISTEN       The listen address, when --listen is not given
   RITORNEL_LOG_LEVEL    The log level, when --log-level is not given
   RITORNEL_BACKUP_DIR   The backup folder, when --backup-dir is not given
+  RITORNEL_RIPS_DIR     The folder for rips, when --rips-dir is not given
   RITORNEL_NAME         The server's name, when --name is not given
   RITORNEL_TRANSCODE_WORKERS     Worker count when --transcode-workers is not given
   RITORNEL_TRANSCODE_CACHE_BUDGET  Cache budget when --transcode-cache-budget is not given
@@ -255,6 +259,8 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) backup_dir: Option<String>,
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) rips_dir: Option<String>,
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) name: Option<String>,
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) cache_budget: Option<String>,
@@ -312,6 +318,11 @@ fn usage(error: &clap::Error) -> Error {
             if option.starts_with("--backup-dir") =>
         {
             "--backup-dir needs a folder"
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation
+            if option.starts_with("--rips-dir") =>
+        {
+            "--rips-dir needs a folder"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation if option.starts_with("--name") => {
             "--name needs a name"
@@ -438,6 +449,7 @@ mod tests {
             invent_churn: None,
             output: None,
             backup_dir: None,
+            rips_dir: None,
             name: Some("Workbench Speakers".to_owned()),
             cache_budget: Some("8 GiB".to_owned()),
             volume_curve: Some("log".to_owned()),

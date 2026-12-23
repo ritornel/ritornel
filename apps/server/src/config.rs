@@ -367,6 +367,7 @@ pub(crate) struct Flags {
     pub(crate) log_level: Option<String>,
     pub(crate) listen: Option<String>,
     pub(crate) backup_dir: Option<String>,
+    pub(crate) rips_dir: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) cache_budget: Option<String>,
     pub(crate) volume_curve: Option<String>,
@@ -583,7 +584,7 @@ impl fmt::Display for ConfigError {
             Self::RipsRelative(origin) => write!(
                 f,
                 "{} is not an absolute path to a folder",
-                origin.place("", RIPS_DIR_VAR, "rips_dir")
+                origin.place("--rips-dir", RIPS_DIR_VAR, "rips_dir")
             ),
             Self::BackupRelative(origin) => write!(
                 f,
@@ -747,7 +748,7 @@ fn resolve(
         }
         None => None,
     };
-    let rips_dir = match chosen(None, env(RIPS_DIR_VAR), file.rips_dir) {
+    let rips_dir = match chosen(flags.rips_dir.as_deref(), env(RIPS_DIR_VAR), file.rips_dir) {
         Some((text, origin)) => Some(
             text.map(PathBuf::from)
                 .filter(|path| path.is_absolute())
@@ -1379,6 +1380,25 @@ mod tests {
         resolve(Path::new(ROOT), &flags, &env(&variables), file)
             .map(|settings| settings.cache_bytes)
             .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn rips_dir_is_an_absolute_path_from_the_flag_first() {
+        let rips = |flag: Option<&str>, var: Option<&'static str>| {
+            let flags = Flags {
+                rips_dir: flag.map(str::to_owned),
+                ..Flags::default()
+            };
+            let vars: Vec<_> = var.map(|value| (RIPS_DIR_VAR, value)).into_iter().collect();
+            resolve(Path::new(ROOT), &flags, &env(&vars), None)
+                .map(|settings| settings.rips_dir)
+                .map_err(|error| error.to_string())
+        };
+        let music = std::env::temp_dir().join("rips");
+        assert_eq!(rips(None, None), Ok(None));
+        assert_eq!(rips(music.to_str(), Some("rips")), Ok(Some(music.clone())));
+        let refused = rips(None, Some("rips")).unwrap_err();
+        assert!(refused.contains("RITORNEL_RIPS_DIR"), "{refused}");
     }
 
     #[test]
