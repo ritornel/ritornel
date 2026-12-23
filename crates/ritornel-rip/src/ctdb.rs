@@ -1,0 +1,345 @@
+//! The CUETools database: plain CRC-32s of other people's rips of the same
+//! disc, and parity that can put a damaged rip right.
+//!
+//! The parity is a Reed-Solomon code over the whole disc. The audio is laid
+//! out in rows of [`ROW_WORDS`] words of 16 bits, ten sectors, and each column
+//! has 16 checks (8 in older entries). A burst of damage is spread over many
+//! columns, so 16 checks a column can put back up to 160 lost sectors, or half
+//! as many if the drive never said which they were.
+
+use std::ops::Range;
+
+use serde::Serialize;
+
+use crate::gf::{Field, Times};
+use crate::toc::DiscToc;
+
+/// Words in a row of the parity's layout: ten sectors of left and right.
+pub const ROW_WORDS: usize = ROW_SAMPLES * 2;
+const ROW_SAMPLES: usize = 10 * crate::toc::SECTOR_SAMPLES;
+/// The samples at each end of a disc that no checksum covers.
+pub const TRIM: usize = ROW_SAMPLES;
+
+/// One rip, or many that agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub id: String,
+    /// How many people's rips gave these sums.
+    pub confidence: u32,
+    pub disc: u32,
+    pub tracks: Vec<u32>,
+    /// Checks in each column of its parity.
+    pub checks: usize,
+    /// Where its parity is, if it has any.
+    pub parity: Option<String>,
+}
+
+/// The lookup for a disc, of entries with exactly its table of contents.
+pub fn url(toc: &DiscToc) -> String {
+    format!(
+        "http://db.cuetools.net/lookup2.php?version=3&ctdb=1&fuzzy=0&metadata=none&toc={}",
+        toc.ctdb()
+    )
+}
+
+/// Reads a reply. An entry for another table, or one that does not make
+/// sense, is left out.
+pub fn parse(reply: &str, toc: &DiscToc) -> Result<Vec<Entry>, roxmltree::Error> {
+    let document = roxmltree::Document::parse(reply)?;
+    let own = toc.ctdb();
+    let mut entries: Vec<Entry> = document
+        .descendants()
+        .filter(|node| node.has_tag_name("entry") || node.tag_name().name() == "entry")
+        .filter(|node| node.attribute("toc") == Some(own.as_str()))
+        .filter_map(|node| {
+            let hex = |text: &str| u32::from_str_radix(text, 16).ok();
+            let tracks: Vec<u32> = node
+                .attribute("trackcrcs")?
+                .split_whitespace()
+                .map(hex)
+                .collect::<Option<_>>()?;
+            // Only the one row length is known to exist.
+            let usable = node.attribute("stride") == Some("5880");
+            Some(Entry {
+                id: node.attribute("id")?.to_owned(),
+                confidence: node.attribute("confidence")?.parse().ok()?,
+                disc: hex(node.attribute("crc32")?)?,
+                tracks,
+                checks: node.attribute("npar")?.parse().ok()?,
+                parity: node
+                    .attribute("hasparity")
+                    .filter(|url| usable && url.starts_with("http"))
+                    .map(str::to_owned),
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.confidence));
+    Ok(entries)
+}
+
+/// How many people's rips of a track gave this sum.
+pub fn confidence(entries: &[Entry], track: usize, sum: u32) -> u32 {
+    entries
+        .iter()
+        .filter(|entry| entry.tracks.get(track) == Some(&sum))
+        .map(|entry| entry.confidence)
+        .sum()
+}
+
+/// The checks of every column, all columns of the first check first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checks {
+    count: usize,
+    words: Vec<u16>,
+}
+
+impl Checks {
+    /// Reads a parity file, which holds the checks of the right audio.
+    pub fn from_file(bytes: &[u8], count: usize) -> Option<Self> {
+        let words: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        (count > 0 && words.len() == count * ROW_WORDS).then_some(Self { count, words })
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The parity file of these checks.
+    #[cfg(test)]
+    pub(crate) fn to_file(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// Works out a rip's own checks as its audio is fed in.
+#[derive(Debug)]
+pub struct Checking {
+    count: usize,
+    times: Vec<Times>,
+    words: Vec<u16>,
+}
+
+impl Checking {
+    pub fn new(field: &Field, count: usize) -> Self {
+        Self {
+            count,
+            times: (0..count).map(|n| field.times(field.power(n))).collect(),
+            words: vec![0; count * ROW_WORDS],
+        }
+    }
+
+    /// Takes in whole rows.
+    pub fn feed(&mut self, rows: &[u16]) {
+        // Each check is a sum of its own, so each can have a thread.
+        std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            let each = self.count.div_ceil(threads.clamp(1, 8)).max(1);
+            for (times, sums) in self
+                .times
+                .chunks(each)
+                .zip(self.words.chunks_mut(each * ROW_WORDS))
+            {
+                scope.spawn(move || {
+                    for (times, sums) in times.iter().zip(sums.as_chunks_mut::<ROW_WORDS>().0) {
+                        for row in rows.as_chunks::<ROW_WORDS>().0 {
+                            for (sum, word) in sums.iter_mut().zip(row) {
+                                *sum = times.of(*sum) ^ word;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn checks(self) -> Checks {
+        Checks {
+            count: self.count,
+            words: self.words,
+        }
+    }
+}
+
+/// The part of a disc of this many samples that the parity covers, which is a
+/// whole number of rows.
+pub fn covered(samples: usize) -> Range<usize> {
+    let from = ROW_SAMPLES.min(samples);
+    let rows = (samples - from).saturating_sub(ROW_SAMPLES) / ROW_SAMPLES;
+    from..from + rows * ROW_SAMPLES
+}
+
+/// A word to put right: where it is on the disc, counted in words of 16 bits,
+/// and what to XOR into it.
+pub type Fix = (usize, u16);
+
+/// Works out what is wrong with a rip of this many samples, from its own
+/// checks and the right ones. `suspects` are the sectors, counted from the
+/// start of the audio, that the drive had trouble with. `None` if any column
+/// is beyond repair.
+pub fn fixes(
+    field: &Field,
+    own: &Checks,
+    right: &Checks,
+    samples: usize,
+    suspects: &[usize],
+) -> Option<Vec<Fix>> {
+    if own.count != right.count {
+        return None;
+    }
+    let covered = covered(samples);
+    let rows = covered.len() / ROW_SAMPLES;
+    let start = covered.start * 2;
+    let sector_words = crate::toc::SECTOR_SAMPLES * 2;
+    let mut fixes = Vec::new();
+    for column in 0..ROW_WORDS {
+        let of = |checks: &Checks| -> Vec<u16> {
+            checks
+                .words
+                .iter()
+                .skip(column)
+                .step_by(ROW_WORDS)
+                .copied()
+                .collect()
+        };
+        let wrong: Vec<u16> = of(own).iter().zip(of(right)).map(|(a, b)| a ^ b).collect();
+        if wrong.iter().all(|check| *check == 0) {
+            continue;
+        }
+        // The suspects that cross this column. A place counts the words after
+        // it, so the last row's is 0.
+        let mut gaps: Vec<usize> = suspects
+            .iter()
+            .filter_map(|sector| {
+                let from = (sector * sector_words).checked_sub(start)?;
+                let row = from / ROW_WORDS;
+                let within = from % ROW_WORDS..from % ROW_WORDS + sector_words;
+                (within.contains(&column) && row < rows).then(|| rows - 1 - row)
+            })
+            .collect();
+        gaps.sort_unstable();
+        gaps.dedup();
+        // With no suspects to spare a check for, the answer proves nothing
+        // about itself; the disc's checksum does that afterwards.
+        let found = field
+            .correct(&wrong, &gaps, rows)
+            .or_else(|| field.correct(&wrong, &[], rows))?;
+        fixes.extend(
+            found
+                .into_iter()
+                .map(|(place, value)| (start + (rows - 1 - place) * ROW_WORDS + column, value)),
+        );
+    }
+    Some(fixes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::toc::{Entry as TocEntry, SECTOR_SAMPLES};
+
+    fn toc() -> DiscToc {
+        let entry = |number, start| TocEntry {
+            number,
+            start,
+            data: false,
+            pre_emphasis: false,
+            copy_permitted: false,
+        };
+        DiscToc::checked(vec![entry(1, 0), entry(2, 400)], 803).unwrap()
+    }
+
+    fn words(count: usize) -> Vec<u16> {
+        let mut x = 0x9E37_79B9_u32;
+        (0..count)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u16
+            })
+            .collect()
+    }
+
+    fn checks(field: &Field, disc: &[u16], count: usize) -> Checks {
+        let covered = covered(disc.len() / 2);
+        let mut checking = Checking::new(field, count);
+        for rows in disc[covered.start * 2..covered.end * 2].chunks(ROW_WORDS * 7) {
+            checking.feed(rows);
+        }
+        checking.checks()
+    }
+
+    #[test]
+    fn reply_is_read_most_confident_first() {
+        let reply = r#"<ctdb xmlns="http://db.cuetools.net/ns/mmd-1.0#">
+            <entry confidence="2" crc32="0000000a" id="1" npar="8" parity="AA==" stride="5880" toc="0:400:803" trackcrcs="1 2"/>
+            <entry confidence="90" crc32="0000000b" id="2" hasparity="http://p.example/2" npar="16" stride="5880" toc="0:400:803" trackcrcs="1 3"/>
+            <entry confidence="99" crc32="0000000c" id="3" npar="16" stride="5880" toc="0:401:803" trackcrcs="1 3"/>
+        </ctdb>"#;
+        let entries = parse(reply, &toc()).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["2", "1"]
+        );
+        assert_eq!(entries[0].parity.as_deref(), Some("http://p.example/2"));
+        assert_eq!(entries[1].parity, None);
+        assert_eq!(confidence(&entries, 0, 1), 92);
+        assert_eq!(confidence(&entries, 1, 3), 90);
+        assert_eq!(confidence(&entries, 1, 4), 0);
+    }
+
+    #[test]
+    fn lost_stretch_is_put_back() {
+        let field = Field::default();
+        let disc = words(803 * SECTOR_SAMPLES * 2);
+        let right = checks(&field, &disc, 16);
+
+        // 160 sectors in a row, all of them known to be gone, spend every
+        // check.
+        let mut damaged = disc.clone();
+        let suspects: Vec<usize> = (300..460).collect();
+        damaged[300 * SECTOR_SAMPLES * 2..460 * SECTOR_SAMPLES * 2].fill(0);
+        let own = checks(&field, &damaged, 16);
+        let samples = disc.len() / 2;
+        for (at, value) in fixes(&field, &own, &right, samples, &suspects).unwrap() {
+            damaged[at] ^= value;
+        }
+        assert_eq!(damaged, disc);
+    }
+
+    #[test]
+    fn errors_the_drive_never_mentioned_are_put_right() {
+        let field = Field::default();
+        let disc = words(803 * SECTOR_SAMPLES * 2);
+        let right = checks(&field, &disc, 16);
+        let mut damaged = disc.clone();
+        damaged[500 * SECTOR_SAMPLES * 2..580 * SECTOR_SAMPLES * 2]
+            .iter_mut()
+            .for_each(|word| *word = !*word);
+        let own = checks(&field, &damaged, 16);
+        for (at, value) in fixes(&field, &own, &right, disc.len() / 2, &[]).unwrap() {
+            damaged[at] ^= value;
+        }
+        assert_eq!(damaged, disc);
+        // Ten sectors more and every column has nine errors.
+        damaged[500 * SECTOR_SAMPLES * 2..590 * SECTOR_SAMPLES * 2]
+            .iter_mut()
+            .for_each(|word| *word = !*word);
+        let own = checks(&field, &damaged, 16);
+        assert_eq!(fixes(&field, &own, &right, disc.len() / 2, &[]), None);
+    }
+
+    #[test]
+    fn covered_part_is_whole_rows() {
+        let samples = 803 * SECTOR_SAMPLES;
+        let covered = covered(samples);
+        assert_eq!(covered.start, TRIM);
+        assert_eq!(covered.len() % ROW_SAMPLES, 0);
+        assert!(samples - covered.end >= TRIM);
+    }
+}

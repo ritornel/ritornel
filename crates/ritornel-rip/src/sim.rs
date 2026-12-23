@@ -1,0 +1,223 @@
+//! A drive that is not there: a disc held in memory, read with the faults
+//! asked for.
+
+use std::ops::Range;
+
+use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Model, Order};
+use crate::toc::{DiscToc, SECTOR_BYTES, SECTOR_SAMPLES};
+
+/// What is wrong with a stretch of the disc, or how the drive reads it.
+#[derive(Debug, Clone)]
+pub enum Damage {
+    /// A share of the bytes comes back wrong, others each time. The drive
+    /// flags each wrong byte if it is an honest one.
+    Flaky {
+        sectors: Range<u32>,
+        share: f32,
+        flagged: bool,
+    },
+    /// Comes back wrong in the same way each time, with nothing flagged.
+    Lies(Range<u32>),
+    /// Cannot be read at all.
+    Dead(Range<u32>),
+}
+
+#[derive(Debug)]
+pub struct SimDrive {
+    model: Model,
+    toc: DiscToc,
+    /// The disc as mastered.
+    audio: Vec<u32>,
+    offset: i32,
+    extras: Extras,
+    pub damage: Vec<Damage>,
+    /// The read, counted from 0, at which the drive goes away, and how many
+    /// times it is looked for in vain.
+    pub leaves_at: Option<(u32, u32)>,
+    /// Sectors it can read past the end of the disc, with nothing beside the
+    /// audio.
+    pub past_end: u32,
+    /// Sectors it keeps, handing them back as it first read them.
+    pub cache: usize,
+    cached: Vec<(u32, Vec<u8>)>,
+    gone: u32,
+    pub reads: u32,
+    pub sectors: u32,
+    random: u32,
+}
+
+impl SimDrive {
+    /// A faultless drive that reads this many samples late.
+    pub fn new(toc: DiscToc, audio: Vec<u32>, offset: i32, extras: Extras) -> Self {
+        Self {
+            model: Model {
+                vendor: "Ritornel".to_owned(),
+                product: "Simulated drive".to_owned(),
+                revision: "1".to_owned(),
+            },
+            toc,
+            audio,
+            offset,
+            extras,
+            damage: Vec::new(),
+            leaves_at: None,
+            past_end: 0,
+            cache: 0,
+            cached: Vec::new(),
+            gone: 0,
+            reads: 0,
+            sectors: 0,
+            random: 0x1234_5678,
+        }
+    }
+
+    fn random(&mut self) -> u32 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        self.random
+    }
+
+    /// One sector with its error pointers, as the head reads it now.
+    fn sector(&mut self, sector: u32) -> Vec<u8> {
+        let from = i64::from(sector) * SECTOR_SAMPLES as i64 - i64::from(self.offset);
+        let mut bytes: Vec<u8> = (from..from + SECTOR_SAMPLES as i64)
+            .flat_map(|at| {
+                usize::try_from(at)
+                    .ok()
+                    .and_then(|at| self.audio.get(at))
+                    .copied()
+                    .unwrap_or(0)
+                    .to_le_bytes()
+            })
+            .collect();
+        bytes.resize(SECTOR_BYTES + C2_BYTES, 0);
+        for damage in self.damage.clone() {
+            match damage {
+                Damage::Flaky {
+                    sectors,
+                    share,
+                    flagged,
+                } if sectors.contains(&sector) => {
+                    let limit = (share * u32::MAX as f32) as u32;
+                    for byte in 0..SECTOR_BYTES {
+                        if self.random() < limit {
+                            let wrong = (self.random() >> 8) as u8 | 1;
+                            if let Some(value) = bytes.get_mut(byte) {
+                                *value ^= wrong;
+                            }
+                            if flagged && let Some(flags) = bytes.get_mut(SECTOR_BYTES + byte / 8) {
+                                *flags |= 0x80 >> (byte % 8);
+                            }
+                        }
+                    }
+                }
+                Damage::Lies(sectors) if sectors.contains(&sector) => {
+                    for (at, value) in bytes.iter_mut().take(SECTOR_BYTES).enumerate() {
+                        *value ^= (at as u32 * 31 + sector) as u8;
+                    }
+                }
+                _ => {}
+            }
+        }
+        bytes
+    }
+}
+
+impl Drive for SimDrive {
+    fn model(&self) -> &Model {
+        &self.model
+    }
+
+    fn extras(&self) -> Extras {
+        self.extras
+    }
+
+    fn toc(&mut self) -> Result<DiscToc, Fault> {
+        if self.gone > 0 {
+            return Err(Fault::Gone);
+        }
+        Ok(self.toc.clone())
+    }
+
+    fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        if self.gone > 0 {
+            return Err(Fault::Gone);
+        }
+        self.reads += 1;
+        if let Some((read, tries)) = self.leaves_at
+            && self.reads > read
+        {
+            self.leaves_at = None;
+            self.gone = tries;
+            self.cached.clear();
+            return Err(Fault::Gone);
+        }
+        let asked = sector..sector + count;
+        let dead = self
+            .damage
+            .iter()
+            .any(|d| matches!(d, Damage::Dead(s) if s.start < asked.end && asked.start < s.end));
+        let past = asked.end.saturating_sub(self.toc.lead_out);
+        if dead || past > self.past_end || (past > 0 && extras != Extras::default()) {
+            return Err(Fault::Unreadable);
+        }
+        let mut bytes = Vec::new();
+        for sector in asked {
+            self.sectors += 1;
+            let held = self.cached.iter().find(|(had, _)| *had == sector);
+            let read = match held {
+                Some((_, read)) => read.clone(),
+                None => {
+                    let read = self.sector(sector);
+                    self.cached.push((sector, read.clone()));
+                    let over = self.cached.len().saturating_sub(self.cache);
+                    self.cached.drain(..over);
+                    read
+                }
+            };
+            let (audio, c2) = read.split_at(SECTOR_BYTES);
+            bytes.extend(audio);
+            if extras.c2 {
+                bytes.extend(c2);
+            }
+            if extras.subcode {
+                bytes.extend(self.subcode(sector));
+            }
+        }
+        Ok(Block {
+            bytes,
+            extras,
+            order: Order::C2First,
+        })
+    }
+
+    fn set_speed(&mut self, _times: Option<u16>) {}
+
+    fn reopen(&mut self) -> Result<(), Fault> {
+        self.gone = self.gone.saturating_sub(1);
+        if self.gone > 0 {
+            Err(Fault::Gone)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait(&mut self) {}
+}
+
+impl SimDrive {
+    /// Q for a sector: its track, with a second of gap before each but the
+    /// first.
+    fn subcode(&self, sector: u32) -> [u8; crate::subcode::SUBCODE_BYTES] {
+        let next = self.toc.entries.iter().find(|e| e.start > sector);
+        let own = self.toc.entries.iter().rfind(|e| e.start <= sector);
+        match (own, next) {
+            (_, Some(next)) if next.start - sector <= 75 => {
+                crate::subcode::position(next.number, 0, sector)
+            }
+            (Some(own), _) => crate::subcode::position(own.number, 1, sector),
+            _ => [0; crate::subcode::SUBCODE_BYTES],
+        }
+    }
+}

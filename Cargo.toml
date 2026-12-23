@@ -22,6 +22,7 @@ members = [
     "crates/ritornel-musicbrainz",
     "crates/ritornel-discogs",
     "crates/ritornel-windows",
+    "crates/ritornel-rip",
     "crates/ritornel-conformance-server",
     "crates/ritornel-diff",
     "apps/server",

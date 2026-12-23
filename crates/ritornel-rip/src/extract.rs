@@ -1,0 +1,1022 @@
+//! Reading a whole disc and being sure of it.
+//!
+//! The disc is read once, fast, with the drive's error pointers and the
+//! subchannel beside the audio. A track whose checksum other people's rips
+//! share is done: nothing read twice proves as much. Only what is left is
+//! worked on, each step costing more than the one before:
+//!
+//! 1. A track no database knows is read again whole, and each sector that
+//!    comes back the same with no error flagged is settled.
+//! 2. A sector that did not is read again and again, slower as it goes on,
+//!    until enough readings agree on every sample (see [`crate::settle`]).
+//! 3. A track still in doubt is put right from CTDB's parity, if it has any.
+//!
+//! The few samples at each end of the disc that no database covers are always
+//! read twice.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::ops::Range;
+
+use serde::Serialize;
+
+use crate::accuraterip::{self, Match, Place, Pressing, Sums};
+use crate::ctdb::{self, Checking, Checks};
+use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Sector};
+use crate::gf::Field;
+use crate::settle::{Outcome, Reading, settle};
+use crate::spool::Spool;
+use crate::subcode::Notes;
+use crate::toc::{DiscToc, Entry, SECTOR_SAMPLES};
+
+/// Sectors asked for at a time: about 64 KiB, which every drive will do.
+const CHUNK: u32 = 27;
+/// Sectors read before the one that matters, so that the drive is on course.
+const RUN_UP: u32 = 3;
+/// How many times a drive that went away is looked for, half a second apart.
+const PATIENCE: u32 = 240;
+/// An entry with fewer rips behind it is not trusted to repair from.
+const REPAIR_CONFIDENCE: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Samples the drive reads late.
+    pub offset: i32,
+    /// Sectors the drive may hold in its cache: what must be read elsewhere
+    /// before a sector is truly read again.
+    pub cache: u32,
+    /// The most times a sector is read again.
+    pub rereads: u32,
+    /// Readings that must agree when the drive flags its errors, and when it
+    /// does not.
+    pub agree: usize,
+    pub agree_blind: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            // 4 MiB, more than nearly any drive has.
+            cache: 1800,
+            rereads: 40,
+            agree: 3,
+            agree_blind: 5,
+        }
+    }
+}
+
+/// What the databases know of the disc.
+#[derive(Debug, Clone, Default)]
+pub struct Known {
+    pub pressings: Vec<Pressing>,
+    pub entries: Vec<ctdb::Entry>,
+}
+
+/// Where one sector stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum State {
+    Unread,
+    /// Read once.
+    Read,
+    /// The drive flagged it or could not read it, or two readings differ.
+    Suspect,
+    /// Enough readings agree.
+    Settled,
+    /// In a track whose checksum a database holds.
+    Proven,
+    /// Put right from parity.
+    Repaired,
+    /// Still in doubt after everything.
+    Doubtful,
+}
+
+/// What is being done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    Reading,
+    ReadingAgain,
+    Settling,
+    Repairing,
+}
+
+#[derive(Debug)]
+pub enum Event<'a> {
+    Phase(Phase),
+    /// Sectors from this one on now stand so.
+    Sectors(u32, &'a [State]),
+    /// A track's checksum is in a database.
+    Proven(u8, Proof),
+    /// The drive went away and is being waited for, or is back.
+    Away(bool),
+}
+
+/// Told what happens; answers whether to go on.
+pub trait Watch {
+    fn on(&mut self, event: Event<'_>) -> bool;
+}
+
+/// What vouches for a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proof {
+    pub accurate_rip: Option<Match>,
+    /// How many rips in CTDB have the same checksum.
+    pub ctdb: u32,
+}
+
+impl Proof {
+    pub fn found(&self) -> bool {
+        self.accurate_rip.is_some() || self.ctdb > 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub entry: Entry,
+    /// The sector after its last.
+    pub end: u32,
+    pub sums: Sums,
+    /// CRC-32 of its audio, whole.
+    pub crc: u32,
+    /// The loudest sample, as a share of the loudest there can be.
+    pub peak: f32,
+    pub proof: Proof,
+    /// Whether most of the disc matches other people's rips and this track
+    /// does not: a sign of an error that comes back the same every time.
+    pub odd_one_out: bool,
+    /// Sectors that took more than one reading to settle, those settled
+    /// sample by sample among them, and those still in doubt.
+    pub reread: u32,
+    pub voted: u32,
+    pub doubtful: u32,
+    /// Samples put right from parity.
+    pub repaired: u32,
+    /// Where the gap before it begins.
+    pub gap: Option<u32>,
+    pub indexes: Vec<(u8, u32)>,
+    pub isrc: Option<String>,
+    pub pre_emphasis: bool,
+}
+
+impl Track {
+    /// Whether every sample is vouched for, and nothing speaks against it.
+    pub fn sure(&self) -> bool {
+        self.proof.found() || (self.doubtful == 0 && !self.odd_one_out)
+    }
+}
+
+#[derive(Debug)]
+pub struct Rip {
+    pub toc: DiscToc,
+    pub options: Options,
+    pub extras: Extras,
+    pub tracks: Vec<Track>,
+    /// Sectors before track 1 that hold something other than silence.
+    pub hidden: Option<Range<u32>>,
+    pub barcode: Option<String>,
+    /// CRC-32 of the disc, as CTDB takes it.
+    pub disc_crc: u32,
+    /// The CTDB entry whose parity put it right.
+    pub repaired_from: Option<String>,
+    /// Samples at the ends of the disc that the drive could not reach.
+    pub beyond_reach: u32,
+    pub times_away: u32,
+    pub first_sector: u32,
+    pub states: Vec<State>,
+    pub spool: Spool,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Drive(Fault),
+    /// Another disc is in the drive than the one that was being read.
+    AnotherDisc,
+    NoAudio,
+    Stopped,
+    File(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Drive(fault) => fault.fmt(f),
+            Self::AnotherDisc => write!(f, "another disc was put in while this one was read"),
+            Self::NoAudio => write!(f, "the disc holds no audio"),
+            Self::Stopped => write!(f, "stopped"),
+            Self::File(error) => write!(f, "cannot keep the disc's audio: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::File(error)
+    }
+}
+
+/// Fetches the parity of an entry.
+pub type FetchParity<'a> = dyn FnMut(&ctdb::Entry) -> Option<Vec<u8>> + 'a;
+
+/// Reads the whole disc.
+pub fn rip(
+    drive: &mut dyn Drive,
+    options: Options,
+    known: &Known,
+    parity: &mut FetchParity<'_>,
+    watch: &mut dyn Watch,
+) -> Result<Rip, Error> {
+    let toc = drive.toc().map_err(Error::Drive)?;
+    let audio = toc.audio();
+    let (Some((first, _)), Some((_, end))) = (audio.first(), audio.last()) else {
+        return Err(Error::NoAudio);
+    };
+    // What comes before track 1 is read too, unless it is a data track.
+    let start = if toc.hidden_sectors() > 0 {
+        0
+    } else {
+        first.start
+    };
+    let sector = SECTOR_SAMPLES as i32;
+    let from = start.saturating_add_signed(options.offset.div_euclid(sector));
+    let to = end.saturating_add_signed((options.offset + sector - 1).div_euclid(sector));
+    let extras = drive.extras();
+    let mut ripper = Ripper {
+        drive,
+        options,
+        known,
+        watch,
+        extras,
+        spool: Spool::new(from..to, options.offset)?,
+        states: vec![State::Unread; (to - from) as usize],
+        prints: vec![0; (to - from) as usize],
+        from,
+        to,
+        end: *end,
+        readings: BTreeMap::new(),
+        rereads: BTreeMap::new(),
+        voted: Vec::new(),
+        notes: Notes::default(),
+        proofs: vec![Proof::default(); audio.len()],
+        audio,
+        toc,
+        field: Field::default(),
+        repairs: Vec::new(),
+        repaired_from: None,
+        // A drive that reads early would have to start before the disc does.
+        beyond_reach: (-(i64::from(start) * SECTOR_SAMPLES as i64 + i64::from(options.offset)))
+            .max(0) as u32,
+        times_away: 0,
+        sectors_read: 0,
+    };
+    ripper.read_once()?;
+    ripper.look_for_other_pressings()?;
+    ripper.read_again()?;
+    ripper.settle_suspects()?;
+    ripper.repair(parity)?;
+    ripper.finish()
+}
+
+/// What is done with each sector read, or that could not be.
+type Take<'a, R> = dyn FnMut(&mut R, u32, Option<Sector<'_>>) -> Result<(), Error> + 'a;
+
+struct Ripper<'a> {
+    drive: &'a mut dyn Drive,
+    options: Options,
+    known: &'a Known,
+    watch: &'a mut dyn Watch,
+    toc: DiscToc,
+    audio: Vec<(Entry, u32)>,
+    extras: Extras,
+    spool: Spool,
+    /// The sectors read, `from..to`, and where the audio ends.
+    from: u32,
+    to: u32,
+    end: u32,
+    states: Vec<State>,
+    /// A checksum of each sector as it was first read.
+    prints: Vec<u32>,
+    /// Every reading of each sector not settled yet.
+    readings: BTreeMap<u32, Vec<Reading>>,
+    /// How many readings each sector that needed more than two took.
+    rereads: BTreeMap<u32, u32>,
+    voted: Vec<u32>,
+    notes: Notes,
+    proofs: Vec<Proof>,
+    field: Field,
+    /// The samples put right.
+    repairs: Vec<i64>,
+    repaired_from: Option<String>,
+    beyond_reach: u32,
+    times_away: u32,
+    /// Sectors read so far, to know when the drive's cache has turned over.
+    sectors_read: u64,
+}
+
+impl Ripper<'_> {
+    fn tell(&mut self, event: Event<'_>) -> Result<(), Error> {
+        if self.watch.on(event) {
+            Ok(())
+        } else {
+            Err(Error::Stopped)
+        }
+    }
+
+    fn at(&self, sector: u32) -> usize {
+        (sector - self.from) as usize
+    }
+
+    fn state(&self, sector: u32) -> State {
+        self.states
+            .get(self.at(sector))
+            .copied()
+            .unwrap_or(State::Unread)
+    }
+
+    fn mark(&mut self, sectors: Range<u32>, state: State) -> Result<(), Error> {
+        let range = self.at(sectors.start)..self.at(sectors.end);
+        if let Some(states) = self.states.get_mut(range.clone()) {
+            states.fill(state);
+        }
+        let states = self.states.get(range).unwrap_or_default().to_vec();
+        self.tell(Event::Sectors(sectors.start, &states))
+    }
+
+    /// Reads some sectors, waiting for the drive if it goes away. `None` if
+    /// they cannot be read.
+    fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Option<Block>, Error> {
+        loop {
+            match self.drive.read(sector, count, extras) {
+                Ok(block) => {
+                    self.sectors_read += u64::from(count);
+                    return Ok(Some(block));
+                }
+                Err(Fault::Unreadable) => return Ok(None),
+                Err(Fault::Gone) => self.wait_for_drive()?,
+                Err(refused @ Fault::Refused(_)) => return Err(Error::Drive(refused)),
+            }
+        }
+    }
+
+    fn wait_for_drive(&mut self) -> Result<(), Error> {
+        self.times_away += 1;
+        self.tell(Event::Away(true))?;
+        for _ in 0..PATIENCE {
+            if self.drive.reopen().is_ok()
+                && let Ok(toc) = self.drive.toc()
+            {
+                if toc != self.toc {
+                    return Err(Error::AnotherDisc);
+                }
+                return self.tell(Event::Away(false));
+            }
+            self.drive.wait();
+            self.tell(Event::Away(true))?;
+        }
+        Err(Error::Drive(Fault::Gone))
+    }
+
+    /// Reads some sectors and hands each over, or `None` for one that cannot
+    /// be read: a stretch that fails is read again sector by sector.
+    fn each_sector(
+        &mut self,
+        sectors: Range<u32>,
+        extras: Extras,
+        take: &mut Take<'_, Self>,
+    ) -> Result<(), Error> {
+        let count = sectors.len() as u32;
+        if let Some(block) = self.read(sectors.start, count, extras)? {
+            for (sector, read) in sectors.zip(block.sectors()) {
+                take(self, sector, Some(read))?;
+            }
+        } else if count == 1 {
+            take(self, sectors.start, None)?;
+        } else {
+            for sector in sectors {
+                self.each_sector(sector..sector + 1, extras, take)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What to ask for beside the audio. Not every drive reads past the end
+    /// of the disc, and some of those that do give only audio there.
+    fn extras_at(&self, sector: u32, subcode: bool) -> Extras {
+        if sector < self.end {
+            Extras {
+                subcode: subcode && self.extras.subcode,
+                ..self.extras
+            }
+        } else {
+            Extras::default()
+        }
+    }
+
+    /// Sectors gathered into stretches to read at once, none of which runs
+    /// over the end of the disc.
+    fn stretches(&self, sectors: &[u32], gap: u32, most: u32) -> Vec<Range<u32>> {
+        let (within, past): (Vec<u32>, Vec<u32>) = sectors.iter().partition(|s| **s < self.end);
+        let mut stretches = runs(&within, gap, most);
+        stretches.extend(runs(&past, gap, most));
+        stretches
+    }
+
+    /// The first reading of the whole disc.
+    fn read_once(&mut self) -> Result<(), Error> {
+        self.tell(Event::Phase(Phase::Reading))?;
+        self.drive.set_speed(None);
+        let mut checked = 0;
+        let mut at = self.from;
+        while at < self.to {
+            // The last sector may be the lead-out's, which is asked for alone.
+            let limit = if at < self.end {
+                self.end.min(self.to)
+            } else {
+                self.to
+            };
+            let next = (at + CHUNK).min(limit);
+            let extras = self.extras_at(at, true);
+            self.each_sector(at..next, extras, &mut |rip, sector, read| {
+                rip.take_first(sector, read)
+            })?;
+            let states = self
+                .states
+                .get(self.at(at)..self.at(next))
+                .unwrap_or_default()
+                .to_vec();
+            self.tell(Event::Sectors(at, &states))?;
+            at = next;
+            // Each track is checked as soon as the last of it is in.
+            while let Some((_, end)) = self.audio.get(checked).copied() {
+                let last = i64::from(end) * SECTOR_SAMPLES as i64;
+                if self.spool.sectors_of(last - 1..last).end > at && at < self.to {
+                    break;
+                }
+                self.check(checked, 0)?;
+                checked += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_first(&mut self, sector: u32, read: Option<Sector<'_>>) -> Result<(), Error> {
+        let at = self.at(sector);
+        let state = match read {
+            Some(read) => {
+                self.spool.write(sector, read.audio)?;
+                if let Some(print) = self.prints.get_mut(at) {
+                    *print = crc32fast::hash(read.audio);
+                }
+                if let Some(subcode) = read.subcode {
+                    self.notes.note(sector, subcode);
+                }
+                if read.flagged() {
+                    self.keep(sector, read);
+                    State::Suspect
+                } else {
+                    State::Read
+                }
+            }
+            // Past the end of the disc there is only what the offset asks
+            // for: a few samples, nearly always silent.
+            None if sector >= self.end => {
+                let last = i64::from(self.end) * SECTOR_SAMPLES as i64;
+                self.beyond_reach += (last - self.spool.sample_of(sector)).max(0) as u32;
+                State::Settled
+            }
+            None => {
+                self.readings.entry(sector).or_default();
+                State::Suspect
+            }
+        };
+        if let Some(slot) = self.states.get_mut(at) {
+            *slot = state;
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, sector: u32, read: Sector<'_>) {
+        self.readings.entry(sector).or_default().push(Reading {
+            audio: read.audio.to_vec(),
+            c2: read.c2.map(<[u8]>::to_vec),
+        });
+    }
+
+    fn samples_of(&self, track: usize) -> Range<i64> {
+        self.audio.get(track).map_or(0..0, |(entry, end)| {
+            i64::from(entry.start) * SECTOR_SAMPLES as i64..i64::from(*end) * SECTOR_SAMPLES as i64
+        })
+    }
+
+    fn place(&self, track: usize) -> Place {
+        Place {
+            first: track == 0,
+            last: track + 1 == self.audio.len(),
+        }
+    }
+
+    /// Both databases' sums of a track, taken this many samples later.
+    fn sum(&mut self, track: usize, shift: i32) -> Result<(Sums, u32), Error> {
+        let samples = self.samples_of(track);
+        let place = self.place(track);
+        let length = (samples.end - samples.start) as usize;
+        let mut accurate = accuraterip::Summing::new(length, place);
+        let mut crc = crc32fast::Hasher::new();
+        // CTDB leaves out ten sectors at each end of the disc.
+        let kept = if place.first { ctdb::TRIM } else { 0 }..length.saturating_sub(if place.last {
+            ctdb::TRIM
+        } else {
+            0
+        });
+        let mut at = 0;
+        while at < length {
+            let count = (1 << 18).min(length - at);
+            let piece = self
+                .spool
+                .samples(samples.start + at as i64 + i64::from(shift), count)?;
+            accurate.feed(&piece);
+            let from = kept.start.saturating_sub(at).min(count);
+            let to = kept.end.saturating_sub(at).min(count);
+            crc.update(&bytes(piece.get(from..to).unwrap_or_default()));
+            at += count;
+        }
+        Ok((accurate.sums(), crc.finalize()))
+    }
+
+    /// Looks a track up in what the databases gave, taken this many samples
+    /// later than its table of contents says.
+    fn check(&mut self, track: usize, shift: i32) -> Result<bool, Error> {
+        let (sums, crc) = self.sum(track, shift)?;
+        let found = Proof {
+            accurate_rip: accuraterip::find(sums, track, shift, &self.known.pressings),
+            ctdb: ctdb::confidence(&self.known.entries, track, crc),
+        };
+        if !found.found() {
+            return Ok(false);
+        }
+        if let Some(proof) = self.proofs.get_mut(track) {
+            *proof = found;
+        }
+        let number = self.audio.get(track).map_or(0, |(entry, _)| entry.number);
+        let samples = self.samples_of(track);
+        let place = self.place(track);
+        // What no sum covers is not proven by one.
+        let edge = |on: bool| if on { ctdb::TRIM as i64 } else { 0 };
+        let covered = self
+            .spool
+            .sectors_of(samples.start + edge(place.first)..samples.end - edge(place.last));
+        // The sectors at each end are shared with the neighbours.
+        self.mark(covered.clone(), State::Proven)?;
+        self.readings.retain(|sector, _| !covered.contains(sector));
+        self.tell(Event::Proven(number, found))?;
+        Ok(true)
+    }
+
+    fn proven(&self, track: usize) -> bool {
+        self.proofs.get(track).is_some_and(Proof::found)
+    }
+
+    /// Whether the disc is one the databases know with its audio shifted.
+    fn look_for_other_pressings(&mut self) -> Result<(), Error> {
+        let mut shifts: BTreeMap<i32, u32> = BTreeMap::new();
+        for track in 0..self.audio.len() {
+            if self.proven(track) {
+                continue;
+            }
+            let samples = self.samples_of(track);
+            let reach = accuraterip::REACH as i64;
+            // Only what the probe can fall in.
+            let count = (samples.end - samples.start + 2 * reach) as usize;
+            let count = count.min(451 * SECTOR_SAMPLES + 2 * reach as usize);
+            let around = self.spool.samples(samples.start - reach, count)?;
+            for shift in accuraterip::shifts(&around, track, &self.known.pressings) {
+                *shifts.entry(shift).or_default() += 1;
+            }
+        }
+        shifts.remove(&0);
+        // One pressing has one shift. The one most tracks point to is tried
+        // first.
+        let mut shifts: Vec<(i32, u32)> = shifts.into_iter().collect();
+        shifts.sort_by_key(|(shift, tracks)| (std::cmp::Reverse(*tracks), shift.abs()));
+        for (shift, _) in shifts.into_iter().take(16) {
+            for track in 0..self.audio.len() {
+                if !self.proven(track) {
+                    self.check(track, shift)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads again what nothing vouches for yet.
+    fn read_again(&mut self) -> Result<(), Error> {
+        // A sector already in doubt waits for the next step.
+        let wanted: Vec<u32> = (self.from..self.to)
+            .filter(|sector| self.state(*sector) == State::Read)
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        self.tell(Event::Phase(Phase::ReadingAgain))?;
+        // The end of the disc may still be in the drive's cache.
+        self.turn_cache_over(self.from)?;
+        for run in self.stretches(&wanted, 0, CHUNK) {
+            let extras = self.extras_at(run.start, false);
+            self.each_sector(run.clone(), extras, &mut |rip, sector, read| {
+                let first = rip.prints.get(rip.at(sector)).copied();
+                let same = read.is_some_and(|read| {
+                    !read.flagged() && first == Some(crc32fast::hash(read.audio))
+                });
+                if !same {
+                    // The first reading was good enough for a while.
+                    let audio = rip.spool.read(sector)?;
+                    let c2 = rip.extras.c2.then(|| vec![0; C2_BYTES]);
+                    rip.readings
+                        .entry(sector)
+                        .or_default()
+                        .push(Reading { audio, c2 });
+                    if let Some(read) = read {
+                        rip.keep(sector, read);
+                    }
+                }
+                let at = rip.at(sector);
+                if let Some(state) = rip.states.get_mut(at) {
+                    *state = if same { State::Settled } else { State::Suspect };
+                }
+                Ok(())
+            })?;
+            let states = self
+                .states
+                .get(self.at(run.start)..self.at(run.end))
+                .unwrap_or_default()
+                .to_vec();
+            self.tell(Event::Sectors(run.start, &states))?;
+        }
+        Ok(())
+    }
+
+    /// Reads something far from a sector until the drive's cache holds
+    /// nothing near it.
+    fn turn_cache_over(&mut self, sector: u32) -> Result<(), Error> {
+        let middle = self.from + (self.to - self.from) / 2;
+        let cache = self.options.cache.min((self.to - self.from) / 3);
+        let from = if sector < middle {
+            self.end.saturating_sub(cache)
+        } else {
+            self.from
+        };
+        let mut at = from;
+        while at < from + cache {
+            let next = (at + CHUNK).min(from + cache);
+            // Whether it can be read does not matter.
+            self.read(at, next - at, Extras::default())?;
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Reads each suspect sector until its readings settle it.
+    fn settle_suspects(&mut self) -> Result<(), Error> {
+        if self.readings.is_empty() {
+            return Ok(());
+        }
+        self.tell(Event::Phase(Phase::Settling))?;
+        let enough = if self.extras.c2 {
+            self.options.agree
+        } else {
+            self.options.agree_blind
+        };
+        let mut last_read: BTreeMap<u32, u64> = BTreeMap::new();
+        for pass in 0..self.options.rereads {
+            // A slower drive often reads better, and a drive that will not
+            // slow down is no worse off.
+            match pass {
+                8 => self.drive.set_speed(Some(8)),
+                16 => self.drive.set_speed(Some(4)),
+                // Some errors read better fast.
+                32 => self.drive.set_speed(None),
+                _ => {}
+            }
+            let wanted: Vec<u32> = self.readings.keys().copied().collect();
+            for run in self.stretches(&wanted, 2, CHUNK - RUN_UP) {
+                let extras = self.extras_at(run.start, false);
+                // A track may have been proven while others were read.
+                if run
+                    .clone()
+                    .all(|sector| !self.readings.contains_key(&sector))
+                {
+                    continue;
+                }
+                let since = last_read
+                    .get(&run.start)
+                    .map_or(0, |at| self.sectors_read - at);
+                if since < u64::from(self.options.cache) {
+                    self.turn_cache_over(run.start)?;
+                }
+                let from = if run.start < self.end {
+                    run.start.saturating_sub(RUN_UP).max(self.from)
+                } else {
+                    run.start
+                };
+                self.each_sector(from..run.end, extras, &mut |rip, sector, read| {
+                    if rip.readings.contains_key(&sector) {
+                        *rip.rereads.entry(sector).or_default() += 1;
+                        if let Some(read) = read {
+                            rip.keep(sector, read);
+                        }
+                    }
+                    Ok(())
+                })?;
+                last_read.insert(run.start, self.sectors_read);
+                for sector in run {
+                    self.try_to_settle(sector, enough)?;
+                }
+            }
+            // The databases may already be satisfied, which saves the rest.
+            self.check_unproven()?;
+            if self.readings.is_empty() {
+                break;
+            }
+        }
+        self.drive.set_speed(None);
+        // What is left is written as the best that could be made of it.
+        for sector in self.readings.keys().copied().collect::<Vec<_>>() {
+            self.mark(sector..sector + 1, State::Doubtful)?;
+        }
+        Ok(())
+    }
+
+    fn try_to_settle(&mut self, sector: u32, enough: usize) -> Result<(), Error> {
+        let Some(readings) = self.readings.get(&sector).filter(|r| !r.is_empty()) else {
+            return Ok(());
+        };
+        let (audio, settled) = match settle(readings, enough) {
+            Outcome::Agreed(audio) => (audio, true),
+            Outcome::Voted(audio) => {
+                self.voted.push(sector);
+                (audio, true)
+            }
+            Outcome::Doubtful(audio, _) => (audio, false),
+        };
+        self.spool.write(sector, &audio)?;
+        if settled {
+            self.readings.remove(&sector);
+            self.mark(sector..sector + 1, State::Settled)?;
+        }
+        Ok(())
+    }
+
+    /// Looks up each track that nothing vouches for, at every shift another
+    /// track was found at.
+    fn check_unproven(&mut self) -> Result<(), Error> {
+        let mut shifts = vec![0];
+        shifts.extend(
+            self.proofs
+                .iter()
+                .filter_map(|p| Some(p.accurate_rip?.shift)),
+        );
+        shifts.sort_unstable();
+        shifts.dedup();
+        for track in 0..self.audio.len() {
+            for shift in &shifts {
+                if self.proven(track) || self.check(track, *shift)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts right what re-reading could not, from the parity of a rip that
+    /// others share.
+    fn repair(&mut self, fetch: &mut FetchParity<'_>) -> Result<(), Error> {
+        let known = self.known;
+        let unproven = (0..self.audio.len()).filter(|t| !self.proven(*t)).count();
+        if unproven == 0 {
+            return Ok(());
+        }
+        let sums = (0..self.audio.len())
+            .map(|track| Ok(self.sum(track, 0)?.1))
+            .collect::<Result<Vec<u32>, Error>>()?;
+        let doubtful = self.readings.keys().copied().collect::<Vec<_>>();
+        for entry in &known.entries {
+            // A rip that is sure of every sector and shares nothing with the
+            // entry is of another pressing, not a damaged one.
+            let shared = entry
+                .tracks
+                .iter()
+                .zip(&sums)
+                .filter(|(a, b)| a == b)
+                .count();
+            if entry.confidence < REPAIR_CONFIDENCE
+                || entry.parity.is_none()
+                || (doubtful.is_empty() && shared == 0)
+            {
+                continue;
+            }
+            self.tell(Event::Phase(Phase::Repairing))?;
+            let Some(right) = fetch(entry).and_then(|f| Checks::from_file(&f, entry.checks)) else {
+                continue;
+            };
+            if self.repair_from(entry, &right, &doubtful)? {
+                self.repaired_from = Some(entry.id.clone());
+                self.check_unproven()?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_from(
+        &mut self,
+        entry: &ctdb::Entry,
+        right: &Checks,
+        doubtful: &[u32],
+    ) -> Result<bool, Error> {
+        let start = self.samples_of(0).start;
+        let samples = (self.samples_of(self.audio.len() - 1).end - start) as usize;
+        let covered = ctdb::covered(samples);
+        let mut own = Checking::new(&self.field, right.count());
+        for from in covered.clone().step_by(ctdb::ROW_WORDS / 2 * 64) {
+            let count = (ctdb::ROW_WORDS / 2 * 64).min(covered.end - from);
+            let piece = self.spool.samples(start + from as i64, count)?;
+            let words: Vec<u16> = piece
+                .iter()
+                .flat_map(|sample| [*sample as u16, (sample >> 16) as u16])
+                .collect();
+            own.feed(&words);
+        }
+        // One sector as the drive counts them reaches into two as mastered.
+        let mut suspects: Vec<usize> = doubtful
+            .iter()
+            .flat_map(|sector| {
+                let from = self.spool.sample_of(*sector) - start;
+                let sector = SECTOR_SAMPLES as i64;
+                [
+                    from.div_euclid(sector),
+                    (from + sector - 1).div_euclid(sector),
+                ]
+            })
+            .filter_map(|sector| usize::try_from(sector).ok())
+            .collect();
+        suspects.dedup();
+        let Some(fixes) = ctdb::fixes(&self.field, &own.checks(), right, samples, &suspects) else {
+            return Ok(false);
+        };
+        let mut changes: BTreeMap<i64, u32> = BTreeMap::new();
+        for (word, value) in fixes {
+            *changes.entry(start + (word / 2) as i64).or_default() ^=
+                u32::from(value) << (word % 2 * 16);
+        }
+        let changes: Vec<(i64, u32)> = changes.into_iter().collect();
+        self.spool.alter(&changes)?;
+        // Decoding can be fooled at its limit, but not the disc's checksum.
+        if self.disc_crc()? != entry.disc {
+            self.spool.alter(&changes)?;
+            return Ok(false);
+        }
+        self.repairs = changes.iter().map(|(sample, _)| *sample).collect();
+        let covered = self
+            .spool
+            .sectors_of(start + covered.start as i64..start + covered.end as i64);
+        self.readings.retain(|sector, _| !covered.contains(sector));
+        for sector in doubtful.iter().filter(|sector| covered.contains(sector)) {
+            self.mark(*sector..sector + 1, State::Repaired)?;
+        }
+        let mut last = None;
+        for (sample, _) in &changes {
+            let sector = self.spool.sectors_of(*sample..sample + 1).start;
+            if last != Some(sector) {
+                self.mark(sector..sector + 1, State::Repaired)?;
+                last = Some(sector);
+            }
+        }
+        Ok(true)
+    }
+
+    fn disc_crc(&mut self) -> Result<u32, Error> {
+        let mut disc = crc32fast::Hasher::new();
+        let start = self.samples_of(0).start + ctdb::TRIM as i64;
+        let end = self.samples_of(self.audio.len() - 1).end - ctdb::TRIM as i64;
+        let mut at = start;
+        while at < end {
+            let count = (1 << 18).min(end - at);
+            disc.update(&bytes(&self.spool.samples(at, count as usize)?));
+            at += count;
+        }
+        Ok(disc.finalize())
+    }
+
+    fn finish(mut self) -> Result<Rip, Error> {
+        // A repaired sector stays shown as one, though its track is proven.
+        let mut last = None;
+        for sample in self.repairs.clone() {
+            let sector = self.spool.sectors_of(sample..sample + 1).start;
+            if last != Some(sector) {
+                self.mark(sector..sector + 1, State::Repaired)?;
+                last = Some(sector);
+            }
+        }
+        let proven = self.proofs.iter().filter(|proof| proof.found()).count();
+        let known = proven * 2 >= self.audio.len();
+        let mut tracks = Vec::new();
+        for (track, (entry, end)) in self.audio.clone().into_iter().enumerate() {
+            let samples = self.samples_of(track);
+            let (sums, _) = self.sum(track, 0)?;
+            let (crc, peak) = self.measure(samples.clone())?;
+            let sectors = self.spool.sectors_of(samples.clone());
+            let within = |sector: &u32| sectors.contains(sector);
+            tracks.push(Track {
+                entry,
+                end,
+                sums,
+                crc,
+                peak,
+                proof: self.proofs.get(track).copied().unwrap_or_default(),
+                odd_one_out: known && !self.proven(track),
+                reread: self.rereads.keys().filter(|s| within(s)).count() as u32,
+                voted: self.voted.iter().filter(|s| within(s)).count() as u32,
+                doubtful: self.readings.keys().filter(|s| within(s)).count() as u32,
+                repaired: self.repairs.iter().filter(|s| samples.contains(s)).count() as u32,
+                gap: self
+                    .notes
+                    .gap(entry.number)
+                    .filter(|gap| *gap < entry.start),
+                indexes: self.notes.later_indexes(entry.number),
+                isrc: self.notes.isrc(entry.number).map(str::to_owned),
+                pre_emphasis: entry.pre_emphasis || self.notes.pre_emphasis(entry.number),
+            });
+        }
+        let hidden = self.toc.hidden_sectors();
+        let hidden = if hidden > 0 {
+            let (_, peak) = self.measure(0..i64::from(hidden) * SECTOR_SAMPLES as i64)?;
+            // A few discs leave hiss at the lowest level there.
+            (peak > 4.0 / 32_768.0).then_some(0..hidden)
+        } else {
+            None
+        };
+        let disc_crc = self.disc_crc()?;
+        Ok(Rip {
+            tracks,
+            hidden,
+            disc_crc,
+            barcode: self.notes.barcode().map(str::to_owned),
+            toc: self.toc,
+            options: self.options,
+            extras: self.extras,
+            repaired_from: self.repaired_from,
+            beyond_reach: self.beyond_reach,
+            times_away: self.times_away,
+            first_sector: self.from,
+            states: self.states,
+            spool: self.spool,
+        })
+    }
+
+    /// The CRC-32 and the peak of some samples.
+    fn measure(&mut self, samples: Range<i64>) -> Result<(u32, f32), Error> {
+        let mut crc = crc32fast::Hasher::new();
+        let mut peak = 0_u16;
+        let mut at = samples.start;
+        while at < samples.end {
+            let count = (1 << 18).min(samples.end - at);
+            let piece = self.spool.samples(at, count as usize)?;
+            for sample in &piece {
+                let [left, right] = [*sample as i16, (sample >> 16) as i16];
+                peak = peak.max(left.unsigned_abs()).max(right.unsigned_abs());
+            }
+            crc.update(&bytes(&piece));
+            at += count;
+        }
+        Ok((crc.finalize(), f32::from(peak) / 32_768.0))
+    }
+}
+
+/// Samples as the bytes of a file, left first and low byte first.
+pub fn bytes(samples: &[u32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// Sectors gathered into stretches of at most `most`, over gaps of up to `gap`
+/// sectors.
+fn runs(sectors: &[u32], gap: u32, most: u32) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for sector in sectors {
+        match runs.last_mut() {
+            Some(run) if *sector <= run.end + gap && sector - run.start < most => {
+                run.end = sector + 1;
+            }
+            _ => runs.push(*sector..sector + 1),
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests;

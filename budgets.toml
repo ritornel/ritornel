@@ -441,6 +441,11 @@ baseline_loc = 1207
 shipped = true
 max_loc = 1600
 
+# A prototype: nothing that ships links it yet.
+[crates."crates/ritornel-rip"]
+baseline_loc = 0
+shipped = false
+
 [crates."crates/ritornel-diff"]
 baseline_loc = 0
 shipped = false
