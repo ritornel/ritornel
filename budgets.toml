@@ -69,7 +69,9 @@
 # The merge of album credits adds 801: 723 in the domain, 50 to read a
 # provider's release for it in the engine, and from the providers an artist's
 # own name and whether it stands for nobody in particular (28).
-max_shipped_loc = 231890
+# Leaving a service alone that refuses a request, and sending it again, adds
+# 159: 145 in the shared client and 14 in the providers' own numbers.
+max_shipped_loc = 232049
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -93,14 +95,17 @@ max_poison_into_inner = 117
 # 2026-12-18: +1 for `unicode-width` 0.2.3 in `ritornelctl` (#767); zero transitive deps.
 # 2026-12-20: +2 for `windows-sys` 0.101.0 (`zbus` 6.8.0 in #956 and `zip` 9.10.0
 # in #957, alongside 0.52.0 and 0.61.2) and `zocket` 0.2.1 (`zbus` 6.8.0 in #956).
-max_workspace_deps = 381
+# 2026-12-23: +4 for `reqwest`'s `gzip`: `async-compression`,
+# `compression-codecs` and `compression-core`, and `tokio-util`.
+max_workspace_deps = 385
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 # 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
 # `rustls-platform-verifier`), which adds `android_system_properties` and
 # `windows-link` 0.100 and drops `combine`.
 # 2026-12-20: +1 for `windows-link` 0.101.0 (Windows only, under `tokio` 1.55.0
 # in #957, alongside 0.2.1 and 0.100.0; already in root `Cargo.lock`).
-max_headless_hub_deps = 276
+# 2026-12-23: +4 for `reqwest`'s `gzip`, as above.
+max_headless_hub_deps = 280
 # 2026-12-16: +2 for `zocket`, which `zbus` 6.6's `zruntime` 0.2.5 adds, and
 # `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 and
 # `polling` 3.12 (Windows only), less a second `roxmltree`.
@@ -261,8 +266,8 @@ shipped = true
 # formats, country and year are read: 255 lines fewer (864 -> 609).
 # The album's title and version notes add 9.
 # An artist's own name and the artists that stand for nobody in particular
-# add 16.
-max_loc = 647
+# add 16. How long MusicBrainz is left alone adds 8.
+max_loc = 655
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -272,8 +277,8 @@ shipped = true
 # does not have add 2.
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
-# add 10.
-max_loc = 862
+# add 10. How long Discogs is left alone adds 6.
+max_loc = 868
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -293,7 +298,8 @@ shipped = true
 # `ritornel-musicbrainz`, and editions and pressings add 371 (273 -> 644).
 # The album's title and version notes add 2.
 # An artist's own name, and whether it stands for nobody in particular, add 2.
-max_loc = 670
+# Resting after a refusal and sending the request again add 145 (648 -> 793).
+max_loc = 815
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

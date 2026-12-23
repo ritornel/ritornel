@@ -72,6 +72,12 @@ impl FakeMusicBrainz {
         self.0.reply(page_key(id, offset), status, headers, body);
     }
 
+    /// Refuses the next lookup of `id` at `offset` with this status and these
+    /// headers.
+    pub fn refuse_once(&self, id: &str, offset: usize, status: u16, headers: &[(&str, &str)]) {
+        self.0.refuse_once(page_key(id, offset), status, headers);
+    }
+
     /// Holds the next reply about `id` back until what this returns is
     /// dropped. The request is seen all the same.
     pub fn hold(&self, id: &str) -> SyncSender<()> {

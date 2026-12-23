@@ -37,15 +37,18 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 
 Plugins do no database storage of their own. A history source parses its external format and passes both the verbatim raw payload (`ImportRecord::payload_json`) and the parsed facts (`external_key`, `played_at_ms`, `TrackText`, `Identifiers`) into `Sink`. The core stores the facts as the observation's record and the raw payload beside it, compressed, in `library.db` under the plugin's `history_endpoint` and `source`. Because both live in `library.db`, history derivation and identity rebuilds never require the plugin to be present or reachable. A catalogue hands each complete JSON reply over without interpreting its fields, and the core keeps and reads it. A credit source reads its service's replies itself, because their format is the service's own.
 
-Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind` (`Source` or `Sink`) and a single-line log-safe message that never contains credentials. One from a busy service (`Error::busy`) also carries how long the service asked to be left alone, if it said (`retry_after`). Neither a catalogue nor a credit source retries: whoever asked decides when to ask again.
+Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind` (`Source` or `Sink`) and a single-line log-safe message that never contains credentials. One from a busy service (`Error::busy`) also carries how long it is until the service can be asked again (`retry_after`). A client sends a refused request again a few times by itself (see "The shared client"). After that, whoever asked decides when to ask again.
 
 ### The shared client
 
 The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz and Discogs use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
 
-- **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, gives a listener's request its turn before a background one, and holds every request back for as long as a busy reply (429 or 503) asks. A `Lookup` of several pages keeps its place in the queue.
-- **One request is sent once, to one host.** Redirects are not followed and nothing is retried. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
-- **A reply is JSON of a limited size,** with status 200 or 404. Anything else is a failure.
+- **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, and gives a listener's request its turn before a background one. A `Lookup` of several pages keeps its place in the queue.
+- **A service that refuses is left alone.** A 429 or 503 holds every request back for as long as the reply advises: `Retry-After`, or else MusicBrainz's `X-RateLimit-Reset-In` or `X-RateLimit-Reset`. Without advice, or with a wait of 0, the rest grows with each refusal in a row by the `backoff` in the `Description`: 2, 4, 8, 16 and 30 seconds for MusicBrainz, and 15, 30 and 60 for Discogs. An answer starts it again. A rest is never over 300 seconds (`LONGEST_REST`), never shortens one in force, and is up to half a second longer by chance. A reply that says no requests remain (`X-RateLimit-Remaining`, `X-Discogs-Ratelimit-Remaining`) starts a rest too.
+- **A refused request is sent again, in its turn.** It keeps its priority and goes behind those of the same priority that wait already. It is sent 5 times at most. A listener's also gives up as soon as it is clear that it could not start within 20 seconds, whether it was refused or waits for its first turn. A 500, 502 or 504, or no reply in 30 seconds, is tried twice, after the same rest as a refusal without advice. Any other failure is final at once. So one refusal of a later page does not lose the pages before it.
+- **An error says what was refused.** It has the status and, where MusicBrainz names the limit that was reached, whose it was, in the client's own words. Nothing from the reply is repeated.
+- **Every request goes to one host.** Redirects are not followed. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
+- **A reply is JSON of a limited size,** with status 200 or 404. It may be sent compressed, and the limit is on what it decompresses to. Anything else is a failure.
 
 Its `fake` feature adds the loopback service that the plugins' tests ask.
 
@@ -93,7 +96,7 @@ Nothing in the server calls a credit source yet.
 
 Discogs answers no request without a credential. `Token::find` takes the listener's personal access token from `RITORNEL_DISCOGS_TOKEN`, or from the file `discogs.token` in the data directory. On Unix the file is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a token belongs there only if that folder is private. The file must be a regular one, of 1,024 bytes at most. A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
 
-Every request goes through one limiter, 1.05 seconds apart, which stays within the 60 a minute that Discogs allows one credential.
+Every request goes through one limiter, 1.1 seconds apart, which stays within the 60 a minute that Discogs allows one credential.
 
 - **A release** is one request. `read_release` reads its credits as evidence of an edition.
 - **The editions of a master** are read across pages of 100. The first page says how many pages and editions there are. A later page that says otherwise, an edition listed twice, a page of another size, or a total that does not add up is a failure, and so is a list of more than 100 pages. A list in which one edition took the place of another between two requests is not noticed when the total stays the same and none is listed twice.

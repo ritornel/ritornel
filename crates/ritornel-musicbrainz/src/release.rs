@@ -1164,7 +1164,9 @@ mod tests {
     fn service_is_asked_at_its_own_pace() {
         let musicbrainz = format!("{:?}", MusicBrainz::new(None).unwrap());
         assert!(
-            musicbrainz.contains("pace: 1s, concurrency: 1,"),
+            musicbrainz.contains(
+                "pace: 1.1s, concurrency: 1, backoff: [2s, 4s, 8s, 16s, 30s], jitter: 500ms,"
+            ),
             "{musicbrainz}"
         );
     }
@@ -1180,7 +1182,7 @@ mod tests {
         } = *source.description();
         assert_eq!(
             (key, pace, concurrency),
-            ("musicbrainz", Duration::from_secs(1), 1)
+            ("musicbrainz", Duration::from_millis(1_100), 1)
         );
         let CreditDescription {
             evidence, resolves, ..
@@ -1280,10 +1282,14 @@ mod tests {
     #[tokio::test]
     async fn busy_reply_says_how_long_to_wait() {
         let fake = FakeMusicBrainz::start();
-        fake.reply_page_with(&mbid(1), 0, 503, &[("Retry-After", "7")], "");
+        fake.reply_page_with(&mbid(1), 0, 503, &[("Retry-After", "30")], "");
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
-        let busy = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
-        assert_eq!(busy.retry_after(), Some(Duration::from_secs(7)));
+        // For a listener, who does not wait that long.
+        let release = ExternalId::new(RELEASE, mbid(1));
+        let asked = musicbrainz.release_credits(&release, Priority::Interactive);
+        let rest = asked.await.unwrap_err().retry_after().unwrap();
+        assert!((29..=30).contains(&rest.as_secs()), "{rest:?}");
+        assert_eq!(fake.seen().len(), 1);
     }
 
     #[tokio::test]

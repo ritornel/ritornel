@@ -704,6 +704,7 @@ mod tests {
         name: "MusicBrainz",
         pace: std::time::Duration::ZERO,
         concurrency: 1,
+        backoff: &[],
     };
 
     /// A catalogue of recorded replies: what it was asked, and whether it
@@ -1336,7 +1337,7 @@ mod tests {
         let kept = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
 
-        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "7")], "slow down");
+        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "30")], "slow down");
         let busy = lookup(&core, &session, 4, true).await.unwrap();
         assert_eq!(busy["discs"][0]["outcome"], "failed");
         assert_eq!(
@@ -1429,10 +1430,10 @@ mod tests {
         /// Turns lookups off while `looking` waits for its turn, and checks
         /// that it ends as refused once the turn would have come.
         async fn turn_off(&self, looking: Looking) {
-            pass(601).await;
+            pass(5).await;
             assert!(!looking.is_finished());
             switch(&self.core, &self.session, 0x0f, false);
-            pass(3600).await;
+            pass(300).await;
             let (code, details) = ended(looking).await.unwrap_err();
             assert_eq!(code, ErrorCode::Unavailable);
             assert_eq!(details["reason"], "lookups_off");
@@ -1475,10 +1476,7 @@ mod tests {
         hub.fake.reply_page(DISC, 0, 200, REPLY);
         let kept = ended(hub.lookup(3, false)).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
-        let busy = [("Retry-After", "3600")];
-        hub.fake.reply_page_with(DISC, 0, 503, &busy, "slow down");
-        let failed = ended(hub.lookup(4, true)).await.unwrap();
-        assert_eq!(failed["discs"][0]["outcome"], "failed");
+        hub.fake.refuse_once(DISC, 0, 503, &[("Retry-After", "15")]);
         hub.fake
             .reply_page(DISC, 0, 404, r#"{"error":"Not Found"}"#);
 
@@ -1499,8 +1497,8 @@ mod tests {
         let releases: Vec<Value> = (0..25).map(|n| json!({ "id": n.to_string() })).collect();
         let page = json!({ "id": DISC, "releases": releases }).to_string();
         hub.fake.reply_page(DISC, 0, 200, &page);
-        let busy = [("Retry-After", "3600")];
-        hub.fake.reply_page_with(OTHER, 0, 503, &busy, "slow down");
+        hub.fake
+            .refuse_once(OTHER, 0, 503, &[("Retry-After", "15")]);
 
         // Another lookup, queued during the first page, is told to wait
         // before the second page has its turn.
@@ -1514,10 +1512,14 @@ mod tests {
         });
         pass(1).await;
         drop(held);
-        assert!(ended(other).await.unwrap_err().retry_after().is_some());
+        until("asked for the other", || hub.fake.seen().len() == 2).await;
 
         hub.turn_off(looking).await;
-        assert_eq!(hub.fake.seen().len(), 2);
+        // The other is asked for again, and the second page never is.
+        ended(other).await.unwrap();
+        let seen = hub.fake.seen();
+        let of_disc = seen.iter().filter(|seen| seen.path.contains(DISC));
+        assert_eq!((seen.len(), of_disc.count()), (3, 1));
         // Nothing was kept of the first page, so the disc is asked again.
         switch(&hub.core, &hub.session, 6, true);
         hub.fake

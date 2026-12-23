@@ -102,6 +102,18 @@ async fn editions_are_read_across_pages() {
 }
 
 #[tokio::test]
+async fn list_goes_on_when_a_page_is_refused_at_first() {
+    let fake = FakeDiscogs::start();
+    fake.versions(ALBUM, 1, &page(1, 2, 150, 1000..1100));
+    fake.versions(ALBUM, 2, &page(2, 2, 150, 1100..1150));
+    fake.refuse_versions_once(ALBUM, 2, 429, &[]);
+    let listed = list(&discogs(&fake), ALBUM, Interactive).await.unwrap();
+    assert_eq!(listed.len(), 150);
+    let asked = [1, 2, 2].map(|page| format!("/masters/{ALBUM}/versions?page={page}&per_page=100"));
+    assert_eq!(paths(&fake), asked);
+}
+
+#[tokio::test]
 async fn list_that_is_not_whole_or_changes_is_a_failure() {
     let first = page(1, 2, 150, 1000..1100);
     let changed = "a list that changed between pages";
@@ -199,7 +211,8 @@ async fn busy_and_refused_requests_are_failures_without_the_token() {
     fake.release(GLASS, r#"{"id":"SENTINEL"}"#);
     let discogs = discogs(&fake);
     let busy = ask(&discogs, MOSS).await.unwrap_err();
-    assert_eq!(busy.retry_after(), Some(Duration::from_secs(30)));
+    let rest = busy.retry_after().unwrap();
+    assert!((29..=30).contains(&rest.as_secs()), "{rest:?}");
     // A client of its own, as that one now waits out the 30 seconds.
     let other = Discogs::new(&token(), Some(&fake.base_url())).unwrap();
     let failures = [
@@ -352,7 +365,7 @@ async fn page_of_editions_has_a_size_of_its_own() {
 fn service_is_asked_at_its_own_pace() {
     let discogs = format!("{:?}", Discogs::new(&token(), None).unwrap());
     assert!(
-        discogs.contains("pace: 1.05s, concurrency: 1,"),
+        discogs.contains("pace: 1.1s, concurrency: 1, backoff: [15s, 30s, 60s], jitter: 500ms,"),
         "{discogs}"
     );
 }

@@ -46,6 +46,18 @@ impl FakeDiscogs {
         self.0.reply(key, status, headers, r#"{"message":"No."}"#);
     }
 
+    /// Refuses the next request for a page of a master's editions with this
+    /// status and these headers.
+    pub fn refuse_versions_once(
+        &self,
+        master: u64,
+        page: usize,
+        status: u16,
+        headers: &[(&str, &str)],
+    ) {
+        self.0.refuse_once(versions(master, page), status, headers);
+    }
+
     /// Holds the next reply about a release back until what this returns is
     /// dropped. The request is seen all the same.
     pub fn hold(&self, id: u64) -> SyncSender<()> {

@@ -52,12 +52,20 @@ const ARTIST: &str = "discogs:artist";
 
 /// Discogs, and just under the 60 requests that it takes in any minute from
 /// one credential. At one a second, a request that arrives a little sooner
-/// after the last than it was sent would be the 61st.
+/// after the last than it was sent would be the 61st. Its count starts again
+/// after a minute without a request, so that is the longest it is left alone
+/// for unasked
+/// (<https://www.discogs.com/developers#page:home,header:home-rate-limiting>).
 const DESCRIPTION: Description = Description {
     key: "discogs",
     name: "Discogs",
-    pace: Duration::from_millis(1_050),
+    pace: Duration::from_millis(1_100),
     concurrency: 1,
+    backoff: &[
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ],
 };
 
 const CREDITS: CreditDescription = CreditDescription {
@@ -95,12 +103,13 @@ pub struct Discogs {
 
 impl Discogs {
     /// Builds the client. Nothing is sent. `test_url` sends every request
-    /// to a loopback address instead, with no pause between them; any
+    /// to a loopback address instead, with no pause but one it asks for; any
     /// other address is refused.
     pub fn new(token: &Token, test_url: Option<&str>) -> Result<Self, Error> {
         let authorization = token.authorization();
         let unpaced = Description {
             pace: Duration::ZERO,
+            backoff: &[],
             ..DESCRIPTION
         };
         let client = match test_url {
