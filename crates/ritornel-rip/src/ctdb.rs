@@ -17,8 +17,6 @@ use crate::toc::DiscToc;
 /// Words in a row of the parity's layout: ten sectors of left and right.
 pub const ROW_WORDS: usize = ROW_SAMPLES * 2;
 const ROW_SAMPLES: usize = 10 * crate::toc::SECTOR_SAMPLES;
-/// The samples at each end of a disc that no checksum covers.
-pub const TRIM: usize = ROW_SAMPLES;
 
 /// One rip, or many that agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,8 +163,10 @@ impl Checking {
     }
 }
 
-/// The part of a disc of this many samples that the parity covers, which is a
-/// whole number of rows.
+/// The part of a disc of this many samples that the parity and the checksums
+/// cover: a whole number of rows. What is over at the end of a disc
+/// that is not ten sectors long some whole number of times is left out, beside
+/// the ten at each end that always are.
 pub fn covered(samples: usize) -> Range<usize> {
     let from = ROW_SAMPLES.min(samples);
     let rows = (samples - from).saturating_sub(ROW_SAMPLES) / ROW_SAMPLES;
@@ -338,8 +338,8 @@ mod tests {
     fn covered_part_is_whole_rows() {
         let samples = 803 * SECTOR_SAMPLES;
         let covered = covered(samples);
-        assert_eq!(covered.start, TRIM);
+        assert_eq!(covered.start, ROW_SAMPLES);
         assert_eq!(covered.len() % ROW_SAMPLES, 0);
-        assert!(samples - covered.end >= TRIM);
+        assert!(samples - covered.end >= ROW_SAMPLES);
     }
 }

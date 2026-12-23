@@ -95,14 +95,15 @@ fn accurate(disc: &[u32]) -> Known {
 
 /// What CTDB holds of a disc, and its parity.
 fn ctdb(disc: &[u32]) -> (Known, Vec<u8>) {
-    let trimmed = |n: usize| {
-        let track = track(disc, n);
-        let from = if n == 0 { ctdb::TRIM } else { 0 };
-        let to = track.len() - if n == 2 { ctdb::TRIM } else { 0 };
-        crc32fast::hash(&bytes(&track[from..to]))
-    };
     let covered = ctdb::covered(disc.len());
-    let words: Vec<u16> = disc[covered]
+    let trimmed = |n: usize| {
+        let start = STARTS[n] as usize * SECTOR_SAMPLES;
+        let end = start + track(disc, n).len();
+        crc32fast::hash(&bytes(
+            &disc[start.max(covered.start)..end.min(covered.end)],
+        ))
+    };
+    let words: Vec<u16> = disc[covered.clone()]
         .iter()
         .flat_map(|s| [*s as u16, (*s >> 16) as u16])
         .collect();
@@ -113,7 +114,7 @@ fn ctdb(disc: &[u32]) -> (Known, Vec<u8>) {
     let entry = ctdb::Entry {
         id: "7".to_owned(),
         confidence: 30,
-        disc: crc32fast::hash(&bytes(&disc[ctdb::TRIM..disc.len() - ctdb::TRIM])),
+        disc: crc32fast::hash(&bytes(&disc[ctdb::covered(disc.len())])),
         tracks: (0..3).map(trimmed).collect(),
         checks: 16,
         parity: Some("http://parity.example/7".to_owned()),

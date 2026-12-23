@@ -585,6 +585,21 @@ impl Ripper<'_> {
         })
     }
 
+    /// The part of the disc that CTDB's sums and parity cover.
+    fn covered(&self) -> Range<i64> {
+        let start = self.samples_of(0).start;
+        let end = self.samples_of(self.audio.len() - 1).end;
+        let covered = ctdb::covered((end - start) as usize);
+        start + covered.start as i64..start + covered.end as i64
+    }
+
+    /// The part of a track that is in it.
+    fn covered_of(&self, track: usize) -> Range<i64> {
+        let (samples, covered) = (self.samples_of(track), self.covered());
+        let start = samples.start.max(covered.start).min(samples.end);
+        start..samples.end.min(covered.end).max(start)
+    }
+
     fn place(&self, track: usize) -> Place {
         Place {
             first: track == 0,
@@ -599,12 +614,8 @@ impl Ripper<'_> {
         let length = (samples.end - samples.start) as usize;
         let mut accurate = accuraterip::Summing::new(length, place);
         let mut crc = crc32fast::Hasher::new();
-        // CTDB leaves out ten sectors at each end of the disc.
-        let kept = if place.first { ctdb::TRIM } else { 0 }..length.saturating_sub(if place.last {
-            ctdb::TRIM
-        } else {
-            0
-        });
+        let covered = self.covered_of(track);
+        let kept = (covered.start - samples.start) as usize..(covered.end - samples.start) as usize;
         let mut at = 0;
         while at < length {
             let count = (1 << 18).min(length - at);
@@ -635,13 +646,9 @@ impl Ripper<'_> {
             *proof = found;
         }
         let number = self.audio.get(track).map_or(0, |(entry, _)| entry.number);
-        let samples = self.samples_of(track);
-        let place = self.place(track);
-        // What no sum covers is not proven by one.
-        let edge = |on: bool| if on { ctdb::TRIM as i64 } else { 0 };
-        let covered = self
-            .spool
-            .sectors_of(samples.start + edge(place.first)..samples.end - edge(place.last));
+        // What no sum covers is not proven by one. AccurateRip's cover a little
+        // more, which is read again all the same.
+        let covered = self.spool.sectors_of(self.covered_of(track));
         // The sectors at each end are shared with the neighbours.
         self.mark(covered.clone(), State::Proven)?;
         self.readings.retain(|sector, _| !covered.contains(sector));
@@ -972,10 +979,10 @@ impl Ripper<'_> {
         Ok(true)
     }
 
+    /// The disc's checksum as CTDB takes it.
     fn disc_crc(&mut self) -> Result<u32, Error> {
         let mut disc = crc32fast::Hasher::new();
-        let start = self.samples_of(0).start + ctdb::TRIM as i64;
-        let end = self.samples_of(self.audio.len() - 1).end - ctdb::TRIM as i64;
+        let Range { start, end } = self.covered();
         let mut at = start;
         while at < end {
             let count = (1 << 18).min(end - at);
