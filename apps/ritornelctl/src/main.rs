@@ -20,6 +20,7 @@ mod backup;
 mod cli;
 mod corrections;
 mod devices;
+mod discs;
 mod export;
 mod history;
 mod identification;

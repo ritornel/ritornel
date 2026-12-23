@@ -56,6 +56,8 @@ A held rip waits for a choice. `discs.rip` reads its unsure tracks again, such a
 
 Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `rips_dir` in `config.toml` or `RITORNEL_RIPS_DIR` names. The first rip makes the folder a source of the library, unless a source already holds it.
 
+`ritornelctl discs` does the same from a terminal, such as for a hub with no screen: `list`, `rip` (which follows the rip to its end), `stop`, `keep` and `eject`.
+
 `RITORNEL_TEST_DISC` and `RITORNEL_TEST_DISC_TOC` put an image of a disc in a simulated drive, in a server built with `test-hooks`. `RITORNEL_TEST_DISC_DAMAGE` says what is wrong with it.
 
 ## Decisions

@@ -68,6 +68,10 @@ pub(crate) enum Error {
     SyncInPart,
     /// A sync ended, but its outcome could not be determined.
     SyncOutcomeUnknown,
+    /// A rip is held, since not every track is certain.
+    RipHeld,
+    /// The disc was not ripped.
+    NotRipped,
     /// There was nothing to do it to.
     Nothing(&'static str),
     /// The target player could not be used.
@@ -129,6 +133,10 @@ impl fmt::Display for Error {
                 "the device holds a rule this version cannot read; ",
                 "set its rules with a newer version",
             )),
+            Self::RipHeld => f.write_str(
+                "not every track is certain: clean the disc and rip it again, or run 'ritornelctl discs keep'",
+            ),
+            Self::NotRipped => f.write_str("the disc was not ripped"),
             Self::SyncInPart => f.write_str("some of it was not done"),
             Self::SyncOutcomeUnknown => {
                 f.write_str("the sync ended, but its outcome could not be determined")
@@ -275,6 +283,9 @@ enum Command {
     /// Manage portable players and synced folders.
     #[command(subcommand)]
     Devices(crate::devices::DevicesCommand),
+    /// Rip audio CDs in the hub's drives.
+    #[command(subcommand)]
+    Discs(crate::discs::DiscsCommand),
     /// Show recent listening or explore play history.
     History(HistoryArgs),
     /// Show a track and its listening history.
@@ -1363,6 +1374,7 @@ fn try_run(
         Command::Ops(OpsCommand::IdentityReview(args)) => identity::review(&args, env, out),
         Command::Players(args) => players::players(&args, env, out),
         Command::Devices(command) => crate::devices::run(command, env, out),
+        Command::Discs(command) => crate::discs::run(command, env, out),
         Command::Status(args) => status::status(&args, env, out),
         Command::Server(ServerCommand::Stop(args)) => crate::server::stop(&args, env, out),
         Command::Transcode(command) => crate::transcode::run(command, env, out),
@@ -2038,6 +2050,7 @@ mod tests {
             ("backup", &["--backup-dir"]),
             ("scan", &["continues the scan"]),
             ("devices sync", &["continues the sync"]),
+            ("discs rip", &["continues the rip"]),
             ("lastfm sync", &["continues the sync"]),
             (
                 "jobs",
