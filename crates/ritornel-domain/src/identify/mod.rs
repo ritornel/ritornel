@@ -2,7 +2,7 @@
 //! files hold. Every number it decides by is in a [`Policy`]. See
 //! docs/internals/identification.md.
 
-mod names;
+pub(crate) mod names;
 mod policy;
 
 use std::collections::BTreeSet;
@@ -17,7 +17,7 @@ pub use self::policy::{Outcome, Policy, PolicyError, Step};
 
 /// What a thing is called at a service: a scheme, such as
 /// `musicbrainz:release`, and the ID in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Identifier {
     /// The service and the kind of thing.
     pub scheme: String,

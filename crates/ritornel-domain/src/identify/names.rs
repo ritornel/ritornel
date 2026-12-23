@@ -12,14 +12,27 @@ use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
 /// services tell artists of one name apart by.
 pub(super) fn plain(text: &str) -> String {
     let text = without_number(text).replace('&', "and").replace('$', "s");
+    // The iota that some Greek vowels carry is an accent here, and a "&" or
+    // "_" that another character stands for is no letter.
+    let marked = text.nfkd().filter(|c| *c != '\u{345}');
+    let spaced = marked.map(|c| if matches!(c, '&' | '_') { ' ' } else { c });
+    letters(&spaced.collect::<String>())
+}
+
+/// The letters, digits and underscores of a text, without accents, capitals
+/// or a "the" before other words, and with "&" as "and".
+pub(crate) fn letters(text: &str) -> String {
     let folded: String = text
+        .replace('&', "and")
         .nfkd()
+        // A mark that is a letter once capitals are set aside.
+        .map(|c| if c == '\u{345}' { 'ι' } else { c })
         .flat_map(char::to_lowercase)
         .filter(|c| canonical_combining_class(*c) == 0)
         .collect();
     let folded = folded.replace('ß', "ss").replace('ς', "σ");
     let mut words: Vec<&str> = folded
-        .split(|c: char| !c.is_alphanumeric() || is_combining_mark(c))
+        .split(|c: char| !in_word(c))
         .filter(|word| !word.is_empty())
         .collect();
     if words.len() > 1 && words.first() == Some(&"the") {
@@ -28,7 +41,14 @@ pub(super) fn plain(text: &str) -> String {
     words.concat()
 }
 
-fn without_number(name: &str) -> &str {
+/// Whether a character is part of a word: a letter, a digit or "_".
+pub(crate) fn in_word(c: char) -> bool {
+    c == '_' || c.is_alphanumeric() && !is_combining_mark(c)
+}
+
+/// A name without the number that some services tell artists of one name
+/// apart by, as in `Ada Quill (2)`.
+pub(crate) fn without_number(name: &str) -> &str {
     let numbered = name.strip_suffix(')').and_then(|name| {
         let (name, number) = name.rsplit_once(" (")?;
         let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());

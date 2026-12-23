@@ -14,7 +14,7 @@
 //!   without writing anything there, records it, and resolves the library
 //!   with the pure resolver in `ritornel-domain`.
 //! - How a provider's release reads to the domain's fit test
-//!   ([`identification`]).
+//!   ([`identification`]), and to its merge of credits ([`album_credits`]).
 //! - Backups, portable sync, and `library.db`/`server.db` inspection (`inspect`).
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
@@ -33,6 +33,7 @@
     )
 )]
 
+pub mod album_credits;
 #[cfg(test)]
 mod answer_tests;
 #[cfg(test)]

@@ -31,8 +31,14 @@ impl ExternalId {
 pub struct Contributor {
     /// The name as it is printed there.
     pub name: String,
+    /// Their own name at the source, where that is another. It tells somebody
+    /// without an identifier from others, however a credit prints them.
+    pub own_name: Option<String>,
     /// What tells them apart from others of the same name. May be empty.
     pub ids: Vec<ExternalId>,
+    /// Whether the source has them for nobody in particular, as it may have
+    /// an artist called "Traditional" or "Unknown".
+    pub placeholder: bool,
 }
 
 /// The classes a [`Credit`] is grouped by. They are words, not a closed

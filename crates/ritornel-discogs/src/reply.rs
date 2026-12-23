@@ -19,7 +19,15 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 3;
+pub(crate) const READER_VERSION: u32 = 4;
+
+/// The artists that stand for nobody in particular.
+const PLACEHOLDERS: [u64; 4] = [
+    194,     // Various
+    355,     // Unknown Artist
+    118_760, // No Artist
+    151_641, // Traditional
+];
 
 /// The parts of a release that are read. What Discogs always gives is
 /// required, so that a reply without it is a failure and never a release
@@ -247,10 +255,14 @@ impl Artist {
         } else {
             &self.anv
         };
+        let name = without_number(name);
+        let own = without_number(&self.name);
         let id = (self.id != 0).then(|| ExternalId::new(ARTIST, self.id.to_string()));
         Contributor {
-            name: without_number(name).to_owned(),
+            name: name.to_owned(),
+            own_name: (own != name).then(|| own.to_owned()),
             ids: id.into_iter().collect(),
+            placeholder: PLACEHOLDERS.contains(&self.id),
         }
     }
 }
@@ -437,7 +449,9 @@ mod tests {
         let read = read(&reply(&[], &two_sides()));
         let moss_arcade = [Contributor {
             name: "Moss Arcade".to_owned(),
+            own_name: None,
             ids: vec![ExternalId::new("discogs:artist", "501")],
+            placeholder: false,
         }];
         let edition = ExternalId::new("discogs:release", "70010001");
         assert_eq!(read.edition, edition);
@@ -600,7 +614,10 @@ mod tests {
     fn name_is_the_one_printed_here() {
         let mut varied = extra(14, "Ada Quill (2)", "Cello", "");
         varied["anv"] = json!("A. Quill");
-        assert_eq!(listed(&read(&reply(&[varied], &[])))[0].0, "A. Quill");
+        let read = read(&reply(&[varied], &[]));
+        assert_eq!(listed(&read)[0].0, "A. Quill");
+        let own = read.credits[0].contributor.own_name.as_deref();
+        assert_eq!(own, Some("Ada Quill"));
         for (name, printed) in [
             ("Kestrel (2)", "Kestrel"),
             ("Kestrel (2) (3)", "Kestrel (2)"),
@@ -610,6 +627,24 @@ mod tests {
         ] {
             assert_eq!(without_number(name), printed);
         }
+    }
+
+    #[test]
+    fn artist_for_nobody_in_particular_is_told_by_id() {
+        let mut varied = extra(151_641, "Traditional", "Written-By", "");
+        varied["anv"] = json!("Trad.");
+        let extras = [
+            varied,
+            extra(194, "Various", "Cello", ""),
+            extra(355, "Unknown Artist", "Cello", ""),
+            extra(118_760, "No Artist", "Cello", ""),
+            extra(14, "Traditional", "Cello", ""),
+            extra(0, "Unknown Artist", "Cello", ""),
+        ];
+        let read = read(&reply(&extras, &[]));
+        let credits = read.credits.iter();
+        let marked: Vec<_> = credits.map(|of| of.contributor.placeholder).collect();
+        assert_eq!(marked, [true, true, true, true, false, false]);
     }
 
     #[test]
