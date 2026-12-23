@@ -39,8 +39,6 @@ const LOSSES: u32 = 3;
 const RUN_UP: u32 = 3;
 /// Sectors stepped through on the way past the end of the disc.
 const STEPS: u32 = 10;
-/// How many times a drive that went away is looked for, half a second apart.
-const PATIENCE: u32 = 240;
 /// An entry with fewer rips behind it is not trusted to repair from.
 const REPAIR_CONFIDENCE: u32 = 2;
 
@@ -197,8 +195,30 @@ pub struct Rip {
     kept: Kept,
 }
 
+impl Rip {
+    /// Another of the same, to go back to if reading on goes wrong.
+    pub fn copy(&mut self) -> io::Result<Self> {
+        Ok(Self {
+            toc: self.toc.clone(),
+            options: self.options,
+            extras: self.extras,
+            tracks: self.tracks.clone(),
+            hidden: self.hidden.clone(),
+            barcode: self.barcode.clone(),
+            disc_crc: self.disc_crc,
+            repaired_from: self.repaired_from.clone(),
+            beyond_reach: self.beyond_reach,
+            times_away: self.times_away,
+            first_sector: self.first_sector,
+            states: self.states.clone(),
+            spool: self.spool.copy()?,
+            kept: self.kept.clone(),
+        })
+    }
+}
+
 /// What a rip keeps of its making, to go on from.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Kept {
     /// A checksum of each sector as it was first read.
     prints: Vec<u32>,
@@ -214,8 +234,6 @@ struct Kept {
 #[derive(Debug)]
 pub enum Error {
     Drive(Fault),
-    /// Another disc is in the drive than the one that was being read.
-    AnotherDisc,
     NoAudio,
     Stopped,
     File(io::Error),
@@ -225,7 +243,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Drive(fault) => fault.fmt(f),
-            Self::AnotherDisc => write!(f, "another disc was put in while this one was read"),
             Self::NoAudio => write!(f, "the disc holds no audio"),
             Self::Stopped => write!(f, "stopped"),
             Self::File(error) => write!(f, "cannot keep the disc's audio: {error}"),
@@ -308,7 +325,7 @@ pub fn again(
     watch: &mut dyn Watch,
 ) -> Result<Rip, Error> {
     if drive.toc().map_err(Error::Drive)? != rip.toc {
-        return Err(Error::AnotherDisc);
+        return Err(Error::Drive(Fault::AnotherDisc));
     }
     let unsure: Vec<usize> = (0..rip.tracks.len())
         .filter(|at| rip.tracks.get(*at).is_some_and(|track| !track.sure()))
@@ -422,28 +439,22 @@ impl Ripper<'_> {
                         return Ok(None);
                     }
                 }
-                Err(refused @ Fault::Refused(_)) => return Err(Error::Drive(refused)),
+                Err(fault) => return Err(Error::Drive(fault)),
             }
         }
         Ok(None)
     }
 
+    /// Waits until the drive is back with the disc, or the rip is stopped:
+    /// nothing read so far is lost by waiting.
     fn wait_for_drive(&mut self) -> Result<(), Error> {
         self.times_away += 1;
         self.tell(Event::Away(true))?;
-        for _ in 0..PATIENCE {
-            if self.drive.reopen().is_ok()
-                && let Ok(toc) = self.drive.toc()
-            {
-                if toc != self.toc {
-                    return Err(Error::AnotherDisc);
-                }
-                return self.tell(Event::Away(false));
-            }
+        while self.drive.reopen().is_err() || self.drive.toc().ok().as_ref() != Some(&self.toc) {
             self.drive.wait();
             self.tell(Event::Away(true))?;
         }
-        Err(Error::Drive(Fault::Gone))
+        self.tell(Event::Away(false))
     }
 
     /// Reads some sectors and hands each over, or `None` for one that cannot

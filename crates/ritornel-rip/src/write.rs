@@ -6,10 +6,19 @@
 //! already there is ever written over.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+use flac_codec::byteorder::LittleEndian;
+use flac_codec::encode::{FlacByteWriter, Options};
+use flac_codec::metadata::{Picture, PictureType};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::errors::Error as Symphonia;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
 
 use crate::album::{Album, Credit};
 use crate::drive::Model;
@@ -62,9 +71,6 @@ impl Drop for Stage {
     }
 }
 
-/// Starts the reference encoder, wherever it is on this system.
-pub type Flac<'a> = dyn Fn() -> Command + Sync + 'a;
-
 /// The date and time now, as the log prints it.
 pub fn now() -> String {
     jiff::ZonedDateTime::now()
@@ -73,27 +79,24 @@ pub fn now() -> String {
 }
 
 /// Writes the rip under `library` and gives the folder.
-pub fn write(
-    rip: &mut Rip,
-    about: &About<'_>,
-    library: &Path,
-    flac: &Flac<'_>,
-) -> io::Result<PathBuf> {
+pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<PathBuf> {
     let place = library.join(folder(rip, about.album));
     let above = place.parent().unwrap_or(library).to_owned();
     fs::create_dir_all(&above)?;
     let stage = Stage::new(&above)?;
 
-    let mut cover_file = None;
+    let mut picture = None;
     if let Some(cover) = about.cover {
         let extension = if cover.mime == "image/png" {
             "png"
         } else {
             "jpg"
         };
-        let path = stage.path().join(format!("cover.{extension}"));
-        fs::write(&path, &cover.bytes)?;
-        cover_file = Some(path);
+        fs::write(
+            stage.path().join(format!("cover.{extension}")),
+            &cover.bytes,
+        )?;
+        picture = Picture::new(PictureType::FrontCover, "", cover.bytes.as_slice()).ok();
     }
 
     let names: Vec<String> = (0..rip.tracks.len())
@@ -126,8 +129,8 @@ pub fn write(
                 .iter()
                 .map(|(name, audio, tags)| {
                     let path = stage.path().join(name);
-                    let cover = cover_file.as_deref();
-                    scope.spawn(move || encode(flac, audio, tags, cover, &path))
+                    let picture = picture.as_ref();
+                    scope.spawn(move || encode(audio, tags, picture, &path))
                 })
                 .collect();
             running.into_iter().try_for_each(|encoding| {
@@ -165,75 +168,65 @@ pub fn write(
     Err(io::Error::other("no name is free for the album's folder"))
 }
 
-/// Encodes one file with the reference encoder, which decodes it again as it
-/// goes, then reads back what reached the disk and compares it.
+/// Encodes one file, then reads back what reached the disk and compares it.
 fn encode(
-    flac: &Flac<'_>,
     audio: &[u8],
     tags: &[(&str, String)],
-    cover: Option<&Path>,
+    picture: Option<&Picture>,
     path: &Path,
 ) -> io::Result<()> {
-    let mut command = flac();
-    command.args([
-        "--silent",
-        "--best",
-        "--verify",
-        "--force-raw-format",
-        "--endian=little",
-        "--sign=signed",
-        "--channels=2",
-        "--bps=16",
-        "--sample-rate=44100",
-    ]);
-    command.arg(format!("--input-size={}", audio.len()));
+    let mut options = Options::best();
     for (field, value) in tags {
-        command.arg(format!("--tag={field}={value}"));
+        options = options.tag(field, value);
     }
-    if let Some(cover) = cover {
-        command.arg(format!("--picture={}", cover.display()));
+    if let Some(picture) = picture {
+        options = options.picture(picture.clone());
     }
-    command.arg("-o").arg(path).arg("-");
-    let mut encoder = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| io::Error::new(error.kind(), format!("cannot start flac: {error}")))?;
-    let fed = match encoder.stdin.take() {
-        Some(mut stdin) => stdin.write_all(audio),
-        None => Ok(()),
-    };
-    let done = encoder.wait_with_output()?;
-    if !done.status.success() {
-        let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
-        return Err(io::Error::other(format!("flac failed: {why}")));
-    }
-    fed?;
+    let length = Some(audio.len() as u64);
+    let mut flac = FlacByteWriter::<_, LittleEndian>::create_cdda(path, options, length)
+        .map_err(io::Error::other)?;
+    flac.write_all(audio)?;
+    flac.finalize().map_err(io::Error::other)?;
 
-    let mut decoder = flac()
-        .args(["--silent", "--decode", "--stdout", "--force-raw-format"])
-        .args(["--endian=little", "--sign=signed"])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut written = crc32fast::Hasher::new();
-    if let Some(mut stdout) = decoder.stdout.take() {
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            match stdout.read(&mut buffer)? {
-                0 => break,
-                read => written.update(buffer.get(..read).unwrap_or_default()),
-            }
-        }
-    }
-    if !decoder.wait()?.success() || written.finalize() != crc32fast::hash(audio) {
+    if checksum(path).map_err(io::Error::other)? != crc32fast::hash(audio) {
         return Err(io::Error::other(format!(
             "{} does not read back as it was ripped",
             path.display()
         )));
     }
     Ok(())
+}
+
+/// The CRC-32 of a file's audio, by the decoder that will play it. It is not
+/// the encoder's own, which could be wrong the same way twice.
+fn checksum(path: &Path) -> Result<u32, Symphonia> {
+    let stream = MediaSourceStream::new(
+        Box::new(File::open(path)?),
+        MediaSourceStreamOptions::default(),
+    );
+    let mut format = symphonia::default::get_probe().probe(
+        &Hint::new(),
+        stream,
+        FormatOptions::default(),
+        MetadataOptions::default(),
+    )?;
+    let params = format
+        .default_track(TrackType::Audio)
+        .and_then(|track| track.codec_params.as_ref()?.audio())
+        .ok_or(Symphonia::Unsupported("a file with no audio in it"))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())?;
+    let (mut samples, mut bytes) = (Vec::<i16>::new(), Vec::new());
+    let mut sum = crc32fast::Hasher::new();
+    while let Some(packet) = format.next_packet()? {
+        decoder
+            .decode(&packet)?
+            .copy_to_vec_interleaved(&mut samples);
+        bytes.clear();
+        bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        sum.update(&bytes);
+    }
+    Ok(sum.finalize())
 }
 
 fn hidden_name() -> String {
@@ -755,6 +748,62 @@ PERFORMER \"Orla Finch\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \".
 PERFORMER \"Orla Finch\"\n    FLAGS PRE\n    INDEX 00 00:03:00\nFILE \"02 _..And Out.flac\" WAVE\n    \
 INDEX 01 00:00:00\n";
         assert!(text[from..].starts_with(expected), "{text}");
+    }
+
+    /// Every kind of block the encoder has: silence, tones it can predict,
+    /// the two channels alike, and noise it cannot shrink.
+    fn hard_to_encode() -> Vec<u8> {
+        let tone = |n: u32, step: f32| ((n as f32 * step).sin() * 20_000.) as i16;
+        let noise = |n: u32| (n.wrapping_mul(0x9E37_79B1) >> 7) as i16;
+        (0..200_000_u32)
+            .map(|n| match n / 40_000 {
+                0 => (0, 0),
+                1 => (tone(n, 0.05), tone(n, 0.031)),
+                2 => (tone(n, 0.05), tone(n, 0.05)),
+                3 => (noise(n), noise(n + 7)),
+                _ => (if n % 2 == 0 { i16::MIN } else { i16::MAX }, 1),
+            })
+            // Not a whole number of blocks.
+            .take(199_999)
+            .flat_map(|(left, right)| [left.to_le_bytes(), right.to_le_bytes()].concat())
+            .collect()
+    }
+
+    #[test]
+    fn file_holds_its_audio_tags_and_cover() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("a.flac");
+        let audio = hard_to_encode();
+        // The least a PNG can say of itself: 3 by 2 pixels.
+        let png =
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x02\0\0\0\x12\x16\xF1\x4D";
+        let picture = Picture::new(PictureType::FrontCover, "", png.as_slice()).unwrap();
+        let tags = [
+            ("TITLE", "Ebb = Flow".to_owned()),
+            ("ARTIST", "Orla".to_owned()),
+            ("ARTIST", "Fin".to_owned()),
+        ];
+        encode(&audio, &tags, Some(&picture), &path).unwrap();
+        assert_eq!(checksum(&path).unwrap(), crc32fast::hash(&audio));
+
+        let read = flac_codec::metadata::BlockList::open(&path).unwrap();
+        let comment = read.get::<flac_codec::metadata::VorbisComment>().unwrap();
+        assert_eq!(comment.get("TITLE"), Some("Ebb = Flow"));
+        assert_eq!(comment.all("ARTIST").collect::<Vec<_>>(), ["Orla", "Fin"]);
+        assert_eq!(read.get::<Picture>(), Some(&picture));
+    }
+
+    #[test]
+    fn file_that_does_not_read_back_is_an_error() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("a.flac");
+        encode(&hard_to_encode(), &[], None, &path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let sound = checksum(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x10;
+        fs::write(&path, bytes).unwrap();
+        assert!(checksum(&path).ok() != Some(sound));
     }
 
     #[test]

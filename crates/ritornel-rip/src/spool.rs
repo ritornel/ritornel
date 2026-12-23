@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::path::Path;
 
 use crate::toc::{SECTOR_BYTES, SECTOR_SAMPLES};
 
@@ -18,15 +19,41 @@ pub struct Spool {
     offset: i32,
 }
 
+/// An unnamed file, with room for a whole disc.
+fn unnamed() -> io::Result<File> {
+    // Many Linux systems keep `/tmp` in memory, which can be less than a disc
+    // holds, and `/var/tmp` on the disk. Where someone chose the place, or
+    // there is no such folder, the usual one serves.
+    let large = Path::new("/var/tmp");
+    if std::env::var_os("TMPDIR").is_none()
+        && large.is_dir()
+        && let Ok(file) = tempfile::tempfile_in(large)
+    {
+        return Ok(file);
+    }
+    tempfile::tempfile()
+}
+
 impl Spool {
     /// Room for these sectors, silent until written.
     pub fn new(sectors: Range<u32>, offset: i32) -> io::Result<Self> {
-        let file = tempfile::tempfile()?;
+        let file = unnamed()?;
         file.set_len(sectors.len() as u64 * SECTOR_BYTES as u64)?;
         Ok(Self {
             file,
             sectors,
             offset,
+        })
+    }
+
+    pub fn copy(&mut self) -> io::Result<Self> {
+        let mut file = unnamed()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        io::copy(&mut self.file, &mut file)?;
+        Ok(Self {
+            file,
+            sectors: self.sectors.clone(),
+            offset: self.offset,
         })
     }
 

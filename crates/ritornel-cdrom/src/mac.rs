@@ -66,6 +66,7 @@ fn failed(error: io::Error) -> Failed {
     match error.raw_os_error() {
         Some(libc::EIO) => Failed::Unreadable,
         Some(libc::ENXIO | libc::ENODEV | libc::ENOENT | libc::EBADF) => Failed::Gone,
+        Some(libc::EACCES | libc::EPERM) => Failed::Denied,
         _ => Failed::Other(error),
     }
 }

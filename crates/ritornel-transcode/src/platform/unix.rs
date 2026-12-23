@@ -31,9 +31,6 @@ pub(crate) fn encoder_command(program: &str) -> Command {
     command_with_fallback(program, std::env::var_os("PATH").as_deref(), FALLBACK_DIRS)
 }
 
-/// A program here opens no window of its own.
-pub(crate) fn hide(_command: &mut Command) {}
-
 fn command_with_fallback(
     program: &str,
     path_env: Option<&OsStr>,

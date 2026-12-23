@@ -66,6 +66,7 @@ fn failed(error: io::Error) -> Failed {
         Some(libc::ENXIO | libc::ENODEV | libc::ENOENT | libc::EBADF | libc::ENOMEDIUM) => {
             Failed::Gone
         }
+        Some(libc::EACCES | libc::EPERM) => Failed::Denied,
         _ => Failed::Other(error),
     }
 }
@@ -88,7 +89,10 @@ pub(crate) fn drives() -> Vec<Found> {
                 text.trim().to_owned()
             };
             let product = word("model");
-            let holds = Device::open(&name).is_ok_and(|drive| mmc::holds_disc(&drive));
+            let holds = match Device::open(&name) {
+                Ok(drive) => mmc::holds_disc(&drive),
+                Err(why) => matches!(why, Failed::Denied),
+            };
             Found {
                 vendor: word("vendor"),
                 product: if product.is_empty() {

@@ -50,7 +50,8 @@ pub struct Found {
     pub vendor: String,
     pub product: String,
     pub revision: String,
-    /// `None` if the drive holds no disc.
+    /// `None` if the drive holds no disc. One that this account may not use is
+    /// given as though it held one, and then refuses to have it opened.
     pub disc: Option<String>,
 }
 
@@ -90,6 +91,8 @@ pub enum Failed {
     /// The drive, or the disc in it, is not there any more, not there yet, or
     /// may have been changed for another.
     Gone,
+    /// This account may not use the drive.
+    Denied,
     Other(io::Error),
 }
 
@@ -98,6 +101,7 @@ impl fmt::Display for Failed {
         match self {
             Self::Unreadable => write!(f, "the drive could not read the disc there"),
             Self::Gone => write!(f, "the drive or its disc went away"),
+            Self::Denied => write!(f, "this account is not allowed to use the drive"),
             Self::Other(error) => error.fmt(f),
         }
     }

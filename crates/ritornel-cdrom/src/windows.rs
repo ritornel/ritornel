@@ -8,10 +8,10 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_BAD_UNIT, ERROR_CRC, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
-    ERROR_INVALID_HANDLE, ERROR_IO_DEVICE, ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE,
-    ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_SECTOR_NOT_FOUND,
-    ERROR_SEM_TIMEOUT, ERROR_WRONG_DISK,
+    ERROR_ACCESS_DENIED, ERROR_BAD_UNIT, ERROR_CRC, ERROR_DEVICE_NOT_CONNECTED,
+    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_IO_DEVICE,
+    ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY,
+    ERROR_PATH_NOT_FOUND, ERROR_SECTOR_NOT_FOUND, ERROR_SEM_TIMEOUT, ERROR_WRONG_DISK,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::Storage::IscsiDisc::{
@@ -55,6 +55,7 @@ fn failed(error: io::Error) -> Failed {
             | ERROR_NO_MEDIA_IN_DRIVE
             | ERROR_DEVICE_NOT_CONNECTED,
         ) => Failed::Gone,
+        Some(ERROR_ACCESS_DENIED) => Failed::Denied,
         _ => Failed::Other(error),
     }
 }
@@ -82,8 +83,12 @@ pub(crate) fn drives() -> Vec<Found> {
         .map(|(_, letter)| format!("{}:", char::from(letter)))
         .filter(|name| is_drive(name))
         .map(|name| {
-            let device = Device::open(&name).ok();
-            let named = device.as_ref().and_then(|drive| mmc::names(drive).ok());
+            let device = Device::open(&name);
+            let holds = match &device {
+                Ok(drive) => mmc::holds_disc(drive),
+                Err(why) => matches!(why, Failed::Denied),
+            };
+            let named = device.ok().and_then(|drive| mmc::names(&drive).ok());
             let (vendor, product, revision) = named.unwrap_or_default();
             Found {
                 vendor,
@@ -93,9 +98,7 @@ pub(crate) fn drives() -> Vec<Found> {
                     product
                 },
                 revision,
-                disc: device
-                    .is_some_and(|drive| mmc::holds_disc(&drive))
-                    .then_some(name),
+                disc: holds.then_some(name),
             }
         })
         .collect()

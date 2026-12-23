@@ -126,6 +126,12 @@ pub enum Fault {
     Unreadable,
     /// The drive, or the disc in it, went away.
     Gone,
+    /// The drive is there, with another disc in it.
+    AnotherDisc,
+    /// Another copy of Ritornel is reading the disc.
+    InUse,
+    /// This account may not use the drive.
+    Denied,
     /// The drive will not do what was asked.
     Refused(String),
 }
@@ -135,6 +141,9 @@ impl fmt::Display for Fault {
         match self {
             Self::Unreadable => write!(f, "the drive could not read the disc there"),
             Self::Gone => write!(f, "the drive or its disc went away"),
+            Self::AnotherDisc => write!(f, "another disc is in the drive"),
+            Self::InUse => write!(f, "another copy of Ritornel is using the drive"),
+            Self::Denied => write!(f, "this account is not allowed to use the drive"),
             Self::Refused(why) => write!(f, "the drive refused: {why}"),
         }
     }
@@ -158,7 +167,8 @@ pub trait Drive {
     /// A drive may take no notice.
     fn set_speed(&mut self, times: Option<u16>);
 
-    /// Looks for the drive again after it went away.
+    /// Looks for the drive again, with the same disc in it, after it went
+    /// away.
     fn reopen(&mut self) -> Result<(), Fault>;
 
     /// Lets time pass while waiting for a drive to come back.

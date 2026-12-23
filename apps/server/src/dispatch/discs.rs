@@ -131,14 +131,6 @@ impl Core {
     /// The folder rips go in, made if it is not there, and the source of the
     /// library that holds it, added if none does.
     fn place_for_rips(&self, stores: &Stores, session: &Session) -> Result<Place, RpcError> {
-        // Found out now, and not once the disc has been read.
-        let encoder = ritornel_transcode::flac_command().arg("--version").output();
-        if !encoder.is_ok_and(|done| done.status.success()) {
-            return Err(RpcError::new(
-                ErrorCode::Unavailable,
-                "Ripping needs the flac encoder, which is not installed here.",
-            ));
-        }
         let unusable = |why: String| {
             RpcError::new(
                 ErrorCode::Unavailable,

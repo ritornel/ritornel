@@ -185,8 +185,7 @@ fn run(args: &Args) -> Result<bool, Failure> {
             when: &when,
         };
         let began = Instant::now();
-        let flac = || std::process::Command::new("flac");
-        let folder = write::write(&mut rip, &about, &args.to, &flac)?;
+        let folder = write::write(&mut rip, &about, &args.to)?;
         println!(
             "\nEncoded and read back in {}\n{}",
             clock(began.elapsed()),
@@ -204,13 +203,14 @@ fn open(args: &Args) -> Result<Box<dyn Drive>, Failure> {
             &args.damage,
         )?));
     }
-    let found = real::drives()
+    let (model, disc) = real::drives()
         .into_iter()
-        .filter(|drive| drive.disc.is_some())
-        .find(|drive| args.drive.is_none() || drive.disc == args.drive)
+        .filter_map(|drive| Some((drive.model, drive.disc?)))
+        .find(|(_, disc)| args.drive.as_ref().is_none_or(|wanted| wanted == disc))
         .ok_or("no drive holds an audio CD")?;
+    let toc = real::toc(&disc)?;
     let mut said = false;
-    let drive = real::open_when_ready(&found.model, || {
+    let drive = real::open_when_ready(&model, &toc, || {
         if !std::mem::replace(&mut said, true) {
             println!("The drive is not ready yet, waiting for it");
         }

@@ -366,8 +366,9 @@ fn different_recording_is_never_repaired_into_the_known_one() {
 }
 
 #[test]
-fn another_disc_put_in_ends_the_rip() {
-    struct Swap(SimDrive, DiscToc);
+fn another_disc_put_in_is_not_read_in_its_place() {
+    /// Holds another disc for some looks after it was away.
+    struct Swap(SimDrive, DiscToc, u32);
     impl Drive for Swap {
         fn model(&self) -> &crate::drive::Model {
             self.0.model()
@@ -376,12 +377,14 @@ fn another_disc_put_in_ends_the_rip() {
             self.0.extras()
         }
         fn toc(&mut self) -> Result<DiscToc, Fault> {
-            if self.0.reads > 20 {
+            if self.0.reads > 20 && self.2 > 0 {
+                self.2 -= 1;
                 return Ok(self.1.clone());
             }
             self.0.toc()
         }
         fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
+            assert!(self.0.reads <= 20 || self.2 == 0, "another disc was read");
             self.0.read(sector, count, extras)
         }
         fn set_speed(&mut self, _: Option<u16>) {}
@@ -390,17 +393,59 @@ fn another_disc_put_in_ends_the_rip() {
         }
         fn wait(&mut self) {}
     }
-    let mut drive = SimDrive::new(toc(), disc(), OFFSET, C2);
+    let disc = disc();
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
     drive.leaves_at = Some((20, 1));
     let other = DiscToc::checked(toc().entries, LEAD_OUT + 1).unwrap();
+    let mut rip = rip(
+        &mut Swap(drive, other, 3),
+        options(),
+        &accurate(&disc),
+        &mut |_| None,
+        &mut Quiet,
+    )
+    .unwrap();
+    assert_exact(&mut rip, &disc);
+}
+
+#[test]
+fn rip_can_be_stopped_while_its_drive_is_away() {
+    struct Patience(u32);
+    impl Watch for Patience {
+        fn on(&mut self, event: Event<'_>) -> bool {
+            if matches!(event, Event::Away(true)) {
+                self.0 -= 1;
+            }
+            self.0 > 0
+        }
+    }
+    let mut drive = SimDrive::new(toc(), disc(), OFFSET, C2);
+    drive.leaves_at = Some((20, u32::MAX));
     let done = rip(
-        &mut Swap(drive, other),
+        &mut drive,
         options(),
         &Known::default(),
         &mut |_| None,
-        &mut Quiet,
+        &mut Patience(1000),
     );
-    assert!(matches!(done, Err(Error::AnotherDisc)));
+    assert!(matches!(done, Err(Error::Stopped)));
+}
+
+#[test]
+fn copy_of_a_rip_outlives_reading_on_from_it() {
+    let disc = disc();
+    let known = accurate(&disc);
+    let mut drive = SimDrive::new(toc(), disc.clone(), OFFSET, C2);
+    drive.damage = vec![Damage::Dead(900..903)];
+    let mut first = run(&mut drive, &known).unwrap();
+    let copy = first.copy().unwrap();
+    let mut other = SimDrive::new(toc(), noise(3, disc.len()), OFFSET, C2);
+    again(&mut other, first, &known, &mut |_| None, &mut Quiet).unwrap();
+
+    assert_eq!(copy.tracks[1].doubtful, 3);
+    drive.damage.clear();
+    let mut rip = again(&mut drive, copy, &known, &mut |_| None, &mut Quiet).unwrap();
+    assert_exact(&mut rip, &disc);
 }
 
 #[test]
