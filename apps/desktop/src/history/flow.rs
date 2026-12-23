@@ -2167,7 +2167,7 @@ mod tests {
     fn river_palette_oldest_is_darkest_and_handles_single_and_grey_accents() {
         let luma = |c: Rgba| 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
         for (dark, acc, bg) in [
-            (true, gpui::rgba(0x8fb4d9ff), gpui::rgba(0x1b1c1fff)),
+            (true, gpui::rgba(0x9daafdff), gpui::rgba(0x1b1c1fff)),
             (false, gpui::rgba(0x5a61d6ff), gpui::rgba(0xf7f8faff)),
             (true, gpui::rgba(0x9a9a9aff), gpui::rgba(0x1b1c1fff)),
         ] {
@@ -2386,7 +2386,7 @@ mod tests {
             SubjectLayer { series: None },
         ];
         for (dark, acc, bg) in [
-            (true, gpui::rgba(0x8fb4d9ff), gpui::rgba(0x1b1c1fff)),
+            (true, gpui::rgba(0x9daafdff), gpui::rgba(0x1b1c1fff)),
             (false, gpui::rgba(0x5a61d6ff), gpui::rgba(0xf7f8faff)),
         ] {
             let p = RiverPalette::for_subject(None, &layers, acc, bg, dark);

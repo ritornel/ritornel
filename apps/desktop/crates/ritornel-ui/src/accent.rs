@@ -55,6 +55,22 @@ pub fn derive(accent: Rgba, look: &Look) -> Rgba {
     })
 }
 
+/// Oklab's lightness a solid ground starts from: lighter than any colour
+/// white words read on, so the search below ends at the lightest that does.
+const SOLID_FROM: f32 = 0.7;
+
+/// `accent` as a ground for white words, as a primary button's in the dark:
+/// its hue, with no more than `chroma`, about as light as keeps the words
+/// at `CONTRAST` (the lightest of `STEPS` that does). That holds how much
+/// light it gives off nearly the same whatever its hue, so every accent's
+/// shows alike on the dark grounds.
+pub fn solid(accent: Rgba, chroma: f32) -> Rgba {
+    let [_, own, hue] = oklch(accent);
+    readable(shown(SOLID_FROM, own.min(chroma), hue), 0., |color| {
+        contrast(rgba(0xffffffff), color) >= CONTRAST
+    })
+}
+
 /// The system's `accent` as a control drawn like the system's wears it:
 /// as it is, or darker where a white knob would not show on it.
 pub fn control(accent: Rgba) -> Rgba {
@@ -132,7 +148,7 @@ fn encoded(channel: f32) -> f32 {
 }
 
 /// Oklab's lightness, chroma, and hue in radians.
-fn oklch(color: Rgba) -> [f32; 3] {
+pub(crate) fn oklch(color: Rgba) -> [f32; 3] {
     let [r, g, b] = [color.r, color.g, color.b].map(|c| linear(c.clamp(0., 1.)));
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -189,7 +205,8 @@ pub fn hex(color: Rgba) -> u32 {
     byte(color.r) << 24 | byte(color.g) << 16 | byte(color.b) << 8 | byte(color.a)
 }
 
-/// An accent written `#rrggbb` or `rrggbb`, or `none` for the app's own.
+/// An accent written `#rrggbb` or `rrggbb`, or `none` for none named
+/// (`Some(None)`); `None` is anything else.
 pub fn parse(text: &str) -> Option<Option<Rgba>> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("none") {
@@ -225,6 +242,7 @@ mod tests {
     /// Accents the systems offer, bright and pale ones among them.
     const ACCENTS: &[u32] = &[
         0x007affff, // a Mac's blue
+        0x027affff, // AppKit's blue on Multicolor
         0xa550a7ff, // a Mac's purple
         0xf74f9eff, // a Mac's pink
         0xff5257ff, // a Mac's red
