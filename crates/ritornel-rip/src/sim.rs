@@ -34,9 +34,11 @@ pub struct SimDrive {
     /// The read, counted from 0, at which the drive goes away, and how many
     /// times it is looked for in vain.
     pub leaves_at: Option<(u32, u32)>,
-    /// Sectors it can read past the end of the disc, with nothing beside the
-    /// audio.
+    /// Sectors it can read past the end of the disc, if it comes up to them
+    /// one at a time and nothing is asked for beside the audio.
     pub past_end: u32,
+    /// The sector after the last read, and how many were read so in a row.
+    steps: (u32, u32),
     /// Sectors it keeps, handing them back as it first read them.
     pub cache: usize,
     cached: Vec<(u32, Vec<u8>)>,
@@ -62,6 +64,7 @@ impl SimDrive {
             damage: Vec::new(),
             leaves_at: None,
             past_end: 0,
+            steps: (0, 0),
             cache: 0,
             cached: Vec::new(),
             gone: 0,
@@ -158,8 +161,13 @@ impl Drive for SimDrive {
             .damage
             .iter()
             .any(|d| matches!(d, Damage::Dead(s) if s.start < asked.end && asked.start < s.end));
+        self.steps = match self.steps {
+            _ if count != 1 || extras != Extras::default() => (asked.end, 0),
+            (next, steps) if next == sector => (asked.end, steps + 1),
+            _ => (asked.end, 1),
+        };
         let past = asked.end.saturating_sub(self.toc.lead_out);
-        if dead || past > self.past_end || (past > 0 && extras != Extras::default()) {
+        if dead || past > self.past_end || (past > 0 && self.steps.1 < 5) {
             return Err(Fault::Unreadable);
         }
         let mut bytes = Vec::new();

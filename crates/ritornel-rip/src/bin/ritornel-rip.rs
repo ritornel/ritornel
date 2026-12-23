@@ -66,6 +66,10 @@ fn main() -> ExitCode {
 type Failure = Box<dyn std::error::Error>;
 
 /// Rips, and says whether every track is sure.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a program of its own, with no runtime above it"
+)]
 fn run(args: &Args) -> Result<bool, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

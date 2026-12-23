@@ -34,6 +34,8 @@ use crate::toc::{DiscToc, Entry, SECTOR_SAMPLES};
 const CHUNK: u32 = 27;
 /// Sectors read before the one that matters, so that the drive is on course.
 const RUN_UP: u32 = 3;
+/// Sectors stepped through on the way past the end of the disc.
+const STEPS: u32 = 10;
 /// How many times a drive that went away is looked for, half a second apart.
 const PATIENCE: u32 = 240;
 /// An entry with fewer rips behind it is not trusted to repair from.
@@ -391,6 +393,13 @@ impl Ripper<'_> {
         take: &mut Take<'_, Self>,
     ) -> Result<(), Error> {
         let count = sectors.len() as u32;
+        if sectors.start >= self.end {
+            // A drive may refuse to go straight past the end of the disc, and
+            // yet read on over it when it comes up to it one sector at a time.
+            for sector in self.end.saturating_sub(STEPS).max(self.from)..self.end {
+                self.read(sector, 1, extras)?;
+            }
+        }
         if let Some(block) = self.read(sectors.start, count, extras)? {
             for (sector, read) in sectors.zip(block.sectors()) {
                 take(self, sector, Some(read))?;
@@ -405,8 +414,7 @@ impl Ripper<'_> {
         Ok(())
     }
 
-    /// What to ask for beside the audio. Not every drive reads past the end
-    /// of the disc, and some of those that do give only audio there.
+    /// What to ask for beside the audio: past the end of the disc, nothing.
     fn extras_at(&self, sector: u32, subcode: bool) -> Extras {
         if sector < self.end {
             Extras {
