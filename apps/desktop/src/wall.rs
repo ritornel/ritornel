@@ -4354,6 +4354,9 @@ mod tests {
             self.open = true;
             self.ever_listed = true;
             self.total = 1;
+            // Asked for already, so drawing the wall reads nothing: the answer
+            // would come from a network thread, which GPUI fails the test for.
+            self.pages.insert(0, Page::Loading);
             self.sections = vec![("A".into(), 0)];
             cx.notify();
             net
