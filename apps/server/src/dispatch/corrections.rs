@@ -415,8 +415,8 @@ impl Core {
     }
 
     /// `library.setSettings`: the change and its receipt are kept in the
-    /// library together. Turning lookups off ends the one under way before
-    /// this answers.
+    /// library together. Once this has returned with lookups off, no further
+    /// request starts, and a lookup that is waiting ends as `lookups_off`.
     pub(super) fn library_set_settings(
         &self,
         stores: &Stores,
@@ -442,6 +442,8 @@ impl Core {
                 })
                 .map_err(refused)
         })?;
+        // The change is committed before the lookup is told of it, so a
+        // request whose turn opens in between is still sent.
         if !enabled && !written.replayed {
             self.lookups_off.send_replace(());
         }
@@ -507,11 +509,11 @@ impl Core {
     /// `curation.lookup`: asks the catalogue about the discs of one
     /// album, and keeps each reply. One lookup runs at a time, from its
     /// receipt's check to its commit, so the same question is never sent
-    /// twice at once. Turning the library's switch off ends the lookup
-    /// wherever it waits, so that no request starts after it, and nothing
-    /// is kept. The replies and the receipt are kept in one write: a call
-    /// sent again with its key is answered from the receipt and asks
-    /// nothing.
+    /// twice at once. A lookup that is waiting to send a request, or for its
+    /// reply, when the library's switch is turned off ends there and keeps
+    /// nothing. One that has every reply by then goes on to keep them. The
+    /// replies and the receipt are kept in one write: a call sent again with
+    /// its key is answered from the receipt and asks nothing.
     ///
     /// Awaits the catalogue natively on the Tokio runtime and offloads SQLite
     /// steps and JSON reply validation to the blocking pool, so a lookup never
@@ -597,7 +599,9 @@ impl Core {
             }
             let question = catalogue.disc(disc);
             let asked = tokio::select! {
-                // First, so that a turn that opens at the same time is not taken.
+                // Looked at first, so a turn that opens with the signal already
+                // sent is not taken. A signal sent later in the same poll is
+                // seen at the next one.
                 biased;
                 _ = turned_off.changed() => return Err(off()),
                 asked = catalogue.ask(&question, Priority::Interactive) => asked,
@@ -1343,6 +1347,27 @@ mod tests {
         assert_eq!(after["discs"][0]["outcome"], "kept");
         assert_eq!(after["discs"][0]["albums"], kept["discs"][0]["albums"]);
         assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn turning_lookups_off_goes_before_a_turn_that_opens_with_it() {
+        let catalogue = Arc::new(Recorded::default());
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (open, gate) = tokio::sync::oneshot::channel();
+        *catalogue.gate.lock().unwrap() = Some((entered, gate));
+        let (core, _scratch, session) = hub(Some(catalogue));
+        switch(&core, &session, 2, true);
+        let looking = tokio::spawn({
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            async move { lookup(&core, &session, 3, false).await }
+        });
+        waiting.await.expect("lookup never reached the catalogue");
+        // Nothing else runs between the two on this one thread, so the
+        // lookup finds both when it is next polled.
+        open.send(()).unwrap();
+        switch(&core, &session, 4, false);
+        let (_, details) = looking.await.unwrap().unwrap_err();
+        assert_eq!(details["reason"], "lookups_off");
     }
 
     /// The client, a fake for it to ask and a hub, for tests that pause
