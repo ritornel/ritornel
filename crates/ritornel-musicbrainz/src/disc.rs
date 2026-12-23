@@ -5,13 +5,13 @@
 use std::fmt;
 
 use ritornel_source::{
-    BoxFuture, Catalogue, Description, DiscRelease, DiscReleases, DiscSource, Error, ExternalId,
-    Pressing, Priority, Reply,
+    BoxFuture, Catalogue, Description, DiscRelease, DiscSource, Error, ExternalId, Pressing,
+    Priority, Reply,
 };
 use serde::Deserialize;
 
-use crate::release::{ArtistCredit, Medium, RELEASE, contributors};
-use crate::{DESCRIPTION, MusicBrainz};
+use crate::release::{ArtistCredit, Medium, RELEASE, contributors, is_mbid};
+use crate::{DESCRIPTION, MusicBrainz, is_not_found};
 
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
@@ -65,13 +65,6 @@ struct DiscId {
     id: String,
 }
 
-/// What MusicBrainz says of a disc it does not know.
-#[derive(Deserialize)]
-struct NotFound {
-    #[serde(rename = "error")]
-    _error: String,
-}
-
 /// Reads the reply to a lookup of the disc `disc_id` with
 /// [`DISC_INCLUDES`](crate::DISC_INCLUDES). A disc MusicBrainz does not know
 /// is on no release.
@@ -81,9 +74,11 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
         let (line, column) = (error.line(), error.column());
         unexpected(format_args!("line {line}, column {column}"))
     };
-    if reply.status == 404 {
-        let _: NotFound = serde_json::from_str(&reply.body).map_err(at)?;
+    if is_not_found(reply)? {
         return Ok(Vec::new());
+    }
+    if reply.status != 200 {
+        return Err(unexpected(format_args!("status {}", reply.status)));
     }
     let disc: Disc = serde_json::from_str(&reply.body).map_err(at)?;
     if disc.id != disc_id {
@@ -109,12 +104,19 @@ impl Release {
         if !self.media.iter().all(|of| of.medium.is_whole()) {
             return Err(unexpected("a disc without all its tracks"));
         }
+        // One that is not MusicBrainz's fails the whole reply, as the others
+        // may only seem to be the one album without it.
+        let id = |text: String| {
+            let id = Some(text).filter(|text| is_mbid(text));
+            id.map(|id| id.to_ascii_lowercase())
+                .ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
+        };
         let group = self.release_group;
         let mut version_notes = group.secondary_types;
         version_notes.extend(Some(self.disambiguation).filter(|note| !note.is_empty()));
         Ok(DiscRelease {
-            edition: ExternalId::new(RELEASE, self.id),
-            album: ExternalId::new(RELEASE_GROUP, group.id),
+            edition: ExternalId::new(RELEASE, id(self.id)?),
+            album: ExternalId::new(RELEASE_GROUP, id(group.id)?),
             album_title: Some(group.title).filter(|title| *title != self.title),
             version_notes,
             title: self.title,
@@ -152,14 +154,13 @@ impl DiscSource for MusicBrainz {
         &'a self,
         disc_id: &'a str,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<DiscReleases, Error>> {
+    ) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>> {
         Box::pin(async move {
-            let (reply, requests) = self.ask_disc(&self.disc(disc_id), priority).await?;
+            let reply = self.ask_disc(&self.disc(disc_id), priority).await?;
             let disc_id = disc_id.to_owned();
-            let releases = tokio::task::spawn_blocking(move || read_disc(&disc_id, &reply))
+            tokio::task::spawn_blocking(move || read_disc(&disc_id, &reply))
                 .await
-                .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
-            Ok(DiscReleases { releases, requests })
+                .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
         })
     }
 }
@@ -176,6 +177,8 @@ mod tests {
 
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
     const OTHER: &str = "oAA1ZY.4QOAq6tpdobDdb4M9qyc-";
+    const EDITION: &str = "00000000-0000-4000-8000-0000000000c1";
+    const ALBUM: &str = "00000000-0000-4000-8000-0000000000b1";
     const TIN_WEATHER: &str = include_str!("../../../fixtures/musicbrainz/disc-tin-weather.json");
     const NOT_FOUND: &str = include_str!("../../../fixtures/musicbrainz/not-found.json");
 
@@ -206,14 +209,14 @@ mod tests {
         json!({
             "id": DISC,
             "releases": [{
-                "id": "e",
+                "id": EDITION,
                 "title": "Tin Weather Nights",
                 "disambiguation": "red box",
                 "country": "XW",
                 "date": "1987-10",
                 "artist-credit": artist("Moss Arcade"),
                 "release-group": {
-                    "id": "g",
+                    "id": ALBUM,
                     "title": "Tin Weather",
                     "secondary-types": ["Live"],
                     "artist-credit": artist("The Moss Arcade"),
@@ -237,8 +240,11 @@ mod tests {
         let [on] = &read(&boxed())[..] else {
             panic!("not one release");
         };
-        assert_eq!(on.edition, ExternalId::new("musicbrainz:release", "e"));
-        assert_eq!(on.album, ExternalId::new("musicbrainz:release-group", "g"));
+        assert_eq!(on.edition, ExternalId::new("musicbrainz:release", EDITION));
+        assert_eq!(
+            on.album,
+            ExternalId::new("musicbrainz:release-group", ALBUM)
+        );
         assert_eq!(on.title, "Tin Weather Nights");
         assert_eq!(on.album_title.as_deref(), Some("Tin Weather"));
         assert_eq!(on.version_notes, ["Live", "red box"]);
@@ -300,6 +306,44 @@ mod tests {
     }
 
     #[test]
+    fn only_musicbrainzs_own_not_found_is_an_unknown_disc() {
+        for other in [
+            r#"{"error":"no route to upstream"}"#,
+            r#"["upstream missing"]"#,
+        ] {
+            read_as(404, other).unwrap_err();
+        }
+        let whole = boxed().to_string();
+        for status in [201, 500] {
+            read_as(status, &whole).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn id_that_is_no_musicbrainz_id_fails_the_reply() {
+        for wrong in ["", "not an ID"] {
+            for of in ["/releases/0/id", "/releases/0/release-group/id"] {
+                let mut reply = boxed();
+                *reply.pointer_mut(of).unwrap() = json!(wrong);
+                assert!(read_as(200, &reply.to_string()).is_err(), "{of}: {wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn ids_are_read_in_lower_case() {
+        let mut reply = boxed();
+        reply["releases"][0]["id"] = json!("ABCDEF00-0000-4000-8000-0000000000C1");
+        reply["releases"][0]["release-group"]["id"] = json!("ABCDEF00-0000-4000-8000-0000000000B1");
+        let read = read(&reply);
+        assert_eq!(
+            read[0].edition.value,
+            "abcdef00-0000-4000-8000-0000000000c1"
+        );
+        assert_eq!(read[0].album.value, "abcdef00-0000-4000-8000-0000000000b1");
+    }
+
+    #[test]
     fn reply_without_what_is_read_is_a_failure() {
         assert!(why(&json!({"id": DISC})).contains("not as expected"));
         let mut other = boxed();
@@ -324,7 +368,7 @@ mod tests {
         assert!(!why(&json!({"id": DISC, "releases": "Low Sun"})).contains("Low Sun"));
     }
 
-    async fn asked(fake: &FakeMusicBrainz) -> Result<DiscReleases, Error> {
+    async fn asked(fake: &FakeMusicBrainz) -> Result<Vec<DiscRelease>, Error> {
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         musicbrainz.disc_releases(DISC, Priority::Background).await
     }
@@ -334,19 +378,19 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 200, TIN_WEATHER);
         let known = asked(&fake).await.unwrap();
-        let releases: Vec<_> = known.releases.iter().map(|of| of.media.len()).collect();
-        assert_eq!((releases, known.requests), (vec![1, 2], 1));
+        let media: Vec<_> = known.iter().map(|of| of.media.len()).collect();
+        assert_eq!(media, [1, 2]);
         assert_eq!(fake.seen().len(), 1);
     }
 
     #[tokio::test]
-    async fn requests_of_a_long_answer_are_counted() {
+    async fn every_page_of_a_long_answer_is_read() {
         let page = |numbers: std::ops::Range<usize>| {
             let mut reply: Value = serde_json::from_str(TIN_WEATHER).unwrap();
             let one = reply["releases"][0].clone();
             let releases = numbers.map(|number| {
                 let mut release = one.clone();
-                release["id"] = json!(format!("e{number}"));
+                release["id"] = json!(format!("{number:08}-0000-4000-8000-0000000000c1"));
                 release
             });
             reply["releases"] = releases.collect();
@@ -357,7 +401,7 @@ mod tests {
             fake.reply_page(DISC, 0, 200, &page(0..25));
             fake.reply_page(DISC, 25, 200, &page(last));
             let known = asked(&fake).await.unwrap();
-            assert_eq!((known.releases.len(), known.requests), (releases, 2));
+            assert_eq!(known.len(), releases);
         }
     }
 
@@ -365,9 +409,9 @@ mod tests {
     async fn failure_is_not_an_unknown_disc() {
         let fake = FakeMusicBrainz::start();
         let unknown = asked(&fake).await.unwrap();
-        assert_eq!((unknown.releases, unknown.requests), (Vec::new(), 1));
-        fake.reply(DISC, 503, "slow down");
-        let busy = asked(&fake).await.unwrap_err();
-        assert!(busy.to_string().contains("busy"), "{busy}");
+        assert_eq!(unknown, []);
+        fake.reply(DISC, 400, "bad");
+        let refused = asked(&fake).await.unwrap_err();
+        assert!(refused.to_string().contains("(400)"), "{refused}");
     }
 }

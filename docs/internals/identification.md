@@ -7,7 +7,7 @@ Identification decides whether a release that an online service describes is the
 ```text
 library ──► Releases::evidence ──► identify (engine), step by step:
               file_identifier   identifiers_to_try ──► CreditSource ──► candidate ──────► identify (domain)
-              disc_id           each disc's IDs ─────► DiscSource ────► disc_candidate ──► identify_by_discs
+              disc_id           each disc's IDs ─────► DiscSource ────► disc_candidate ──► DiscSearch
           ──► Attach, Ask, Tie or Nothing
 ```
 
@@ -22,14 +22,15 @@ library ──► Releases::evidence ──► identify (engine), step by step:
 
 ### By disc
 
-A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's disc IDs are those of the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Layouts that share files are of one disc. The logs and sheets beside it may differ about where its first track starts, and then it has more than one disc ID: each is asked about, and a release that has any of them has the disc.
+A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share some files and not others contradict each other, and the step then has no disc to go by for that release.
 
-`identify_by_discs` takes, for each disc in playing order, the releases that have it:
+`DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
-1. A release must have every disc, each as a later medium than the one before. The discs are asked about one after another, only for as long as a release may still fit.
-2. It must pass the fit test, as any other.
-3. The releases that fit are grouped by album. Those of one album are its pressings, and the files are that album. Releases of two albums or more are a tie, which attaches nothing.
-4. One release that fits stands for the album. The files are known to be of that very edition (`owned`) only when no other fits.
+1. Everything said of one edition must be the same, whichever answer it is in. When it is not, the answers cannot be gone by, which is a failure.
+2. An edition must pass the fit test, as any other.
+3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found.
+4. The editions that are left are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
+5. One of them stands for the album. The files are known to be of that very edition (`owned`) only when no other is left and every disc of the album is known, as shown by its rip log or CUE sheet.
 
 The release that stands for the album is chosen by the policy's `representative`. Its one rule, `earliest`, takes the release of the earliest year, those without a known year last, and of several the one with the lowest identifier. The rule is provisional.
 
@@ -64,7 +65,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 | The album's name is at least 0.8 alike to the release's title or its album's. | `Album` |
 | The files' names for the album say the same kinds of version (live, acoustic, demo, remix or karaoke) as the release does in its titles and notes, or neither says any. | `Version` |
 
-The steps add `NoCandidate`, when there is nothing to test, `Discs`, when a release does not have each disc as a medium of its own, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
+The steps add `NoCandidate`, when there is nothing to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
 
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s".
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side.
@@ -78,7 +79,7 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 
 ## The `identify` command
 
-`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `asked`, `tie`, `nothing` or `failed`) and its reason, the album, the edition and whether it is owned, and how many requests it took. It exists so that a test run can score identification before there is anywhere to store a match and a background job to look for them. It takes the data directory's lock, changes nothing in the library, and asks at background priority. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
+`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `asked`, `tie`, `nothing` or `failed`) and its reason, the album, the edition, and whether it is owned. It exists so that a test run can score identification before there is anywhere to store a match and a background job to look for them. It asks at background priority, and changes nothing in the library. In the data directory it writes the lock file, and SQLite may make or update the `-shm` index beside a database that was left with a pending log. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
 
 ## Decisions
 
@@ -87,7 +88,9 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - **Two releases of one scheme that fit are none.** The files name both, and nothing in the test says which they are. A release of a later scheme cannot say either, so it is not asked.
 - **Pressings of one album are not a tie.** The same disc is often sold as several releases. Which of them the listener has does not change which album it is.
 - **Either ID of one disc is enough.** Logs that differ describe the same files, so at most one of their IDs is the disc's. A release need not have them all.
-- **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before.
+- **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before. That follows from comparing a disc's files with the tracks of the medium that its ID names.
+- **A disc without a rip log or CUE sheet does not keep an album from being told.** The other discs and the fit test tell it. It does keep an edition from being owned, as another set may differ in just that disc.
+- **An answer that contradicts itself is a failure.** Taking the first thing said would let the order of a reply decide, and leaving the edition out could hide a tie.
 - **Releases by identifier are not grouped by album.** A provider's credits do not say which album a release is an edition of, so two that fit are still a tie.
 - **An identifier in the files does not show which edition is owned.** A tagger may have picked any pressing, and no other was looked at.
 - **Files often carry an identifier of each service.** Both name the album, so the first scheme that settles it is enough.
@@ -96,6 +99,7 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 
 - Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped.
 - An edition counts as owned when no other fits, so files of one disc of a larger set count as the edition that is that disc alone.
+- Rip logs of which two share some files, such as one of a compilation made from two discs, leave their album without known discs.
 - Of two disc IDs for one disc, one may be another album's. When releases of both albums fit, that is a tie.
 - Files whose discs are numbered in another order than the release's do not fit it.
 - Two pressings of one album that the files' tags both name are a tie, as `file_identifier` does not group releases by album. A match by that step names no album.

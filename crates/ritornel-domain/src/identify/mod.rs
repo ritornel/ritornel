@@ -5,7 +5,7 @@
 pub(crate) mod names;
 mod policy;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,27 +78,28 @@ pub struct CandidateTrack {
     pub length_ms: Option<u64>,
 }
 
-/// A release that a service says has one of an album's discs.
+/// A release that a service names for a disc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscCandidate {
-    /// The release.
+    /// The release, its tracks in order across all its media.
     pub release: Candidate,
     /// The album it is an edition of.
     pub album: Identifier,
     /// The year it came out, where the service knows.
     pub year: Option<u16>,
-    /// Which of its media are that disc, by their places from 0.
+    /// How many of those tracks are on each of its media, in order.
     pub media: Vec<usize>,
 }
 
 /// The album that some discs are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByDiscs<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscMatch {
     /// The album.
-    pub album: &'a Identifier,
+    pub album: Identifier,
     /// The release that stands for it: one that fits.
-    pub edition: &'a Candidate,
-    /// Whether the files are of that very release, as no other fits.
+    pub edition: Candidate,
+    /// Whether the files are of that very release, as no other fits and each
+    /// of its media is a disc that is known.
     pub owned: bool,
 }
 
@@ -109,9 +110,6 @@ pub struct ByDiscs<'a> {
 pub enum Misfit {
     /// There is no release to test.
     NoCandidate,
-    /// The release does not have each of the album's discs as a medium of its
-    /// own.
-    Discs,
     /// The album has too few files to tell by.
     TooFewFiles,
     /// The length of a file, or of any track of the release, is not known.
@@ -129,6 +127,8 @@ pub enum Misfit {
     /// One name says it is a live record, a remix or the like, and the other
     /// does not say the same.
     Version,
+    /// A disc is not known to be the medium that its files' tracks are on.
+    Discs,
     /// More than one release of a scheme fits, or releases of more than one
     /// album that have the discs.
     SeveralFit,
@@ -190,68 +190,136 @@ pub fn identify<'a>(
     Err(nearest)
 }
 
-/// The album that has `discs`: for each disc of the files, in the order the
-/// files are played in, the releases that have it.
-///
-/// A release must have them all, each as a later medium than the one before,
-/// and fit. Several that fit are pressings of one album or, when they are of
-/// more than one, a tie.
-///
-/// More discs only ever leave fewer releases. So when none fits by the first
-/// few discs, none does by them all.
-pub fn identify_by_discs<'a>(
-    album: &Album,
-    discs: &'a [Vec<DiscCandidate>],
-    step: DiscId<'_>,
-) -> Result<ByDiscs<'a>, Misfit> {
-    let mut nearest = Misfit::NoCandidate;
-    let mut fitting: Vec<&DiscCandidate> = Vec::new();
-    let known = discs.iter().all(|releases| !releases.is_empty());
-    for candidate in discs.first().filter(|_| known).into_iter().flatten() {
-        if fitting
-            .iter()
-            .any(|had| had.release.id == candidate.release.id)
-        {
-            continue;
-        }
-        let tested = if has_each(&candidate.release.id, discs) {
-            fit(album, &candidate.release, step.limits())
-        } else {
-            Err(Misfit::Discs)
-        };
-        match tested {
-            Ok(()) => fitting.push(candidate),
-            Err(misfit) => nearest = nearest.max(misfit),
-        }
-    }
-    let stands = match step.representative() {
-        Representative::Earliest => fitting
-            .iter()
-            .min_by_key(|of| (of.year.is_none(), of.year, &of.release.id)),
-    };
-    let Some(edition) = stands else {
-        return Err(nearest);
-    };
-    if fitting.iter().any(|of| of.album != edition.album) {
-        return Err(Misfit::SeveralFit);
-    }
-    Ok(ByDiscs {
-        album: &edition.album,
-        edition: &edition.release,
-        owned: fitting.len() == 1,
-    })
+/// The search for the album that a set of discs is, one disc at a time.
+#[derive(Debug)]
+pub struct DiscSearch<'a> {
+    album: &'a Album,
+    step: DiscId<'a>,
+    editions: BTreeMap<Identifier, Edition>,
+    /// The files of the discs so far.
+    files: BTreeSet<usize>,
+    discs: usize,
 }
 
-/// Whether a release has every one of `discs`, each as a later medium than
-/// the one before.
-fn has_each(release: &Identifier, discs: &[Vec<DiscCandidate>]) -> bool {
-    let mut from = 0;
-    discs.iter().all(|releases| {
-        let of_it = releases.iter().filter(|of| of.release.id == *release);
-        let media = of_it.flat_map(|of| &of.media);
-        let next = media.filter(|place| **place >= from).min();
-        next.map(|place| from = place + 1).is_some()
-    })
+/// What is known of one edition.
+#[derive(Debug)]
+struct Edition {
+    told: DiscCandidate,
+    /// Whether it fits.
+    fit: Result<(), Misfit>,
+    /// The discs it has, by their order.
+    discs: BTreeSet<usize>,
+}
+
+/// A service said different things of one edition, so nothing it said of it
+/// can be gone by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contradiction;
+
+impl<'a> DiscSearch<'a> {
+    /// The search for the album of these files, with no disc known.
+    pub fn new(album: &'a Album, step: DiscId<'a>) -> Self {
+        Self {
+            album,
+            step,
+            editions: BTreeMap::new(),
+            files: BTreeSet::new(),
+            discs: 0,
+        }
+    }
+
+    /// Adds a disc: the places of its files in the album, from 0, and the
+    /// releases named for it, each with the places among its media of those
+    /// that are the disc.
+    pub fn add(
+        &mut self,
+        files: &[usize],
+        releases: impl IntoIterator<Item = (DiscCandidate, Vec<usize>)>,
+    ) -> Result<(), Contradiction> {
+        for (told, is_disc) in releases {
+            let (album, limits) = (self.album, self.step.limits());
+            let edition = self
+                .editions
+                .entry(told.release.id.clone())
+                .or_insert_with(|| Edition {
+                    fit: fit(album, &told.release, limits),
+                    told: told.clone(),
+                    discs: BTreeSet::new(),
+                });
+            if edition.told != told {
+                return Err(Contradiction);
+            }
+            if is_disc
+                .iter()
+                .any(|medium| told.on(*medium, album) == files)
+            {
+                edition.discs.insert(self.discs);
+            }
+        }
+        self.files.extend(files);
+        self.discs += 1;
+        Ok(())
+    }
+
+    /// The album, by the discs so far. An edition must fit and have them all.
+    /// Editions of one album that do are its pressings, and those of more are
+    /// a tie. More discs only leave fewer editions, so without one now there
+    /// is none in the end, and only a tie may yet be settled.
+    pub fn found(&self) -> Result<DiscMatch, Misfit> {
+        let mut nearest = Misfit::NoCandidate;
+        let mut fitting: Vec<&DiscCandidate> = Vec::new();
+        for edition in self.editions.values() {
+            match edition.fit {
+                Err(misfit) => nearest = nearest.max(misfit),
+                Ok(()) if edition.discs.len() < self.discs => nearest = Misfit::Discs,
+                Ok(()) => fitting.push(&edition.told),
+            }
+        }
+        let stands = match self.step.representative() {
+            Representative::Earliest => fitting
+                .iter()
+                .min_by_key(|of| (of.year.is_none(), of.year, &of.release.id)),
+        };
+        let Some(stands) = stands else {
+            return Err(nearest);
+        };
+        if fitting.iter().any(|of| of.album != stands.album) {
+            return Err(Misfit::SeveralFit);
+        }
+        let numbered = stands.release.tracks.iter().filter(|track| !track.hidden);
+        Ok(DiscMatch {
+            album: stands.album.clone(),
+            edition: stands.release.clone(),
+            owned: fitting.len() == 1 && self.files.len() == numbered.count(),
+        })
+    }
+}
+
+impl DiscCandidate {
+    /// The places of the files that are the numbered tracks of one of its
+    /// media, when the release fits the album.
+    fn on(&self, medium: usize, album: &Album) -> Vec<usize> {
+        let before: usize = self.media.iter().take(medium).sum();
+        let tracks = self.media.get(medium).map_or(0, |tracks| *tracks);
+        let compared = compared(album, &self.release);
+        let of_it = |(track, of): &(usize, &CandidateTrack)| {
+            !of.hidden && (before..before + tracks).contains(track)
+        };
+        let places = compared.into_iter().enumerate();
+        places
+            .filter(|(_, of)| of_it(of))
+            .map(|(place, _)| place)
+            .collect()
+    }
+}
+
+/// The tracks of a release that are compared with the album's files, each
+/// with its place in the release. Files hold the hidden tracks or not, and
+/// their number tells which.
+fn compared<'a>(album: &Album, candidate: &'a Candidate) -> Vec<(usize, &'a CandidateTrack)> {
+    let with_hidden = candidate.tracks.len() == album.files.len();
+    let tracks = candidate.tracks.iter().enumerate();
+    tracks.filter(|(_, of)| with_hidden || !of.hidden).collect()
 }
 
 /// Whether the files alone say enough to tell a release by. When they do not,
@@ -282,10 +350,10 @@ pub fn fit(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<(
     {
         return Err(Misfit::UnknownLength);
     }
-    // Files hold the hidden tracks or not. Their number tells which.
-    let with_hidden = candidate.tracks.len() == album.files.len();
-    let tracks = candidate.tracks.iter();
-    let tracks: Vec<_> = tracks.filter(|of| with_hidden || !of.hidden).collect();
+    let tracks: Vec<_> = compared(album, candidate)
+        .into_iter()
+        .map(|(_, track)| track)
+        .collect();
     Said::new(album, limits).test(candidate, &tracks, limits)
 }
 

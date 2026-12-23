@@ -79,7 +79,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 const PAGE_LIMIT: usize = 25;
 
 /// The most pages one disc lookup may fetch before giving up.
-const MAX_PAGES: u32 = 100;
+const MAX_PAGES: usize = 100;
 
 /// MusicBrainz, asked on the caller's Tokio runtime.
 #[derive(Debug)]
@@ -147,7 +147,7 @@ impl Catalogue for MusicBrainz {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>> {
-        Box::pin(async move { Ok(self.ask_disc(question, priority).await?.0) })
+        Box::pin(self.ask_disc(question, priority))
     }
 
     fn stop(&self) {
@@ -169,12 +169,7 @@ impl MusicBrainz {
         url
     }
 
-    /// The reply, and how many requests it took.
-    async fn ask_disc(
-        &self,
-        question: &Question,
-        priority: Priority,
-    ) -> Result<(Reply, u32), Error> {
+    async fn ask_disc(&self, question: &Question, priority: Priority) -> Result<Reply, Error> {
         if question.kind != "disc"
             || question.includes != DISC_INCLUDES
             || !is_disc_id(&question.key)
@@ -186,14 +181,14 @@ impl MusicBrainz {
             .get(&Self::disc_path(question, 0), MAX_REPLY_BYTES)
             .await?;
         if first.status != 200 {
-            return Ok((first, 1));
+            return Ok(first);
         }
         let disc_id = question.key.clone();
         let (first, paged) = tokio::task::spawn_blocking(move || start_paging(first, &disc_id))
             .await
             .map_err(|_| Error::source("MusicBrainz reply task stopped"))?;
         let Some(mut state) = paged else {
-            return Ok((first, 1));
+            return Ok(first);
         };
         let mut fetched_bytes = first.body.len();
         for page in 1..MAX_PAGES {
@@ -215,12 +210,12 @@ impl MusicBrainz {
                     .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
             state = next_state;
             if page_len == 0 && page == 1 {
-                return Ok((first, 2));
+                return Ok(first);
             }
             if page_len < PAGE_LIMIT {
                 // No request follows, so those waiting need not wait for this.
                 drop(lookup);
-                return Ok((encode_merged(state.merged).await?, page + 1));
+                return encode_merged(state.merged).await;
             }
         }
         Err(Error::source("MusicBrainz returned too many pages"))

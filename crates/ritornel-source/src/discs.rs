@@ -40,17 +40,6 @@ pub struct Medium {
     pub tracks: Vec<Track>,
 }
 
-/// What a service knows of a disc.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiscReleases {
-    /// Every release that has it. None, when the service does not know the
-    /// disc, which is an answer and no failure.
-    pub releases: Vec<DiscRelease>,
-    /// How many requests the answer took: a service may give a long one in
-    /// parts, and a catalogue on this machine needs none.
-    pub requests: u32,
-}
-
 /// Something that knows which releases have a disc: a service, or a
 /// catalogue on this machine.
 pub trait DiscSource: fmt::Debug + Send + Sync {
@@ -63,12 +52,13 @@ pub trait DiscSource: fmt::Debug + Send + Sync {
 
     /// Asks which releases have the disc with this MusicBrainz disc ID, once
     /// the source's limits and the requests ahead of it allow. The answer is
-    /// all of them or a failure, and never a part. Nothing is sent again
-    /// after a failure: that is the caller's to decide, by
+    /// all of them or a failure, and never a part. There are none when the
+    /// source does not know the disc, which is an answer and no failure.
+    /// After a failure it is the caller's to ask again, by
     /// [`Error::retry_after`].
     fn disc_releases<'a>(
         &'a self,
         disc_id: &'a str,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<DiscReleases, Error>>;
+    ) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>;
 }

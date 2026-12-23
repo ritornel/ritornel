@@ -8,8 +8,9 @@
 //! ```
 //!
 //! It takes the data directory's lock, as `serve` does, so it runs while no
-//! server does. It reads the library and changes nothing in it, and each run
-//! asks MusicBrainz again, at the pace of work nobody waits for. What it
+//! server does. It changes nothing in the library. What it writes beside it is
+//! the lock file, and the `-shm` index that SQLite needs to read a database
+//! left with a pending log. Each run asks MusicBrainz again, at the pace of work nobody waits for. What it
 //! sends is disc IDs and the release IDs that files are tagged with.
 //!
 //! Each release with files gives one line of JSON:
@@ -17,7 +18,7 @@
 //! ```json
 //! {"release":"…","step":"disc_id","outcome":"attached","reason":null,
 //!  "album":{"scheme":"musicbrainz:release-group","value":"…"},
-//!  "edition":{"scheme":"musicbrainz:release","value":"…"},"owned":false,"requests":1}
+//!  "edition":{"scheme":"musicbrainz:release","value":"…"},"owned":false}
 //! ```
 //!
 //! `outcome` is `attached`, `asked` (a match that the policy leaves to the
@@ -58,7 +59,6 @@ struct Line {
     album: Option<Identifier>,
     edition: Option<Identifier>,
     owned: bool,
-    requests: u32,
 }
 
 /// Identifies every release in the library on the data directory, and says
@@ -76,12 +76,11 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
         let Some(evidence) = releases.evidence(release) else {
             continue;
         };
-        let mut services = Services {
+        let services = Services {
             releases: &[&musicbrainz],
             discs: &musicbrainz,
-            requests: 0,
         };
-        let found = runtime.block_on(identify(&evidence, &policy, &mut services));
+        let found = runtime.block_on(identify(&evidence, &policy, services));
         let mut line = Line {
             release: release.into(),
             step: None,
@@ -90,7 +89,6 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
             album: None,
             edition: None,
             owned: false,
-            requests: services.requests,
         };
         match found {
             Ok(Identified { step, decision }) => {
@@ -154,16 +152,24 @@ fn test_url(_: Env<'_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ritornel_engine::SystemClock;
     use ritornel_musicbrainz::fake::FakeMusicBrainz;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::dispatch::corrections::tests::{DISC, REPLY, hub};
+    use crate::dispatch::corrections::tests::{DISC, REPLY, scanned, write_disc_as};
     use crate::testing::{Scratch, env};
 
-    /// A data directory whose library is the invented disc and its log.
-    fn library() -> (Scratch, PathBuf) {
-        let (core, scratch, session) = hub(None);
+    /// A data directory whose library is the invented disc and its log, as
+    /// each of these albums.
+    fn library(albums: &[&str]) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new();
+        for album in albums {
+            write_disc_as(&scratch.path().join("music").join(album), album);
+        }
+        let (core, scratch, session) = scanned(scratch, None, Arc::new(SystemClock));
         drop((core, session));
         let data = scratch.path().join("data");
         (scratch, data)
@@ -214,7 +220,7 @@ mod tests {
 
     #[test]
     fn each_release_is_one_line() {
-        let (_scratch, data) = library();
+        let (_scratch, data) = library(&["Tin Weather"]);
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 200, &reply().to_string());
         let before = std::fs::read(data.join("library.db")).unwrap();
@@ -226,7 +232,7 @@ mod tests {
                           "value": "00000000-0000-4000-8000-0000000000b1"},
                 "edition": {"scheme": "musicbrainz:release",
                             "value": "00000000-0000-4000-8000-0000000000c1"},
-                "owned": true, "requests": 1,
+                "owned": true,
             })
         );
         assert_eq!(std::fs::read(data.join("library.db")).unwrap(), before);
@@ -235,12 +241,39 @@ mod tests {
     }
 
     #[test]
+    fn every_release_has_its_line() {
+        let (_scratch, data) = library(&["Tin Weather", "Copper Hours", "Quarry Road"]);
+        let fake = FakeMusicBrainz::start();
+        // Two pressings of one album.
+        let mut pressings = reply();
+        let mut other = pressings["releases"][0].clone();
+        other["id"] = json!("00000000-0000-4000-8000-0000000000c3");
+        pressings["releases"].as_array_mut().unwrap().push(other);
+        fake.reply(DISC, 200, &pressings.to_string());
+        let lines = identified(&data, &fake);
+        let mut said: Vec<_> = lines
+            .iter()
+            .map(|line| (line["outcome"].to_string(), &line["reason"], &line["owned"]))
+            .collect();
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        let (album, no) = (json!("album"), json!(false));
+        let attached = ("\"attached\"".to_owned(), &Value::Null, &no);
+        let nothing = ("\"nothing\"".to_owned(), &album, &no);
+        assert_eq!(said, [attached, nothing.clone(), nothing]);
+        let releases: std::collections::HashSet<_> = lines
+            .iter()
+            .map(|line| line["release"].to_string())
+            .collect();
+        assert_eq!(releases.len(), 3);
+    }
+
+    #[test]
     fn line_says_what_kept_a_release_from_an_album() {
-        let (_scratch, data) = library();
+        let (_scratch, data) = library(&["Tin Weather"]);
         let fake = FakeMusicBrainz::start();
         let said = |step: &str, outcome: &str, reason: Value| {
             json!({"step": step, "outcome": outcome, "reason": reason, "album": null,
-                   "edition": null, "owned": false, "requests": 1})
+                   "edition": null, "owned": false})
         };
         let unknown = said("disc_id", "nothing", json!("no_candidate"));
         assert_eq!(only(identified(&data, &fake)), unknown);

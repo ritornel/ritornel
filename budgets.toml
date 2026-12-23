@@ -72,12 +72,12 @@
 # Leaving a service alone that refuses a request, and sending it again, adds
 # 189: 175 in the shared client and 14 in the providers' own numbers.
 # 186: 172 in the shared client and 14 in the providers' own numbers.
-# Identifying an album by its discs adds 779: the policy's second step in the
-# domain (144), the steps in order in the engine (178), what a release is
-# identified by in the catalogue (148), which releases have a disc in the
-# plugin boundary (35) and in MusicBrainz's reader (142), and the developer's
-# `identify` command (132).
-max_shipped_loc = 232855
+# Identifying an album by its discs adds 834: the policy's second step in the
+# domain (197), the steps in order in the engine (165), what a release is
+# identified by in the catalogue (162), which releases have a disc in the
+# plugin boundary (30) and in MusicBrainz's reader (151), and the developer's
+# `identify` command (129).
+max_shipped_loc = 232910
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -231,8 +231,8 @@ max_loc = 4200
 baseline_loc = 9709
 shipped = true
 # The merge of album credits adds 723 lines (11584 -> 12307).
-# Identifying an album by its discs adds 144 (12307 -> 12451).
-max_loc = 12451
+# Identifying an album by its discs adds 197 (12307 -> 12504).
+max_loc = 12504
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -271,9 +271,9 @@ shipped = true
 # The album's title and version notes add 9.
 # An artist's own name and the artists that stand for nobody in particular
 # add 16. How long MusicBrainz is left alone adds 8.
-# Which releases have a disc, read from the disc lookup's reply, adds 142
-# (642 -> 784).
-max_loc = 797
+# Which releases have a disc, read from the disc lookup's reply, adds 151
+# (642 -> 793).
+max_loc = 806
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -306,8 +306,8 @@ shipped = true
 # An artist's own name, and whether it stands for nobody in particular, add 2.
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Resting after a refusal and sending the request again add 172 (648 -> 820).
-# Which releases have a disc adds 35 (820 -> 855).
-max_loc = 877
+# Which releases have a disc adds 30 (820 -> 850).
+max_loc = 872
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

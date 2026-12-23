@@ -711,7 +711,7 @@ pub(crate) mod tests {
     /// A catalogue of recorded replies: what it was asked, and whether it
     /// fails.
     #[derive(Debug, Default)]
-    pub(crate) struct Recorded {
+    struct Recorded {
         replies: Mutex<HashMap<String, (u16, String)>>,
         asked: Mutex<Vec<String>>,
         failing: Mutex<bool>,
@@ -863,6 +863,11 @@ pub(crate) mod tests {
 
     /// Writes the invented disc, tagged, and its log, into a folder.
     fn write_disc(folder: &std::path::Path) {
+        write_disc_as(folder, "Tin Weather");
+    }
+
+    /// The same, tagged as this album.
+    pub(crate) fn write_disc_as(folder: &std::path::Path, album: &str) {
         std::fs::create_dir_all(folder).unwrap();
         let mut log =
             String::from("Exact Audio Copy\n Track | Start | Length | Start sector | End sector\n");
@@ -874,7 +879,7 @@ pub(crate) mod tests {
             let tags = [
                 ("TIT2", "A Song"),
                 ("TPE1", "Moss Arcade"),
-                ("TALB", "Tin Weather"),
+                ("TALB", album),
                 ("TRCK", number.as_str()),
             ];
             std::fs::write(
@@ -892,7 +897,7 @@ pub(crate) mod tests {
 
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
-    pub(crate) fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
+    fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
         hub_with_clock(
             catalogue.map(|catalogue| catalogue as Arc<dyn Catalogue>),
             Arc::new(SystemClock),
@@ -905,7 +910,15 @@ pub(crate) mod tests {
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
+        scanned(scratch, catalogue, clock)
+    }
 
+    /// A hub whose library is the folder `music` in `scratch`, scanned.
+    pub(crate) fn scanned(
+        scratch: Scratch,
+        catalogue: Option<Arc<dyn Catalogue>>,
+        clock: Arc<dyn ritornel_engine::Clock>,
+    ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();

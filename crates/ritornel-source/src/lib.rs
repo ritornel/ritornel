@@ -44,7 +44,7 @@ pub use credits::{
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Resolves, Role,
     Scope, Track, TrackKind, class,
 };
-pub use discs::{DiscRelease, DiscReleases, DiscSource, Medium};
+pub use discs::{DiscRelease, DiscSource, Medium};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

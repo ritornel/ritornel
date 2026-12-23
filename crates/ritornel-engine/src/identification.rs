@@ -6,8 +6,8 @@
 use ritornel_catalog::identification::Evidence;
 pub use ritornel_catalog::identification::Releases;
 use ritornel_domain::identify::{
-    self, Album, Candidate, CandidateTrack, DiscCandidate, DiscId, FileIdentifier, Misfit, Outcome,
-    Step,
+    self, Candidate, CandidateTrack, DiscCandidate, DiscId, DiscSearch, FileIdentifier, Misfit,
+    Outcome, Step,
 };
 pub use ritornel_domain::identify::{Identifier, Policy};
 use ritornel_source::{
@@ -15,15 +15,13 @@ use ritornel_source::{
     ReleaseCredits, Track, TrackKind,
 };
 
-/// The services to ask, and how many requests that took.
-#[derive(Debug)]
+/// The services to ask.
+#[derive(Debug, Clone, Copy)]
 pub struct Services<'a> {
     /// Those that know a release by its identifier.
     pub releases: &'a [&'a dyn CreditSource],
     /// The one that knows a release by its discs.
     pub discs: &'a dyn DiscSource,
-    /// The requests sent so far, those that failed included.
-    pub requests: u32,
 }
 
 /// What came of identifying a release.
@@ -71,7 +69,7 @@ pub struct Match {
 pub async fn identify(
     evidence: &Evidence,
     policy: &Policy,
-    services: &mut Services<'_>,
+    services: Services<'_>,
 ) -> Result<Identified, Error> {
     let mut nearest = Identified {
         step: None,
@@ -116,7 +114,7 @@ type Found = Option<Result<Match, Misfit>>;
 async fn by_file_identifier(
     evidence: &Evidence,
     step: FileIdentifier<'_>,
-    services: &mut Services<'_>,
+    services: Services<'_>,
 ) -> Result<Found, Error> {
     let to_try = identify::identifiers_to_try(&evidence.identifiers, step);
     if to_try.is_empty() {
@@ -134,7 +132,6 @@ async fn by_file_identifier(
         let Some(service) = services.releases.iter().find(knows) else {
             continue;
         };
-        services.requests += 1;
         let id = ExternalId::new(&scheme, value);
         let release = service.release_credits(&id, Priority::Background).await?;
         candidates.extend(release.as_ref().map(candidate));
@@ -152,7 +149,7 @@ async fn by_file_identifier(
 async fn by_discs(
     evidence: &Evidence,
     step: DiscId<'_>,
-    services: &mut Services<'_>,
+    services: Services<'_>,
 ) -> Result<Found, Error> {
     if evidence.discs.is_empty() {
         return Ok(None);
@@ -160,41 +157,29 @@ async fn by_discs(
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
         return Ok(Some(Err(misfit)));
     }
-    let mut discs = Vec::new();
+    let mut search = DiscSearch::new(&evidence.album, step);
     let mut found = Err(Misfit::NoCandidate);
-    for ids in &evidence.discs {
-        let mut on_it = Vec::new();
-        for id in ids {
-            // One request at least, also when it fails.
-            services.requests += 1;
+    for disc in &evidence.discs {
+        let mut releases = Vec::new();
+        for id in &disc.ids {
             let known = services.discs.disc_releases(id, Priority::Background);
-            let known = known.await?;
-            services.requests = (services.requests + known.requests).saturating_sub(1);
-            on_it.extend(known.releases.iter().map(disc_candidate));
+            releases.extend(known.await?);
         }
-        discs.push(on_it);
-        found = found_by_discs(&evidence.album, &discs, step);
-        if found
-            .as_ref()
-            .is_err_and(|misfit| *misfit != Misfit::SeveralFit)
-        {
+        let releases = releases.iter().map(disc_candidate);
+        search.add(&disc.files, releases).map_err(|_| {
+            let name = services.discs.description().name;
+            Error::source(format!("{name} says different things of one release"))
+        })?;
+        found = search.found();
+        if found.as_ref().is_err_and(|of| *of != Misfit::SeveralFit) {
             break;
         }
     }
-    Ok(Some(found))
-}
-
-fn found_by_discs(
-    album: &Album,
-    discs: &[Vec<DiscCandidate>],
-    step: DiscId<'_>,
-) -> Result<Match, Misfit> {
-    let found = identify::identify_by_discs(album, discs, step)?;
-    Ok(Match {
-        album: Some(found.album.clone()),
-        edition: found.edition.clone(),
-        owned: found.owned,
-    })
+    Ok(Some(found.map(|of| Match {
+        album: Some(of.album),
+        edition: of.edition,
+        owned: of.owned,
+    })))
 }
 
 /// The release that a provider returned. The service may have merged the one
@@ -210,25 +195,24 @@ pub fn candidate(release: &ReleaseCredits) -> Candidate {
     }
 }
 
-/// A release that has a disc.
-pub fn disc_candidate(on: &DiscRelease) -> DiscCandidate {
-    let media = on.media.iter().enumerate();
-    DiscCandidate {
+/// A release named for a disc, and the places of its media that are the disc.
+fn disc_candidate(on: &DiscRelease) -> (DiscCandidate, Vec<usize>) {
+    let media: Vec<_> = on.media.iter().map(|of| music(&of.tracks)).collect();
+    let is_disc = (0..).zip(&on.media).filter(|(_, medium)| medium.is_disc);
+    let candidate = DiscCandidate {
+        media: media.iter().map(Vec::len).collect(),
         release: Candidate {
             id: identifier(&on.edition),
             title: on.title.clone(),
             album_title: on.album_title.clone(),
             version_notes: on.version_notes.clone(),
             artists: all_names(&on.artists, &on.album_artists),
-            tracks: music(on.media.iter().flat_map(|medium| &medium.tracks)),
+            tracks: media.into_iter().flatten().collect(),
         },
         album: identifier(&on.album),
         year: on.pressing.year,
-        media: media
-            .filter(|(_, medium)| medium.is_disc)
-            .map(|(place, _)| place)
-            .collect(),
-    }
+    };
+    (candidate, is_disc.map(|(place, _)| place).collect())
 }
 
 fn identifier(of: &ExternalId) -> Identifier {
@@ -239,8 +223,8 @@ fn identifier(of: &ExternalId) -> Identifier {
 }
 
 /// The tracks that files of the music may hold.
-fn music<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Vec<CandidateTrack> {
-    let tracks = tracks.into_iter().filter_map(|track| {
+fn music(tracks: &[Track]) -> Vec<CandidateTrack> {
+    let tracks = tracks.iter().filter_map(|track| {
         let hidden = match track.kind {
             TrackKind::Ordinary => false,
             TrackKind::Pregap => true,
