@@ -282,6 +282,23 @@ fn album_is_alike_enough() {
         album.names = texts(&[name]);
         assert_eq!(judged(&album, &release(4)), expected, "{name}");
     }
+    // The files' name without its note is the release's with its own.
+    let mut album = files(4);
+    album.names = texts(&["Tin (Weather) (Deluxe)"]);
+    let mut candidate = release(4);
+    candidate.title = "Tin (Weather)".to_owned();
+    assert_eq!(judged(&album, &candidate), Ok(()));
+}
+
+#[test]
+fn track_artists_that_most_files_name_are_compared() {
+    // Three others come first, and three names are compared.
+    let mut album = files(10);
+    album.artists.clear();
+    for (file, artist) in album.files.iter_mut().zip(["Vane", "Copper", "Fern"]) {
+        file.artist = artist.to_owned();
+    }
+    assert_eq!(judged(&album, &release(10)), Ok(()));
 }
 
 #[test]

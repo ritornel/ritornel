@@ -45,9 +45,9 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 
 `identify` adds `NoCandidate`, when there is nothing to test, and `SeveralFit`, when more than one release of a scheme fits. When nothing fits, the reason is that of what came nearest.
 
-- **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and".
+- **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s".
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side.
-- **Album names** are compared without what taggers add (a format or a year in brackets, a disc number), and again without a note in brackets at the end, which counts for a little less.
+- **Album names** from the files are compared without what taggers add (a format or a year in brackets, a disc number). The release's titles are compared as they are. Both are compared again without a note in brackets at the end, which counts for a little less.
 - **Versions** are read from every name that the files give the album, as it is written. A note such as `(Live 2021)` is not compared as part of the name, and still says that the record is live.
 - **A release** fits as a whole. Its tracks on every disc are compared with all the files.
 - **Hidden tracks** before a disc's first are compared when there are as many files as tracks with them, and left out otherwise.

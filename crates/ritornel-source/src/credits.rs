@@ -194,7 +194,7 @@ pub struct ReleaseCredits {
     /// release's.
     pub album_title: Option<String>,
     /// What the source says beside the titles about which version this is,
-    /// such as `Live` or `rough mixes`.
+    /// such as `Live` or `demo tape`.
     pub version_notes: Vec<String>,
     /// The artists this release is credited to.
     pub artists: Vec<Contributor>,

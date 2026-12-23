@@ -402,6 +402,24 @@ mod tests {
     }
 
     #[test]
+    fn numbers_have_a_least_and_a_most() {
+        for (setting, most) in [
+            ("max_identifiers", 100),
+            ("fit.min_files", 1_000),
+            ("fit.names", 1_000),
+            ("fit.various_files", 1_000),
+            ("fit.various_over", 1_000),
+            ("fit.contained_title_over", 1_000),
+            ("fit.length_tolerance_ms", 60_000),
+        ] {
+            let set = |value: u32| effective(&format!("[file_identifier]\n{setting} = {value}"));
+            set(1).unwrap();
+            set(most).unwrap();
+            set(most + 1).unwrap_err();
+        }
+    }
+
+    #[test]
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
