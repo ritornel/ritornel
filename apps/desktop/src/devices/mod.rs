@@ -10,6 +10,7 @@
 //! (`model.rs`), whatever page is open.
 
 mod changes;
+mod chrome;
 pub(crate) mod drawings;
 mod drives;
 mod history;
@@ -599,37 +600,38 @@ impl DevicesPage {
         let mixed = ordered
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
-        let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id.into()).collect();
-        let drive_ids: Rc<[String]> = drives.iter().map(|one| one.drive.clone()).collect();
-        let mut column =
+        // Drives have a heading where devices have theirs.
+        let mixed = mixed || (!drives.is_empty() && !ordered.is_empty());
+        let heading = |words: &'static str, first: bool| {
             div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .children(drives.iter().enumerate().map(|(at, one)| {
-                    let here = drive == Some(one.drive.as_str());
-                    self.drive_tab(one, here, at, Rc::clone(&drive_ids), cx)
-                }));
+                .px(px(10.))
+                .when(!first, |heading| heading.mt(px(12.)))
+                .mb(px(2.))
+                .text_size(px(12.))
+                .font_weight(FontWeight(600.))
+                .text_color(theme::faint())
+                .child(words)
+        };
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .when(mixed && !drives.is_empty(), |column| {
+                column.child(heading("CD drives", true))
+            })
+            .children(drives.iter().enumerate().map(|(at, one)| {
+                let here = drive == Some(one.drive.as_str());
+                self.drive_tab(one, here, at, cx)
+            }));
         let mut last = None;
         for (at, device) in ordered.into_iter().enumerate() {
             let of = group(device);
             if mixed && last != Some(of) {
-                column = column.child(
-                    div()
-                        .px(px(10.))
-                        .when(last.is_some() || !drives.is_empty(), |heading| {
-                            heading.mt(px(12.))
-                        })
-                        .mb(px(2.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(theme::faint())
-                        .child(of),
-                );
+                column = column.child(heading(of, last.is_none() && drives.is_empty()));
             }
             last = Some(of);
             let here = chosen == Some(device.device_id.into());
-            column = column.child(self.tab(device, here, at, Rc::clone(&ids), clock, cx));
+            column = column.child(self.tab(device, here, drives.len() + at, clock, cx));
         }
         let may_add = self.devices.read(cx).may_add();
         column.when(may_add, |column| {
@@ -643,6 +645,36 @@ impl DevicesPage {
         })
     }
 
+    /// Moves along the column by the arrow keys, from the drive or device at
+    /// `at`: the drives come first.
+    fn step_column(
+        &mut self,
+        event: &KeyDownEvent,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drives: Vec<String> = {
+            let drives = self.drives.read(cx);
+            drives.list.iter().map(|one| one.drive.clone()).collect()
+        };
+        let devices: Vec<Id> = {
+            let list = self.devices.read(cx).list.as_deref().unwrap_or_default();
+            let ordered = model::in_order(list).into_iter();
+            ordered.map(|device| device.device_id.into()).collect()
+        };
+        let all = drives.len() + devices.len();
+        let Some(next) = step_focus(&event.keystroke, at, all, false, window, cx) else {
+            return;
+        };
+        if let Some(drive) = drives.get(next) {
+            self.open_drive(drive.clone(), cx);
+        } else if let Some(&device) = devices.get(next - drives.len()) {
+            self.open(device, cx);
+        }
+        cx.stop_propagation();
+    }
+
     /// One device's tab: its drawing, its name and its state. A long name
     /// wraps rather than being cut. One that is away is drawn quietly.
     fn tab(
@@ -650,7 +682,6 @@ impl DevicesPage {
         device: &Device,
         chosen: bool,
         at: usize,
-        ids: Rc<[Id]>,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -672,36 +703,10 @@ impl DevicesPage {
         let gone = away(device, &state);
         let quiet = gone || device.setup == DeviceSetup::Ignored;
         let selector = format!("device-{name}");
-        div()
-            .id(SharedString::from(format!("device-{id}")))
+        chrome::tab(format!("device-{id}"), name.clone(), chosen, quiet)
             .debug_selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(9.))
-            .py(px(8.))
-            .rounded(px(10.))
-            .border_1()
-            .when(chosen, |tab| {
-                tab.bg(theme::fill()).border_color(theme::line())
-            })
-            .when(!chosen, |tab| {
-                tab.border_color(gpui::transparent_black())
-                    .hover(theme::hovered)
-                    .active(theme::pressed)
-            })
-            .when(quiet, |tab| tab.text_color(theme::dim()))
-            .keyboard_focus(theme::focus_ring())
-            .role(A11yRole::ListBoxOption)
-            .aria_label(name.clone())
-            .aria_selected(chosen)
             .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
-                if let Some(next) = step_focus(&event.keystroke, at, ids.len(), false, window, cx)
-                    && let Some(&target) = ids.get(next)
-                {
-                    page.open(target, cx);
-                    cx.stop_propagation();
-                }
+                page.step_column(event, at, window, cx);
             }))
             .on_click(cx.listener(move |page, _, _, cx| page.open(id.into(), cx)))
             .child(
@@ -710,27 +715,7 @@ impl DevicesPage {
                     .when(gone, |drawing| drawing.opacity(AWAY))
                     .child(drawings::draw(&icon, device.kind, 26.)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "device-tab-state".into())
-                            .mt(px(1.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(theme::dim())
-                            .child(stated(&state, words)),
-                    ),
-            )
+            .child(chrome::tab_words(name, stated(&state, words)))
     }
 
     /// Puts away whatever is open over the page that is left for another.
@@ -1035,24 +1020,12 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let status = state.mark.status;
-        let (ground, words) = status.pill();
-        div()
+        let (_, words) = status.pill();
+        chrome::pill(status)
             .id("device-state")
             .debug_selector(|| "device-state".into())
             .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .pl(px(8.))
-            .pr(px(if opens { 6. } else { 10. }))
-            .rounded_full()
-            .whitespace_nowrap()
-            .text_size(px(12.5))
-            .font_weight(FontWeight(600.))
-            .bg(ground)
-            .text_color(words)
+            .when(opens, |pill| pill.pr(px(6.)))
             .child(state_mark(state, words))
             .child(state.words.clone())
             .when(opens, |pill| {
@@ -1706,21 +1679,16 @@ impl DevicesPage {
                         .bg(theme::need())
                         .when(tile.stale, |dot| dot.opacity(STALE))
                 });
-                div()
-                    .id(label)
-                    .debug_selector(move || format!("tile-{label}"))
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    // With its edge, 13 points at its sides, 9 over and 10
-                    // under.
-                    .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(9.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .cursor_pointer()
-                    .keyboard_tab(label, on, theme::focus_ring())
+                let tile = chrome::Tile {
+                    label,
+                    of: "tile",
+                    on,
+                    quiet,
+                    waits,
+                    value: tile.value,
+                    sub: sub.when(tile.status.is_none(), |sub| sub.text_color(theme::dim())),
+                };
+                tile.draw()
                     .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
                         if let Some(next) =
                             step_focus(&event.keystroke, at, views.len(), true, window, cx)
@@ -1730,50 +1698,7 @@ impl DevicesPage {
                             cx.stop_propagation();
                         }
                     }))
-                    .when(on, |tile| tile.bg(theme::lit()).border_color(lit_edge()))
-                    .when(!on, |tile| {
-                        tile.bg(theme::fill())
-                            .border_color(gpui::transparent_black())
-                            .hover(|tile| tile.bg(theme::fill2()).border_color(theme::line()))
-                            .active(theme::pressed)
-                    })
                     .on_click(cx.listener(move |page, _, _, cx| page.show(view, cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .when(on, |title| {
-                                title
-                                    .debug_selector(move || format!("tile-{label}-on"))
-                                    .text_color(theme::lit_words())
-                                    .font_weight(FontWeight(600.))
-                            })
-                            .when(!on, |title| {
-                                title.text_color(theme::dim()).font_weight(FontWeight(500.))
-                            })
-                            .child(label)
-                            .children(waits),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("tile-{label}-value"))
-                            .mt(px(1.))
-                            .truncate()
-                            .text_size(px(19.))
-                            .line_height(px(26.))
-                            .font_weight(theme::text::WEIGHT_DEMI)
-                            .when(quiet, |value| value.text_color(theme::dim()))
-                            .child(tile.value),
-                    )
-                    .child(
-                        sub.h(px(17.))
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .when(tile.status.is_none(), |sub| sub.text_color(theme::dim())),
-                    )
             }))
     }
 
@@ -2025,8 +1950,10 @@ impl Render for DevicesPage {
         let list = model.list.as_deref().unwrap_or_default();
         let drives = self.drives.read(cx);
         let drive = drives.shown(list.is_empty()).cloned();
-        // With one device there is nothing to switch between.
-        let column = (list.len() + drives.list.len() > 1).then(|| {
+        // With one device there is nothing to switch between, and its page has
+        // what the column offers, which a drive's has not.
+        let adds = !drives.list.is_empty() && model.may_add();
+        let column = (list.len() + drives.list.len() > 1 || adds).then(|| {
             let open = drive.as_ref().map(|drive| drive.drive.as_str());
             self.column(list, open, &clock, cx)
         });

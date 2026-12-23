@@ -4905,7 +4905,7 @@
           "type": "object"
         },
         "DiscCover": {
-          "description": "The result of `discs.cover`: the front of the disc's album.",
+          "description": "The result of `discs.cover`: the front of the disc's album, as a small JPEG.",
           "properties": {
             "discId": {
               "description": "The disc it is of, by its MusicBrainz disc ID.",
@@ -4914,15 +4914,10 @@
             "hex": {
               "description": "Its bytes, in hexadecimal.",
               "type": "string"
-            },
-            "mime": {
-              "description": "What kind of picture it is, such as `image/jpeg`.",
-              "type": "string"
             }
           },
           "required": [
             "discId",
-            "mime",
             "hex"
           ],
           "type": "object"
@@ -4936,11 +4931,15 @@
             },
             "disc": {
               "$ref": "#/$defs/fromServer/$defs/DiscInDrive",
-              "description": "The disc in it."
+              "description": "The audio CD in it, or the one whose rip is held."
             },
             "drive": {
               "description": "The drive, for as long as the server runs.",
               "type": "string"
+            },
+            "loaded": {
+              "description": "Whether a disc is in it. A held rip can be without its disc.",
+              "type": "boolean"
             },
             "name": {
               "description": "What its maker calls it.",
@@ -4959,7 +4958,8 @@
             "drive",
             "name",
             "state",
-            "away"
+            "away",
+            "loaded"
           ],
           "type": "object"
         },
@@ -5020,15 +5020,20 @@
           "description": "The result of `discs.list`.",
           "properties": {
             "drives": {
-              "description": "Every CD drive of the hub's machine.",
+              "description": "Every CD drive of the hub's machine, as last seen.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/DiscDrive"
               },
               "type": "array"
+            },
+            "looking": {
+              "description": "Whether the server is looking at them now, so that the next answer can differ. It looks because it is asked.",
+              "type": "boolean"
             }
           },
           "required": [
-            "drives"
+            "drives",
+            "looking"
           ],
           "type": "object"
         },
@@ -5123,10 +5128,14 @@
               "type": "boolean"
             },
             "knownRips": {
-              "description": "How many other people's rips of it are known.",
+              "description": "How many other people's rips of it AccurateRip or CTDB knows, whichever is more.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "phase": {
+              "$ref": "#/$defs/fromServer/$defs/DiscPhase",
+              "description": "What the rip is doing, while it is under way."
             },
             "remainingDurationMs": {
               "description": "How long the rip still takes, once that can be told.",
@@ -5219,6 +5228,39 @@
           ],
           "type": "object"
         },
+        "DiscPhase": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "reading",
+                  "description": "Reading the disc, or the tracks that are ripped again.",
+                  "type": "string"
+                },
+                {
+                  "const": "readingAgain",
+                  "description": "Reading again what no one else's rip vouches for.",
+                  "type": "string"
+                },
+                {
+                  "const": "settling",
+                  "description": "Reading damaged spots until their readings agree.",
+                  "type": "string"
+                },
+                {
+                  "const": "repairing",
+                  "description": "Putting damage right from other people's rips.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What a rip under way is doing.",
+          "x-ritornel-enum-class": "open"
+        },
         "DiscTrack": {
           "description": "A track of a disc.",
           "properties": {
@@ -5253,7 +5295,7 @@
               "type": "integer"
             },
             "readDurationMs": {
-              "description": "How much of it has been read.",
+              "description": "How much of its reading is done, as a share of its length. A track that no one else has ripped is read twice.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -19846,7 +19888,7 @@
               "type": "string"
             },
             "edition": {
-              "description": "The release it is ripped as. Left out, the likeliest.",
+              "description": "The release it is ripped as, one of `editions`. Left out, the likeliest, which the barcode on the disc can still decide.",
               "type": [
                 "string",
                 "null"

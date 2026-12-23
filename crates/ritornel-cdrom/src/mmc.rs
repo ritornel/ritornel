@@ -78,14 +78,18 @@ fn ask(drive: &impl Send, command: &[u8], answer: &mut [u8]) -> Result<usize, Fa
 
 /// `TEST UNIT READY`: whether a disc is in the drive.
 pub(crate) fn holds_disc(drive: &impl Send) -> bool {
-    match ask(drive, &[0; 6], &mut []) {
-        Ok(_) => true,
-        // One that is there and not ready yet is in it all the same.
-        Err(_) => matches!(
-            drive.send(&[0; 6], &mut []),
-            Ok(Sent::Complaint(complaint)) if matches!(sense(&complaint), (NOT_READY, 0x04, _))
-        ),
+    for _ in 0..=CHANGES {
+        match drive.send(&[0; 6], &mut []) {
+            Ok(Sent::Done(_)) => return true,
+            Ok(Sent::Complaint(complaint)) => match sense(&complaint) {
+                (UNIT_ATTENTION, ..) => {}
+                // One that is there and not ready yet is in it all the same.
+                (kind, code, _) => return kind == NOT_READY && code == 0x04,
+            },
+            Err(_) => return false,
+        }
     }
+    false
 }
 
 /// `INQUIRY`: a drive's maker, model and revision.

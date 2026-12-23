@@ -37,6 +37,11 @@ fn refused(refusal: Refusal) -> RpcError {
         Refusal::NothingToDo => {
             RpcError::new(ErrorCode::Conflict, "the drive is not in a state for that")
         }
+        Refusal::NoEdition => RpcError::new(
+            ErrorCode::Invalid,
+            "the disc is not known to be of that release",
+        )
+        .with_detail("field", "edition"),
         Refusal::Reused => RpcError::new(
             ErrorCode::IdempotencyMismatch,
             "that command ID was used for another command",
@@ -52,6 +57,11 @@ fn not_set_up() -> RpcError {
 }
 
 impl Core {
+    /// Who is asked which album a disc is, at the pace all of the server keeps.
+    pub(crate) fn catalogue(&self) -> Option<Arc<dyn ritornel_source::Catalogue>> {
+        self.services.catalogue.clone()
+    }
+
     pub(crate) fn discs(&self) -> &Discs {
         &self.discs
     }
@@ -81,14 +91,13 @@ impl Core {
     }
 
     pub(super) fn discs_cover(&self, params: &DiscCoverParams) -> Result<DiscCover, RpcError> {
-        let (disc_id, cover) = self
+        let (disc_id, jpeg) = self
             .discs
             .cover(&params.drive)
             .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "that disc has no cover"))?;
         Ok(DiscCover {
             disc_id,
-            mime: cover.mime,
-            hex: hex::encode(&cover.bytes),
+            hex: hex::encode(&jpeg),
         })
     }
 
@@ -100,11 +109,11 @@ impl Core {
     ) -> Result<Receipt, RpcError> {
         let command = command::<DiscsRip>(params.command_id, params)?;
         let done = Receipt::accepted(params.command_id, None);
-        if !self
+        let edition = params.edition.as_deref();
+        let begins = self
             .discs
-            .may_write(&command, &params.drive)
-            .map_err(refused)?
-        {
+            .may_rip(&command, &params.drive, &params.disc_id, edition);
+        if !begins.map_err(refused)? {
             return Ok(done);
         }
         let into = self.place_for_rips(stores, session)?;
@@ -113,7 +122,7 @@ impl Core {
             command,
             &params.drive,
             &params.disc_id,
-            params.edition.as_deref(),
+            edition,
             into,
         )
         .map_err(refused)?;
@@ -128,11 +137,8 @@ impl Core {
     ) -> Result<Receipt, RpcError> {
         let command = command::<DiscsKeep>(params.command_id, params)?;
         let done = Receipt::accepted(params.command_id, None);
-        if !self
-            .discs
-            .may_write(&command, &params.drive)
-            .map_err(refused)?
-        {
+        let begins = self.discs.may_keep(&command, &params.drive);
+        if !begins.map_err(refused)? {
             return Ok(done);
         }
         let into = self.place_for_rips(stores, session)?;
@@ -187,7 +193,7 @@ impl Core {
         std::fs::create_dir_all(&folder).map_err(|error| unusable(error.to_string()))?;
         let path = folder
             .to_str()
-            .ok_or_else(|| unusable("its name is not text.".to_owned()))?
+            .ok_or_else(|| unusable("its path is not valid UTF-8.".to_owned()))?
             .to_owned();
         let find = || -> Result<Option<Place>, RpcError> {
             let sources = self.sources_list(stores, true)?.sources;
@@ -224,6 +230,6 @@ impl Core {
             },
         )?;
         self.wake_watch();
-        find()?.ok_or_else(|| unusable("the library did not take it.".to_owned()))
+        find()?.ok_or_else(|| unusable("the library did not accept it.".to_owned()))
     }
 }

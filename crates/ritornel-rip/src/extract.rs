@@ -390,7 +390,7 @@ pub fn again(
         ripper.mark(sectors.clone(), State::Unread)?;
         ripper.read_once(sectors)?;
     }
-    ripper.check_unproven()?;
+    ripper.check_unproven((0..ripper.audio.len()).collect())?;
     ripper.go_on(parity)
 }
 
@@ -1002,7 +1002,12 @@ impl Ripper<'_> {
                 }
             }
             // The databases may already be satisfied, which saves the rest.
-            self.check_unproven()?;
+            let read = |rip: &Self, track: &usize| {
+                let own = rip.spool.sectors_of(rip.samples_of(*track));
+                wanted.iter().any(|sector| own.contains(sector))
+            };
+            let tracks = (0..self.audio.len()).filter(|track| read(self, track));
+            self.check_unproven(tracks.collect())?;
             if self.readings.is_empty() {
                 break;
             }
@@ -1035,9 +1040,12 @@ impl Ripper<'_> {
         Ok(())
     }
 
-    /// Looks up each track that nothing vouches for, at every shift another
-    /// track was found at.
-    fn check_unproven(&mut self) -> Result<(), Error> {
+    /// Looks up each of these tracks that nothing vouches for, at every shift
+    /// another track was found at.
+    fn check_unproven(&mut self, tracks: Vec<usize>) -> Result<(), Error> {
+        if self.known.pressings.is_empty() && self.known.entries.is_empty() {
+            return Ok(());
+        }
         let mut shifts = vec![0];
         shifts.extend(
             self.kept
@@ -1048,7 +1056,7 @@ impl Ripper<'_> {
         );
         shifts.sort_unstable();
         shifts.dedup();
-        for track in 0..self.audio.len() {
+        for track in tracks {
             for shift in &shifts {
                 if self.proven(track) || self.check(track, *shift)? {
                     break;
@@ -1091,8 +1099,7 @@ impl Ripper<'_> {
             };
             if self.repair_from(entry, &right, &doubtful)? {
                 self.repaired_from = Some(entry.id.clone());
-                self.check_unproven()?;
-                return Ok(());
+                return self.check_unproven((0..self.audio.len()).collect());
             }
         }
         Ok(())

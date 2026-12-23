@@ -5884,11 +5884,9 @@ public struct Disc: Codable, Hashable, Sendable {
 public struct DiscCover: Codable, Hashable, Sendable {
     public var discId: String
     public var hex: String
-    public var mime: String
-    public init(discId: String, hex: String, mime: String) {
+    public init(discId: String, hex: String) {
         self.discId = discId
         self.hex = hex
-        self.mime = mime
     }
 }
 
@@ -5896,13 +5894,15 @@ public struct DiscDrive: Codable, Hashable, Sendable {
     public var away: Bool
     public var disc: DiscInDrive?
     public var drive: String
+    public var loaded: Bool
     public var name: String
     public var problem: String?
     public var state: DiscDriveState
-    public init(away: Bool, disc: DiscInDrive? = nil, drive: String, name: String, problem: String? = nil, state: DiscDriveState) {
+    public init(away: Bool, disc: DiscInDrive? = nil, drive: String, loaded: Bool, name: String, problem: String? = nil, state: DiscDriveState) {
         self.away = away
         self.disc = disc
         self.drive = drive
+        self.loaded = loaded
         self.name = name
         self.problem = problem
         self.state = state
@@ -5949,8 +5949,10 @@ public enum DiscDriveState: RawRepresentable, Codable, Hashable, Sendable {
 
 public struct DiscDrives: Codable, Hashable, Sendable {
     public var drives: [DiscDrive]
-    public init(drives: [DiscDrive]) {
+    public var looking: Bool
+    public init(drives: [DiscDrive], looking: Bool) {
         self.drives = drives
+        self.looking = looking
     }
 }
 
@@ -5989,15 +5991,17 @@ public struct DiscInDrive: Codable, Hashable, Sendable {
     public var hasCover: Bool
     public var inLibrary: Bool
     public var knownRips: Int64
+    public var phase: DiscPhase?
     public var remainingDurationMs: Int64?
     public var tracks: [DiscTrack]
-    public init(discId: String, edition: String? = nil, editions: [DiscEdition], hasCover: Bool, inLibrary: Bool, knownRips: Int64, remainingDurationMs: Int64? = nil, tracks: [DiscTrack]) {
+    public init(discId: String, edition: String? = nil, editions: [DiscEdition], hasCover: Bool, inLibrary: Bool, knownRips: Int64, phase: DiscPhase? = nil, remainingDurationMs: Int64? = nil, tracks: [DiscTrack]) {
         self.discId = discId
         self.edition = edition
         self.editions = editions
         self.hasCover = hasCover
         self.inLibrary = inLibrary
         self.knownRips = knownRips
+        self.phase = phase
         self.remainingDurationMs = remainingDurationMs
         self.tracks = tracks
     }
@@ -6026,6 +6030,32 @@ public struct DiscLookup: Codable, Hashable, Sendable {
         self.discId = discId
         self.failure = failure
         self.outcome = outcome
+    }
+}
+
+public enum DiscPhase: RawRepresentable, Codable, Hashable, Sendable {
+    case reading
+    case readingAgain
+    case settling
+    case repairing
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "reading": self = .reading
+        case "readingAgain": self = .readingAgain
+        case "settling": self = .settling
+        case "repairing": self = .repairing
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .reading: return "reading"
+        case .readingAgain: return "readingAgain"
+        case .settling: return "settling"
+        case .repairing: return "repairing"
+        case let .unrecognized(s): return s
+        }
     }
 }
 

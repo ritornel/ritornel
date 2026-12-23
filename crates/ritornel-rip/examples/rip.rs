@@ -216,7 +216,7 @@ fn open(args: &Args) -> Result<Box<dyn Drive>, Failure> {
             &args.damage,
         )?));
     }
-    let (model, disc) = real::drives()
+    let (model, disc) = real::drives(&[])
         .into_iter()
         .filter_map(|drive| Some((drive.model, drive.disc?)))
         .find(|(_, disc)| args.drive.as_ref().is_none_or(|wanted| wanted == disc))

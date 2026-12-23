@@ -23,18 +23,20 @@ use ritornel_contract::methods::{
 };
 use ritornel_contract::{
     CommandId, DiscCommandParams, DiscCoverParams, DiscDrive, DiscDriveState, DiscEdition,
-    DiscInDrive, DiscRipParams, DiscTrack, DiscTrackState, NoParams, hex,
+    DiscInDrive, DiscPhase, DiscRipParams, DiscTrack, DiscTrackState, NoParams, hex,
 };
 use ritornel_ui::{InteractiveExt as _, step_focus};
 
-use super::{DevicesPage, drawings, lit_edge, rows};
+use super::{DevicesPage, chrome, drawings, rows};
 use crate::button::{Button, Role};
+use crate::controls::notice_with;
+use crate::history::flow::Month;
 use crate::link::{Link, LinkEvent};
 use crate::marks::{Mark, SAID, said};
 use crate::net::Net;
 use crate::notices::Notices;
 use crate::theme::{self, Status};
-use crate::words::{plural, thousands};
+use crate::words::{clock, plural};
 
 /// How long between two reads of the drives: while one is at work, and while
 /// none is.
@@ -64,8 +66,8 @@ pub(super) struct Drives {
     /// The cover of each disc that has one, by its disc ID: `None` until it is
     /// read.
     covers: HashMap<String, Option<Arc<Image>>>,
-    /// Whether a command is on its way.
-    asking: bool,
+    /// What each drive was last told to do, until it answers.
+    asking: HashMap<String, Act>,
     watching: Option<Task<()>>,
     _link: Subscription,
 }
@@ -86,7 +88,7 @@ impl Drives {
                 }
                 LinkEvent::Away => {
                     drives.net = None;
-                    drives.asking = false;
+                    drives.asking.clear();
                 }
                 LinkEvent::Server(_) => return,
             }
@@ -100,7 +102,7 @@ impl Drives {
             view: View::default(),
             chosen: HashMap::new(),
             covers: HashMap::new(),
-            asking: false,
+            asking: HashMap::new(),
             watching: None,
             _link: followed,
         }
@@ -175,15 +177,11 @@ impl Drives {
             .spawn(async move { client.call::<DiscsCover>(&DiscCoverParams { drive }).await });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(cover)) = read.await else { return };
-            let format = match cover.mime.as_str() {
-                "image/png" => ImageFormat::Png,
-                _ => ImageFormat::Jpeg,
-            };
             let Some(bytes) = hex::decode(&cover.hex) else {
                 return;
             };
             let _ = this.update(cx, |drives, cx| {
-                let image = Arc::new(Image::from_bytes(format, bytes));
+                let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes));
                 drives.covers.insert(cover.disc_id, Some(image));
                 cx.notify();
             });
@@ -211,6 +209,7 @@ impl Drives {
 
     fn send<M: Method>(
         &mut self,
+        (act, drive): (Act, &str),
         failed: &'static str,
         params: impl FnOnce(CommandId) -> M::Params,
         cx: &mut Context<Self>,
@@ -218,12 +217,13 @@ impl Drives {
         M::Params: Send + Sync + 'static,
         M::Result: Send + 'static,
     {
-        let (Some(net), false) = (self.disc_net(), self.asking) else {
+        let (Some(net), false) = (self.disc_net(), self.asking.contains_key(drive)) else {
             return;
         };
+        let drive = drive.to_owned();
         let Ok(key) = idempotency_key() else { return };
         let params = params(key.into());
-        self.asking = true;
+        self.asking.insert(drive.clone(), act);
         let client: Arc<Client> = Arc::clone(&net.client);
         let sent = net
             .rt()
@@ -231,7 +231,7 @@ impl Drives {
         cx.spawn(async move |this, cx| {
             let answer = sent.await;
             let _ = this.update(cx, |drives, cx| {
-                drives.asking = false;
+                drives.asking.remove(&drive);
                 if let Ok(Err(error)) = answer {
                     drives.notices.update(cx, |notices, cx| {
                         notices.say_status(Status::Fail, format!("{failed} {error}"), cx);
@@ -255,13 +255,16 @@ impl Drives {
         else {
             return;
         };
-        let edition = self.edition(disc).map(|one| one.mb_release_id.clone());
-        let (drive, disc_id) = (drive.to_owned(), disc.disc_id.clone());
+        // Only one that was chosen: the disc's own barcode knows better than a
+        // guess.
+        let edition = self.chosen.get(&disc.disc_id).cloned();
+        let disc_id = disc.disc_id.clone();
         self.send::<DiscsRip>(
+            (Act::Rip, drive),
             "The disc could not be ripped:",
             |command_id| DiscRipParams {
                 command_id,
-                drive,
+                drive: drive.to_owned(),
                 disc_id,
                 edition,
             },
@@ -271,16 +274,20 @@ impl Drives {
 
     fn command<M: Method<Params = DiscCommandParams>>(
         &mut self,
+        act: Act,
         failed: &'static str,
         drive: &str,
         cx: &mut Context<Self>,
     ) where
         M::Result: Send + 'static,
     {
-        let drive = drive.to_owned();
         self.send::<M>(
+            (act, drive),
             failed,
-            |command_id| DiscCommandParams { command_id, drive },
+            |command_id| DiscCommandParams {
+                command_id,
+                drive: drive.to_owned(),
+            },
             cx,
         );
     }
@@ -306,7 +313,7 @@ pub(super) fn state(drive: &DiscDrive) -> (Mark, String) {
     let disc = drive.disc.as_ref();
     let says = |status, words: &str| (Mark::here(status), words.to_owned());
     if drive.away {
-        return says(Status::Need, "Waiting for the drive");
+        return says(Status::Need, "Waiting for drive");
     }
     match &drive.state {
         DiscDriveState::Empty if drive.problem.is_some() => says(Status::Fail, "Not available"),
@@ -322,23 +329,17 @@ pub(super) fn state(drive: &DiscDrive) -> (Mark, String) {
         ),
         DiscDriveState::Adding => says(Status::Working, "Adding to library"),
         DiscDriveState::Added => says(Status::Ok, "Ripped"),
-        DiscDriveState::Held => {
-            let count = disc.map_or(0, uncertain) as u64;
-            (
+        DiscDriveState::Held => match disc.map_or(0, uncertain) as u64 {
+            0 => says(Status::Fail, "Not saved"),
+            count => (
                 Mark::here(Status::Need),
                 format!("{} uncertain", plural(count, "track")),
-            )
-        }
+            ),
+        },
         DiscDriveState::Failed | DiscDriveState::Unrecognized(_) => {
             says(Status::Fail, "Not ripped")
         }
     }
-}
-
-/// Minutes and seconds.
-fn clock(ms: u64) -> String {
-    let seconds = (ms + 500) / 1000;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 /// A length of damage, to a tenth of a second.
@@ -353,25 +354,12 @@ fn seconds(ms: u64) -> String {
 
 /// A date as far as it is known, `2006-10-24` or less of it, in words.
 fn day(date: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
     let mut parts = date.split('-');
     let year = parts.next().unwrap_or(date);
     let month = parts
         .next()
-        .and_then(|month| MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?));
+        .and_then(|month| Month::from_index(month.parse::<usize>().ok()?.checked_sub(1)?))
+        .map(Month::full_name);
     let day = parts.next().and_then(|day| day.parse::<u32>().ok());
     match (month, day) {
         (Some(month), Some(day)) => format!("{day} {month} {year}"),
@@ -402,68 +390,22 @@ impl DevicesPage {
         drive: &DiscDrive,
         chosen: bool,
         at: usize,
-        ids: Rc<[String]>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (mark, words) = state(drive);
         let quiet = drive.state == DiscDriveState::Empty;
         let id = drive.drive.clone();
-        div()
-            .id(SharedString::from(format!("cd-{id}")))
+        chrome::tab(format!("cd-{id}"), drive.name.clone(), chosen, quiet)
             .debug_selector(move || format!("cd-{at}"))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(9.))
-            .py(px(8.))
-            .rounded(px(10.))
-            .border_1()
-            .when(chosen, |tab| {
-                tab.bg(theme::fill()).border_color(theme::line())
-            })
-            .when(!chosen, |tab| {
-                tab.border_color(gpui::transparent_black())
-                    .hover(theme::hovered)
-                    .active(theme::pressed)
-            })
-            .when(quiet, |tab| tab.text_color(theme::dim()))
-            .keyboard_focus(theme::focus_ring())
-            .role(A11yRole::ListBoxOption)
-            .aria_label(drive.name.clone())
-            .aria_selected(chosen)
             .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
-                if let Some(next) = step_focus(&event.keystroke, at, ids.len(), false, window, cx)
-                    && let Some(target) = ids.get(next)
-                {
-                    page.open_drive(target.clone(), cx);
-                    cx.stop_propagation();
-                }
+                page.step_column(event, at, window, cx);
             }))
             .on_click(cx.listener(move |page, _, _, cx| page.open_drive(id.clone(), cx)))
             .child(drawings::draw_keyed(DRAWING, 26.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .child(drive.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .mt(px(1.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(theme::dim())
-                            .child(said(mark, words)),
-                    ),
-            )
+            .child(chrome::tab_words(drive.name.clone(), said(mark, words)))
     }
 
-    fn open_drive(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn open_drive(&mut self, id: String, cx: &mut Context<Self>) {
         self.put_away(cx);
         self.drives.update(cx, |drives, cx| {
             drives.open = Some(id);
@@ -491,13 +433,16 @@ impl DevicesPage {
         let drives = self.drives.read(cx);
         let Some(disc) = &drive.disc else {
             let line = match &drive.problem {
-                Some(problem) => problem.clone(),
-                None => "Insert an audio CD".to_owned(),
+                Some(problem) => {
+                    let title = match drive.state {
+                        DiscDriveState::Empty => "Not available",
+                        _ => "Not an audio CD",
+                    };
+                    notice_with(Status::Fail, title, problem.clone(), [])
+                }
+                None => rows::line("Insert an audio CD"),
             };
-            return (
-                self.drive_header(drive, None, may_change, cx),
-                Some(rows::line(line)),
-            );
+            return (self.drive_header(drive, None, may_change, cx), Some(line));
         };
         let edition = drives.edition(disc);
         let body = div()
@@ -554,11 +499,8 @@ impl DevicesPage {
             }
             None => "CD drive".to_owned(),
         };
-        let button = |id: &'static str, words: &str, role: Role, act: Act| {
-            let drive = drive.drive.clone();
-            Button::new(id, words.to_owned(), role)
-                .disabled(!may_change || drives.asking)
-                .on_click(cx.listener(move |page, _, _, cx| page.act(act, &drive, cx)))
+        let button = |id, words: &str, role, act| {
+            self.drive_button(drive, id, words.to_owned(), role, act, may_change, cx)
         };
         let eject = button("cd-eject", "Eject", Role::Secondary, Act::Eject);
         let buttons = match (&drive.state, disc) {
@@ -580,7 +522,9 @@ impl DevicesPage {
                     eject,
                 ]
             }
-            (DiscDriveState::Held, _) => vec![eject],
+            (DiscDriveState::Adding, _) => Vec::new(),
+            // One that may not be used cannot be opened either.
+            (state, _) if drive.loaded && *state != DiscDriveState::Empty => vec![eject],
             _ => Vec::new(),
         };
         div().child(
@@ -641,6 +585,26 @@ impl DevicesPage {
         )
     }
 
+    /// A button for a drive, which waits while the drive is at something else.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_button(
+        &self,
+        drive: &DiscDrive,
+        id: &'static str,
+        words: String,
+        role: Role,
+        act: Act,
+        may_change: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let doing = self.drives.read(cx).asking.get(&drive.drive).copied();
+        let drive = drive.drive.clone();
+        Button::new(id, words, role)
+            .disabled(!may_change || doing.is_some())
+            .busy(doing == Some(act))
+            .on_click(cx.listener(move |page, _, _, cx| page.act(act, &drive, cx)))
+    }
+
     /// `devices drive <what>` of a script: a part of the page, or a button.
     #[cfg(feature = "dev-tools")]
     pub(super) fn scripted_drive(&mut self, what: &str, cx: &mut Context<Self>) {
@@ -670,18 +634,18 @@ impl DevicesPage {
         self.drives.update(cx, |drives, cx| match act {
             Act::Rip => drives.rip(drive, cx),
             Act::Stop => {
-                drives.command::<DiscsStop>("The rip could not be stopped:", drive, cx);
+                drives.command::<DiscsStop>(act, "The rip could not be stopped:", drive, cx);
             }
             Act::Keep => {
-                drives.command::<DiscsKeep>("The album could not be added:", drive, cx);
+                drives.command::<DiscsKeep>(act, "The album could not be added:", drive, cx);
             }
             Act::Eject => {
-                drives.command::<DiscsEject>("The disc could not be ejected:", drive, cx);
+                drives.command::<DiscsEject>(act, "The disc could not be ejected:", drive, cx);
             }
         });
     }
 
-    /// What a drive needs of the person: a choice about a rip in doubt, or
+    /// What a drive needs of the person: a choice about a rip that is held, or
     /// what went wrong.
     fn asks(
         &self,
@@ -690,69 +654,73 @@ impl DevicesPage {
         may_change: bool,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        let asking = self.drives.read(cx).asking;
+        const AWAY: &str = "If it doesn’t come back by itself, plug it in again. \
+            The rip will resume.";
         if drive.away {
-            const AWAY: &str =
-                "It is often back within seconds. If not, plug it in again and the rip goes on.";
             return Some(
-                crate::controls::notice_with(Status::Need, "The drive went away", AWAY, [])
+                notice_with(Status::Need, "The drive disconnected", AWAY, [])
                     .debug_selector(|| "cd-away".into())
                     .mb(px(12.)),
             );
         }
-        let wrong = drive.problem.clone().map(|problem| {
-            crate::controls::notice_with(Status::Fail, "Not ripped", problem, []).mb(px(12.))
-        });
+        let wrong = |title: &'static str, actions: Vec<Button>| {
+            let problem = drive.problem.clone()?;
+            Some(notice_with(Status::Fail, title, problem, actions).mb(px(12.)))
+        };
         if drive.state != DiscDriveState::Held {
-            return wrong;
+            // An album that is in the library can have a word to say too.
+            let saved = drive.state == DiscDriveState::Added;
+            let title = if saved {
+                "Not in the library yet"
+            } else {
+                "Not ripped"
+            };
+            return wrong(title, Vec::new());
         }
+        let button = |id, words: &str, role, act| {
+            self.drive_button(drive, id, words.to_owned(), role, act, may_change, cx)
+        };
+        let discard = button("cd-discard", "Discard", Role::Secondary, Act::Stop);
         let doubtful: Vec<&DiscTrack> = disc
             .tracks
             .iter()
             .filter(|track| track.state == DiscTrackState::Uncertain)
             .collect();
         let (title, again) = match doubtful.as_slice() {
+            // It was read whole, and only could not be written.
+            [] => {
+                let save = button("cd-keep", "Save Again", Role::Primary, Act::Keep);
+                return wrong("Not saved", vec![discard, save]);
+            }
             [one] => (
                 format!("Track {} is uncertain", one.number),
-                format!("Rip Track {}", one.number),
+                format!("Rip Track {} Again", one.number),
             ),
             many => (
                 format!("{} tracks are uncertain", many.len()),
-                format!("Rip {} Tracks", many.len()),
+                format!("Rip {} Tracks Again", many.len()),
             ),
         };
         let lost: u64 = doubtful.iter().map(|t| t.damaged_duration_ms).sum();
-        let what = if lost > 0 {
-            format!(
-                "{} could not be read cleanly. Clean the disc, then rip again.",
-                seconds(lost)
-            )
+        let what = match (lost, doubtful.len()) {
+            (0, 1) => "This track differs from other rips, though the rest matches.".to_owned(),
+            (0, _) => "These tracks differ from other rips, though the rest matches.".to_owned(),
+            (lost, _) => format!("{} could not be read cleanly.", seconds(lost)),
+        };
+        let then = if drive.loaded {
+            "Clean the disc, then rip again."
         } else {
-            "It differs from every other rip, though the rest of the disc matches. Clean the disc, then rip again.".to_owned()
+            "Put the disc back to rip again."
         };
-        let button = |id: &'static str, words: String, role: Role, act: Act| {
-            let drive = drive.drive.clone();
-            Button::new(id, words, role)
-                .disabled(!may_change || asking)
-                .on_click(cx.listener(move |page, _, _, cx| page.act(act, &drive, cx)))
-        };
-        let held = crate::controls::notice_with(
-            Status::Need,
-            title,
-            what,
-            [
-                button(
-                    "cd-keep",
-                    "Add Anyway".to_owned(),
-                    Role::Secondary,
-                    Act::Keep,
-                ),
-                button("cd-again", again, Role::Primary, Act::Rip),
-            ],
-        )
-        .debug_selector(|| "cd-held".into())
-        .mb(px(12.));
-        Some(div().children(wrong).child(held))
+        let actions = [
+            discard,
+            button("cd-keep", "Add Anyway", Role::Secondary, Act::Keep),
+            button("cd-again", &again, Role::Primary, Act::Rip).disabled(!drive.loaded),
+        ];
+        let held = notice_with(Status::Need, title, format!("{what} {then}"), actions)
+            .debug_selector(|| "cd-held".into())
+            .mb(px(12.));
+        Some(div().children(wrong("Not ripped", Vec::new())).child(held))
     }
 
     fn drive_tiles(
@@ -778,8 +746,11 @@ impl DevicesPage {
             |edition| {
                 let year = edition.date.as_deref().and_then(|date| date.get(..4));
                 let place = edition.country.as_deref().map(country);
-                let words: Vec<&str> = place.into_iter().chain(year).collect();
-                words.join(", ")
+                match (place, year) {
+                    (Some(place), Some(year)) => format!("{place}, {year}"),
+                    (Some(one), None) | (None, Some(one)) => one.to_owned(),
+                    (None, None) => "Undated".to_owned(),
+                }
             },
         );
         let tiles = [
@@ -796,8 +767,8 @@ impl DevicesPage {
                 match disc.editions.len() {
                     0 if asking => "looking up".to_owned(),
                     0 => "none found".to_owned(),
-                    1 => "the only one".to_owned(),
-                    many => format!("1 of {many} possible"),
+                    1 => "1 edition".to_owned(),
+                    many => format!("1 of {many} editions"),
                 },
             ),
             (
@@ -811,7 +782,7 @@ impl DevicesPage {
                 match disc.known_rips {
                     0 if asking => "looking up".to_owned(),
                     0 => "no other rips known".to_owned(),
-                    rips => format!("{} other rips known", thousands(rips.into())),
+                    rips => format!("{} known", plural(rips.into(), "other rip")),
                 },
             ),
         ];
@@ -826,18 +797,16 @@ impl DevicesPage {
                 let (view, label, value, sub) = tile;
                 let on = view == shown;
                 let quiet = matches!(value.as_str(), "None" | "Unknown" | "—");
-                div()
-                    .id(label)
-                    .debug_selector(move || format!("cd-tile-{label}"))
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(9.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .cursor_pointer()
-                    .keyboard_tab(label, on, theme::focus_ring())
+                let tile = chrome::Tile {
+                    label,
+                    of: "cd-tile",
+                    on,
+                    quiet,
+                    waits: None,
+                    value,
+                    sub: div().truncate().text_color(theme::dim()).child(sub),
+                };
+                tile.draw()
                     .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
                         if let Some(next) =
                             step_focus(&event.keystroke, at, VIEWS.len(), true, window, cx)
@@ -847,46 +816,7 @@ impl DevicesPage {
                             cx.stop_propagation();
                         }
                     }))
-                    .when(on, |tile| tile.bg(theme::lit()).border_color(lit_edge()))
-                    .when(!on, |tile| {
-                        tile.bg(theme::fill())
-                            .border_color(gpui::transparent_black())
-                            .hover(|tile| tile.bg(theme::fill2()).border_color(theme::line()))
-                            .active(theme::pressed)
-                    })
                     .on_click(cx.listener(move |page, _, _, cx| page.show_part(view, cx)))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .when(on, |title| {
-                                title
-                                    .text_color(theme::lit_words())
-                                    .font_weight(FontWeight(600.))
-                            })
-                            .when(!on, |title| {
-                                title.text_color(theme::dim()).font_weight(FontWeight(500.))
-                            })
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .mt(px(1.))
-                            .truncate()
-                            .text_size(px(19.))
-                            .line_height(px(26.))
-                            .font_weight(theme::text::WEIGHT_DEMI)
-                            .when(quiet, |value| value.text_color(theme::dim()))
-                            .child(value),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .text_color(theme::dim())
-                            .child(sub),
-                    )
             }))
     }
 
@@ -905,75 +835,112 @@ impl DevicesPage {
         }
         // What was ripped is what it is.
         let open = matches!(drive.state, DiscDriveState::Ready | DiscDriveState::Failed);
-        div().children(disc.editions.iter().map(|edition| {
-            let on = chosen.is_some_and(|one| one.mb_release_id == edition.mb_release_id);
-            let (of, release) = (disc.disc_id.clone(), edition.mb_release_id.clone());
-            // Two editions can have come out in one place on one day, and differ
-            // only in what they are called.
-            let place = edition.country.as_deref().map(country);
-            let when = edition.date.as_deref().map(day);
-            let facts: Vec<String> = place.map(str::to_owned).into_iter().chain(when).collect();
-            let barcode = edition.barcode.clone();
-            let radio = div()
-                .size(px(16.))
-                .rounded_full()
-                .border(px(if on { 5. } else { 1.5 }))
-                .border_color(if on { theme::acc() } else { theme::faint() });
-            div()
-                .id(SharedString::from(format!("edition-{release}")))
-                .rounded(px(8.))
-                .when(open, |row| {
-                    row.cursor_pointer()
-                        .hover(theme::hovered)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.drives.update(cx, |drives, cx| {
-                                drives.chosen.insert(of.clone(), release.clone());
-                                cx.notify();
-                            });
-                        }))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .min_h(px(42.))
-                        .child(div().flex_none().w(px(20.)).child(radio))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.5))
-                                        .line_height(px(18.))
-                                        .font_weight(FontWeight(550.))
-                                        .child(edition.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .line_height(px(16.))
-                                        .text_color(theme::dim())
-                                        .child(facts.join(" · ")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(12.5))
-                                .text_color(theme::dim())
-                                .child(barcode.unwrap_or_else(|| "No barcode".to_owned())),
-                        ),
-                )
-        }))
+        let of = disc.disc_id.clone();
+        let releases: Rc<[String]> = disc
+            .editions
+            .iter()
+            .map(|edition| edition.mb_release_id.clone())
+            .collect();
+        let choose = move |page: &mut Self, release: &str, cx: &mut Context<Self>| {
+            page.drives.update(cx, |drives, cx| {
+                drives.chosen.insert(of.clone(), release.to_owned());
+                cx.notify();
+            });
+        };
+        let list = div()
+            .id("cd-editions")
+            .role(A11yRole::ListBox)
+            .aria_label("Editions");
+        div().child(
+            list.children(disc.editions.iter().enumerate().map(|(at, edition)| {
+                let on = chosen.is_some_and(|one| one.mb_release_id == edition.mb_release_id);
+                let release = edition.mb_release_id.clone();
+                let (releases, by_key, by_click) =
+                    (Rc::clone(&releases), choose.clone(), choose.clone());
+                // Two editions can have come out in one place on one day, and differ
+                // only in what they are called.
+                let place = edition.country.as_deref().map(country);
+                let when = edition.date.as_deref().map(day);
+                let facts: Vec<String> = place.map(str::to_owned).into_iter().chain(when).collect();
+                let barcode = edition.barcode.clone();
+                let radio = div()
+                    .size(px(16.))
+                    .rounded_full()
+                    .border(px(if on { 5. } else { 1.5 }))
+                    .border_color(if on { theme::acc() } else { theme::faint() });
+                div()
+                    .id(SharedString::from(format!("edition-{release}")))
+                    // The ground under the pointer reaches past the words.
+                    .mx(px(-rows::REACH))
+                    .px(px(rows::REACH))
+                    .rounded(px(8.))
+                    .role(A11yRole::ListBoxOption)
+                    .aria_label(edition.title.clone())
+                    .aria_selected(on)
+                    .when(open, |row| {
+                        row.cursor_pointer()
+                            .hover(theme::hovered)
+                            .active(theme::pressed)
+                            .keyboard_focus(theme::focus_ring())
+                            .on_key_down(cx.listener(
+                                move |page, event: &KeyDownEvent, window, cx| {
+                                    let key = &event.keystroke;
+                                    if let Some(next) =
+                                        step_focus(key, at, releases.len(), false, window, cx)
+                                        && let Some(release) = releases.get(next)
+                                    {
+                                        by_key(page, release, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .on_click(
+                                cx.listener(move |page, _, _, cx| by_click(page, &release, cx)),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .min_h(px(42.))
+                            .child(div().flex_none().w(px(20.)).child(radio))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight(550.))
+                                            .child(edition.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .line_height(px(16.))
+                                            .text_color(theme::dim())
+                                            .child(facts.join(" · ")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::dim())
+                                    .child(barcode.unwrap_or_else(|| "No barcode".to_owned())),
+                            ),
+                    )
+            })),
+        )
     }
 }
 
 /// What a button does.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Act {
     Rip,
     Stop,
@@ -995,26 +962,12 @@ fn drive_pill(drive: &DiscDrive, disc: Option<&DiscInDrive>) -> Div {
         }
         _ => state(drive),
     };
-    let (ground, ink) = mark.status.pill();
     let color = match mark.status {
         Status::Quiet => theme::faint(),
-        _ => ink,
+        status => status.pill().1,
     };
-    div()
+    chrome::pill(mark.status)
         .debug_selector(|| "cd-state".into())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h(px(22.))
-        .pl(px(8.))
-        .pr(px(10.))
-        .rounded_full()
-        .whitespace_nowrap()
-        .text_size(px(12.5))
-        .font_weight(FontWeight(600.))
-        .bg(ground)
-        .text_color(ink)
         .child(mark.draw_in(SAID, color))
         .child(words)
 }
@@ -1066,13 +1019,16 @@ fn legend(drive: &DiscDrive, disc: &DiscInDrive, edition: Option<&DiscEdition>) 
         .iter()
         .enumerate()
         .find(|(_, track)| track.state == DiscTrackState::Reading);
-    let (left, right) = match (&drive.state, reading) {
-        (DiscDriveState::Ripping, Some((at, track))) => {
+    let (left, right) = match (&drive.state, &disc.phase, reading) {
+        (DiscDriveState::Ripping, phase, Some((at, track))) => {
             let title = edition.and_then(|edition| edition.titles.get(at));
-            let left = title.map_or_else(
+            let mut left = title.map_or_else(
                 || format!("Track {}", track.number),
                 |title| format!("{}  {title}", track.number),
             );
+            if *phase == Some(DiscPhase::ReadingAgain) {
+                left.push_str(" · second read");
+            }
             let time = disc.remaining_duration_ms.map(|ms| {
                 let minutes = ms.div_ceil(60_000).max(1);
                 format!(" · {minutes} min left")
@@ -1082,11 +1038,17 @@ fn legend(drive: &DiscDrive, disc: &DiscInDrive, edition: Option<&DiscEdition>) 
                 format!("{}%{}", share(disc), time.unwrap_or_default()),
             )
         }
-        (DiscDriveState::Ripping, None) if share(disc) > 0 => {
-            ("Checking what was read".to_owned(), String::new())
+        (DiscDriveState::Ripping, Some(DiscPhase::Settling), _) => {
+            ("Rereading damaged spots".to_owned(), String::new())
         }
-        (DiscDriveState::Ripping, None) => ("Starting the disc".to_owned(), String::new()),
-        (DiscDriveState::Adding, _) => ("Encoding to FLAC".to_owned(), String::new()),
+        (DiscDriveState::Ripping, Some(DiscPhase::Repairing), _) => {
+            ("Repairing damage from other rips".to_owned(), String::new())
+        }
+        (DiscDriveState::Ripping, Some(_), _) if share(disc) > 0 => {
+            ("Checking tracks".to_owned(), String::new())
+        }
+        (DiscDriveState::Ripping, ..) => ("Starting the disc".to_owned(), String::new()),
+        (DiscDriveState::Adding, ..) => ("Encoding to FLAC".to_owned(), String::new()),
         _ => (String::new(), String::new()),
     };
     div()
@@ -1157,9 +1119,12 @@ fn tracks(disc: &DiscInDrive, edition: Option<&DiscEdition>) -> Div {
         let state = match &track.state {
             DiscTrackState::Waiting | DiscTrackState::Unrecognized(_) => div(),
             DiscTrackState::Reading => says(Status::Working, "Reading"),
-            DiscTrackState::Read => says(Status::Working, "Checking"),
+            DiscTrackState::Read if disc.phase == Some(DiscPhase::Settling) => {
+                says(Status::Working, "Rereading")
+            }
+            DiscTrackState::Read => says(Status::Quiet, "Read once"),
             DiscTrackState::Verified => says(Status::Ok, "Verified"),
-            DiscTrackState::Consistent => says(Status::Ok, "Read twice, the same"),
+            DiscTrackState::Consistent => says(Status::Ok, "Matched on second read"),
             DiscTrackState::Repaired => says(Status::Ok, &format!("Repaired, {damage}")),
             DiscTrackState::Uncertain if track.damaged_duration_ms == 0 => {
                 says(Status::Need, "Differs from other rips")
@@ -1193,7 +1158,7 @@ fn proofs(disc: &DiscInDrive, edition: Option<&DiscEdition>) -> Div {
             let rips = |count: u32| {
                 let words = match count {
                     0 => "—".to_owned(),
-                    count => format!("{} rips", thousands(count.into())),
+                    count => plural(count.into(), "rip"),
                 };
                 (WIDTH, div().child(words).into_any_element())
             };

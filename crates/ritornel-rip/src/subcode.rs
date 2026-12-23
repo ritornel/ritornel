@@ -75,7 +75,9 @@ pub fn decode(raw: &[u8]) -> Option<Q> {
     }
 }
 
-/// Five characters of 6 bits, 2 bits of nothing, then 7 decimal digits.
+/// Five characters of 6 bits, 2 bits of nothing, then 7 decimal digits. The
+/// first two are a country's letters: some discs carry a number of their own
+/// making there, which is no ISRC.
 fn isrc(bytes: &[u8]) -> Option<String> {
     let bits = u64::from_be_bytes(bytes.try_into().ok()?);
     let mut text = String::with_capacity(12);
@@ -91,7 +93,8 @@ fn isrc(bytes: &[u8]) -> Option<String> {
     for at in 0..7 {
         text.push(char::from_digit(((bits >> (28 - at * 4)) & 15) as u32, 10)?);
     }
-    text.bytes().any(|b| b != b'0').then_some(text)
+    let country = text.bytes().take(2).all(|b| b.is_ascii_uppercase());
+    country.then_some(text)
 }
 
 fn digits(byte: u8) -> Option<u8> {
@@ -262,21 +265,23 @@ mod tests {
 
     #[test]
     fn isrc_and_barcode_read_back() {
-        let mut bits = 0_u64;
-        for c in "USABC".bytes() {
-            bits = (bits << 6) | u64::from(c - b'0');
-        }
-        bits <<= 2;
-        for digit in [0_u64, 4, 1, 2, 3, 4, 5] {
-            bits = (bits << 4) | digit;
-        }
-        bits <<= 4;
-        let mut body = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        body[1..9].copy_from_slice(&bits.to_be_bytes());
-        assert_eq!(
-            decode(&encode(body)),
-            Some(Q::Isrc("USABC0412345".to_owned()))
-        );
+        let isrc = |owner: &str| {
+            let mut bits = 0_u64;
+            for c in owner.bytes() {
+                bits = (bits << 6) | u64::from(c - b'0');
+            }
+            bits <<= 2;
+            for digit in [0_u64, 4, 1, 2, 3, 4, 5] {
+                bits = (bits << 4) | digit;
+            }
+            bits <<= 4;
+            let mut body = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            body[1..9].copy_from_slice(&bits.to_be_bytes());
+            decode(&encode(body))
+        };
+        assert_eq!(isrc("USABC"), Some(Q::Isrc("USABC0412345".to_owned())));
+        // Not a country's letters.
+        assert_eq!(isrc("9BABC"), None);
 
         let body = [2, 0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x20, 0, 0x33];
         assert_eq!(

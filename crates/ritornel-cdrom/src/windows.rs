@@ -79,7 +79,7 @@ fn is_drive(name: &str) -> bool {
     kind == DRIVE_CDROM
 }
 
-pub(crate) fn drives() -> Vec<Found> {
+pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
     // SAFETY: the call takes nothing and only answers.
     let letters = unsafe { GetLogicalDrives() };
     (b'A'..=b'Z')
@@ -89,10 +89,11 @@ pub(crate) fn drives() -> Vec<Found> {
         .filter(|name| is_drive(name))
         .map(|name| {
             let device = Device::open(&name);
-            let holds = match &device {
-                Ok(drive) => mmc::holds_disc(drive),
-                Err(why) => matches!(why, Failed::Denied),
-            };
+            let holds = busy.contains(&name)
+                || match &device {
+                    Ok(drive) => mmc::holds_disc(drive),
+                    Err(why) => matches!(why, Failed::Denied),
+                };
             let named = device.ok().and_then(|drive| mmc::names(&drive).ok());
             let (vendor, product, revision) = named.unwrap_or_default();
             Found {

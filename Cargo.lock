@@ -2704,6 +2704,7 @@ dependencies = [
  "mdns-sd",
  "notify",
  "objc2-core-foundation",
+ "ritornel-audio",
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",

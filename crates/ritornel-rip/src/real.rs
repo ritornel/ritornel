@@ -16,9 +16,9 @@ pub struct Found {
     pub disc: Option<String>,
 }
 
-/// Every CD drive of the machine.
-pub fn drives() -> Vec<Found> {
-    ritornel_cdrom::drives()
+/// Every CD drive of the machine. One whose disc is among `busy` is left alone.
+pub fn drives(busy: &[String]) -> Vec<Found> {
+    ritornel_cdrom::drives(busy)
         .into_iter()
         .map(|found| Found {
             model: Model {
@@ -92,7 +92,9 @@ struct Opened {
 /// away may be back under another name, and there may be two of a kind.
 fn find(model: &Model, toc: &DiscToc) -> Result<Opened, Fault> {
     let mut why = Fault::Gone;
-    let names = drives().into_iter().filter(|drive| drive.model == *model);
+    let names = drives(&[])
+        .into_iter()
+        .filter(|drive| drive.model == *model);
     for name in names.filter_map(|drive| drive.disc) {
         let opened = Disc::open(&name)
             .map_err(fault)
@@ -174,7 +176,11 @@ impl RealDrive {
             let extras = Extras { c2, subcode };
             let block = match self.read(at, SAMPLE, extras) {
                 Ok(block) => block,
-                Err(Fault::Gone) => return Err(Fault::Gone),
+                // Some systems say this of a read that they cannot do.
+                Err(Fault::Gone) => {
+                    self.reopen()?;
+                    continue;
+                }
                 Err(_) => continue,
             };
             // With both, only a subchannel that checks says which is which.

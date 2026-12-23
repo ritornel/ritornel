@@ -71,8 +71,9 @@ fn failed(error: io::Error) -> Failed {
     }
 }
 
-/// Every drive, with its disc if it holds one.
-pub(crate) fn drives() -> Vec<Found> {
+/// Every drive, with its disc if it holds one: from the system's own list, which
+/// asks nothing of the drives.
+pub(crate) fn drives(_busy: &[String]) -> Vec<Found> {
     // Each kind of drive with its disc below it, in the order the registry
     // holds them: a drive's names, then its disc's.
     ["IOCompactDiscServices", "IODVDServices", "IOBDServices"]
@@ -134,7 +135,7 @@ pub(crate) fn eject(disc: &str) -> Result<(), Failed> {
         return Err(invalid("not the name of a disk"));
     }
     // The system gives a name out again, and it can be any disk's by now.
-    let there = drives()
+    let there = drives(&[])
         .iter()
         .any(|drive| drive.disc.as_deref() == Some(disc));
     if !there {

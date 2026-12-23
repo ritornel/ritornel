@@ -134,7 +134,8 @@ impl fmt::Display for Error {
                 "set its rules with a newer version",
             )),
             Self::RipHeld => f.write_str(
-                "not every track is certain: clean the disc and rip it again, or run 'ritornelctl discs keep'",
+                "some tracks are uncertain: clean the disc and rip it again, \
+                 or run 'ritornelctl discs keep'",
             ),
             Self::NotRipped => f.write_str("the disc was not ripped"),
             Self::SyncInPart => f.write_str("some of it was not done"),

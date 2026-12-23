@@ -58,6 +58,7 @@ const FROM_DRIVE: libc::c_int = -3;
 const NO_DATA: libc::c_int = -1;
 /// A drive tries a damaged spot for a long while before it gives up.
 const TIMEOUT_MS: u32 = 60_000;
+const COMPLAINT: u16 = 8;
 /// The host's word for a drive that is not connected.
 const NOT_CONNECTED: u16 = 1;
 
@@ -72,7 +73,7 @@ fn failed(error: io::Error) -> Failed {
     }
 }
 
-pub(crate) fn drives() -> Vec<Found> {
+pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
     let Ok(blocks) = fs::read_dir("/sys/class/block") else {
         return Vec::new();
     };
@@ -90,10 +91,11 @@ pub(crate) fn drives() -> Vec<Found> {
                 text.trim().to_owned()
             };
             let product = word("model");
-            let holds = match Device::open(&name) {
-                Ok(drive) => mmc::holds_disc(&drive),
-                Err(why) => matches!(why, Failed::Denied),
-            };
+            let holds = busy.contains(&name)
+                || match Device::open(&name) {
+                    Ok(drive) => mmc::holds_disc(&drive),
+                    Err(why) => matches!(why, Failed::Denied),
+                };
             Found {
                 vendor: word("vendor"),
                 product: if product.is_empty() {
@@ -219,8 +221,11 @@ impl mmc::Send for Device {
         if done < 0 {
             return Err(failed(io::Error::last_os_error()));
         }
+        // The driver's word for a complaint, which is dealt with below.
+        let driver = ask.driver_status & 0xF;
         match (ask.status, ask.host_status) {
             (_, NOT_CONNECTED) => Err(Failed::Gone),
+            (0, _) if driver != 0 && driver != COMPLAINT => Err(Failed::Unreadable),
             (_, host) if host != 0 => Err(Failed::Unreadable),
             (0, _) => {
                 let left = usize::try_from(ask.left_over).ok();

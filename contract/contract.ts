@@ -3791,17 +3791,13 @@ export type DiscCommandParams = {
 };
 
 /**
- * The result of `discs.cover`: the front of the disc's album.
+ * The result of `discs.cover`: the front of the disc's album, as a small JPEG.
  */
 export type DiscCover = {
   /**
    * The disc it is of, by its MusicBrainz disc ID.
    */
   discId: string,
-  /**
-   * What kind of picture it is, such as `image/jpeg`.
-   */
-  mime: string,
   /**
    * Its bytes, in hexadecimal.
    */
@@ -3844,7 +3840,11 @@ export type DiscDrive = {
    */
   problem?: string,
   /**
-   * The disc in it.
+   * Whether a disc is in it. A held rip can be without its disc.
+   */
+  loaded: boolean,
+  /**
+   * The audio CD in it, or the one whose rip is held.
    */
   disc?: DiscInDrive,
 };
@@ -3859,9 +3859,14 @@ export type DiscDriveState = "empty" | "identifying" | "ready" | "ripping" | "ad
  */
 export type DiscDrives = {
   /**
-   * Every CD drive of the hub's machine.
+   * Every CD drive of the hub's machine, as last seen.
    */
   drives: Array<DiscDrive>,
+  /**
+   * Whether the server is looking at them now, so that the next answer can
+   * differ. It looks because it is asked.
+   */
+  looking: boolean,
 };
 
 /**
@@ -3935,7 +3940,8 @@ export type DiscInDrive = {
    */
   inLibrary: boolean,
   /**
-   * How many other people's rips of it are known.
+   * How many other people's rips of it AccurateRip or CTDB knows, whichever
+   * is more.
    */
   knownRips: number,
   /**
@@ -3946,6 +3952,10 @@ export type DiscInDrive = {
    * Its tracks, in order.
    */
   tracks: Array<DiscTrack>,
+  /**
+   * What the rip is doing, while it is under way.
+   */
+  phase?: Open<DiscPhase>,
   /**
    * How long the rip still takes, once that can be told.
    */
@@ -3997,6 +4007,11 @@ export type DiscLookup = {
 };
 
 /**
+ * What a rip under way is doing.
+ */
+export type DiscPhase = "reading" | "readingAgain" | "settling" | "repairing" | (string & {});
+
+/**
  * The params of `discs.rip`.
  */
 export type DiscRipParams = {
@@ -4014,7 +4029,8 @@ export type DiscRipParams = {
    */
   discId: string,
   /**
-   * The release it is ripped as. Left out, the likeliest.
+   * The release it is ripped as, one of `editions`. Left out, the likeliest,
+   * which the barcode on the disc can still decide.
    */
   edition?: string,
 };
@@ -4032,7 +4048,8 @@ export type DiscTrack = {
    */
   durationMs: number,
   /**
-   * How much of it has been read.
+   * How much of its reading is done, as a share of its length. A track that
+   * no one else has ripped is read twice.
    */
   readDurationMs: number,
   /**

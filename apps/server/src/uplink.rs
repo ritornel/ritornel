@@ -107,7 +107,7 @@ fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::D
         "curation.lookup" | "identification.choose" => {
             Some(call_wait.max(crate::bounds::HUB_LOOKUP_WAIT))
         }
-        "devices.eject" | "devices.forget" | "devices.formats" => {
+        "devices.eject" | "devices.forget" | "devices.formats" | "discs.eject" => {
             Some(call_wait.max(crate::bounds::HUB_DEVICE_WAIT))
         }
         "history.setTimeZones" => Some(call_wait.max(crate::bounds::HUB_REBUILD_WAIT)),

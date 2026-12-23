@@ -55,9 +55,10 @@ pub struct Found {
     pub disc: Option<String>,
 }
 
-/// Every CD drive of the machine.
-pub fn drives() -> Vec<Found> {
-    system::drives()
+/// Every CD drive of the machine. A drive whose disc is among `busy` is not
+/// asked for it again, which would come between whoever is reading it.
+pub fn drives(busy: &[String]) -> Vec<Found> {
+    system::drives(busy)
 }
 
 /// Lets go of a disc and opens the drive.
@@ -180,7 +181,7 @@ mod tests {
 
     #[test]
     fn listing_drives_works_whether_or_not_there_are_any() {
-        for drive in drives() {
+        for drive in drives(&[]) {
             assert!(!drive.product.is_empty());
         }
     }

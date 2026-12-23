@@ -24,9 +24,8 @@ use crate::server::{self, safe_text};
 
 /// How long between two looks at a drive.
 const LOOK: Duration = Duration::from_millis(500);
-/// How long a server has to find its drives, which it does once it is asked,
+/// How long a server has to look at its drives, which it does once it is asked,
 /// and then to look up the discs in them.
-const FIND: Duration = Duration::from_secs(5);
 const IDENTIFY: Duration = Duration::from_secs(45);
 /// Letting go of a disc can wait on the system.
 const EJECT: Duration = Duration::from_secs(90);
@@ -40,7 +39,7 @@ pub(crate) enum DiscsCommand {
     /// The server continues the rip if this program stops. A rip with
     /// uncertain tracks is held: run this again to read them again.
     Rip(RipArgs),
-    /// Stop a rip.
+    /// Stop a rip, or drop one that is held.
     Stop(DriveArgs),
     /// Add a held rip to the library as it is.
     Keep(DriveArgs),
@@ -105,27 +104,17 @@ fn send<M: Method<Params = DiscCommandParams, Result = Receipt>>(
     server::print(&args.server, out, &receipt, |_| done.to_owned())
 }
 
-/// Every drive, once the server has found them and knows what is in them.
+/// Every drive as it stands, once the server has looked and knows what is in it.
 async fn drives(client: &Client) -> Result<Vec<DiscDrive>, ritornel_client::Error> {
     let began = Instant::now();
-    // The server looks at its drives because it is asked, and answers at once
-    // with how they stood before.
-    client.call::<DiscsList>(&NoParams {}).await?;
-    tokio::time::sleep(LOOK).await;
     loop {
-        let drives = client.call::<DiscsList>(&NoParams {}).await?.drives;
-        let identifying = drives
+        let seen = client.call::<DiscsList>(&NoParams {}).await?;
+        let identifying = seen
+            .drives
             .iter()
             .any(|drive| drive.state == DiscDriveState::Identifying);
-        let wait = if drives.is_empty() {
-            FIND
-        } else if identifying {
-            IDENTIFY
-        } else {
-            return Ok(drives);
-        };
-        if began.elapsed() >= wait {
-            return Ok(drives);
+        if !(seen.looking || identifying) || began.elapsed() >= IDENTIFY {
+            return Ok(seen.drives);
         }
         tokio::time::sleep(LOOK).await;
     }
@@ -166,9 +155,15 @@ fn rip(args: &RipArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
         client.call::<DiscsRip>(&params).await?;
         let mut told = Told::default();
         loop {
-            let now = find(client, Some(&drive.drive)).await?;
+            tokio::time::sleep(LOOK).await;
+            let drives = client.call::<DiscsList>(&NoParams {}).await?.drives;
+            let Some(now) = choose(&drives, Some(&drive.drive)).cloned() else {
+                return Ok(drive);
+            };
             if !server.json && said.is_ok() {
-                said = out.write_all(told.of(&now).as_bytes());
+                said = out
+                    .write_all(told.of(&now).as_bytes())
+                    .and_then(|()| out.flush());
             }
             if !matches!(now.state, DiscDriveState::Ripping | DiscDriveState::Adding) {
                 return Ok(now);
@@ -201,8 +196,12 @@ impl Told {
     /// What is new since the last look, a line for each thing.
     fn of(&mut self, drive: &DiscDrive) -> String {
         let mut text = String::new();
-        if drive.away && !self.away {
-            text.push_str("The drive went away. The rip goes on when it is back.\n");
+        if drive.away != self.away {
+            text.push_str(if drive.away {
+                "The drive disconnected. Waiting for it to come back.\n"
+            } else {
+                "The drive is back.\n"
+            });
         }
         self.away = drive.away;
         let Some(disc) = &drive.disc else { return text };
@@ -224,14 +223,18 @@ impl Told {
     }
 }
 
+fn count(number: u32, of: &str) -> String {
+    format!("{number} {of}{}", if number == 1 { "" } else { "s" })
+}
+
 /// What came of a track, once that is known.
 fn verdict(track: &DiscTrack) -> Option<String> {
     Some(match track.state {
         DiscTrackState::Verified => format!(
-            "verified by {} rips",
-            track.accurate_rip.saturating_add(track.ctdb)
+            "verified by {}",
+            count(track.accurate_rip.max(track.ctdb), "rip")
         ),
-        DiscTrackState::Consistent => "read twice, the same".to_owned(),
+        DiscTrackState::Consistent => "matched on a second read".to_owned(),
         DiscTrackState::Repaired => "damaged, and repaired".to_owned(),
         DiscTrackState::Uncertain if track.damaged_duration_ms == 0 => {
             "uncertain, it differs from other rips".to_owned()
@@ -260,16 +263,18 @@ fn describe(drive: &DiscDrive) -> String {
     if let Some(problem) = &drive.problem {
         text.push_str(&format!("  {}\n", safe_text(problem)));
     }
-    let Some(disc) = &drive.disc else { return text };
+    let Some(disc) = &drive.disc else {
+        return text;
+    };
     let library = if disc.in_library {
         "in the library"
     } else {
         "not in the library"
     };
     text.push_str(&format!(
-        "  {} tracks, {} other rips known, {library}\n",
-        disc.tracks.len(),
-        disc.known_rips
+        "  {}, {} known, {library}\n",
+        count(disc.tracks.len() as u32, "track"),
+        count(disc.known_rips, "other rip")
     ));
     if disc.editions.is_empty() {
         text.push_str("  Unknown album\n");
@@ -281,14 +286,16 @@ fn describe(drive: &DiscDrive) -> String {
             .flatten()
             .map(|fact| safe_text(fact))
             .collect();
-        text.push_str(&format!(
-            "{} {}  {} / {}  {}\n",
+        let line = format!(
+            "{} {}  {} / {}  {}",
             if chosen { " *" } else { "  " },
             safe_text(&one.mb_release_id),
             safe_text(&one.artist),
             safe_text(&one.title),
             facts.join(", ")
-        ));
+        );
+        text.push_str(line.trim_end());
+        text.push('\n');
     }
     text
 }
@@ -316,6 +323,7 @@ mod tests {
             state: DiscDriveState::Ripping,
             away: false,
             problem: None,
+            loaded: !tracks.is_empty(),
             disc: (!tracks.is_empty()).then(|| DiscInDrive {
                 disc_id: "d".to_owned(),
                 editions: vec![DiscEdition {
@@ -332,6 +340,7 @@ mod tests {
                 known_rips: 7,
                 has_cover: false,
                 tracks,
+                phase: None,
                 remaining_duration_ms: None,
             }),
         }
@@ -368,10 +377,12 @@ mod tests {
         done.away = true;
         assert_eq!(
             told.of(&done),
-            "The drive went away. The rip goes on when it is back.\n \
-             1  Low: verified by 7 rips\n 2  High: uncertain, 40 ms unreadable\n"
+            "The drive disconnected. Waiting for it to come back.\n \
+             1  Low: verified by 4 rips\n 2  High: uncertain, 40 ms unreadable\n"
         );
         assert_eq!(told.of(&done), "");
+        done.away = false;
+        assert_eq!(told.of(&done), "The drive is back.\n");
     }
 
     #[test]
@@ -379,7 +390,7 @@ mod tests {
         let text = describe(&drive("drive-0", &[(DiscTrackState::Waiting, 0)]));
         assert_eq!(
             text,
-            "Acme X1 (drive-0): ripping\n  1 tracks, 7 other rips known, not in the library\n \
+            "Acme X1 (drive-0): ripping\n  1 track, 7 other rips known, not in the library\n \
              * r  Orla Finch / Tides  2001\n"
         );
     }
