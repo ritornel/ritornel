@@ -48,7 +48,7 @@ The `client` feature of `ritornel-source` holds what the clients of web services
 - **A refused request is sent again, in its turn.** It keeps its priority and goes behind those of the same priority that wait already. It is sent 5 times at most. A listener's never starts later than 20 seconds after it was asked for, whether it was refused, waits for its first turn or is behind a slow request, and it gives up sooner once it is clear that it could not. A 500, 502 or 504, or no reply in 30 seconds, is tried twice, after the same rest as a refusal: what a 500, 502 or 504 advises, or else one that grows. Any other failure is final at once. So one refusal of a later page does not lose the pages before it.
 - **An error says what was refused.** It has the status and, where MusicBrainz names the limit that was reached, whose it was, in the client's own words. Nothing from the reply is repeated.
 - **Every request goes to one host.** Redirects are not followed. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
-- **A reply is JSON of a limited size,** with status 200 or 404. It may be sent compressed with gzip, and the limit is both on what is sent and on what all of it decompresses to. Anything else is a failure.
+- **A reply is JSON of a limited size,** with status 200 or 404. It may be sent compressed with gzip, and the limit is both on what is sent and on what all of it decompresses to. Anything else is a failure, a reply in another encoding or in more than one included.
 
 Its `fake` feature adds the loopback service that the plugins' tests ask.
 
@@ -192,6 +192,7 @@ Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-out
 
 ## Known limits
 
+- The shared client decompresses a reply on the async worker that asked, once all of it is in. The two limits on the reply's size, as it is sent and decompressed, bound how long that takes.
 - MusicBrainz relationships between a release group and an artist are not read as credits.
 - `read_release` rejects a release with more than 500 recordings, with a message of its own, because MusicBrainz omits their relationships. The release itself may well have credits.
 - A credit on the name of a Discogs work with parts is on that line alone, and not on its parts.

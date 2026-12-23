@@ -272,8 +272,8 @@ impl Client {
         if !json {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
-        let gzip = headers.get(CONTENT_ENCODING);
-        let gzip = gzip.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let gzip = gzipped(headers)
+            .ok_or_else(|| unusable("was in an encoding that it was not asked for"))?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -385,6 +385,18 @@ fn advice(headers: &HeaderMap) -> Option<Duration> {
     ];
     let mut waits = in_reply.into_iter().flatten();
     waits.find(|wait| !wait.is_zero())
+}
+
+/// Whether a reply is in gzip or as it is, or `None` if it is in anything
+/// else or in more than one encoding.
+fn gzipped(headers: &HeaderMap) -> Option<bool> {
+    let mut codings = headers.get_all(CONTENT_ENCODING).iter();
+    match (codings.next().map(HeaderValue::as_bytes), codings.next()) {
+        (None, _) => Some(false),
+        (Some(coding), None) if coding.eq_ignore_ascii_case(b"identity") => Some(false),
+        (Some(coding), None) if coding.eq_ignore_ascii_case(b"gzip") => Some(true),
+        _ => None,
+    }
 }
 
 /// Whether a reply says that the service takes no more requests for now.
@@ -577,6 +589,75 @@ mod tests {
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 
+    /// 1 as a member of its own: `printf 1 | gzip -9n`.
+    const ONE: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x33, 0x04, 0x00, 0xb7, 0xef,
+        0xdc, 0x83, 0x01, 0x00, 0x00, 0x00,
+    ];
+
+    /// A member with nothing in it: `printf '' | gzip -9n`.
+    const NOTHING: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// What becomes of a reply with these `Content-Encoding` fields.
+    async fn encoded(status: u16, codings: &[&str], body: &[u8]) -> Result<Reply, Error> {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend(codings.iter().map(|coding| ("Content-Encoding", *coding)));
+        fake.reply("encoded".to_owned(), status, &headers, body);
+        get(&client, "encoded").await
+    }
+
+    #[tokio::test]
+    async fn reply_is_plain_or_in_gzip_once() {
+        for (codings, body) in [
+            (&[][..], &b"1"[..]),
+            (&["identity"], b"1"),
+            (&["gzip"], ONE),
+            (&["GZip"], ONE),
+        ] {
+            let reply = encoded(200, codings, body).await.unwrap();
+            assert_eq!(reply.body, "1", "{codings:?}");
+        }
+        let not_found = encoded(404, &["gzip"], ONE).await.unwrap();
+        assert_eq!((not_found.status, not_found.body.as_str()), (404, "1"));
+    }
+
+    #[tokio::test]
+    async fn reply_in_another_encoding_is_a_failure() {
+        for (codings, body) in [
+            (&["br"][..], &b"1"[..]),
+            (&["deflate"], b"1"),
+            (&["SENTINEL"], b"1"),
+            (&["identity", "br"], b"1"),
+            (&["gzip", "br"], ONE),
+            (&["br", "gzip"], ONE),
+            (&["gzip, br"], ONE),
+            (&["gzip", "gzip"], ONE),
+            (&["gzip, identity"], ONE),
+        ] {
+            let failed = encoded(200, codings, body).await.unwrap_err();
+            assert_eq!(
+                failed.to_string(),
+                "Tin Weather's reply was in an encoding that it was not asked for",
+                "{codings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_reply_is_no_larger_than_allowed_as_it_is_sent() {
+        let padded = |nothings| [ONE, &NOTHING.repeat(nothings)].concat();
+        let (most, over) = (padded(50), padded(51));
+        assert_eq!((most.len(), over.len()), (1021, 1041));
+        assert_eq!(encoded(200, &["gzip"], &most).await.unwrap().body, "1");
+        let failed = encoded(200, &["gzip"], &over).await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
+    }
+
     #[tokio::test]
     async fn compressed_reply_is_read_to_its_end() {
         let fake = fake();
@@ -585,21 +666,16 @@ mod tests {
             ("Content-Type", "application/json"),
             ("Content-Encoding", "gzip"),
         ];
-        // `printf 1 | gzip -9n`, a second member of its own.
-        let one = &[
-            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x33, 0x04, 0x00, 0xb7,
-            0xef, 0xdc, 0x83, 0x01, 0x00, 0x00, 0x00,
-        ][..];
-        fake.reply("two".to_owned(), 200, &headers, [one, one].concat());
+        fake.reply("two".to_owned(), 200, &headers, [ONE, ONE].concat());
         assert_eq!(get(&client, "two").await.unwrap().body, "11");
         for (path, body, why) in [
-            ("over", [MOST, one].concat(), "was too large"),
+            ("over", [MOST, ONE].concat(), "was too large"),
             (
                 "more",
-                [one, b"SENTINEL"].concat(),
+                [ONE, b"SENTINEL"].concat(),
                 "could not be decompressed",
             ),
-            ("less", one[..20].to_vec(), "could not be decompressed"),
+            ("less", ONE[..20].to_vec(), "could not be decompressed"),
         ] {
             fake.reply(path.to_owned(), 200, &headers, body);
             let failed = get(&client, path).await.unwrap_err();
