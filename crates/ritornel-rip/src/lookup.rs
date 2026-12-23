@@ -7,7 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
-use ritornel_source::Catalogue;
+use ritornel_source::{Catalogue, Priority};
 use tokio::sync::OnceCell;
 
 use crate::accuraterip;
@@ -121,7 +121,7 @@ impl Lookup {
         };
         let question = catalogue.disc(&disc_id);
         let reply = patiently(async || {
-            let reply = catalogue.ask(&question).await;
+            let reply = catalogue.ask(&question, Priority::Interactive).await;
             reply.map_err(|error| Failed("MusicBrainz", error.to_string()))
         })
         .await?;
